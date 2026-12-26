@@ -1258,8 +1258,7 @@ impl Feed<'_> {
             }
             let mut known = reader.known(object_type, id, Some(version), u64::MAX)?;
             if let Some(found) = &mut known {
-                reader.look(1)?;
-                found.charged = found.charged.min(version);
+                reader.charge(found, version)?;
                 if reader.itemised(found) {
                     let at = (version, body.commit_seq);
                     if absent(self.written(reader, found, at).map(Some))?.is_none() {
