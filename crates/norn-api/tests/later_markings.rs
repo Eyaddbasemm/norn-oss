@@ -579,6 +579,7 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
     drop(opened(&stored, &with_gold(documents(None)?)?)?);
     let mut time = DEFAULT_LOCAL_CLOCK_MS;
     let (mut open, mut removed, mut marked) = (BTreeSet::new(), BTreeSet::new(), false);
+    let mut saved = BTreeSet::new();
     for (days, step) in steps {
         time = time
             .saturating_add(days.saturating_mul(DAY_MS))
@@ -631,6 +632,11 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
         let mut store = kept(&stored)?;
         for rows in commits.into_iter().filter(|rows| !rows.is_empty()) {
             open.retain(|record| rows.iter().all(|row| row.target() != *record));
+            saved.extend(
+                RECORDS
+                    .iter()
+                    .filter(|record| rows.iter().any(|row| row.target() == **record)),
+            );
             time = time.saturating_add(1);
             (store, _) = commit_owned(store, &writes(demo_scope().key(), time, rows))?;
         }
@@ -659,6 +665,19 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
                 }
             }
             single.sort_by_cached_key(place_of);
+            if !marked && only.is_none() && asked.by.is_empty() && asked.bounds == [None; 2] {
+                let found: BTreeSet<(&str, &str)> = single
+                    .iter()
+                    .filter_map(|entry| {
+                        Some((entry["objectType"].as_str()?, entry["id"].as_str()?))
+                    })
+                    .collect();
+                assert_eq!(
+                    found,
+                    saved.difference(&removed).copied().collect(),
+                    "{reader:?}"
+                );
+            }
             if reader.0 == "clerk" && !marked && only.is_none() {
                 for (object_type, id) in &open {
                     let mut own = single

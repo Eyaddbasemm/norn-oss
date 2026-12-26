@@ -184,7 +184,27 @@ mod tests {
         Ok((runtime, versions))
     }
 
-    fn charged_for_each_walked_version(writes: &[Written], unseen: BTreeSet<String>) -> Test {
+    fn asked_of(runtime: &CellRuntime<NativeEngine>, reader: &LocalActor) -> String {
+        [
+            "/v1/activity",
+            "/v1/objects/sample.Card/c0",
+            "/v1/objects/sample.Card",
+        ]
+        .map(|path| {
+            let request = super::HttpRequest {
+                method: "GET".into(),
+                path: path.into(),
+                query: "orgId=org_demo&environmentId=dev".into(),
+                headers: BTreeMap::new(),
+                body: String::new(),
+            };
+            let answer = runtime.dispatch(&request, Some(reader));
+            format!("{path} {} {}", answer.status, answer.body)
+        })
+        .join("\n")
+    }
+
+    fn charged_for_each_walked_version(writes: &[Written], unseen: &BTreeSet<String>) -> Test {
         let (runtime, versions) = written(writes)?;
         let work: u64 = versions
             .iter()
@@ -229,7 +249,12 @@ mod tests {
                         .filter_map(|entry| entry.get("id")?.as_str())
                         .collect();
                     let readable = versions.keys().filter(|id| !unseen.contains(*id));
-                    assert_eq!(seen, readable.map(String::as_str).collect());
+                    assert_eq!(
+                        seen,
+                        readable.map(String::as_str).collect(),
+                        "{page} {}",
+                        asked_of(&runtime, &reader)
+                    );
                 }
                 Err(refusal) => {
                     assert_eq!(refusal.code, "activity.range_too_wide");
@@ -262,11 +287,11 @@ mod tests {
                 )
             })
             .collect();
-        let unseen = (0..tc.draw(crate::ints(0_usize, 2)))
+        let unseen: BTreeSet<String> = (0..tc.draw(crate::ints(0_usize, 2)))
             .map(|_| format!("c{}", tc.draw(crate::ints(0_usize, 4))))
             .collect();
         assert_eq!(
-            charged_for_each_walked_version(&writes, unseen).map_err(|error| error.to_string()),
+            charged_for_each_walked_version(&writes, &unseen).map_err(|error| error.to_string()),
             Ok(()),
             "{writes:?}"
         );
