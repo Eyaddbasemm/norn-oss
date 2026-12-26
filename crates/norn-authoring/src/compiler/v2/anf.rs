@@ -25,6 +25,8 @@ mod ext;
 mod lists;
 #[path = "anf_lit.rs"]
 mod lit;
+#[path = "anf_resolve.rs"]
+mod resolve;
 
 const MAX_DEPTH: usize = 64;
 
@@ -73,10 +75,48 @@ pub(super) struct SettingConst {
 
 type Lowered = (ValueId, CoreType);
 
+#[derive(Clone)]
+enum Binding {
+    Value(Lowered),
+    Present(BTreeMap<&'static str, Lowered>),
+}
+
+impl Binding {
+    fn value(self, at: P<Node>) -> Result<Lowered, CompileError> {
+        match self {
+            Self::Value(value) => Ok(value),
+            Self::Present(_) => Err(resolve::refused(
+                at,
+                "read one present source at a time, such as v.<source>",
+            )),
+        }
+    }
+
+    fn member<'s>(
+        self,
+        segments: &'s [&'static str],
+        at: P<Node>,
+    ) -> Result<(Lowered, &'s [&'static str]), CompileError> {
+        match (self, segments) {
+            (Self::Value(value), _) => Ok((value, segments)),
+            (Self::Present(mut present), [name, rest @ ..]) => {
+                let value = present.remove(name).ok_or_else(|| {
+                    resolve::refused(
+                        at,
+                        format!("{name:?} is not a source this case requires to be present"),
+                    )
+                })?;
+                Ok((value, rest))
+            }
+            (present @ Self::Present(_), []) => Ok((present.value(at)?, segments)),
+        }
+    }
+}
+
 struct ListBinding {
     name: &'static str,
     owner: P<Node>,
-    value: Lowered,
+    value: Binding,
 }
 
 pub(super) struct Core<'a> {
@@ -153,9 +193,9 @@ impl<'a> Core<'a> {
         }
         let next = depth.saturating_add(1);
         if unwrapped.kind() == Kind::Identifier
-            && let Some(param) = self.list_binding(unwrapped)?
+            && let Some(binding) = self.list_binding(unwrapped)?
         {
-            return Ok(param);
+            return binding.value(unwrapped);
         }
         if unwrapped.kind() == Kind::Identifier
             && let Some(init) = self.env.lexical.local(unwrapped)
@@ -187,6 +227,9 @@ impl<'a> Core<'a> {
             return self.bind(setting.ty.clone(), constant(value), unwrapped);
         }
         if unwrapped.kind() == Kind::PropertyAccessExpression {
+            if let Some(resolved) = self.resolution(unwrapped, next)? {
+                return Ok(resolved);
+            }
             return self.path(unwrapped);
         }
         let node = self.scope.deref(unwrapped);
@@ -253,6 +296,10 @@ impl<'a> Core<'a> {
                 format!("{name} is not an expression a lambda can compute"),
                 call,
             )),
+            None if self.chain(node).is_some() => Err(resolve::refused(
+                node,
+                "read a resolution through value, source, outcome, reason or disagreed",
+            )),
             None => Err(CompileError::new(
                 "NORN-V2-LAMBDA",
                 "a pure lambda computes with native operators, E.*, Norn.match, Norn.declassify, Norn.endorse, exact literals, local consts and ctx paths; this construct does not lower",
@@ -267,6 +314,14 @@ impl<'a> Core<'a> {
         init: P<Node>,
         depth: usize,
     ) -> Result<Lowered, CompileError> {
+        self.guarded(name_node, |core| core.lower(init, depth))
+    }
+
+    fn guarded(
+        &mut self,
+        name_node: P<Node>,
+        lower: impl FnOnce(&mut Self) -> Result<Lowered, CompileError>,
+    ) -> Result<Lowered, CompileError> {
         let name = name_node.text();
         if self.active.contains(&name) {
             return Err(CompileError::new(
@@ -276,7 +331,7 @@ impl<'a> Core<'a> {
             ));
         }
         self.active.push(name);
-        let lowered = self.lower(init, depth);
+        let lowered = lower(self);
         self.active.pop();
         lowered
     }
@@ -312,8 +367,9 @@ impl<'a> Core<'a> {
             ));
         };
         let root_name = root.text();
-        if let Some(param) = self.list_binding(root)? {
-            return self.fields(param, &segments, node);
+        if let Some(binding) = self.list_binding(root)? {
+            let (value, rest) = binding.member(&segments, node)?;
+            return self.fields(value, rest, node);
         }
         if let Some(segments) = self.env.lexical.ctx_path(node) {
             return self.ctx_read(&segments, node);

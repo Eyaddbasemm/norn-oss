@@ -53,7 +53,7 @@ pub(super) fn step<const N: usize>(input: P<Node>) -> Result<Step<N>, CompileErr
     let mut params = [""; N];
     for (param, arg) in params.iter_mut().zip(args) {
         if arg.kind() != Kind::Identifier || !names.insert(arg.text()) {
-            return Err(refused(arg, "a list step takes distinct plain identifiers"));
+            return Err(refused(arg, "a callback takes distinct plain identifiers"));
         }
         *param = arg.text();
     }

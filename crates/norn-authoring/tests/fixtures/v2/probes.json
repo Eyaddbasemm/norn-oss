@@ -577,5 +577,723 @@
       "/diagnostics/8/code": "NORN-V2-GOAL",
       "/diagnostics/9": null
     }
+  },
+  {
+    "file": "dx/resolve.ts",
+    "probes": {
+      "/outcome": "ok",
+      "/corePrograms/ledger.name_party.refuse.needs_review/body/result": 38,
+      "/corePrograms/ledger.name_party.write.payment.name/body/result": 31,
+      "/corePrograms/ledger.name_party.write.payment.name_source/body/result": 36,
+      "/corePrograms/ledger.name_party.write.payment.name_reason/body/result": 36,
+      "/corePrograms/ledger.settle_paid.write.payment.paid/body/result": 52,
+      "/corePrograms/ledger.settle_paid.write.payment.paid_source/body/result": 59,
+      "/corePrograms/ledger.settle_paid.write.payment.paid_outcome/body/result": 59,
+      "/corePrograms/ledger.settle_paid.write.payment.paid_reason/body/result": 59,
+      "/corePrograms/ledger.settle_paid.write.payment.disputed/body": {
+        "lets": [
+          {
+            "id": 0,
+            "op": {
+              "kind": "read",
+              "path": {
+                "alias": "payment",
+                "property": "bank_amount"
+              }
+            },
+            "ty": {
+              "kind": "option",
+              "inner": {
+                "kind": "decimal",
+                "scale": 2,
+                "lo": "0.00",
+                "hi": "100000.00"
+              }
+            }
+          },
+          {
+            "id": 1,
+            "op": {
+              "kind": "read",
+              "path": {
+                "alias": "payment",
+                "property": "odoo_amount"
+              }
+            },
+            "ty": {
+              "kind": "option",
+              "inner": {
+                "kind": "decimal",
+                "scale": 2,
+                "lo": "0.00",
+                "hi": "100000.00"
+              }
+            }
+          },
+          {
+            "id": 2,
+            "op": {
+              "kind": "read",
+              "path": {
+                "alias": "payment",
+                "property": "postgres_amount"
+              }
+            },
+            "ty": {
+              "kind": "option",
+              "inner": {
+                "kind": "decimal",
+                "scale": 2,
+                "lo": "0.00",
+                "hi": "100000.00"
+              }
+            }
+          },
+          {
+            "id": 3,
+            "op": {
+              "kind": "un",
+              "fun": "is-some",
+              "arg": 1
+            },
+            "ty": {
+              "kind": "bool"
+            }
+          },
+          {
+            "id": 29,
+            "op": {
+              "kind": "if",
+              "cond": 3,
+              "then": {
+                "lets": [
+                  {
+                    "id": 4,
+                    "op": {
+                      "kind": "unwrap",
+                      "value": 1
+                    },
+                    "ty": {
+                      "kind": "decimal",
+                      "scale": 2,
+                      "lo": "0.00",
+                      "hi": "100000.00"
+                    }
+                  },
+                  {
+                    "id": 5,
+                    "op": {
+                      "kind": "const",
+                      "value": {
+                        "kind": "bool",
+                        "value": false
+                      }
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 6,
+                    "op": {
+                      "kind": "un",
+                      "fun": "is-some",
+                      "arg": 2
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 10,
+                    "op": {
+                      "kind": "if",
+                      "cond": 6,
+                      "then": {
+                        "lets": [
+                          {
+                            "id": 7,
+                            "op": {
+                              "kind": "unwrap",
+                              "value": 2
+                            },
+                            "ty": {
+                              "kind": "decimal",
+                              "scale": 2,
+                              "lo": "0.00",
+                              "hi": "100000.00"
+                            }
+                          },
+                          {
+                            "id": 8,
+                            "op": {
+                              "kind": "bin",
+                              "fun": "ne",
+                              "lhs": 4,
+                              "rhs": 7
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          }
+                        ],
+                        "result": 8
+                      },
+                      "otherwise": {
+                        "lets": [
+                          {
+                            "id": 9,
+                            "op": {
+                              "kind": "const",
+                              "value": {
+                                "kind": "bool",
+                                "value": false
+                              }
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          }
+                        ],
+                        "result": 9
+                      }
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 11,
+                    "op": {
+                      "kind": "bin",
+                      "fun": "or",
+                      "lhs": 5,
+                      "rhs": 10
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 12,
+                    "op": {
+                      "kind": "un",
+                      "fun": "is-some",
+                      "arg": 0
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 16,
+                    "op": {
+                      "kind": "if",
+                      "cond": 12,
+                      "then": {
+                        "lets": [
+                          {
+                            "id": 13,
+                            "op": {
+                              "kind": "unwrap",
+                              "value": 0
+                            },
+                            "ty": {
+                              "kind": "decimal",
+                              "scale": 2,
+                              "lo": "0.00",
+                              "hi": "100000.00"
+                            }
+                          },
+                          {
+                            "id": 14,
+                            "op": {
+                              "kind": "bin",
+                              "fun": "ne",
+                              "lhs": 4,
+                              "rhs": 13
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          }
+                        ],
+                        "result": 14
+                      },
+                      "otherwise": {
+                        "lets": [
+                          {
+                            "id": 15,
+                            "op": {
+                              "kind": "const",
+                              "value": {
+                                "kind": "bool",
+                                "value": false
+                              }
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          }
+                        ],
+                        "result": 15
+                      }
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 17,
+                    "op": {
+                      "kind": "bin",
+                      "fun": "or",
+                      "lhs": 11,
+                      "rhs": 16
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  }
+                ],
+                "result": 17
+              },
+              "otherwise": {
+                "lets": [
+                  {
+                    "id": 18,
+                    "op": {
+                      "kind": "un",
+                      "fun": "is-some",
+                      "arg": 2
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 28,
+                    "op": {
+                      "kind": "if",
+                      "cond": 18,
+                      "then": {
+                        "lets": [
+                          {
+                            "id": 19,
+                            "op": {
+                              "kind": "unwrap",
+                              "value": 2
+                            },
+                            "ty": {
+                              "kind": "decimal",
+                              "scale": 2,
+                              "lo": "0.00",
+                              "hi": "100000.00"
+                            }
+                          },
+                          {
+                            "id": 20,
+                            "op": {
+                              "kind": "const",
+                              "value": {
+                                "kind": "bool",
+                                "value": false
+                              }
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          },
+                          {
+                            "id": 21,
+                            "op": {
+                              "kind": "un",
+                              "fun": "is-some",
+                              "arg": 0
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          },
+                          {
+                            "id": 25,
+                            "op": {
+                              "kind": "if",
+                              "cond": 21,
+                              "then": {
+                                "lets": [
+                                  {
+                                    "id": 22,
+                                    "op": {
+                                      "kind": "unwrap",
+                                      "value": 0
+                                    },
+                                    "ty": {
+                                      "kind": "decimal",
+                                      "scale": 2,
+                                      "lo": "0.00",
+                                      "hi": "100000.00"
+                                    }
+                                  },
+                                  {
+                                    "id": 23,
+                                    "op": {
+                                      "kind": "bin",
+                                      "fun": "ne",
+                                      "lhs": 19,
+                                      "rhs": 22
+                                    },
+                                    "ty": {
+                                      "kind": "bool"
+                                    }
+                                  }
+                                ],
+                                "result": 23
+                              },
+                              "otherwise": {
+                                "lets": [
+                                  {
+                                    "id": 24,
+                                    "op": {
+                                      "kind": "const",
+                                      "value": {
+                                        "kind": "bool",
+                                        "value": false
+                                      }
+                                    },
+                                    "ty": {
+                                      "kind": "bool"
+                                    }
+                                  }
+                                ],
+                                "result": 24
+                              }
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          },
+                          {
+                            "id": 26,
+                            "op": {
+                              "kind": "bin",
+                              "fun": "or",
+                              "lhs": 20,
+                              "rhs": 25
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          }
+                        ],
+                        "result": 26
+                      },
+                      "otherwise": {
+                        "lets": [
+                          {
+                            "id": 27,
+                            "op": {
+                              "kind": "const",
+                              "value": {
+                                "kind": "bool",
+                                "value": false
+                              }
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          }
+                        ],
+                        "result": 27
+                      }
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  }
+                ],
+                "result": 28
+              }
+            },
+            "ty": {
+              "kind": "bool"
+            }
+          }
+        ],
+        "result": 29
+      },
+      "/corePrograms/ledger.name_strictly.write.payment.name/body": {
+        "lets": [
+          {
+            "id": 0,
+            "op": {
+              "kind": "read",
+              "path": {
+                "alias": "payment",
+                "property": "stripe_name"
+              }
+            },
+            "ty": {
+              "kind": "option",
+              "inner": {
+                "kind": "text",
+                "maxBytes": 80
+              }
+            }
+          },
+          {
+            "id": 1,
+            "op": {
+              "kind": "read",
+              "path": {
+                "alias": "payment",
+                "property": "odoo_name"
+              }
+            },
+            "ty": {
+              "kind": "option",
+              "inner": {
+                "kind": "text",
+                "maxBytes": 80
+              }
+            }
+          },
+          {
+            "id": 2,
+            "op": {
+              "kind": "const",
+              "value": {
+                "kind": "none"
+              }
+            },
+            "ty": {
+              "kind": "option",
+              "inner": {
+                "kind": "text",
+                "maxBytes": 80
+              }
+            }
+          },
+          {
+            "id": 3,
+            "op": {
+              "kind": "un",
+              "fun": "is-some",
+              "arg": 0
+            },
+            "ty": {
+              "kind": "bool"
+            }
+          },
+          {
+            "id": 13,
+            "op": {
+              "kind": "if",
+              "cond": 3,
+              "then": {
+                "lets": [
+                  {
+                    "id": 4,
+                    "op": {
+                      "kind": "unwrap",
+                      "value": 0
+                    },
+                    "ty": {
+                      "kind": "text",
+                      "maxBytes": 80
+                    }
+                  },
+                  {
+                    "id": 5,
+                    "op": {
+                      "kind": "const",
+                      "value": {
+                        "kind": "bool",
+                        "value": false
+                      }
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 6,
+                    "op": {
+                      "kind": "un",
+                      "fun": "is-some",
+                      "arg": 1
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 10,
+                    "op": {
+                      "kind": "if",
+                      "cond": 6,
+                      "then": {
+                        "lets": [
+                          {
+                            "id": 7,
+                            "op": {
+                              "kind": "unwrap",
+                              "value": 1
+                            },
+                            "ty": {
+                              "kind": "text",
+                              "maxBytes": 80
+                            }
+                          },
+                          {
+                            "id": 8,
+                            "op": {
+                              "kind": "bin",
+                              "fun": "ne",
+                              "lhs": 4,
+                              "rhs": 7
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          }
+                        ],
+                        "result": 8
+                      },
+                      "otherwise": {
+                        "lets": [
+                          {
+                            "id": 9,
+                            "op": {
+                              "kind": "const",
+                              "value": {
+                                "kind": "bool",
+                                "value": false
+                              }
+                            },
+                            "ty": {
+                              "kind": "bool"
+                            }
+                          }
+                        ],
+                        "result": 9
+                      }
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 11,
+                    "op": {
+                      "kind": "bin",
+                      "fun": "or",
+                      "lhs": 5,
+                      "rhs": 10
+                    },
+                    "ty": {
+                      "kind": "bool"
+                    }
+                  },
+                  {
+                    "id": 12,
+                    "op": {
+                      "kind": "if",
+                      "cond": 11,
+                      "then": {
+                        "lets": [],
+                        "result": 0
+                      },
+                      "otherwise": {
+                        "lets": [],
+                        "result": 0
+                      }
+                    },
+                    "ty": {
+                      "kind": "option",
+                      "inner": {
+                        "kind": "text",
+                        "maxBytes": 80
+                      }
+                    }
+                  }
+                ],
+                "result": 12
+              },
+              "otherwise": {
+                "lets": [],
+                "result": 2
+              }
+            },
+            "ty": {
+              "kind": "option",
+              "inner": {
+                "kind": "text",
+                "maxBytes": 80
+              }
+            }
+          }
+        ],
+        "result": 13
+      }
+    }
+  },
+  {
+    "file": "dx/resolve_bad.ts",
+    "probes": {
+      "/diagnostics/0/code": "NORN-V2-RESOLVE",
+      "/diagnostics/0/message": "source \"bank\" is listed twice",
+      "/diagnostics/1/code": "NORN-V2-RESOLVE",
+      "/diagnostics/1/message": "source \"bank\" is listed twice",
+      "/diagnostics/2/code": "NORN-V2-RESOLVE",
+      "/diagnostics/2/message": "\"crm\" is not a declared source",
+      "/diagnostics/3/code": "NORN-V2-RESOLVE",
+      "/diagnostics/3/message": "\"crm\" is not a declared source",
+      "/diagnostics/4/code": "NORN-V2-RESOLVE",
+      "/diagnostics/4/message": "\"crm\" is not a declared source",
+      "/diagnostics/5/code": "NORN-V2-RESOLVE",
+      "/diagnostics/5/message": "\"crm\" is not a declared source",
+      "/diagnostics/6/code": "NORN-V2-RESOLVE",
+      "/diagnostics/6/message": "\"erp\" is not a source this case requires to be present",
+      "/diagnostics/7/code": "NORN-V2-RESOLVE",
+      "/diagnostics/7/message": "read one present source at a time, such as v.<source>",
+      "/diagnostics/8/code": "NORN-V2-RESOLVE",
+      "/diagnostics/8/message": "source \"erp\" is declared but never ranked; add it with .prefer(...) or .then(...)",
+      "/diagnostics/9/code": "NORN-V2-RESOLVE",
+      "/diagnostics/9/message": "state the fallback order with .prefer(first).then(next) after any .when(...) cases",
+      "/diagnostics/10/code": "NORN-V2-RESOLVE",
+      "/diagnostics/10/message": "finish the resolution with .onConflict(\"review\") or .onConflict(\"preferHighest\", reason)",
+      "/diagnostics/11/code": "NORN-V2-RESOLVE",
+      "/diagnostics/11/message": ".onConflict takes \"review\", or \"preferHighest\" with the reason the highest source may win",
+      "/diagnostics/12/code": "NORN-V2-RESOLVE",
+      "/diagnostics/12/message": "state a reason that is not blank",
+      "/diagnostics/13/code": "NORN-V2-RESOLVE",
+      "/diagnostics/13/message": "state a reason that is not blank",
+      "/diagnostics/14/code": "NORN-V2-RESOLVE",
+      "/diagnostics/14/message": "winner \"erp\" is not one of the sources this case requires to be present",
+      "/diagnostics/15/code": "NORN-V2-RESOLVE",
+      "/diagnostics/15/message": ".when(sources, predicate, winner) takes the present sources, a predicate and a listed source or Norn.review(reason)",
+      "/diagnostics/16/code": "NORN-V2-RESOLVE",
+      "/diagnostics/16/message": "list at least one source that must be present",
+      "/diagnostics/17/code": "NORN-V2-RESOLVE",
+      "/diagnostics/17/message": ".onMissing takes \"useNext\" or \"review\"",
+      "/diagnostics/18/code": "NORN-V2-RESOLVE",
+      "/diagnostics/18/message": ".when cannot follow .onConflict(...)",
+      "/diagnostics/19/code": "NORN-V2-RESOLVE",
+      "/diagnostics/19/message": "a resolution compares 2 to 8 named candidates",
+      "/diagnostics/20/code": "NORN-V2-RESOLVE",
+      "/diagnostics/20/message": "candidate \"label\" must be a scalar with the same type, scale and unit as the other candidates",
+      "/diagnostics/21/code": "NORN-V2-RESOLVE",
+      "/diagnostics/21/message": "candidate \"fine\" must be a scalar with the same type, scale and unit as the other candidates",
+      "/diagnostics/22/code": "NORN-V2-RESOLVE",
+      "/diagnostics/22/message": "candidate \"grams\" must be a scalar with the same type, scale and unit as the other candidates",
+      "/diagnostics/23/code": "NORN-V2-RESOLVE",
+      "/diagnostics/23/message": "candidate \"kilos\" must be a scalar with the same type, scale and unit as the other candidates",
+      "/diagnostics/24/code": "NORN-V2-RESOLVE",
+      "/diagnostics/24/message": "read a resolution through value, source, outcome, reason or disagreed",
+      "/diagnostics/25/code": "NORN-V2-RESOLVE",
+      "/diagnostics/25/message": "a resolution has value, source, outcome, reason and disagreed, not winner",
+      "/diagnostics/26": null
+    }
   }
 ]

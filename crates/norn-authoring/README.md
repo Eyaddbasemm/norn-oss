@@ -6,7 +6,7 @@ Native TypeScript authoring compiler and formatter for `@norn/authoring/v2`. See
 
 Pinned to `@norn/authoring/v2`, typed Core (`norn-core/1`), `RuleIR v3` (`ruleVersion: "3"`), `ActionContract v2` (`actionVersion: "2"`), and `EntityIR v2`.
 
-Import only from `@norn/authoring/v2`: `Norn` (`domain`, `object`, `action`, `rule`, `law`, `affine`, `access`, `declassify`, `view`, `ledger`, `noOverlap`, `refusal`, `setting`, `lexicon`), `T` (refined Core types), `E` (expressions), `P`, `Agg`, `collaborative`, `marking`. A module holds imports, type declarations and `const` bindings. [`v2::compile_program`](src/compiler/v2/mod.rs) lowers it to canonical envelopes (`CoreProgram`, `RulePayloadV3`, `ActionContractV2`) plus an out-of-band origin map. Check with `norn check --source <path> --org <org> --env <env> [--foundation]` and generate a typed client with `norn compile <path> --org <org> --env <env> --client-out generated/norn.ts`.
+Import only from `@norn/authoring/v2`: `Norn` (`domain`, `object`, `action`, `rule`, `law`, `affine`, `access`, `declassify`, `view`, `ledger`, `noOverlap`, `refusal`, `setting`, `lexicon`, `resolve`, `review`), `T` (refined Core types), `E` (expressions), `P`, `Agg`, `collaborative`, `marking`. A module holds imports, type declarations and `const` bindings. [`v2::compile_program`](src/compiler/v2/mod.rs) lowers it to canonical envelopes (`CoreProgram`, `RulePayloadV3`, `ActionContractV2`) plus an out-of-band origin map. Check with `norn check --source <path> --org <org> --env <env> [--foundation]` and generate a typed client with `norn compile <path> --org <org> --env <env> --client-out generated/norn.ts`.
 
 - Decimals are strings: `E.dec("0.05")`, `T.decimal({ scale: 2, lo: "0", hi: "100.00" })`. A float literal is `NORN-V2-NUMERIC`.
 - `E.div(num, den, { scale, rounding })` and `E.dateAddMonths(date, months, "clamp" | "reject")` state their mode (`NORN-V2-ROUNDING`, `NORN-V2-OVERFLOW-MODE`).
@@ -133,6 +133,59 @@ For `canon.LineItem` and `canon.ItemizedDocument`, declare the currency locally 
 each object. The metadata describes the amounts. To refuse an incorrect total,
 compare the proposed total to an explicit fold of the submitted lines in the
 action. See the [invoice fixture](../norn-cli/tests/fixtures/monetary_rows.ts.txt).
+
+## Settle a value that several sources report
+
+`Norn.resolve` states which source supplies a value, when a person must review
+it and why. Use it inside the `decide` of an action.
+
+```ts
+const paidAmount = Norn.resolve({ bank: payment.bank_amount, odoo: payment.odoo_amount, postgres: payment.postgres_amount })
+  .when("bank", () => payment.settled === true, "bank")
+  .when(["odoo", "postgres"], (v) => E.abs(v.odoo - v.postgres) > E.dec("50.00"), Norn.review("amounts_differ"))
+  .prefer("odoo").then("postgres").then("bank")
+  .onConflict("preferHighest", "differences up to 50 are rounding")
+```
+
+- `.when(sources, predicate, winner)` applies only when every listed source has a
+  value. Cases run in order and the first match decides. The winner is one of the
+  listed sources or `Norn.review(reason)`. The predicate reads listed sources as
+  `v.<source>`.
+- `.prefer(first).then(next)` ranks every declared source once. The highest
+  ranked source that has a value is the candidate.
+- `.onMissing("useNext")` is the default. `.onMissing("review")` asks for a review
+  when the first ranked source has no value.
+- `.onConflict("review")` asks for a review when any present source differs from
+  the candidate. `.onConflict("preferHighest", reason)` keeps the candidate and
+  records the reason.
+
+The result has five fields:
+
+| Field | Content |
+| --- | --- |
+| `value` | The settled value, or none for a review |
+| `source` | The name of the winning source, or none for a review |
+| `outcome` | `"settled"` or `"review"` |
+| `reason` | The stated reason, `"missing"` or `"conflict"`. None when a source wins without a conflict or through a `.when` case |
+| `disagreed` | Whether any two present sources differ, whichever case decided |
+
+A review does not stop the action. Refuse it with
+`Norn.refuseIf(legalName.outcome === "review", NeedsReview)`, or write the
+outcome so that someone can act on it.
+
+Each result carries the markings of every candidate and every value its cases
+read. Write it to a property with those markings or declassify it.
+
+A resolution compares 2 to 8 scalar candidates and has at most 8 cases. Source
+names use snake_case. Candidates share one type, scale and fixed unit. The
+compiler refuses a missing or incomplete policy with `NORN-V2-RESOLVE`.
+It does not compare the currencies named by `currencySource`. Check that the
+currencies match before resolving the amounts. To compare `source` with a name,
+use `E.orElse(paidAmount.source, "none") === "bank"`.
+
+See the [accepted fixture](tests/fixtures/v2/dx/resolve.ts), its
+[scenario](../norn-cli/tests/fixtures/v2/resolve.scenario.json) and the
+[refused fixture](tests/fixtures/v2/dx/resolve_bad.ts).
 
 ## Review a connector observation
 

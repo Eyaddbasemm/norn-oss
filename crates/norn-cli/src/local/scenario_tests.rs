@@ -272,6 +272,17 @@ fn live_count_pins_scopes_and_records_once() {
     assert_eq!(run.exit_code, 0, "{run:?}");
 }
 
+#[test]
+fn resolution_policies_settle_or_send_to_review() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut args = args_for(vec![root.join("tests/fixtures/v2/resolve.scenario.json")]);
+    let source = root.join("../norn-authoring/tests/fixtures/v2/dx/resolve.ts");
+    args.pack.source = Some(source);
+    args.pack.foundation.foundation = true;
+    let run = execute_test(&args);
+    assert_eq!(run.exit_code, 0, "{run:?}");
+}
+
 fn installed_policy(name: &str, rules: &[Value]) -> String {
     json!([{
         "irVersion": "0.1", "artifactId": format!("floor.{name}.policy"), "kind": "policy",
