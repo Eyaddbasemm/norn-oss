@@ -662,14 +662,18 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
         let mut store = kept(&stored)?;
         for rows in commits.into_iter().filter(|rows| !rows.is_empty()) {
             open.retain(|record| rows.iter().all(|row| row.target() != *record));
-            for record in RECORDS {
-                if rows.iter().any(|row| row.target() == record) {
-                    saved.insert(record);
-                    if marked.is_none() && record.0 == NOTE {
-                        plain.insert(record);
-                    } else {
-                        plain.remove(&record);
-                    }
+            let mut written = RECORDS.to_vec();
+            written.retain(|record| rows.iter().any(|row| row.target() == *record));
+            let unmarked = marked.is_none()
+                && written.iter().all(|record| {
+                    record.0 == NOTE && (plain.contains(record) || !saved.contains(record))
+                });
+            for record in written {
+                saved.insert(record);
+                if unmarked {
+                    plain.insert(record);
+                } else {
+                    plain.remove(&record);
                 }
             }
             time = time.saturating_add(1);
@@ -716,9 +720,8 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
                     );
                 }
                 if reader.0 == "reviewer" {
-                    let mut wanted = &saved - &removed;
-                    wanted.retain(|(object_type, _id)| *object_type != SCAN);
-                    assert_eq!(found, wanted);
+                    let left = saved.difference(&removed).copied();
+                    assert_eq!(found, left.filter(|record| record.0 != SCAN).collect());
                 }
             }
             if reader.0 == "clerk" && marked.is_none() && only.is_none() {
