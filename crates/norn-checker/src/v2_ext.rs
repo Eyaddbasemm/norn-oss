@@ -16,6 +16,7 @@ pub mod law_flow;
 pub mod link_fields;
 mod obligations;
 mod presentation;
+mod prose;
 pub(crate) use obligations::laws;
 mod view;
 
@@ -66,6 +67,7 @@ pub mod codes {
     pub const MC_LAW_VIOLATION: &str = "v2.mc.law_violation";
     pub const MC_STRANDED_LINEAR: &str = "v2.mc.stranded_linear";
     pub const MC_DEADLOCK: &str = "v2.mc.deadlock";
+    pub const PROSE_NO_EDITOR: &str = "v2.prose.no_editor";
 }
 
 pub(crate) enum Unfit {
@@ -220,6 +222,7 @@ pub(crate) fn check_scoped(
             }
         }
     }
+    prose::check(&declared, candidate_start, &mut out);
     coverage::check(&declared, &world, &mut out);
     goal::check(&declared, &world, views, &mut out);
     if has_connector {

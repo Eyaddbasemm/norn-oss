@@ -2255,6 +2255,9 @@
     "v2.mc.stranded_linear": {
       "message": "{$type}: linear {$object} can be left live with no step that can ever consume it: {$trace}"
     },
+    "v2.prose.no_editor": {
+      "message": "{$field}: no access policy lets any role edit this T.prose field"
+    },
     "verification.analysis.advisory": {
       "message": "Static verification finding: {$detail}"
     },
