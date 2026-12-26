@@ -141,7 +141,7 @@ fn recorded_calls<E: SqlEngine>(
     Ok(calls)
 }
 
-type CommitCalls = (String, String, Rc<Vec<ObjectRecord>>);
+type CommitCalls = (String, String, Rc<[ObjectRecord]>);
 
 pub(super) struct Settled<'a, E: SqlEngine> {
     rows: RefCell<RowVisibilityCache<'a, E>>,
@@ -189,7 +189,7 @@ impl<'a, E: SqlEngine> Settled<'a, E> {
         reader: &HostReader<'_, E>,
         row: &ObjectRecord,
         receipt: &norn_cell::Receipt,
-    ) -> Result<Rc<Vec<ObjectRecord>>, Refusal> {
+    ) -> Result<Rc<[ObjectRecord]>, Refusal> {
         let mut kept = self.calls.borrow_mut();
         if let Some((at, scope, calls)) = kept.as_ref()
             && *at == receipt.hash
@@ -197,7 +197,7 @@ impl<'a, E: SqlEngine> Settled<'a, E> {
         {
             return Ok(Rc::clone(calls));
         }
-        let calls = Rc::new(recorded_calls(reader, row, receipt)?);
+        let calls: Rc<[ObjectRecord]> = Rc::from(recorded_calls(reader, row, receipt)?);
         *kept = Some((receipt.hash.clone(), row.scope.clone(), Rc::clone(&calls)));
         Ok(calls)
     }

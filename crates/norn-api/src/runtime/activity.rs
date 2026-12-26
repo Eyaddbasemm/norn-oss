@@ -468,6 +468,17 @@ mod tests {
         put(&mut slip, "/name", "Slip".into())?;
         put(&mut slip, "/payload/objectType/name", SLIP.into())?;
         put(&mut slip, &format!("{extension}/name"), SLIP.into())?;
+        if matches!(rules, [_, _, Rule::Unruled]) {
+            for field in [
+                "/payload/objectType/properties/0",
+                "/payload/objectType/properties/2",
+                "/payload/extensions/norn.v2~11.0.0/object/properties/cost",
+                "/payload/extensions/norn.v2~11.0.0/object/properties/note",
+            ] {
+                let field = slip.pointer_mut(field).and_then(Value::as_object_mut);
+                field.ok_or("no field")?.remove("markings");
+            }
+        }
         put(&mut gold, "/artifactId", "sample.Gold.entity".into())?;
         put(&mut gold, "/name", "Gold".into())?;
         put(
@@ -597,19 +608,24 @@ mod tests {
     #[hegel::test(crate::hegel_cases(48))]
     fn a_remembered_access_answer_gives_the_activity_of_asking_each_time(tc: hegel::TestCase) {
         let label = |op| Rule::Label(op, 1);
+        let ruled = vec![
+            Rule::Role("clerk"),
+            Rule::Role("reviewer"),
+            label("eq"),
+            label("ne"),
+        ];
         let any = || {
-            tc.draw(hegel::generators::sampled_from(vec![
-                Rule::Unruled,
-                Rule::Role("clerk"),
-                Rule::Role("reviewer"),
-                label("eq"),
-                label("ne"),
-            ]))
+            let unruled = tc.draw(crate::ints(0_u8, 2)) == 0;
+            if unruled {
+                Rule::Unruled
+            } else {
+                tc.draw(hegel::generators::sampled_from(ruled.clone()))
+            }
         };
         let own = tc.draw(hegel::generators::sampled_from(vec!["eq", "ne"]));
-        let rules = [any(), any(), label(own)];
         let rules = if tc.draw(hegel::generators::booleans()) {
-            rules
+            let card = tc.draw(hegel::generators::sampled_from(ruled.clone()));
+            [card, any(), label(own)]
         } else {
             [label(own), any(), any()]
         };
