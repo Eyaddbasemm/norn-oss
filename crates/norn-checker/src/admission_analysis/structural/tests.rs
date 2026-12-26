@@ -155,6 +155,7 @@ fn waivers_are_peer_symmetric_but_an_installed_type_cannot_waive_a_copy() -> Tes
     assert_eq!(report(&b, &a, true)?[0]["waived"], true);
     for (target, reason) in [
         ("alpha.First", "  "),
+        ("alpha.First", "a separate, different custom object"),
         ("beta.Second", "self"),
         ("elsewhere.Third", "other pair"),
     ] {

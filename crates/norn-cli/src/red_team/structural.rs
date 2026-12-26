@@ -225,6 +225,7 @@ mod tests {
     use super::super::{CheckPolicy, CheckRule, attach_scope_checks, check_with_red_team};
     use super::enforce;
     use crate::authoring::CommandOutput;
+    use crate::authoring::base_packs::AnchoringPolicy;
     use serde_json::json;
     fn assert_structural_unavailable(structural: &serde_json::Value, needle: &str) {
         let checked = enforce(CommandOutput::ok(
@@ -601,11 +602,19 @@ mod tests {
         assert!(strict.0.contains(&CheckRule::StrictAnchoring));
         assert!(strict.0.contains(&CheckRule::StructuralDuplicates));
 
-        let manifest_strict = CheckPolicy::default().with_manifest(true);
+        let manifest_strict = CheckPolicy::default().with_manifest(AnchoringPolicy::Strict);
         assert!(manifest_strict.0.contains(&CheckRule::StrictAnchoring));
         assert!(manifest_strict.0.contains(&CheckRule::StructuralDuplicates));
 
-        let default_policy = CheckPolicy::default().with_manifest(false);
-        assert!(default_policy.0.is_empty());
+        let opted_out = CheckPolicy::default().with_manifest(AnchoringPolicy::OptedOut);
+        assert!(opted_out.0.contains(&CheckRule::AnchoringOptOut));
+        assert!(!opted_out.0.contains(&CheckRule::StrictAnchoring));
+
+        let flag_wins = strict.with_manifest(AnchoringPolicy::OptedOut);
+        assert!(flag_wins.0.contains(&CheckRule::StrictAnchoring));
+        assert!(!flag_wins.0.contains(&CheckRule::AnchoringOptOut));
+
+        let no_manifest = CheckPolicy::default().with_manifest(AnchoringPolicy::Unset);
+        assert!(no_manifest.0.is_empty());
     }
 }

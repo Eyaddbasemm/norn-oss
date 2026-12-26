@@ -50,10 +50,10 @@ For an existing cell, migrate the records and producer together before switching
 Use Python 3.11 in a virtual environment, English OCR data and FFmpeg with flite and a video encoder. After setup the demo works offline.
 
 ```sh
-python -m pip install -r adapter/requirements.txt
+python -m pip install -r ../../scripts/tools/media-extract/requirements.txt
 export TESSDATA=/path/to/directory/containing/eng.traineddata
 ./demo-media.sh
-python adapter/media.py pdf sample.pdf --tessdata "$TESSDATA" > /path/to/private/extraction.json
+python ../../scripts/tools/media-extract/media.py pdf sample.pdf --tessdata "$TESSDATA" > /path/to/private/extraction.json
 bun inbox.ts --media /path/to/private/extraction.json
 ```
 

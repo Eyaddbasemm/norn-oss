@@ -269,22 +269,29 @@ pub(super) fn parse_manifest_base_packs(
     Ok(base_packs)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum AnchoringPolicy {
+    #[default]
+    Unset,
+    Strict,
+    OptedOut,
+}
+
 pub(super) fn parse_manifest_strict_anchoring(
     parsed: &Value,
     manifest_display: &Path,
-) -> Result<bool, String> {
-    let Some(raw) = parsed.get("strictAnchoring") else {
-        return Ok(false);
+) -> Result<AnchoringPolicy, String> {
+    let Some(raw) = parsed.get("strictAnchoring").filter(|raw| !raw.is_null()) else {
+        return Ok(AnchoringPolicy::Strict);
     };
-    if raw.is_null() {
-        return Ok(false);
-    }
-    raw.as_bool().ok_or_else(|| {
-        format!(
+    match raw.as_bool() {
+        Some(true) => Ok(AnchoringPolicy::Strict),
+        Some(false) => Ok(AnchoringPolicy::OptedOut),
+        None => Err(format!(
             "{}: `strictAnchoring` must be a boolean",
             manifest_display.display()
-        )
-    })
+        )),
+    }
 }
 
 pub(super) fn parse_manifest_foundation(
@@ -308,8 +315,8 @@ pub(super) fn parse_manifest_foundation(
 pub(crate) fn read_manifest_check_options_from_dir(
     app_root: &TrustedDir,
     budget: &mut InvocationBudget,
-) -> Result<(Vec<PathBuf>, bool), String> {
-    read_manifest_options(app_root, budget).map(|(packs, strict, _)| (packs, strict))
+) -> Result<(Vec<PathBuf>, AnchoringPolicy), String> {
+    read_manifest_options(app_root, budget).map(|(packs, anchoring, _)| (packs, anchoring))
 }
 
 pub(super) fn read_check_manifest(
@@ -318,36 +325,36 @@ pub(super) fn read_check_manifest(
 ) -> Result<
     (
         Vec<PathBuf>,
-        bool,
+        AnchoringPolicy,
         Option<super::relationship_reachability::Policy>,
     ),
     String,
 > {
-    let (packs, strict, parsed) = read_manifest_options(app_root, budget)?;
+    let (packs, anchoring, parsed) = read_manifest_options(app_root, budget)?;
     let policy = parsed
         .as_ref()
         .map(super::relationship_reachability::Policy::from_manifest)
         .transpose()?
         .flatten();
-    Ok((packs, strict, policy))
+    Ok((packs, anchoring, policy))
 }
 
 fn read_manifest_options(
     app_root: &TrustedDir,
     budget: &mut InvocationBudget,
-) -> Result<(Vec<PathBuf>, bool, Option<Value>), String> {
+) -> Result<(Vec<PathBuf>, AnchoringPolicy, Option<Value>), String> {
     let Some(raw) = app_root.try_read_regular_file_rel(Path::new("norn.json"), budget)? else {
-        return Ok((Vec::new(), false, None));
+        return Ok((Vec::new(), AnchoringPolicy::Unset, None));
     };
     let manifest_display = app_root.display_path().join("norn.json");
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|err| format!("{}: invalid JSON: {err}", manifest_display.display()))?;
     let base_packs = parse_manifest_base_packs(&parsed, &manifest_display)?;
-    let strict_anchoring = parse_manifest_strict_anchoring(&parsed, &manifest_display)?;
+    let anchoring = parse_manifest_strict_anchoring(&parsed, &manifest_display)?;
     let foundation = parse_manifest_foundation(&parsed, &manifest_display)?;
     Ok((
         expand_foundation_base(foundation, &base_packs),
-        strict_anchoring,
+        anchoring,
         Some(parsed),
     ))
 }
@@ -945,7 +952,7 @@ mod tests {
                 ),
                 (json!([bad]), None, 2, "stay inside"),
             ] {
-                let m = json!({"format":"norn-project/1","name":"base-pack-app","sources":["src"],"basePacks":packs,"scope":{"orgId":org,"environmentId":env}});
+                let m = json!({"format":"norn-project/1","name":"base-pack-app","sources":["src"],"basePacks":packs,"strictAnchoring":false,"scope":{"orgId":org,"environmentId":env}});
                 scratch.write("norn.json", &m.to_string())?;
                 let out = check_source(scratch.path(), None, None, false, root);
                 assert_eq!(out.exit_code, exit, "{} {}", out.stdout, out.stderr);

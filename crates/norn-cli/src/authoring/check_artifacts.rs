@@ -199,7 +199,7 @@ fn check_artifacts(
         }
     }
     let foundation = project.foundation.is_enabled();
-    let strict_anchoring = project.anchoring.is_strict();
+    let anchoring = project.anchoring;
     let has_manifest_base_packs = !project.base_packs.is_empty();
     let manifest_base_packs = if has_manifest_base_packs {
         base_packs::expand_foundation_base(foundation, &project.base_packs)
@@ -226,7 +226,7 @@ fn check_artifacts(
                 policy: &policy,
                 format,
                 scope: &scope,
-                strict_anchoring,
+                anchoring,
                 manifest_hash: project.manifest_hash.as_deref(),
                 context,
             }
@@ -248,7 +248,7 @@ fn check_artifacts(
             app_root: project.app_root.as_deref(),
             manifest_base_packs: &manifest_base_packs,
             base: &effective_base,
-            policy: policy.with_manifest(strict_anchoring),
+            policy: policy.with_manifest(anchoring),
             relationship_reachability: project.relationship_reachability.as_ref(),
             format,
             legacy_input,
@@ -389,7 +389,7 @@ struct RawInputs<'a> {
     policy: &'a CheckPolicy,
     format: CheckFormat,
     scope: &'a CheckScope,
-    strict_anchoring: bool,
+    anchoring: base_packs::AnchoringPolicy,
     manifest_hash: Option<&'a str>,
     context: &'a str,
 }
@@ -426,7 +426,7 @@ impl RawInputs<'_> {
                 self.policy,
                 self.format,
                 self.scope,
-                self.strict_anchoring,
+                self.anchoring,
                 self.manifest_hash,
                 req.scope.org,
                 req.scope.env,
@@ -464,23 +464,6 @@ fn load_candidates(
 }
 
 #[derive(Clone, Copy, Default)]
-enum AnchoringPolicy {
-    #[default]
-    Standard,
-    Strict,
-}
-
-impl AnchoringPolicy {
-    const fn from_flag(strict: bool) -> Self {
-        if strict { Self::Strict } else { Self::Standard }
-    }
-
-    const fn is_strict(self) -> bool {
-        matches!(self, Self::Strict)
-    }
-}
-
-#[derive(Clone, Copy, Default)]
 enum FoundationPolicy {
     #[default]
     Disabled,
@@ -504,7 +487,7 @@ impl FoundationPolicy {
 #[derive(Default)]
 struct ProjectCheckOptions {
     scope: CheckScope,
-    anchoring: AnchoringPolicy,
+    anchoring: base_packs::AnchoringPolicy,
     foundation: FoundationPolicy,
     base_packs: Vec<PathBuf>,
     app_root: Option<Arc<TrustedDir>>,
@@ -534,10 +517,7 @@ fn read_project_options(
     let scope = want_project_scope
         .then(|| super::parse_norn_scope(&parsed))
         .flatten();
-    let anchoring = AnchoringPolicy::from_flag(base_packs::parse_manifest_strict_anchoring(
-        &parsed,
-        &manifest_display,
-    )?);
+    let anchoring = base_packs::parse_manifest_strict_anchoring(&parsed, &manifest_display)?;
     let foundation = FoundationPolicy::from_flag(base_packs::parse_manifest_foundation(
         &parsed,
         &manifest_display,

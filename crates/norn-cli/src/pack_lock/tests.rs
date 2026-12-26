@@ -218,7 +218,7 @@ fn editable_app() -> World {
     );
     app.remote(
         "norn.json",
-        r#"{"sources":["authoring"],"scope":{"orgId":"other","environmentId":"other"}}"#,
+        r#"{"sources":["authoring"],"renderer":true,"scope":{"orgId":"other","environmentId":"other"}}"#,
     );
     app.remote("exact/view.contract", "view");
     app.remote("authoring/catalog.ts", r#"import { Norn, T } from "@norn/authoring/v2"
