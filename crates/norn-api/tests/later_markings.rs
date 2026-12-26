@@ -324,6 +324,7 @@ const READERS: [(&str, &[&str]); 4] = [
 const GOLD: &str = "sample.Gold";
 const CARD: &str = "sample.Card";
 const SCAN: &str = "sample.Scan";
+const NOTE: &str = "sample.Note";
 
 fn with_gold(mut documents: Vec<Value>) -> Result<Vec<Value>, Failure> {
     for (id, path) in [
@@ -350,6 +351,11 @@ fn with_gold(mut documents: Vec<Value>) -> Result<Vec<Value>, Failure> {
         .pointer_mut("/payload/extensions/norn.v2~11.0.0/object/properties")
         .ok_or("no form")?;
     form["label"] = json!({"type": {"kind": "text", "maxBytes": 32}});
+    let mut note = scan.clone();
+    note["artifactId"] = json!("sample.Note.entity");
+    note["name"] = json!("Note");
+    note["payload"]["objectType"]["name"] = json!(NOTE);
+    note["payload"]["extensions"]["norn.v2/1.0.0"]["object"]["name"] = json!(NOTE);
     let card = documents
         .iter_mut()
         .find(|document| document["artifactId"] == "sample.Card.entity")
@@ -366,21 +372,23 @@ fn with_gold(mut documents: Vec<Value>) -> Result<Vec<Value>, Failure> {
         "name": GOLD, "extends": CARD, "properties": {},
         "scope": ["org", "environment"], "version": "1.0.0"
     }}});
-    documents.push(gold);
+    documents.extend([gold, note]);
     let policy = documents
         .iter_mut()
         .find(|document| document["kind"] == "policy")
         .and_then(|policy| policy.pointer_mut("/payload/rules"))
         .and_then(Value::as_array_mut)
         .ok_or("no rules")?;
-    let mut rule = policy
-        .iter()
-        .find(|rule| rule["resourceType"] == CARD)
-        .ok_or("no card rule")?
-        .clone();
-    rule["resourceType"] = json!(GOLD);
-    rule["ruleId"] = json!("read_Gold");
-    policy.push(rule);
+    for (copied, object_type, rule_id) in [(CARD, GOLD, "read_Gold"), (SCAN, NOTE, "read_Note")] {
+        let mut rule = policy
+            .iter()
+            .find(|rule| rule["resourceType"] == copied)
+            .ok_or("no rule")?
+            .clone();
+        rule["resourceType"] = json!(object_type);
+        rule["ruleId"] = json!(rule_id);
+        policy.push(rule);
+    }
     let mut audit = documents
         .iter()
         .find(|document| document["kind"] == "policy")
@@ -409,19 +417,20 @@ enum Step {
     Mark(Place),
 }
 
-const RECORDS: [(&str, &str); 6] = [
+const RECORDS: [(&str, &str); 7] = [
     (CARD, "c1"),
     (CARD, "c2"),
     (GOLD, "a1"),
     (GOLD, "g1"),
-    (SCAN, "b1"),
-    (SCAN, "s1"),
+    (NOTE, "b1"),
+    (NOTE, "s1"),
+    (SCAN, "e1"),
 ];
 
 fn row(at: usize, label: u8, cost: Option<i64>) -> FactWriteRow {
     let (object_type, id) = RECORDS[at];
     let label = format!("label {label}");
-    if object_type == SCAN {
+    if matches!(object_type, NOTE | SCAN) {
         let graph = format!("page {}", cost.unwrap_or_default());
         return put_row(
             object_type,
@@ -461,7 +470,11 @@ fn step(tc: &hegel::TestCase) -> Step {
 
 fn release(stored: &Path, at: usize) -> Result<bool, Failure> {
     let (object_type, id) = RECORDS[at];
-    let property = if object_type == SCAN { "graph" } else { "cost" };
+    let property = if matches!(object_type, NOTE | SCAN) {
+        "graph"
+    } else {
+        "cost"
+    };
     let (held, version) = {
         let store = kept(stored)?;
         let reader = store.read();
@@ -652,7 +665,7 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
             for record in RECORDS {
                 if rows.iter().any(|row| row.target() == record) {
                     saved.insert(record);
-                    if marked.is_none() && record.0 == SCAN {
+                    if marked.is_none() && record.0 == NOTE {
                         plain.insert(record);
                     } else {
                         plain.remove(&record);
@@ -678,7 +691,7 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
     };
     let mut whole = Vec::new();
     for reader in READERS {
-        for only in [None, Some(CARD), Some(GOLD), Some(SCAN)] {
+        for only in [None, Some(CARD), Some(GOLD), Some(NOTE), Some(SCAN)] {
             let mut single = Vec::new();
             for (object_type, id) in RECORDS {
                 if only.is_none_or(|only| only == object_type) {
@@ -694,12 +707,18 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
                         Some((entry["objectType"].as_str()?, entry["id"].as_str()?))
                     })
                     .collect();
+                assert!(found.iter().all(|(object_type, _id)| *object_type != SCAN));
                 if !matches!(marked, Some(Place::Type | Place::Interface)) {
                     let mut wanted = plain.difference(&removed);
-                    assert!(wanted.all(|record| found.contains(record)), "{reader:?}");
+                    assert!(
+                        wanted.all(|record| found.contains(record)),
+                        "{reader:?} {found:?}"
+                    );
                 }
                 if reader.0 == "reviewer" {
-                    assert_eq!(found, saved.difference(&removed).copied().collect());
+                    let mut wanted = &saved - &removed;
+                    wanted.retain(|(object_type, _id)| *object_type != SCAN);
+                    assert_eq!(found, wanted);
                 }
             }
             if reader.0 == "clerk" && marked.is_none() && only.is_none() {
@@ -764,73 +783,4 @@ fn the_feed_is_the_feeds_of_its_records_put_together(tc: hegel::TestCase) {
         Ok(()),
         "{steps:?}"
     );
-}
-
-#[test]
-fn probe_of_rewritten_records() {
-    let mut told_all = String::new();
-    for (at, times) in [
-        (4_usize, 1_u16),
-        (4, 2),
-        (4, 3),
-        (4, 101),
-        (4, 257),
-        (4, 282),
-        (0, 1),
-        (0, 2),
-    ] {
-        let run = || -> Result<String, Failure> {
-            let directory = tempfile::tempdir()?;
-            let stored = directory.path().join("probe.sqlite");
-            drop(opened(&stored, &with_gold(documents(None)?)?)?);
-            let mut store = kept(&stored)?;
-            for time in 0..times {
-                let rows = vec![row(at, u8::from(time % 2 == 0), Some(1))];
-                let tick = DEFAULT_LOCAL_CLOCK_MS
-                    .saturating_add(u64::from(time))
-                    .saturating_add(2);
-                (store, _) = commit_owned(store, &writes(demo_scope().key(), tick, rows))?;
-            }
-            let (object_type, id) = RECORDS[at];
-            let held = format!(
-                "{:?} {:?}",
-                store.read().version(MAIN_WORLD, object_type, id)?,
-                store
-                    .read()
-                    .field_and_occurrence_markings(MAIN_WORLD, object_type, id, None)?
-            );
-            drop(store);
-            let runtime = opened(&stored, &[])?;
-            let mut said = held;
-            for role in ROLES {
-                for path in [
-                    format!("/v1/objects/{object_type}/{id}"),
-                    format!("/v1/activity?objectType={object_type}&id={id}&limit=2"),
-                    "/v1/activity?limit=2".to_owned(),
-                ] {
-                    let (path, more) = path.split_once('?').unwrap_or((&path, ""));
-                    let request = HttpRequest {
-                        method: "GET".to_owned(),
-                        path: path.to_owned(),
-                        query: format!("orgId=org_demo&environmentId=dev&{more}"),
-                        headers: BTreeMap::new(),
-                        body: String::new(),
-                    };
-                    let actor = LocalActor::new(
-                        format!("{role}@demo"),
-                        vec![role.to_owned(), "member".to_owned()],
-                    );
-                    let answer = runtime.dispatch(&request, Some(&actor));
-                    let body: String = answer.body.chars().take(500).collect();
-                    said = format!("{said}\n  {role} {path} {more}: {} {body}", answer.status);
-                }
-            }
-            Ok(said)
-        };
-        told_all = format!(
-            "{told_all}\nPROBE {at} {times}: {}",
-            run().unwrap_or_else(|error| error.to_string())
-        );
-    }
-    panic!("{told_all}");
 }
