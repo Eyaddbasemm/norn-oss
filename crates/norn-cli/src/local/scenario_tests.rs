@@ -288,8 +288,8 @@ fn resolution_policies_settle_or_send_to_review() {
 
 #[test]
 fn a_resolution_keeps_the_markings_of_its_candidates_and_cases() -> Result<(), Box<dyn Error>> {
-    let scenario = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v2/resolve.scenario.json");
+    let scenario =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v2/resolve.scenario.json");
     let source = include_str!("../../../norn-authoring/tests/fixtures/v2/dx/resolve.ts");
     let access = r#"roles: ["clerk"]"#;
     let reveal = r#"roles: ["clerk"], reveal: { clerk: ["ledger.secret"] }"#;
