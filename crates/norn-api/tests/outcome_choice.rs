@@ -413,10 +413,14 @@ fn a_closed_result_reads_the_same_everywhere_later() -> Result<(), Failure> {
 
 #[test]
 fn a_result_that_cannot_be_opened_is_answered_alike() -> Result<(), Failure> {
-    let wider = format!(
-        "UPDATE \"_norn_marking_current\" SET \"markings\"='[\"treasury.audit\",\"treasury.balance\"]' \
-         WHERE \"object_type\"='{CALL}' AND \"property\"='';"
-    );
+    let wider = ["_norn_marking_current", "_norn_marking_version"]
+        .map(|table| {
+            format!(
+                "UPDATE \"{table}\" SET \"markings\"='[\"treasury.audit\",\"treasury.balance\"]' \
+                 WHERE \"object_type\"='{CALL}' AND \"property\"='';"
+            )
+        })
+        .concat();
     let unwritten = "CREATE TRIGGER unwritten BEFORE INSERT ON \"_norn_ledger\" \
                      BEGIN SELECT RAISE(ABORT, 'fault'); END;";
     let mut answers = Vec::new();
