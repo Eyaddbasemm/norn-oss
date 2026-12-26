@@ -92,7 +92,7 @@ mod tests {
     use super::{ActivityParams, CellRuntime};
     use crate::authz::{ReadCapability, read_denied};
     use crate::object_routes::ObjectAccess;
-    use crate::object_routes::activity::activity_within;
+    use crate::object_routes::activity::{ActivityPage, activity_within};
     use crate::policy::{LocalActor, PolicyObjectAccess, with_actor};
     use crate::refusal::Refusal;
     use crate::runtime::{DEFAULT_LOCAL_CLOCK_MS, LocalCellPacks};
@@ -101,6 +101,7 @@ mod tests {
     const CARD: &str = "sample.Card";
     const READER: &str = "clerk@demo";
     const DAY_MS: u64 = 86_400_000;
+    const HALF_DAY_MS: u64 = 43_200_000;
     const WINDOW: u64 = 256;
     const WHOLE: usize = 100;
     const PUSHED: usize = 4;
@@ -279,25 +280,36 @@ mod tests {
         Ok((opened(stored, &marked)?, versions))
     }
 
-    fn page(runtime: &CellRuntime<NativeEngine>, case: &Case, allowed: u64) -> Test<Answered> {
+    fn answered(
+        runtime: &CellRuntime<NativeEngine>,
+        (limit, allowed): (usize, u64),
+        roles: &[&str],
+        access: &dyn ObjectAccess,
+    ) -> Result<ActivityPage, Refusal> {
         let scope = ScopeQuery {
             org_id: Some("org_demo".into()),
             environment_id: Some("dev".into()),
         };
         let params = ActivityParams {
-            limit: Some(case.limit.to_string()),
+            limit: Some(limit.to_string()),
             ..ActivityParams::default()
         };
-        let reader = LocalActor::new(READER, vec!["clerk".into(), "member".into()]);
+        let roles = roles.iter().map(|role| (*role).to_owned()).collect();
+        let reader = LocalActor::new(READER, roles);
+        with_actor(Some(&reader), || {
+            let (host, reader) = (&runtime.host, Some(READER));
+            activity_within(host, &scope, reader, &params, access, allowed)
+        })
+    }
+
+    fn page(runtime: &CellRuntime<NativeEngine>, case: &Case, allowed: u64) -> Test<Answered> {
         let asked = Asked {
             unseen: case.unseen.clone(),
             walked: Mutex::default(),
             opened: Mutex::default(),
         };
-        let page = with_actor(Some(&reader), || {
-            let (host, reader) = (&runtime.host, Some(READER));
-            activity_within(host, &scope, reader, &params, &asked, allowed)
-        });
+        let asking = (case.limit, allowed);
+        let page = answered(runtime, asking, &["clerk", "member"], &asked);
         let seen = match page {
             Ok(page) => {
                 let page = serde_json::to_value(&page)?;
@@ -396,6 +408,239 @@ mod tests {
             case.writes,
             case.unseen,
             case.limit
+        );
+    }
+
+    const GOLD: &str = "sample.Gold";
+    const SLIP: &str = "sample.Slip";
+    const TYPES: [&str; 3] = [CARD, GOLD, SLIP];
+
+    type Save = (Vec<(usize, u64, u64)>, Option<&'static str>);
+
+    #[derive(Debug, Clone, Copy)]
+    enum Rule {
+        Unruled,
+        Role(&'static str),
+        Label(&'static str, u64),
+    }
+
+    struct Shared(Mutex<BTreeMap<String, BTreeMap<String, RuntimeValue>>>);
+
+    impl ObjectAccess for Shared {
+        fn access(
+            &self,
+            scope: &CellScope,
+            actor: &str,
+            capability: ReadCapability,
+            object_type: &str,
+            row: Option<&ObjectRecord>,
+        ) -> Result<norn_kernel::authz::AccessRequest, Refusal> {
+            let mut first = self.0.lock().map_err(Refusal::host)?;
+            let row = row.map(|row| {
+                let values = first
+                    .entry(row.object_type.clone())
+                    .or_insert_with(|| row.values.clone());
+                ObjectRecord {
+                    values: values.clone(),
+                    ..row.clone()
+                }
+            });
+            PolicyObjectAccess.access(scope, actor, capability, object_type, row.as_ref())
+        }
+    }
+
+    fn ruled(rules: [Rule; 3]) -> Test<Vec<Value>> {
+        let mut documents = documents(true)?;
+        let named = |documents: &[Value], id: &str| -> Test<Value> {
+            let found = documents
+                .iter()
+                .find(|document| document.get("artifactId") == Some(&id.into()));
+            Ok(found.ok_or("no document")?.clone())
+        };
+        let put = |document: &mut Value, path: &str, value: Value| -> Test {
+            *document.pointer_mut(path).ok_or("no place")? = value;
+            Ok(())
+        };
+        let extension = "/payload/extensions/norn.v2~11.0.0/object";
+        let mut slip = named(&documents, "sample.Card.entity")?;
+        let mut gold = slip.clone();
+        put(&mut slip, "/artifactId", "sample.Slip.entity".into())?;
+        put(&mut slip, "/name", "Slip".into())?;
+        put(&mut slip, "/payload/objectType/name", SLIP.into())?;
+        put(&mut slip, &format!("{extension}/name"), SLIP.into())?;
+        put(&mut gold, "/artifactId", "sample.Gold.entity".into())?;
+        put(&mut gold, "/name", "Gold".into())?;
+        put(
+            &mut gold,
+            "/payload/objectType",
+            json!({"name": GOLD, "extends": CARD, "properties": []}),
+        )?;
+        put(
+            &mut gold,
+            extension,
+            json!({
+                "name": GOLD, "extends": CARD, "properties": {},
+                "scope": ["org", "environment"], "version": "1.0.0"
+            }),
+        )?;
+        documents.extend([gold, slip]);
+        let held = documents
+            .iter_mut()
+            .find(|document| document.get("kind") == Some(&"policy".into()))
+            .and_then(|policy| policy.pointer_mut("/payload/rules"))
+            .and_then(Value::as_array_mut)
+            .ok_or("no rules")?;
+        let of_cards = |rule: &Value| rule.get("ruleId") == Some(&"read_Card".into());
+        let read = held.iter().find(|rule| of_cards(rule));
+        let read = read.ok_or("no rule")?.clone();
+        held.retain(|rule| !of_cards(rule));
+        for (object_type, rule) in TYPES.into_iter().zip(rules) {
+            let mut own = read.clone();
+            put(&mut own, "/resourceType", object_type.into())?;
+            put(&mut own, "/ruleId", format!("read_{object_type}").into())?;
+            match rule {
+                Rule::Unruled => continue,
+                Rule::Role(role) => {
+                    put(&mut own, "/allOf", json!([{"role": {"anyOf": [role]}}]))?;
+                }
+                Rule::Label(op, label) => own
+                    .pointer_mut("/allOf")
+                    .and_then(Value::as_array_mut)
+                    .ok_or("no conditions")?
+                    .push(json!({"resource": {
+                        "name": "label", "op": op, "value": format!("label {label}")
+                    }})),
+            }
+            held.push(own);
+        }
+        Ok(documents)
+    }
+
+    fn saved(runtime: &CellRuntime<NativeEngine>, saves: &[Save]) -> Test {
+        let mut versions = BTreeMap::<(&str, String), u64>::new();
+        let mut time = DEFAULT_LOCAL_CLOCK_MS;
+        let mut cell = said(runtime.host.cell())?;
+        for (records, by) in saves {
+            time = time.saturating_add(HALF_DAY_MS);
+            let records: BTreeMap<(&str, String), u64> = records
+                .iter()
+                .filter_map(|(ty, id, label)| Some(((*TYPES.get(*ty)?, format!("r{id}")), *label)))
+                .collect();
+            let first = records.keys().next().cloned();
+            let mut writes = Vec::new();
+            for (record, label) in records {
+                let version = versions.entry(record.clone()).or_default();
+                let label = format!("label {label}");
+                writes.push(FactWrite {
+                    key: FactKey::new(record.0, record.1.as_str()),
+                    expected: FactVersion(*version),
+                    mutation: FactMutation::Put {
+                        values: BTreeMap::from([
+                            ("label".to_owned(), RuntimeValue::from(label.as_str())),
+                            ("note".to_owned(), RuntimeValue::from("kept")),
+                            (
+                                "cost".to_owned(),
+                                RuntimeValue::from(i64::try_from(*version)?),
+                            ),
+                        ]),
+                    },
+                });
+                *version = version.saturating_add(1);
+            }
+            if let (Some(actor), Some((object_type, id))) = (by, first) {
+                let call: norn_kernel::ActionCallRecord = serde_json::from_value(json!({
+                    "actionId": format!("sample.{actor}"),
+                    "object": {"objectType": object_type, "key": id},
+                    "input": {}, "actor": actor, "turn": time.to_string(),
+                    "transition": "", "from": "", "to": ""
+                }))?;
+                let key = format!("sample.{actor}/{time}");
+                writes.push(FactWrite {
+                    key: FactKey::new(norn_kernel::ACTION_CALL_TYPE, key.as_str()),
+                    expected: FactVersion(0),
+                    mutation: FactMutation::Put {
+                        values: call.to_values(),
+                    },
+                });
+            }
+            cell.advance_to(LogicalTime::from_millis(time));
+            let commit = cell.commit(CellCommit {
+                writes,
+                ..CellCommit::empty()
+            });
+            drop(commit.map_err(|error| format!("{error:?}"))?);
+        }
+        Ok(())
+    }
+
+    fn remembered_as_asked(saves: &[Save], rules: [Rule; 3], roles: &[&str], limit: usize) -> Test {
+        let directory = tempfile::tempdir()?;
+        let runtime = opened(&directory.path().join("cards.sqlite"), &ruled(rules)?)?;
+        saved(&runtime, saves)?;
+        let page = |limit: usize, access: &dyn ObjectAccess| -> Test<Value> {
+            let page = said(answered(&runtime, (limit, u64::MAX), roles, access))?;
+            Ok(serde_json::to_value(&page)?)
+        };
+        let each_time = Asked {
+            unseen: BTreeSet::new(),
+            walked: Mutex::default(),
+            opened: Mutex::default(),
+        };
+        assert_eq!(page(limit, &PolicyObjectAccess)?, page(limit, &each_time)?);
+        if roles.contains(&"clerk") {
+            let shared = Shared(Mutex::default());
+            assert_ne!(page(WHOLE, &shared)?, page(WHOLE, &each_time)?);
+        }
+        Ok(())
+    }
+
+    #[hegel::test(crate::hegel_cases(48))]
+    fn a_remembered_access_answer_gives_the_activity_of_asking_each_time(tc: hegel::TestCase) {
+        let label = |op| Rule::Label(op, 1);
+        let any = || {
+            tc.draw(hegel::generators::sampled_from(vec![
+                Rule::Unruled,
+                Rule::Role("clerk"),
+                Rule::Role("reviewer"),
+                label("eq"),
+                label("ne"),
+            ]))
+        };
+        let own = tc.draw(hegel::generators::sampled_from(vec!["eq", "ne"]));
+        let rules = [any(), any(), label(own)];
+        let rules = if tc.draw(hegel::generators::booleans()) {
+            rules
+        } else {
+            [label(own), any(), any()]
+        };
+        let roles = tc.draw(hegel::generators::sampled_from(vec![
+            vec!["clerk", "member"],
+            vec!["clerk", "reviewer", "admin"],
+            vec!["reviewer", "member"],
+            vec!["admin"],
+        ]));
+        let mut saves: Vec<Save> = (0..tc.draw(crate::ints(1_usize, 7)))
+            .map(|_| {
+                let records = (0..tc.draw(crate::ints(1_usize, 5)))
+                    .map(|_| {
+                        (
+                            tc.draw(crate::ints(0_usize, 2)),
+                            tc.draw(crate::ints(0_u64, 2)),
+                            tc.draw(crate::ints(1_u64, 2)),
+                        )
+                    })
+                    .collect();
+                let by = vec![None, Some("kim"), Some("lee")];
+                (records, tc.draw(hegel::generators::sampled_from(by)))
+            })
+            .collect();
+        let split = [0, 2].map(|ty| [(ty, 0, 1), (ty, 1, 2)]);
+        saves.push((split.concat(), Some("kim")));
+        let limit = tc.draw(hegel::generators::sampled_from(vec![2, WHOLE]));
+        assert_eq!(
+            remembered_as_asked(&saves, rules, &roles, limit).map_err(|error| error.to_string()),
+            Ok(()),
+            "{rules:?} {roles:?} {limit} {saves:?}"
         );
     }
 }

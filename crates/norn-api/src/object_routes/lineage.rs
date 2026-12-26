@@ -1,11 +1,13 @@
 use super::{
     DevHost, HostReader, MAIN_WORLD, ObjectAccess, ObjectRecord, ReadCapability, Refusal,
-    ScopeQuery, SqlEngine, collection, locked, not_found, permitted, row_readable,
+    RowVisibilityCache, ScopeQuery, SqlEngine, collection, locked, not_found, permitted,
 };
 use crate::privacy::MarkingCatalog;
 use norn_ir::RuntimeValue;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 use utoipa::ToSchema;
 
 const LIMIT: usize = 32;
@@ -110,7 +112,7 @@ pub(super) fn written_calls(receipt: &norn_cell::Receipt) -> usize {
         .count()
 }
 
-pub(super) fn recorded_calls<E: SqlEngine>(
+fn recorded_calls<E: SqlEngine>(
     reader: &HostReader<'_, E>,
     row: &ObjectRecord,
     receipt: &norn_cell::Receipt,
@@ -139,7 +141,70 @@ pub(super) fn recorded_calls<E: SqlEngine>(
     Ok(calls)
 }
 
+type CommitCalls = (String, String, Rc<Vec<ObjectRecord>>);
+
+pub(super) struct Settled<'a, E: SqlEngine> {
+    rows: RefCell<RowVisibilityCache<'a, E>>,
+    sources: RefCell<BTreeMap<String, bool>>,
+    calls: RefCell<Option<CommitCalls>>,
+}
+
+impl<'a, E: SqlEngine> Settled<'a, E> {
+    pub(super) fn new(host: &'a DevHost<E>, access: &'a dyn ObjectAccess, actor: &'a str) -> Self {
+        Self {
+            rows: RefCell::new(RowVisibilityCache::new(host, access, actor)),
+            sources: RefCell::default(),
+            calls: RefCell::default(),
+        }
+    }
+
+    fn readable(&self, row: &ObjectRecord) -> bool {
+        let mut rows = self.rows.borrow_mut();
+        if rows.decide(row) != (true, true) {
+            return false;
+        }
+        let asked = || {
+            permitted(
+                rows.host,
+                rows.access,
+                rows.actor,
+                row,
+                ReadCapability::Sources,
+            )
+        };
+        if !matches!(rows.by_type.get(&row.object_type), Some(Some(_))) {
+            return asked();
+        }
+        let mut sources = self.sources.borrow_mut();
+        if let Some(known) = sources.get(&row.object_type) {
+            return *known;
+        }
+        let allowed = asked();
+        sources.insert(row.object_type.clone(), allowed);
+        allowed
+    }
+
+    pub(super) fn calls(
+        &self,
+        reader: &HostReader<'_, E>,
+        row: &ObjectRecord,
+        receipt: &norn_cell::Receipt,
+    ) -> Result<Rc<Vec<ObjectRecord>>, Refusal> {
+        let mut kept = self.calls.borrow_mut();
+        if let Some((at, scope, calls)) = kept.as_ref()
+            && *at == receipt.hash
+            && *scope == row.scope
+        {
+            return Ok(Rc::clone(calls));
+        }
+        let calls = Rc::new(recorded_calls(reader, row, receipt)?);
+        *kept = Some((receipt.hash.clone(), row.scope.clone(), Rc::clone(&calls)));
+        Ok(calls)
+    }
+}
+
 fn reported_source<E: SqlEngine>(
+    settled: &Settled<'_, E>,
     reader: &HostReader<'_, E>,
     row: &ObjectRecord,
     receipt: &norn_cell::Receipt,
@@ -148,15 +213,16 @@ fn reported_source<E: SqlEngine>(
     if written_calls(receipt) != 1 {
         return Ok(None);
     }
-    let Some(call) = recorded_calls(reader, row, receipt)?.pop() else {
+    let calls = settled.calls(reader, row, receipt)?;
+    let Some(call) = calls.last() else {
         return Ok(None);
     };
-    let Some(source) = parse_source(row, &call) else {
+    let Some(source) = parse_source(row, call) else {
         return Ok(None);
     };
     let fields = source.fields.keys().map(String::as_str);
     let found = reader
-        .reported_markings(MAIN_WORLD, &call, row, fields)
+        .reported_markings(MAIN_WORLD, call, row, fields)
         .map_err(|_error| not_found())?;
     let readable: BTreeSet<String> = found
         .listed
@@ -448,7 +514,7 @@ pub(super) type Pin = Option<(u64, Option<(u64, u64)>)>;
 pub(super) struct History<'a, E: SqlEngine> {
     pub(super) host: &'a DevHost<E>,
     pub(super) access: &'a dyn ObjectAccess,
-    pub(super) actor: &'a str,
+    pub(super) settled: &'a Settled<'a, E>,
     pub(super) current: &'a ObjectRecord,
     pub(super) revealed: &'a BTreeSet<String>,
     pub(super) audits: bool,
@@ -456,14 +522,7 @@ pub(super) struct History<'a, E: SqlEngine> {
 
 impl<E: SqlEngine> History<'_, E> {
     pub(super) fn readable(&self, row: &ObjectRecord) -> bool {
-        row_readable(self.host, self.access, self.actor, row)
-            && permitted(
-                self.host,
-                self.access,
-                self.actor,
-                row,
-                ReadCapability::Sources,
-            )
+        self.settled.readable(row)
     }
 
     fn seen(&self, start: &mut Pin, version: u64, sources: bool) -> Result<Option<Seen>, Refusal> {
@@ -488,7 +547,7 @@ impl<E: SqlEngine> History<'_, E> {
             }
             let receipt = receipt.ok_or_else(not_found)?;
             let source = if sources {
-                reported_source(reader, &row, &receipt, self.revealed)?
+                reported_source(self.settled, reader, &row, &receipt, self.revealed)?
             } else {
                 None
             };
@@ -615,10 +674,11 @@ pub fn get_object_lineage<E: SqlEngine>(
         let protected = withheld_fields(reader, &row, None, &revealed)?.ok_or_else(not_found)?;
         Ok((row, revealed, protected))
     })?;
+    let settled = Settled::new(host, access, &actor);
     let history = History {
         host,
         access,
-        actor: &actor,
+        settled: &settled,
         current: &current,
         revealed: &revealed,
         audits: false,
