@@ -1,17 +1,6 @@
 # Norn feature map
 
-State of `main` at [`077b74e1a`](https://github.com/Norn-cloud/norn-oss/commit/077b74e1a28018b780f516ed8acab1b2b271f839), 26 December 2026. See the [C4 architecture](C4.md) for how the parts fit together and the [AEL spec](../../norn.ael.k) for the checked boundaries.
-
-**At a glance**
-
-| Area | Live & Proven | Wired / Needs Polish | Partial / Gap | Planned |
-|---|---|---|---|---|
-| Core engine | Ledger, actions, replay, forks, restore, sealed admission, project time zone | Live updates, protected reports | L0 meaning | |
-| Verification | Guards, kernel proofs, protocol models | Law proofs from actions | Nightly not yet green, whole-journey assurance | |
-| Actors | Cell | Analytics, search, agent, Git | | Solver |
-| Data science, optimisation, mining | Governed views | Weighted goals, staffing decision, forecast | | General solver, mining, risk, causal |
-| Connectors, deployment | Self-hosted binaries | | Odoo, ERPNext, Shopify, Stripe, Google Sheets | Postgres, Zoho, QuickBooks, WhatsApp, VPC package |
-| Workspace | | Rooms, inbox, forks, pins, goal scores | Prebuilt apps, saved boards | Omniview, agent overlay |
+Statuses were reviewed at [`077b74e1a`](https://github.com/Norn-cloud/norn-oss/commit/077b74e1a28018b780f516ed8acab1b2b271f839), 26 December 2026. The [C4 architecture](C4.md) shows how the parts fit together. The [engine](../../.ael/engine.k) and [domain](../../.ael/domain.k) specs hold the checked rules and list what no check covers.
 
 **Status labels.** *Live & Proven* means it runs and engine CI exercises it. It does not mean formally proved. *Wired / Needs Polish* means it works end to end but is off by default, lacks a screen or needs refinement. *Partial / Gap* means that a part is missing. *Planned* means that no working code exists here. The evidence column says which kind of evidence exists.
 

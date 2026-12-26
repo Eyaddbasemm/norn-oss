@@ -5,6 +5,12 @@ tasks:
     options:
       cache: false
       runFromWorkspaceRoot: true
+  ael:
+    command: "bun scripts/ci/ael-check.ts"
+    inputs: []
+    options:
+      cache: false
+      runFromWorkspaceRoot: true
   python:
     command: "bun scripts/ci/python-checks.ts"
     deps: ["lint-ts:install"]
@@ -92,6 +98,7 @@ tasks:
   guards:
     command: "noop"
     deps:
+      - "~:ael"
       - "~:python"
       - "~:guard-suite"
     options:
