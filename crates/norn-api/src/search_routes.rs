@@ -255,12 +255,8 @@ fn definitions<E: SqlEngine>(
         .ok_or_else(|| Refusal::host("the active definitions are not retained"))?;
     let views = ViewIndex::from_canonical_set(&receipt, &installed.canonical_set)?;
     let artifacts = retained_artifacts(&installed.canonical_set).map_err(Refusal::host)?;
-    let lexicon = SearchLexicon::build(
-        reader.model(),
-        &installed.canonical_set,
-        &artifacts,
-        &views,
-    );
+    let lexicon =
+        SearchLexicon::build(reader.model(), &installed.canonical_set, &artifacts, &views);
     Ok(Definitions {
         lexicon: Arc::new(lexicon),
         views: Some(Arc::new(views)),
@@ -295,10 +291,8 @@ fn action_offered<E: SqlEngine>(
             host.scope().environment_id.clone(),
         ),
     ]);
-    let target = norn_kernel::FactKey::new(
-        action.object_type.clone(),
-        norn_cell::compute::ALL_MEMBERS,
-    );
+    let target =
+        norn_kernel::FactKey::new(action.object_type.clone(), norn_cell::compute::ALL_MEMBERS);
     scope.reads(&action.object_type)
         && !host
             .authorizer

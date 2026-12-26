@@ -221,7 +221,10 @@ impl<E: SqlEngine> Shelf<E> {
     fn holding(&self, text: &str) -> Outcome<BTreeSet<String>> {
         let asked = text.split(' ').collect::<Vec<_>>();
         let last = asked.len().saturating_sub(1);
-        let records = self.store.read().list_after(MAIN_WORLD, NOTE, None, 1_000)?;
+        let records = self
+            .store
+            .read()
+            .list_after(MAIN_WORLD, NOTE, None, 1_000)?;
         Ok(records
             .into_iter()
             .filter(|record| {

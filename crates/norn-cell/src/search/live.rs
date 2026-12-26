@@ -651,10 +651,8 @@ impl Index {
                     }
                 }
                 Meaning::Text(terms) => {
-                    for (record, score) in self
-                        .text_bounds(terms, reach, None)
-                        .into_iter()
-                        .flatten()
+                    for (record, score) in
+                        self.text_bounds(terms, reach, None).into_iter().flatten()
                     {
                         raise(&mut bounds, record, score);
                     }

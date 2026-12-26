@@ -121,9 +121,7 @@ fn put(value: &mut Value, path: &str, key: &str, item: Value) -> Result<(), Fail
 }
 
 fn labels(alias: &str) -> Value {
-    let entry = |target: Value, english: &str, arabic: &str| {
-        json!({"target": target, "label": {"en": english, "ar": arabic}})
-    };
+    let entry = |target: Value, english: &str, arabic: &str| json!({"target": target, "label": {"en": english, "ar": arabic}});
     let ledger = json!({
         "target": {"kind": "objectType", "objectType": LEDGER},
         "label": {"en": "Cash book", "ar": "دفتر النقد"},

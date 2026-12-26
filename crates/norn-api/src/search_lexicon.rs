@@ -92,11 +92,7 @@ impl<T: Clone + Ord> Phrases<T> {
         }
     }
 
-    fn longest_at(
-        &self,
-        words: &[String],
-        admits: &dyn Fn(&T) -> bool,
-    ) -> Option<(usize, Vec<T>)> {
+    fn longest_at(&self, words: &[String], admits: &dyn Fn(&T) -> bool) -> Option<(usize, Vec<T>)> {
         (1..=self.longest.min(words.len())).rev().find_map(|size| {
             let known = self.known.get(words.get(..size)?)?;
             let open = known
@@ -139,7 +135,11 @@ fn spoken(id: &str) -> String {
             text.push(' ');
         }
         lower = symbol.is_lowercase() || symbol.is_numeric();
-        text.push(if symbol.is_alphanumeric() { symbol } else { ' ' });
+        text.push(if symbol.is_alphanumeric() {
+            symbol
+        } else {
+            ' '
+        });
     }
     text
 }

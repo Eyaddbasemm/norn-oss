@@ -130,7 +130,11 @@ fn loopback_http_only() {
                     value.map(OsString::from)
                 });
                 let expected = exempt || !loopback;
-                assert_eq!(direct.is_ok(), expected, "{host} {proxy} {first:?} {second:?}");
+                assert_eq!(
+                    direct.is_ok(),
+                    expected,
+                    "{host} {proxy} {first:?} {second:?}"
+                );
             }
         }
         let unset = reaches_loopback_directly(&format!("http://{host}:6420"), |_| None);
