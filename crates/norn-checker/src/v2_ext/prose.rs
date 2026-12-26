@@ -44,17 +44,17 @@ pub(super) fn check(
             if at(property, "/prose").as_bool() != Some(true) {
                 continue;
             }
-            let roles = editors
+            let editor = editors
                 .get(&(name, field.as_str()))
-                .and_then(|action| granted.get(*action));
-            let finding = roles.map_or_else(
+                .and_then(|action| Some((*action, granted.get(*action)?)));
+            let finding = editor.map_or_else(
                 || {
                     Some(format!(
                         "{name}.{field}: no access policy lets any role edit this T.prose field; grant Norn.edits({}, {field:?}) or state roles",
                         name.rsplit_once('.').map_or(name, |(_, local)| local)
                     ))
                 },
-                |roles| unable(world, name, field, roles),
+                |(action, roles)| unable(world, (name, field), action, roles),
             );
             let Some(finding) = finding else {
                 continue;
@@ -72,7 +72,16 @@ pub(super) fn check(
     }
 }
 
-fn unable(world: &World, name: &str, field: &str, roles: &BTreeSet<&str>) -> Option<String> {
+fn unable(
+    world: &World,
+    (name, field): (&str, &str),
+    action: &str,
+    roles: &BTreeSet<&str>,
+) -> Option<String> {
+    let access = world
+        .actions
+        .get(action)
+        .and_then(|edit| at(edit, "/access").as_str());
     let mut markings = world.row_markings(name);
     markings.extend(world.property_markings(name, field));
     let able = |role: &str| {
@@ -80,9 +89,9 @@ fn unable(world: &World, name: &str, field: &str, roles: &BTreeSet<&str>) -> Opt
             [&world.declassifies, &world.policies]
                 .into_iter()
                 .all(|rights| {
-                    rights
-                        .values()
-                        .any(|grants| holds(grants, marking.as_str(), role))
+                    access
+                        .and_then(|policy| rights.get(policy))
+                        .is_some_and(|grants| holds(grants, marking.as_str(), role))
                 })
         })
     };

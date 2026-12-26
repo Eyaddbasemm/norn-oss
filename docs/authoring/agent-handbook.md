@@ -134,6 +134,8 @@ The policy's `roles` may use every edit action of its domain. In `grants` and in
 
 A protected field compares the new text with the saved text and releases only whether they are equal. Give each role that edits it the marking in `declassify`, and in `reveal` so that the role can read the text. A caller without `declassify` is refused, also on a direct call. The `declassify` right is not limited to editing: it covers every release of that marking, including releases in views and other actions. If no role has the marking in `declassify`, publishing fails with the error `v2.ifc.flow`. A field can carry one marking, its own or that of its object.
 
+To edit while others write, read `GET /v1/objects/{type}/{id}/text/{field}` and send splices to the same path with `POST`: `{ baseVersion, ops: [{ pos, delete, insert }], idempotencyKey }`. Positions count Unicode code points in the text at `baseVersion`. The cell moves the splices over what was saved since then and commits through the edit action. If the version is more than 128 behind, the answer is `409 prose.base_stale` with `currentVersion`; read the text again. A protected field is not served there: reveal it and call its edit action. `GET /v1/activity?groupProseSessions=true` also returns `writingSessions`, which groups edits of one field by one person with at most five minutes between them.
+
 `NORN-V2-PROSE` refuses such a field as a unique key, a `noOverlap` key or bound, a naming series, a row key, `titleProperty`, an access condition, or a requester or actor in maker-checker and separation of duties. It also refuses `T.prose` inside a list, a record or an action input.
 
 ### Display names, scores and refusal messages

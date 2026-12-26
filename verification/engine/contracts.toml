@@ -814,6 +814,15 @@ profiles = ["cell", "hosted"]
 layers = ["delivery", "authority", "durable", "derived"]
 entries = ["GET /v1/activity CellAuthz Reads", "sdk get_activity"]
 
+[features.prose-text]
+role = "Authorized reader and editor of one running-text field"
+when = "The object is readable, the field has a generated edit action, and the field and object carry no marking in the current version or in any version the edit is moved over"
+success = "Return the saved text with the version to edit it against and whether the caller could edit it now. Move the edit over the text changes committed since its version, at most 128 versions, and commit the result through the generated edit action, which decides authority, replay, refusals and the receipt. Two edits of one version give the same text whichever is moved, and an insert at the same place goes after the one committed first"
+forbid = "Answering a hidden object or a protected, withheld, unknown or ordinary field differently from an absent object, writing text by any way other than the generated edit action, committing over a version that was not taken into account, splitting a character, or saying why an older version cannot be edited against"
+profiles = ["cell", "hosted"]
+layers = ["delivery", "authority", "commit", "durable"]
+entries = ["GET /v1/objects/{type}/{id}/text/{field} CellAuthz Reads", "POST /v1/objects/{type}/{id}/text/{field} CellAuthz Commits"]
+
 [features.timed-actions]
 role = "Reader with the declared audit permission"
 when = "Timed actions are past their time and have not run"
