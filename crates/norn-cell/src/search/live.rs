@@ -727,7 +727,7 @@ impl LiveSearch {
         true
     }
 
-    const fn complete(&self) -> bool {
+    fn complete(&self) -> bool {
         matches!(self.walk, Walk::Finished) && !self.index.full && self.index.skipped.is_empty()
     }
 

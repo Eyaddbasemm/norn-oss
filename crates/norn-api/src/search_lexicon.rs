@@ -5,34 +5,33 @@ use norn_cell::search::{LiveQuery, Meaning, search_terms, search_words};
 use norn_ir::labels::{ResolvedLabel, resolve, resolve_glossary};
 use norn_ir::{ActionRoot, ArtifactEnvelope, ArtifactKind, GlossaryMode, LabelTarget};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use crate::actions::timers::primary_binding;
 use crate::label_routes::label_layers;
 use crate::view_routes::ViewIndex;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[schema(as = NornSearchDefinition)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum CatalogHit {
+    #[serde(rename_all = "camelCase")]
     Object { object_type: String },
+    #[serde(rename_all = "camelCase")]
     View { view_id: String },
+    #[serde(rename_all = "camelCase")]
     Action { action_id: String },
+    #[serde(rename_all = "camelCase")]
     Goal { goal_id: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[schema(as = NornSearchMeaning)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Named {
-    Type {
-        object_type: String,
-    },
+    #[serde(rename_all = "camelCase")]
+    Type { object_type: String },
+    #[serde(rename_all = "camelCase")]
     Value {
         object_type: String,
         property: String,
@@ -40,7 +39,8 @@ pub enum Named {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = NornSearchInterpretation)]
 #[serde(rename_all = "camelCase")]
 pub struct Interpreted {
     text: String,
