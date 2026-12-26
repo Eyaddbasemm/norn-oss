@@ -125,7 +125,7 @@ fn loopback_http_only() {
                     let value = match name {
                         "NO_PROXY" => first,
                         "no_proxy" => second,
-                        _ => Some("http://proxy.example").filter(|_| name == proxy),
+                        _ => (name == proxy).then_some("http://proxy.example"),
                     };
                     value.map(OsString::from)
                 });
