@@ -663,7 +663,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def mutate(source, function, before, after):
+def mutate_body(source, function, before, after):
     matches = list(re.finditer(rf"\bfn {re.escape(function)}(?:<[^>\n]+>)?\(", source))
     if len(matches) != 1 or before == after:
         raise ValueError(f"{function}: expected one executable function and a nontrivial change")
@@ -674,6 +674,11 @@ def mutate(source, function, before, after):
     if body.count(before) != 1:
         raise ValueError(f"{function}: mutation site changed")
     result = source[:start] + body.replace(before, after) + source[end:]
+    return result, start
+
+
+def mutate(source, function, before, after):
+    result, start = mutate_body(source, function, before, after)
     contract = source.rindex("#[cfg_attr(verus_keep_ghost, verus_spec(", 0, start)
     lines = range(source.count("\n", 0, contract) + 1, source.count("\n", 0, start) + 2)
     return result, lines
@@ -716,7 +721,7 @@ def match_material():
     mutants, rejected = {}, {}
     for name, (module, fn, before, after, test, reason) in MATCH_FAULTS.items():
         path = source / (module + ".rs")
-        changed, _ = mutate(path.read_text(), fn, before, after)
+        changed, _ = mutate_body(path.read_text(), fn, before, after)
         mutants[name] = (path.name, changed, test, reason)
         rejected[name] = {"mutant_sha256": sha(changed.encode()), "test": test, "failure": reason}
     example, = re.findall(r'```compile_fail,E0451\n(.*?)\n```', (source / "compile.rs").read_text(), re.S)

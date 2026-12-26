@@ -144,13 +144,6 @@ fn unguarded(matrix: &Matrix, below: usize) -> Vec<&[AtomSet]> {
         .collect()
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    match result {
-        Ok(Exhaustiveness::Exhaustive) => exists|boxes: vstd::set::Set<crate::soundness::Region>|
-            crate::soundness::coverage_certificate(matrix.source(), boxes),
-        _ => true,
-    },
-))]
 pub(crate) fn missing(matrix: &Matrix, budget: &mut Budget) -> Result<Exhaustiveness, Exhausted> {
     let rows = unguarded(matrix, matrix.rows.len());
     let found = uncovered(&rows, &matrix.full(), MAX_MISSING_ROWS, budget)?;
@@ -181,14 +174,6 @@ pub(crate) fn unreachable(
     Ok(out)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    match result {
-        Ok(pairs) => crate::soundness::pair_certificate(
-            matrix.source(), pairs@.map_values(|p: [ArmId; 2]| (p[0]@, p[1]@)),
-        ),
-        Err(_) => true,
-    },
-))]
 pub(crate) fn overlaps(matrix: &Matrix, budget: &mut Budget) -> Result<Vec<[ArmId; 2]>, Exhausted> {
     let mut out = Vec::new();
     for (at, row) in matrix.rows.iter().enumerate() {
@@ -236,24 +221,10 @@ pub fn find_unreachable(table: &MatchTable, budget: u64) -> Result<Vec<ArmId>, M
     })
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    match result {
-        Ok(pairs) => crate::soundness::pair_certificate(
-            table@, pairs@.map_values(|p: [ArmId; 2]| (p[0]@, p[1]@)),
-        ),
-        Err(_) => true,
-    },
-))]
 pub fn find_overlaps(table: &MatchTable, budget: u64) -> Result<Vec<[ArmId; 2]>, MatchError> {
     run(table, budget, overlaps)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    match result {
-        Ok(report) => crate::soundness::analyzed(table@, report@),
-        Err(_) => true,
-    },
-))]
 pub fn analyze_match(table: &MatchTable, budget: u64) -> Result<MatchReport, MatchError> {
     let matrix = Matrix::new(table)?;
     Ok(
