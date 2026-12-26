@@ -233,6 +233,13 @@
       "crates/norn-projections/tests/mcp_action_tool.rs": 1,
       "crates/norn-projections/tests/sqlite_ddl.rs": 1
     },
+    "clippy::let_underscore_must_use": {
+      "crates/norn-canonical/src/byte_len.rs": 1,
+      "crates/norn-projections/src/cedar.rs": 5,
+      "crates/norn-projections/src/cedar_actions.rs": 1,
+      "crates/norn-projections/src/lifecycle.rs": 4,
+      "crates/norn-projections/src/sqlite_ddl.rs": 1
+    },
     "clippy::panic": {
       "crates/norn-api/tests/live_updates.rs": 1,
       "crates/norn-api/tests/v2_actions.rs": 1,
@@ -292,6 +299,20 @@
       "crates/norn-match/tests/suites.rs": 1,
       "crates/norn-mc/tests/suites.rs": 1,
       "crates/norn-olap-datafusion/src/remote/tests.rs": 1
+    },
+    "clippy::wildcard_enum_match_arm": {
+      "crates/norn-api/tests/v2_actions.rs": 1,
+      "crates/norn-cell/src/error.rs": 1,
+      "crates/norn-cell/tests/cell_host.rs": 1,
+      "crates/norn-cell/tests/support/governed.rs": 1,
+      "crates/norn-core/tests/suites.rs": 3,
+      "crates/norn-ir/tests/suites.rs": 1,
+      "crates/norn-olap-datafusion/src/compose/expr_check.rs": 3,
+      "crates/norn-olap-datafusion/src/compose/plan_check.rs": 1,
+      "crates/norn-olap-datafusion/src/sql_guard.rs": 10,
+      "crates/norn-skeleton-guard/src/lib.rs": 1,
+      "crates/norn-skeleton-guard/src/route_authz.rs": 6,
+      "crates/norn-skeleton-guard/src/soundness_guards.rs": 1
     }
   },
   "tests": {

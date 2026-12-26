@@ -178,6 +178,7 @@
     "scripts/ci/bake-warm-image.ts",
     "scripts/ci/clients.ts",
     "scripts/ci/duckdb.ts",
+    "scripts/ci/effect-boundaries.test.ts",
     "scripts/ci/effect-boundaries.ts",
     "scripts/ci/features.ts",
     "scripts/ci/fixture-patch.ts",

@@ -32,10 +32,17 @@ const SECRETS: readonly (readonly [string, RegExp])[] = [
 
 const rx = (parts: readonly string[]) => new RegExp(parts.join(""), "g")
 
+const LEAD = String.raw`(?:<[^>\n]*>|[^\w\n<])*`
+const FOOTER = String.raw`(?:generated|created)[ \t]+(?:with|by|using)[ \t]+`
+const TOOL = ["(?:cl", "aude|co", "dex|cur", "sor|cop", "ilot|ai)"].join("")
+
 const RESIDUE: readonly (readonly [string, RegExp])[] = [
   ["residue-attribution", rx([
-    "(?i:co-auth", String.raw`ored-by\s*:|\bgener`, String.raw`ated\s+(?:with|by)\s+[[*_]*(?:cl`, "aude|co", "dex|cur", "sor|cop", String.raw`ilot|ai)\b|\bnore`,
-    String.raw`ply@(?:anth`, "ropic|op", String.raw`enai)\.com\b)`,
+    "(?im:^", LEAD, String.raw`(?:co-auth`, String.raw`ored-by|assisted-by)[ \t]*:)`,
+    "|(?m:^", LEAD, "(?=[CG])(?i:", FOOTER, "[*_`]*", TOOL, String.raw`\b))`,
+    "|(?im:^", LEAD, FOOTER, "[*_`]*", TOOL, String.raw`(?:[ \t]+code)?\b`, LEAD, "$)",
+    String.raw`|(?i:\b`, FOOTER, String.raw`[*_]*\[[*_]*`, TOOL, String.raw`\b)`,
+    String.raw`|(?i:\bnore`, String.raw`ply@(?:anth`, "ropic|op", String.raw`enai)\.com\b)`,
   ])],
   ["residue-reviewer", rx([String.raw`\b(?:S`, "ol|F", "able|A", "stra|C", "odeRabbit|C", "oderabbit|c", "oderabbit|G", String.raw`reptile)\b`])],
   ["residue-round", rx([String.raw`\b[Rr]`, String.raw`ound \d+\b|\b[rR]\d{1,2} [SB]\d+\b`])],

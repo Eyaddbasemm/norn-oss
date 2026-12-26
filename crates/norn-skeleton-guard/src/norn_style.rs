@@ -36,7 +36,7 @@ const ORACLE_RUNNERS: [&str; 7] = [
 const PYTHON_EXT: [&str; 4] = ["ipynb", "py", "pyi", "pyw"];
 const MARKERS: [&str; 3] = ["allow", "expect", "test"];
 const SNAPSHOT_CRATES: [&str; 2] = ["expect-test", "insta"];
-const SAFETY_LINTS: [&str; 13] = [
+const SAFETY_LINTS: [&str; 18] = [
     "clippy::all",
     "clippy::arithmetic_side_effects",
     "clippy::as_conversions",
@@ -44,10 +44,15 @@ const SAFETY_LINTS: [&str; 13] = [
     "clippy::disallowed_types",
     "clippy::expect_used",
     "clippy::indexing_slicing",
+    "clippy::let_underscore_must_use",
     "clippy::panic",
     "clippy::restriction",
+    "clippy::string_slice",
     "clippy::style",
+    "clippy::todo",
+    "clippy::undocumented_unsafe_blocks",
     "clippy::unwrap_used",
+    "clippy::wildcard_enum_match_arm",
     "unsafe_code",
     "warnings",
 ];
@@ -229,7 +234,9 @@ fn each_source(
             inspect(path, &summary.facts.style);
         } else if stat(root, path)?.is_some_and(|meta| meta.is_file()) {
             let text = read(&root.join(rel))?;
-            if !MARKERS.iter().any(|&marker| text.contains(marker)) {
+            if !path.starts_with(GUARD_CRATE_DIR)
+                && !MARKERS.iter().any(|&marker| text.contains(marker))
+            {
                 continue;
             }
             let syntax = syn::parse_file(&text).map_err(|e| format!("{path}: {e}"))?;
@@ -496,12 +503,13 @@ mod tests {
                 #[allow(clippy::panic, clippy::too_many_lines)]
                 let _ = 1;
             }
-            #[cfg_attr(test, allow(clippy::restriction))]
+            #[cfg_attr(test, allow(clippy::restriction, clippy::string_slice))]
             struct Target;
         "#;
         let expected = [
             ("clippy::panic", 2),
             ("clippy::restriction", 1),
+            ("clippy::string_slice", 1),
             ("clippy::unwrap_used", 1),
             ("warnings", 1),
         ];
