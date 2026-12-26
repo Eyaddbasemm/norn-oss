@@ -50,6 +50,9 @@ mod bind;
 #[path = "v2_lineage.rs"]
 mod lineage;
 
+#[path = "v2_sources.rs"]
+mod sources;
+
 #[path = "v2_owned_rows.rs"]
 mod owned;
 
@@ -85,6 +88,7 @@ pub use saved_input::{
     saved_call_protections,
 };
 pub use saved_record::SavedRecord;
+pub use sources::{ResultSources, SourceRecord, UnreachedPath, source_markings};
 use transitions::{authorized, transitions};
 use values::{decode, runtime};
 
@@ -887,7 +891,7 @@ where
         confidential::check_beyond(labels, outcome, &snapshot, &summaries.main)?;
     }
     let reach = outcome_label
-        .map(|_| confidential::reach(&*host, decl, &snapshot, &summaries.main))
+        .map(|_| confidential::reach(&view, catalog, (decl, &bound, &governed), &snapshot))
         .transpose()?;
     if let Some(reach) = &reach {
         opening.check(reach)?;

@@ -298,7 +298,14 @@ refused.
 A caller who may reveal every marking of the outcome has to send one of the two.
 Without it the call is refused with `action.outcome_choice_required` and nothing
 is saved. A caller who may not reveal them gets the closed answer, and `open` is
-refused with `action.outcome_withheld`. A closed result can be opened later:
+refused with `action.outcome_withheld`.
+
+To open the result, the caller must also be allowed to reveal every marking on
+the records the action uses, as they are marked now. Otherwise `open` is refused
+with `action.outcome_withheld`, or with `action.outcome_unopened` for a repeated
+call. `closed` still works.
+
+A closed result can be opened later:
 send the same call with the same `idempotencyKey` and `open`. If the call was
 processed but its result can't be opened, the answer is a 503
 `action.outcome_unopened`; the same call with `closed` confirms it. `/preflight`

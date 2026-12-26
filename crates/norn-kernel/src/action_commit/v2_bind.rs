@@ -45,7 +45,7 @@ type Bindings<X> = (Vec<Bound>, Option<Refused<X>>);
 
 pub(super) type Clearance<'a> = (&'a V2Policy, &'a LabelCatalog, &'a LabelSet);
 
-const MAX_LINK_KEY_BYTES: u64 = 4_096;
+pub(super) const MAX_LINK_KEY_BYTES: u64 = 4_096;
 const CLAIM_PREFIX: &str = "$claim/";
 const ID_UNAVAILABLE: &str = "action.id_unavailable";
 const ID_UNAVAILABLE_MESSAGE: &str = "This ID is not available. Use a different ID.";

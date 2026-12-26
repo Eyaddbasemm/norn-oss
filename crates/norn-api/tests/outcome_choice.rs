@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use super::carried_markings::{Failure, filled, kept, opened, received, settled};
 use crate::cell_fixture::{demo_scope, put_row, writes};
 
+#[path = "outcome_sources.rs"]
+mod sources;
+
 const ACTION: &str = "/v2/actions/treasury.disburse";
 const CALL: &str = "norn.ActionCall";
 const REASON: &str = "Result of my own action";
