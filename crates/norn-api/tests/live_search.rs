@@ -412,6 +412,7 @@ fn install<E: SqlEngine>(runtime: &CellRuntime<E>, documents: &[Value]) -> Resul
 }
 
 type Record = (String, String);
+type Reads = fn(&ReadRequest<'_>) -> bool;
 
 fn shown<E: SqlEngine>(
     runtime: &CellRuntime<E>,
@@ -820,7 +821,7 @@ fn names_no_unreadable_parent(tc: &hegel::TestCase) -> Result<(), Failure> {
         .map(|at| (CHEST.to_owned(), format!("c{at}")))
         .collect::<BTreeSet<_>>();
     let [parent, subtype] = [SAFE, CHEST].map(|name| json!({"kind": "object", "objectType": name}));
-    let policies: [(bool, fn(&ReadRequest<'_>) -> bool); 2] = [
+    let policies: [(bool, Reads); 2] = [
         (true, |_| true),
         (false, |request| {
             request.access.resource().object_type != SAFE

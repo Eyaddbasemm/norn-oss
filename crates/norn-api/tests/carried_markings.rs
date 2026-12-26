@@ -449,7 +449,12 @@ fn on_every_route(asked: &[Question], known: &Value) -> Vec<Question> {
                     .cloned()
                     .unwrap_or_else(|| json!({}))
             };
-            (route.method, path, String::new(), body)
+            let query = if route.template == "/v1/labels" {
+                "&locale=en"
+            } else {
+                ""
+            };
+            (route.method, path, query.to_owned(), body)
         })
         .collect()
 }
