@@ -1,17 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use norn_ir::ArtifactEnvelope;
+use norn_ir::{ArtifactEnvelope, MarkingId};
 use serde_json::Value;
 
-use super::{EXT, SLOT, Site, array, at, codes};
+use super::{EXT, SLOT, Site, World, array, at, codes, holds};
 
 pub(super) fn check(
     declared: &[(&ArtifactEnvelope, Value)],
     candidate_start: usize,
+    world: &World,
     out: &mut Vec<crate::Diagnostic>,
 ) {
     let mut editors: BTreeMap<(&str, &str), &str> = BTreeMap::new();
-    let mut granted: BTreeSet<&str> = BTreeSet::new();
+    let mut granted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (_, payload) in declared {
         let ext = at(payload, EXT);
         let contract = at(ext, "/action/contract");
@@ -23,12 +24,15 @@ pub(super) fn check(
             editors.insert((object, field), action);
         }
         if at(payload, "/policyId").is_string() {
-            granted.extend(
-                array(at(payload, "/rules"))
+            for rule in array(at(payload, "/rules")) {
+                let roles = array(at(rule, "/allOf"))
                     .iter()
-                    .flat_map(|rule| array(at(rule, "/actions")))
-                    .filter_map(Value::as_str),
-            );
+                    .flat_map(|condition| array(at(condition, "/role/anyOf")))
+                    .filter_map(Value::as_str);
+                for action in array(at(rule, "/actions")).iter().filter_map(Value::as_str) {
+                    granted.entry(action).or_default().extend(roles.clone());
+                }
+            }
         }
     }
     for (artifact, payload) in declared.iter().skip(candidate_start) {
@@ -37,12 +41,24 @@ pub(super) fn check(
             continue;
         };
         for (field, property) in at(object, "/properties").as_object().into_iter().flatten() {
-            let editable = editors
-                .get(&(name, field.as_str()))
-                .is_some_and(|action| BTreeSet::contains(&granted, *action));
-            if at(property, "/prose").as_bool() != Some(true) || editable {
+            if at(property, "/prose").as_bool() != Some(true) {
                 continue;
             }
+            let roles = editors
+                .get(&(name, field.as_str()))
+                .and_then(|action| granted.get(*action));
+            let finding = roles.map_or_else(
+                || {
+                    Some(format!(
+                        "{name}.{field}: no access policy lets any role edit this T.prose field; grant Norn.edits({}, {field:?}) or state roles",
+                        name.rsplit_once('.').map_or(name, |(_, local)| local)
+                    ))
+                },
+                |roles| unable(world, name, field, roles),
+            );
+            let Some(finding) = finding else {
+                continue;
+            };
             Site {
                 artifact: &artifact.artifact_id,
                 out,
@@ -50,11 +66,34 @@ pub(super) fn check(
             .push(
                 codes::PROSE_NO_EDITOR,
                 &format!("{SLOT}/object/properties/{field}/prose"),
-                format!(
-                    "{name}.{field}: no access policy lets any role edit this T.prose field; grant Norn.edits({}, {field:?}) or state roles",
-                    name.rsplit_once('.').map_or(name, |(_, local)| local)
-                ),
+                finding,
             );
         }
     }
+}
+
+fn unable(world: &World, name: &str, field: &str, roles: &BTreeSet<&str>) -> Option<String> {
+    let mut markings = world.row_markings(name);
+    markings.extend(world.property_markings(name, field));
+    let able = |role: &str| {
+        markings.iter().all(|marking| {
+            [&world.declassifies, &world.policies]
+                .into_iter()
+                .all(|rights| {
+                    rights
+                        .values()
+                        .any(|grants| holds(grants, marking.as_str(), role))
+                })
+        })
+    };
+    let unable: Vec<&str> = roles.iter().copied().filter(|role| !able(role)).collect();
+    if unable.is_empty() {
+        return None;
+    }
+    let markings: Vec<&str> = markings.iter().map(MarkingId::as_str).collect();
+    Some(format!(
+        "{name}.{field}: {} may edit this T.prose field but lacks declassify or reveal for {}; state both for each role that edits it, or remove the grant",
+        unable.join(", "),
+        markings.join(", ")
+    ))
 }

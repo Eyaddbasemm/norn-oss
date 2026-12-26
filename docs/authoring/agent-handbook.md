@@ -130,9 +130,9 @@ export const floor = Norn.access(desk, {
 
 Each field gets its own action, here `desk.ticket.note.edit`. It pins the record as `record`, takes `text` and writes only that field. It refuses text equal to the saved text with `desk.prose_unchanged`. An empty optional field counts as empty text. An action that creates the record may leave a required field out; it then starts as empty text.
 
-The policy's `roles` may use every edit action of its domain. In `grants` and in the `actions` of an `abac` rule, `Norn.edits(Ticket)` names all of them and `Norn.edits(Ticket, "note")` names one. The right to another action never gives the right to edit text. `norn check` warns with `v2.prose.no_editor` when no role may edit a field.
+The policy's `roles` may use every edit action of its domain. In `grants` and in the `actions` of an `abac` rule, `Norn.edits(Ticket)` names all of them and `Norn.edits(Ticket, "note")` names one. The right to another action never gives the right to edit text. `norn check` warns with `v2.prose.no_editor` when no role may edit a field, and when a role may edit a protected field but lacks its marking in `declassify` or `reveal`.
 
-A protected field compares the new text with the saved text and releases only whether they are equal. Give each role that edits it the marking in `declassify`. A caller without it is refused, also on a direct call. A field can carry one marking, its own or that of its object.
+A protected field compares the new text with the saved text and releases only whether they are equal. Give each role that edits it the marking in `declassify`, and in `reveal` so that the role can read the text. A caller without `declassify` is refused, also on a direct call. The `declassify` right is not limited to editing: it covers every release of that marking, including releases in views and other actions. If no role has the marking in `declassify`, publishing fails with the error `v2.ifc.flow`. A field can carry one marking, its own or that of its object.
 
 `NORN-V2-PROSE` refuses such a field as a unique key, a `noOverlap` key or bound, a naming series, a row key, `titleProperty`, an access condition, or a requester or actor in maker-checker and separation of duties. It also refuses `T.prose` inside a list, a record or an action input.
 

@@ -222,7 +222,7 @@ pub(crate) fn check_scoped(
             }
         }
     }
-    prose::check(&declared, candidate_start, &mut out);
+    prose::check(&declared, candidate_start, &world, &mut out);
     coverage::check(&declared, &world, &mut out);
     goal::check(&declared, &world, views, &mut out);
     if has_connector {
@@ -1156,12 +1156,21 @@ fn grants(rules: &[AccessRule]) -> Grants {
     out
 }
 
-fn granted(grants: &Grants, marking: &str) -> bool {
+fn covering(marking: &str) -> impl Iterator<Item = &str> {
     marking
         .match_indices('.')
-        .filter_map(|(dot, _)| marking.get(..dot))
+        .filter_map(move |(dot, _)| marking.get(..dot))
         .chain([marking])
-        .any(|prefix| grants.contains_key(prefix))
+}
+
+fn granted(grants: &Grants, marking: &str) -> bool {
+    covering(marking).any(|prefix| grants.contains_key(prefix))
+}
+
+fn holds(grants: &Grants, marking: &str, role: &str) -> bool {
+    covering(marking)
+        .filter_map(|prefix| grants.get(prefix))
+        .any(|roles| roles.contains(role))
 }
 
 pub(crate) fn valid_decision_capability(action: &Value) -> bool {

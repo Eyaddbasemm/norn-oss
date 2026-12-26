@@ -708,7 +708,13 @@ impl Session {
                 .origins
                 .spans
                 .insert(scope.origin_key(object, &member), scope.span(call));
-            self.store(scope, format!("{object}.{member}"), declared, component, call);
+            self.store(
+                scope,
+                format!("{object}.{member}"),
+                declared,
+                component,
+                call,
+            );
         }
         Ok(())
     }

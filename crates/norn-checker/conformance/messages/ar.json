@@ -3006,7 +3006,7 @@
       "review": "needs_review"
     },
     "v2.prose.no_editor": {
-      "message": "{$field}: لا تسمح أي سياسة وصول لأي دور بتحرير حقل T.prose هذا",
+      "message": "{$field}: دور ينبغي أن يحرر حقل T.prose هذا ليس لديه إذن بذلك، أو ينقصه حق يحتاج إليه التحرير",
       "review": "needs_review"
     },
     "verification.analysis.advisory": {
