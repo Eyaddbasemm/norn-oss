@@ -32,7 +32,7 @@ const SECRETS: readonly (readonly [string, RegExp])[] = [
 
 const rx = (parts: readonly string[]) => new RegExp(parts.join(""), "g")
 
-const LEAD = String.raw`(?:<[^>\n]*>|[^\w\n<])*`
+const LEAD = String.raw`(?:<[^>\n]{0,200}>|[^\w\n<]){0,32}`
 const FOOTER = String.raw`(?:generated|created)[ \t]+(?:with|by|using)[ \t]+`
 const TOOL = ["(?:cl", "aude|co", "dex|cur", "sor|cop", "ilot|ai)"].join("")
 
@@ -54,8 +54,9 @@ const RESIDUE: readonly (readonly [string, RegExp])[] = [
   ["residue-cloudflare-account", /[Aa][Cc][Cc][Oo][Uu][Nn][Tt][_ -]?[Ii][Dd]\W{0,8}[0-9a-f]{32}\b|accounts\/[0-9a-f]{32}\b/g],
 ]
 
-const ALL_PATTERNS: readonly (readonly [string, RegExp])[] = [...SECRETS, ...RESIDUE]
-const ANY_PATTERN = new RegExp(ALL_PATTERNS.map(([, re]) => `(?:${re.source})`).join("|"))
+const anyOf = (patterns: readonly (readonly [string, RegExp])[]) => new RegExp(patterns.map(([, re]) => `(?:${re.source})`).join("|"))
+const SECRET_ANY_PATTERN = anyOf(SECRETS)
+const RESIDUE_ANY_PATTERN = anyOf(RESIDUE)
 
 export class RefusedError extends Data.TaggedError("RefusedError")<{
   readonly message: string
@@ -290,8 +291,9 @@ export class Terms {
       }
     }
 
-    if (ANY_PATTERN.test(text)) {
-      for (const [name, re] of ALL_PATTERNS) {
+    for (const [any, patterns] of [[SECRET_ANY_PATTERN, SECRETS], [RESIDUE_ANY_PATTERN, RESIDUE]] as const) {
+      if (!any.test(text)) continue
+      for (const [name, re] of patterns) {
         re.lastIndex = 0
         for (let m = re.exec(text); m !== null; m = re.exec(text)) {
           rawHits.push([m.index, name])

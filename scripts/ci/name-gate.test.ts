@@ -297,6 +297,22 @@ describe("name-gate", () => {
       { runs: 300 },
     )))
 
+  test("long filler never hides a secret or an attribution line", () =>
+    Effect.runPromise(checkProperty(
+      "a key and a trailer after a long run of separators are both reported, quickly",
+      [["\r", 20_000], ["\u2028", 20_000], ["-", 200_000]] as const,
+      ([filler, count]) =>
+        Effect.gen(function* () {
+          const terms = yield* Terms.parse({ format: "norn-name-gate/1", salt: "test" })
+          const key = "AK" + "IA" + "Q3EGRIJ7ZK2MNB4X"
+          const trailer = "Co-Auth" + "ored-By: Someone <someone@example.invalid>"
+          const started = performance.now()
+          assert.deepEqual(terms.scan(filler.repeat(count) + key), [[1, "secret-aws-access-key"]])
+          assert.deepEqual(terms.scan([filler.repeat(count), key, trailer].join("\n")), [[2, "secret-aws-access-key"], [3, "residue-attribution"]])
+          assert(performance.now() - started < 2_000)
+        }),
+    )))
+
   test("word phrases and raw anchors follow the reference matcher without leaking text", () =>
     Effect.runPromise(checkOracle(
       "hashed term scanning matches direct reference scanning across case, boundaries, separators and NFKC",
