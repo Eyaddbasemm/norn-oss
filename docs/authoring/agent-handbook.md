@@ -60,6 +60,8 @@ Compile the sources with the new CLI as well. It refuses these declarations, whi
 - A grant or `abac` rule in a policy that the action or object does not use. Move it to the policy that admits the action.
 - An `abac` rule on an action that creates its primary record. Use `grants`.
 - A `confidentialOutcome` that names a marking no object or property carries.
+- A timer that starts an action with a `confidentialOutcome`. Let a person or a service start that action.
+- A `confidentialOutcome` on an action that has a `unique` or `noOverlap` rule, or that writes a record type with a `noOverlap` rule. The engine refuses such an action as well.
 - A read rule on a built-in record type.
 - A rule or separation of duties entry that names an action or record type the definitions and their base do not declare. A cell that already holds one still starts and names it in its log, but refuses other definition changes until the policy is corrected.
 
