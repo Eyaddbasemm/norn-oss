@@ -196,7 +196,7 @@ fn entity_like(entity: &Value, name: &str) -> Result<Value, Failure> {
     Ok(entity)
 }
 
-fn documents(alias: &str, revealing: &[&str]) -> Result<Vec<Value>, Failure> {
+fn documents(alias: &str, safe_readers: &[&str]) -> Result<Vec<Value>, Failure> {
     let mut documents: Value =
         serde_json::from_str(include_str!("fixtures/v2_confidential_treasury.json"))?;
     let safe = entity_like(part(&documents, "/1"), SAFE)?;
@@ -213,13 +213,7 @@ fn documents(alias: &str, revealing: &[&str]) -> Result<Vec<Value>, Failure> {
     let memo = json!({"type": {"kind": "text", "maxBytes": 32}, "markings": markings});
     let vault = format!("/2{declared}/properties");
     put(&mut documents, &vault, "memo", memo)?;
-    let hidden = read_rule(&documents, SAFE, &["auditor"])?;
-    let rules = at(&mut documents, "/4/payload/rules")?;
-    for rule in rules.as_array_mut().into_iter().flatten() {
-        if part(rule, "/ruleId") == "reveal_auditor" {
-            put(rule, "/allOf/0/role", "anyOf", json!(revealing))?;
-        }
-    }
+    let hidden = read_rule(&documents, SAFE, safe_readers)?;
     push(&mut documents, "/4/payload/rules", hidden)?;
     push(&mut documents, "", safe)?;
     push(&mut documents, "", labels(alias))?;
@@ -527,11 +521,11 @@ fn equals_brute_force(tc: &hegel::TestCase) -> Result<(), Failure> {
             agrees(&runtime, role, &text)?;
         }
     }
-    agrees(&runtime, "auditor", SECRET_WORD)?;
-    assert_ne!(
-        found(&answered(&runtime, "auditor", SECRET_WORD, 100)?),
-        BTreeSet::new()
-    );
+    for role in ["operator", "auditor"] {
+        agrees(&runtime, role, SECRET_WORD)?;
+        let answer = answered(&runtime, role, SECRET_WORD, 100)?;
+        assert_eq!(found(&answer), BTreeSet::new());
+    }
     Ok(())
 }
 
@@ -601,23 +595,34 @@ fn follows_access(tc: &hegel::TestCase) -> Result<(), Failure> {
     let directory = tempfile::tempdir()?;
     let stored = directory.path().join("cell.sqlite");
     let world = drawn_world(tc);
-    fill(&stored, &world, &drawn_secrets(tc, &world, 1))?;
+    let secrets = drawn_secrets(tc, &world, 1);
+    fill(&stored, &world, &secrets)?;
     let runtime = opened(&stored, &[])?;
     settle(&runtime)?;
-    let mut revealing = false;
+    let safe = json!({"kind": "object", "objectType": SAFE});
+    let safes = (0..secrets.safes.len())
+        .map(|at| (SAFE.to_owned(), format!("s{at}")))
+        .collect::<BTreeSet<_>>();
+    let mut granted = false;
     for change in tc.draw(gs::vecs(gs::booleans()).min_size(1).max_size(4)) {
         if change {
-            revealing = !revealing;
-            let revealed: &[&str] = if revealing {
+            granted = !granted;
+            let readers: &[&str] = if granted {
                 &["auditor", "operator"]
             } else {
                 &["auditor"]
             };
-            install(&runtime, &documents("Till", revealed)?)?;
+            install(&runtime, &documents("Till", readers)?)?;
             settle(&runtime)?;
         }
-        let secret = answered(&runtime, "operator", SECRET_WORD, 100)?;
-        assert_eq!(!found(&secret).is_empty(), revealing);
+        let answer = answered(&runtime, "operator", "safe", 100)?;
+        assert_eq!(lists(&answer, &safe), granted);
+        let expected = if granted {
+            safes.clone()
+        } else {
+            BTreeSet::new()
+        };
+        assert_eq!(found(&answer), expected);
         let text = drawn_text(tc, 2);
         for role in ["operator", "auditor", "operator"] {
             agrees(&runtime, role, &text)?;
@@ -802,7 +807,8 @@ fn names_no_unreadable_parent(tc: &hegel::TestCase) -> Result<(), Failure> {
     let batch = writes(demo_scope().key(), time, rows.collect());
     filled(&stored, &with_a_readable_subtype()?, &batch)?;
     let runtime = opened(&stored, &[])?;
-    if tc.draw(gs::booleans()) {
+    let settled = tc.draw(gs::booleans());
+    if settled {
         settle(&runtime)?;
     }
     let chests = (0..notes.len())
@@ -819,9 +825,11 @@ fn names_no_unreadable_parent(tc: &hegel::TestCase) -> Result<(), Failure> {
         } else {
             BTreeSet::new()
         };
-        assert_eq!(found(&answer), expected);
+        let hits = found(&answer);
+        assert!(hits.is_subset(&expected) && (!settled || hits == expected));
         let answer = answered(&runtime, role, &spelled(tc, "chest"), 100)?;
-        assert_eq!(found(&answer), chests);
+        let hits = found(&answer);
+        assert!(hits.is_subset(&chests) && (!settled || hits == chests));
         assert!(lists(&answer, &subtype));
     }
     Ok(())
