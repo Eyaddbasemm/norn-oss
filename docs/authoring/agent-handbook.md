@@ -186,7 +186,7 @@ Use `norn add` at the project root and check the full project. The installed hos
 
 ### Values reported by several sources
 
-Use `Norn.resolve({ ... })` in `decide` when several sources report the same value. Rank every source with `.prefer(first).then(next)` and finish with `.onConflict("review")` or `.onConflict("preferHighest", reason)`. Add `.when(sources, predicate, winner)` before the ranking for a rule that overrides it. Handle `outcome === "review"` explicitly because a review does not refuse the action. Compare currencies yourself before resolving amounts. See [Settle a value that several sources report](../../crates/norn-authoring/README.md#settle-a-value-that-several-sources-report) for the semantics and limits.
+Use `Norn.resolve({ ... })` in `decide` when several sources report the same value. Rank every source with `.prefer(first).fallback(next)` and finish with `.onConflict("review")` or `.onConflict("preferHighest", reason)`. Add `.when(sources, predicate, winner)` before the ranking for a rule that overrides it. Handle `outcome === "review"` explicitly because a review does not refuse the action. Amounts in different currencies go to review with the reason `"currency_mismatch"`, so read each amount directly from a property with a `currencySource`. See [Settle a value that several sources report](../../crates/norn-authoring/README.md#settle-a-value-that-several-sources-report) for the semantics and limits.
 
 ### Bounded list comparisons
 

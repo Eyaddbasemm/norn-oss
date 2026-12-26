@@ -25,6 +25,8 @@ mod ext;
 mod lists;
 #[path = "anf_lit.rs"]
 mod lit;
+#[path = "anf_money.rs"]
+mod money;
 #[path = "anf_resolve.rs"]
 mod resolve;
 
@@ -65,6 +67,7 @@ pub(super) struct Env<'a> {
     pub(super) objects: &'a BTreeMap<String, ObjectDecl>,
     pub(super) base_objects: &'a BTreeMap<String, ObjectDecl>,
     pub(super) settings: &'a BTreeMap<String, SettingConst>,
+    pub(super) money: Option<&'a BTreeSet<String>>,
 }
 
 pub(super) struct SettingConst {
@@ -129,6 +132,7 @@ pub(super) struct Core<'a> {
     next: u32,
     active: Vec<&'static str>,
     folds: Vec<ListBinding>,
+    amounts: BTreeMap<ValueId, money::Money>,
 }
 
 impl<'a> Core<'a> {
@@ -156,6 +160,7 @@ impl<'a> Core<'a> {
             next: 0,
             active: Vec::new(),
             folds: Vec::new(),
+            amounts: BTreeMap::new(),
         };
         for (name, ty) in env.inputs {
             let id = core
@@ -342,6 +347,9 @@ impl<'a> Core<'a> {
             .next
             .checked_add(1)
             .ok_or_else(|| unbounded(at, "the program exceeds the value id space"))?;
+        if let Some(money) = self.money(&op, &ty) {
+            self.amounts.insert(id, money);
+        }
         self.lets.push(Let {
             id,
             ty: ty.clone(),
@@ -438,6 +446,13 @@ impl<'a> Core<'a> {
         }
     }
 
+    fn object(&self, name: &str) -> Option<&ObjectDecl> {
+        self.env
+            .objects
+            .get(name)
+            .or_else(|| self.env.base_objects.get(name))
+    }
+
     fn read_path(
         &self,
         alias: &str,
@@ -460,13 +475,7 @@ impl<'a> Core<'a> {
                 at,
             ));
         };
-        let lookup = |name: &str| {
-            self.env
-                .objects
-                .get(name)
-                .or_else(|| self.env.base_objects.get(name))
-        };
-        let mut current = lookup(&start.0);
+        let mut current = self.object(&start.0);
         let mut links = Vec::new();
         for &hop in hops {
             if let Some(decl) = current {
@@ -477,7 +486,7 @@ impl<'a> Core<'a> {
                         at,
                     ));
                 };
-                current = lookup(&link.target.0);
+                current = self.object(&link.target.0);
             }
             links.push(LinkId(hop.to_owned()));
         }

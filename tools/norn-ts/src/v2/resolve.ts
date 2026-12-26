@@ -9,6 +9,7 @@ type Agreeing<C> = { readonly [K in keyof C]: [HeldBy<C>] extends [Held<C[K]>] ?
 type Listed<P> = P extends ReadonlyArray<infer S> ? S & string : P & string
 type Present<C, P> = { readonly [K in Listed<P> & keyof C]: Native<Held<C[K]>> }
 type Reason<R extends string> = "" extends R ? never : R
+type ReviewReason<R extends string> = R extends "missing" | "conflict" | "currency_mismatch" ? never : Reason<R>
 
 /** Required fields: `kind`, `reason`. */
 export interface Review {
@@ -38,9 +39,9 @@ export interface RankedSources<C> extends ConflictPolicy<C> {
   readonly onMissing: (mode: "useNext" | "review") => ConflictPolicy<C>
 }
 
-/** Required fields: `then`. */
+/** Required fields: `fallback`. */
 export interface UnrankedSources<C, Left extends string> {
-  readonly then: <const S extends Left>(next: S) => SourceOrder<C, Exclude<Left, S>>
+  readonly fallback: <const S extends Left>(next: S) => SourceOrder<C, Exclude<Left, S>>
 }
 
 export type SourceOrder<C, Left extends string> = [Left] extends [never] ? RankedSources<C> : UnrankedSources<C, Left>
@@ -68,14 +69,18 @@ const settle = (steps: Steps) => {
   }
 }
 
-const links = ["when", "prefer", "then", "onMissing"] as const
-
-const chain = (steps: Steps): unknown => ({
-  ...Object.fromEntries(links.map(name => [name, (...args: ReadonlyArray<unknown>) => chain([...steps, [name, ...args]])])),
-  onConflict: (...args: ReadonlyArray<unknown>) => settle([...steps, ["onConflict", ...args]]),
-})
+const chain = (steps: Steps): unknown => {
+  const link = (name: string) => (...args: ReadonlyArray<unknown>) => chain([...steps, [name, ...args]])
+  return {
+    when: link("when"),
+    prefer: link("prefer"),
+    fallback: link("fallback"),
+    onMissing: link("onMissing"),
+    onConflict: (...args: ReadonlyArray<unknown>) => settle([...steps, ["onConflict", ...args]]),
+  }
+}
 
 export const resolve = <const C extends Candidates>(candidates: C & Agreeing<C>): ResolutionPolicy<C> =>
   mint<ResolutionPolicy<C>>(chain([["resolve", candidates]]))
 
-export const review = <const R extends string>(reason: Reason<R>): Review => ({ kind: "review", reason })
+export const review = <const R extends string>(reason: ReviewReason<R>): Review => ({ kind: "review", reason })

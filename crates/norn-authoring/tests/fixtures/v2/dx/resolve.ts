@@ -55,7 +55,7 @@ export const nameParty = Norn.action(ledger, {
   refusal: [NeedsReview],
   decide: ({ payment }) => {
     const legalName = Norn.resolve({ stripe: payment.stripe_name, odoo: payment.odoo_name, postgres: payment.postgres_name })
-      .prefer("stripe").then("odoo").then("postgres")
+      .prefer("stripe").fallback("odoo").fallback("postgres")
       .onConflict("review")
     return {
       refuse: [Norn.refuseIf(legalName.outcome === "review", NeedsReview)],
@@ -71,7 +71,7 @@ export const settlePaid = Norn.action(ledger, {
     const paidAmount = Norn.resolve({ bank: payment.bank_amount, odoo: payment.odoo_amount, postgres: payment.postgres_amount })
       .when("bank", () => payment.settled === true, "bank")
       .when(["odoo", "postgres"], (v) => E.abs(v.odoo - v.postgres) > E.dec("50.00"), Norn.review("amounts_differ"))
-      .prefer("odoo").then("postgres").then("bank")
+      .prefer("odoo").fallback("postgres").fallback("bank")
       .onConflict("preferHighest", "differences up to 50 are rounding")
     return {
       write: {
@@ -92,7 +92,7 @@ export const nameStrictly = Norn.action(ledger, {
   pins: { payment: Payment },
   decide: ({ payment }) => {
     const strict = Norn.resolve({ stripe: payment.stripe_name, odoo: payment.odoo_name })
-      .prefer("stripe").then("odoo")
+      .prefer("stripe").fallback("odoo")
       .onMissing("review")
       .onConflict("preferHighest", "stripe holds the verified legal name")
     return { write: { payment: { name: strict.value } } }

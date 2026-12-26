@@ -6,6 +6,7 @@ use norn_ir::v2::ty::CoreType;
 use tsrs_ast::{Kind, Node};
 use tsrs_core::P;
 
+use super::money::Money;
 use super::{Binding, Core, LexicalScope, Lowered, constant, lit, unbounded};
 use crate::compiler::types::CompileError;
 use crate::compiler::v2::core_ty;
@@ -18,6 +19,7 @@ const SETTLED: &str = "settled";
 const REVIEW: &str = "review";
 const MISSING: &str = "missing";
 const CONFLICT: &str = "conflict";
+const CURRENCY_MISMATCH: &str = "currency_mismatch";
 const MISSING_MODES: &str = ".onMissing takes \"useNext\" or \"review\"";
 const CONFLICT_MODES: &str =
     ".onConflict takes \"review\", or \"preferHighest\" with the reason the highest source may win";
@@ -33,6 +35,12 @@ struct Source {
     name: &'static str,
     value: ValueId,
     optional: bool,
+}
+
+struct Priced {
+    amount: Source,
+    currency: Source,
+    ty: CoreType,
 }
 
 #[derive(Clone, Copy)]
@@ -81,13 +89,14 @@ impl Verdict {
 }
 
 impl Policy {
-    fn reason_bytes(&self, at: P<Node>) -> Result<u32, CompileError> {
+    fn reason_bytes(&self, currencies: bool, at: P<Node>) -> Result<u32, CompileError> {
         let longest = self
             .cases
             .iter()
             .filter_map(|case| case.verdict.reason())
             .chain(self.highest_reason)
             .chain([MISSING, CONFLICT])
+            .chain(currencies.then_some(CURRENCY_MISMATCH))
             .map(str::len)
             .max()
             .unwrap_or_default();
@@ -161,6 +170,12 @@ impl Core<'_> {
     ) -> Result<Lowered, CompileError> {
         let (sources, inner) = self.sources(root, depth)?;
         let policy = self.policy(root, &sources, links)?;
+        let priced = self.priced(&sources, root)?;
+        let mismatch = if priced.is_empty() {
+            None
+        } else {
+            Some(self.mismatch(&priced, name)?.0)
+        };
         let (field, out) = match name.text() {
             "value" => {
                 let (empty, out) =
@@ -179,10 +194,18 @@ impl Core<'_> {
                 (Field::Outcome, CoreType::Enum { values })
             }
             "reason" => {
-                let max_bytes = policy.reason_bytes(name)?;
+                let max_bytes = policy.reason_bytes(mismatch.is_some(), name)?;
                 (Field::Reason, optional(CoreType::Text { max_bytes }))
             }
-            "disagreed" => return self.disagreed(&policy.order, &inner, name),
+            "disagreed" => {
+                return self.unless(
+                    mismatch,
+                    CoreType::Bool,
+                    name,
+                    |core| core.flag(true, name),
+                    |core| core.disagreed(&policy.order, &inner, name),
+                );
+            }
             other => {
                 return Err(refused(
                     name,
@@ -200,7 +223,143 @@ impl Core<'_> {
             at: name,
             depth,
         };
-        self.cases(&plan, &plan.policy.cases)
+        self.unless(
+            mismatch,
+            plan.out.clone(),
+            name,
+            |core| core.settle(&plan, Verdict::Review(CURRENCY_MISMATCH)),
+            |core| core.cases(&plan, &plan.policy.cases),
+        )
+    }
+
+    fn unless(
+        &mut self,
+        mismatch: Option<ValueId>,
+        ty: CoreType,
+        at: P<Node>,
+        then: impl FnOnce(&mut Self) -> Result<Lowered, CompileError>,
+        otherwise: impl FnOnce(&mut Self) -> Result<Lowered, CompileError>,
+    ) -> Result<Lowered, CompileError> {
+        match mismatch {
+            Some(cond) => self.choose((cond, ty), at, then, otherwise),
+            None => otherwise(self),
+        }
+    }
+
+    fn priced(&mut self, sources: &[Source], root: P<Node>) -> Result<Vec<Priced>, CompileError> {
+        if !sources
+            .iter()
+            .any(|source| self.amounts.contains_key(&source.value))
+        {
+            return Ok(Vec::new());
+        }
+        let mut paths = Vec::new();
+        for source in sources {
+            let Some(Money::In(path)) = self.amounts.get(&source.value) else {
+                return Err(refused(
+                    root,
+                    format!(
+                        "the currency of candidate {:?} is unknown; read every candidate directly from a property with a currencySource",
+                        source.name
+                    ),
+                ));
+            };
+            paths.push(path.clone());
+        }
+        if paths.windows(2).all(|pair| pair.first() == pair.last()) {
+            return Ok(Vec::new());
+        }
+        let mut priced: Vec<Priced> = Vec::new();
+        for (&amount, path) in sources.iter().zip(&paths) {
+            let hops = path.hops.iter().map(|hop| hop.0.as_str());
+            let segments: Vec<&str> = hops.chain([path.property.0.as_str()]).collect();
+            let (value, ty) = self.read(&path.alias, &segments, root, false)?;
+            let (optional, ty) = match ty {
+                CoreType::Option { inner } => (true, *inner),
+                required => (false, required),
+            };
+            let shared = priced.iter().all(|other| comparable(&other.ty, &ty));
+            if !(shared && comparable(&ty, &ty)) {
+                return Err(refused(
+                    root,
+                    format!(
+                        "the currency of candidate {:?} cannot equal the currency of the other candidates; use T.currency() or enums that share a code",
+                        amount.name
+                    ),
+                ));
+            }
+            let currency = Source {
+                name: amount.name,
+                value,
+                optional,
+            };
+            priced.push(Priced {
+                amount,
+                currency,
+                ty,
+            });
+        }
+        Ok(priced)
+    }
+
+    fn mismatch(&mut self, priced: &[Priced], at: P<Node>) -> Result<Lowered, CompileError> {
+        let Some((first, rest)) = priced.split_first() else {
+            return self.flag(false, at);
+        };
+        let present = self.present(first.amount, at)?;
+        self.choose(
+            (present, CoreType::Bool),
+            at,
+            |core| core.unmatched(first, rest, at),
+            |core| core.mismatch(rest, at),
+        )
+    }
+
+    fn unmatched(
+        &mut self,
+        first: &Priced,
+        rest: &[Priced],
+        at: P<Node>,
+    ) -> Result<Lowered, CompileError> {
+        let known = self.present(first.currency, at)?;
+        self.choose(
+            (known, CoreType::Bool),
+            at,
+            |core| {
+                let (held, _) = core.take(first.currency, &first.ty, at)?;
+                let mut any = core.flag(false, at)?;
+                for other in rest {
+                    let present = core.present(other.amount, at)?;
+                    let (differs, _) = core.choose(
+                        (present, CoreType::Bool),
+                        at,
+                        |core| core.unlike(held, other, at),
+                        |core| core.flag(false, at),
+                    )?;
+                    any = core.test(BinOp::Or, any.0, differs, at)?;
+                }
+                Ok(any)
+            },
+            |core| core.flag(true, at),
+        )
+    }
+
+    fn unlike(
+        &mut self,
+        held: ValueId,
+        other: &Priced,
+        at: P<Node>,
+    ) -> Result<Lowered, CompileError> {
+        let known = self.present(other.currency, at)?;
+        self.choose(
+            (known, CoreType::Bool),
+            at,
+            |core| {
+                let (code, _) = core.take(other.currency, &other.ty, at)?;
+                core.test(BinOp::Ne, held, code, at)
+            },
+            |core| core.flag(true, at),
+        )
     }
 
     fn sources(
@@ -274,11 +433,11 @@ impl Core<'_> {
         let Some(first) = links.next_if(|link| link.name == "prefer") else {
             return Err(refused(
                 links.peek().map_or(root, |link| link.at),
-                "state the fallback order with .prefer(first).then(next) after any .when(...) cases",
+                "state the fallback order with .prefer(first).fallback(next) after any .when(...) cases",
             ));
         };
         let mut order = vec![self.ranked(sources, first)?];
-        while let Some(link) = links.next_if(|link| link.name == "then") {
+        while let Some(link) = links.next_if(|link| link.name == "fallback") {
             let source = self.ranked(sources, link)?;
             distinct(&order, source, link.at)?;
             order.push(source);
@@ -287,7 +446,7 @@ impl Core<'_> {
             return Err(refused(
                 root,
                 format!(
-                    "source {:?} is declared but never ranked; add it with .prefer(...) or .then(...)",
+                    "source {:?} is declared but never ranked; add it with .prefer(...) or .fallback(...)",
                     unused.name
                 ),
             ));
@@ -346,7 +505,7 @@ impl Core<'_> {
             let &[reason] = call.as_call_expression().arguments().nodes() else {
                 return Err(refused(call, "Norn.review(reason) takes one reason"));
             };
-            Verdict::Review(self.reason(reason)?)
+            Verdict::Review(self.review_reason(reason)?)
         } else {
             let winner = self.declared(sources, verdict)?;
             if !listed(&present, winner.name) {
@@ -406,6 +565,17 @@ impl Core<'_> {
             ("preferHighest", &[reason]) => self.reason(reason).map(Some),
             _ => Err(refused(link.at, CONFLICT_MODES)),
         }
+    }
+
+    fn review_reason(&self, node: P<Node>) -> Result<&'static str, CompileError> {
+        let reason = self.reason(node)?;
+        if [MISSING, CONFLICT, CURRENCY_MISMATCH].contains(&reason) {
+            return Err(refused(
+                node,
+                format!("{reason:?} is a built-in reason; state a reason of your own"),
+            ));
+        }
+        Ok(reason)
     }
 
     fn reason(&self, node: P<Node>) -> Result<&'static str, CompileError> {
@@ -668,6 +838,15 @@ fn distinct(sources: &[Source], next: Source, at: P<Node>) -> Result<(), Compile
         ));
     }
     Ok(())
+}
+
+fn comparable(lhs: &CoreType, rhs: &CoreType) -> bool {
+    match (lhs, rhs) {
+        (CoreType::Enum { values: a }, CoreType::Enum { values: b }) => !a.is_disjoint(b),
+        (CoreType::Currency, CoreType::Currency)
+        | (CoreType::Text { .. }, CoreType::Text { .. }) => true,
+        _ => false,
+    }
 }
 
 fn agreed(lhs: &CoreType, rhs: &CoreType) -> Option<CoreType> {

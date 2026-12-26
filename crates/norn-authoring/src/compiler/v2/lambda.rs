@@ -83,6 +83,9 @@ fn arrow(node: P<Node>, arity: usize) -> Result<Arrow, CompileError> {
         .as_arrow_function()
         .modifiers()
         .is_some_and(|list| list.nodes().iter().any(|m| m.kind() == Kind::AsyncKeyword));
+    if is_async {
+        return Err(refused(node, "a lambda is synchronous"));
+    }
     if node.parameters().len() != arity {
         let what = if arity == 1 {
             "exactly one parameter"
@@ -96,14 +99,13 @@ fn arrow(node: P<Node>, arity: usize) -> Result<Arrow, CompileError> {
         let declaration = param.as_parameter_declaration();
         let name = declaration.name();
         let pattern = name.kind() == Kind::ObjectBindingPattern && arity == 1;
-        if is_async
-            || (name.kind() != Kind::Identifier && !pattern)
+        if (name.kind() != Kind::Identifier && !pattern)
             || declaration.initializer().is_some()
             || declaration.dot_dot_dot_token().is_some()
         {
             return Err(refused(
                 *param,
-                "a lambda is synchronous and takes plain identifier parameters or one destructured context",
+                "a lambda takes plain identifier parameters or one destructured context",
             ));
         }
         params.push(name);

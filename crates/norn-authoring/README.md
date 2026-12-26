@@ -143,7 +143,7 @@ it and why. Use it inside the `decide` of an action.
 const paidAmount = Norn.resolve({ bank: payment.bank_amount, odoo: payment.odoo_amount, postgres: payment.postgres_amount })
   .when("bank", () => payment.settled === true, "bank")
   .when(["odoo", "postgres"], (v) => E.abs(v.odoo - v.postgres) > E.dec("50.00"), Norn.review("amounts_differ"))
-  .prefer("odoo").then("postgres").then("bank")
+  .prefer("odoo").fallback("postgres").fallback("bank")
   .onConflict("preferHighest", "differences up to 50 are rounding")
 ```
 
@@ -151,7 +151,7 @@ const paidAmount = Norn.resolve({ bank: payment.bank_amount, odoo: payment.odoo_
   value. Cases run in order and the first match decides. The winner is one of the
   listed sources or `Norn.review(reason)`. The predicate reads listed sources as
   `v.<source>`.
-- `.prefer(first).then(next)` ranks every declared source once. The highest
+- `.prefer(first).fallback(next)` ranks every declared source once. The highest
   ranked source that has a value is the candidate.
 - `.onMissing("useNext")` is the default. `.onMissing("review")` asks for a review
   when the first ranked source has no value.
@@ -166,25 +166,36 @@ The result has five fields:
 | `value` | The settled value, or none for a review |
 | `source` | The name of the winning source, or none for a review |
 | `outcome` | `"settled"` or `"review"` |
-| `reason` | The stated reason, `"missing"` or `"conflict"`. None when a source wins without a conflict or through a `.when` case |
-| `disagreed` | Whether any two present sources differ, whichever case decided |
+| `reason` | The stated reason, `"missing"`, `"conflict"` or `"currency_mismatch"`. None when a source wins without a conflict or through a `.when` case |
+| `disagreed` | Whether any two present sources differ in value or currency, whichever case decided |
 
 A review does not stop the action. Refuse it with
 `Norn.refuseIf(legalName.outcome === "review", NeedsReview)`, or write the
 outcome so that someone can act on it.
 
-Each result carries the markings of every candidate and every value its cases
-read. Write it to a property with those markings or declassify it.
+`value`, `source`, `outcome` and `reason` carry the markings of every candidate
+and of every value the cases read. `disagreed` carries only the markings of the
+candidates. When the currencies are compared, all five also carry the markings
+of the currency properties. Write a result to a property with those markings or
+declassify it.
+
+When candidates name different currency properties through `currencySource`,
+the currencies of all present candidates are compared before any `.when` case.
+A difference gives a review with the reason `"currency_mismatch"` and sets
+`disagreed`. Candidates that name the same currency property need no comparison.
+If one candidate has a `currencySource`, every candidate must be read directly
+from a property that has one. The compiler refuses an input, a constant or a
+computed amount there because its currency is unknown.
 
 A resolution compares 2 to 8 scalar candidates and has at most 8 cases. Source
 names use snake_case. Candidates share one type, scale and fixed unit. The
-compiler refuses a missing or incomplete policy with `NORN-V2-RESOLVE`.
-It does not compare the currencies named by `currencySource`. Check that the
-currencies match before resolving the amounts. To compare `source` with a name,
-use `E.orElse(paidAmount.source, "none") === "bank"`.
+compiler refuses a missing or incomplete policy with `NORN-V2-RESOLVE`. It also
+refuses a built-in reason in `Norn.review`. To compare `source` with a name, use
+`E.orElse(paidAmount.source, "none") === "bank"`.
 
 See the [accepted fixture](tests/fixtures/v2/dx/resolve.ts), its
-[scenario](../norn-cli/tests/fixtures/v2/resolve.scenario.json) and the
+[scenario](../norn-cli/tests/fixtures/v2/resolve.scenario.json), the
+[currency fixture](tests/fixtures/v2/dx/resolve_currency.ts) and the
 [refused fixture](tests/fixtures/v2/dx/resolve_bad.ts).
 
 ## Review a connector observation
