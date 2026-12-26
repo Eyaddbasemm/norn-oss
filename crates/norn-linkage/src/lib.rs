@@ -12,8 +12,8 @@ mod profile;
 mod score;
 
 pub use normalize::{
-    normalize_e164_phone, normalize_email, normalize_email_mailbox, normalize_iban, normalize_name,
-    normalize_tax_id,
+    MAX_INPUT_BYTES, normalize_e164_phone, normalize_email, normalize_email_mailbox,
+    normalize_iban, normalize_name, normalize_tax_id,
 };
 pub use phonetic::blocking_key;
 pub use profile::{

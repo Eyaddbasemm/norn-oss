@@ -1,7 +1,7 @@
 use norn_linkage::{
-    Comparison, FieldOutcome, FieldRule, KeyNormalizer, MAX_EDIT_CHARS, MAX_WEIGHT, MatchProfile,
-    Record, blocking_key, normalize_e164_phone, normalize_email, normalize_email_mailbox,
-    normalize_iban, normalize_name, normalize_tax_id, score_pair,
+    Comparison, FieldOutcome, FieldRule, KeyNormalizer, MAX_EDIT_CHARS, MAX_INPUT_BYTES,
+    MAX_WEIGHT, MatchProfile, Record, blocking_key, normalize_e164_phone, normalize_email,
+    normalize_email_mailbox, normalize_iban, normalize_name, normalize_tax_id, score_pair,
 };
 use norn_testkit::assert_hegel;
 use norn_testkit::hegel::{TestCase, generators as gs};
@@ -208,6 +208,48 @@ fn hidden_equals_missing() {
 }
 
 #[test]
+fn invalid_needs_two_disclosed_values() {
+    assert_hegel(128, |tc| {
+        let profile = drawn_profile(&tc).admit().unwrap();
+        let (left, right) = (drawn_record(&tc), drawn_record(&tc));
+        let text = |record: &Record| record.get("name").cloned().flatten();
+        let expected = match (text(&left), text(&right)) {
+            (Some(left), Some(right)) => {
+                normalize_name(&left).is_none() || normalize_name(&right).is_none()
+            }
+            _ => false,
+        };
+        let pair = score_pair(&profile, &left, &right);
+        for scored in pair.fields.iter().filter(|scored| scored.field == "name") {
+            assert_eq!(scored.outcome == FieldOutcome::Invalid, expected);
+        }
+
+        let oversized = "7".repeat(MAX_INPUT_BYTES.saturating_add(1));
+        let unusable = tc.draw(gs::sampled_from(vec!["", "?", oversized.as_str()]));
+        let filled = |value: Option<&str>| -> Record {
+            FIELDS
+                .into_iter()
+                .map(|field| (field.to_owned(), value.map(str::to_owned)))
+                .collect()
+        };
+        let broken = filled(Some(unusable));
+        let other = filled(Some(&wild(&tc)));
+        for (against, outcome) in [
+            (&other, FieldOutcome::Invalid),
+            (&broken, FieldOutcome::Invalid),
+            (&filled(None), FieldOutcome::Missing),
+            (&Record::new(), FieldOutcome::Missing),
+        ] {
+            let pair = score_pair(&profile, &broken, against);
+            assert_eq!(pair, score_pair(&profile, against, &broken));
+            assert!(pair.fields.iter().all(|scored| scored.outcome == outcome));
+            assert_eq!(pair.total_score, 0);
+            assert!(!pair.hard_key_agreed && !pair.hard_key_disagreed);
+        }
+    });
+}
+
+#[test]
 fn evidence_never_repeats_a_value() {
     assert_hegel(64, |tc| {
         let profile = drawn_profile(&tc).admit().unwrap();
@@ -301,6 +343,40 @@ fn normalizers_are_idempotent_and_utf8_safe() {
 }
 
 #[test]
+fn placeholder_and_oversized_values_are_refused() {
+    assert_hegel(64, |tc| {
+        let digit = tc.draw(gs::integers::<u8>().max_value(9)).to_string();
+        let count = tc.draw(gs::integers::<usize>().min_value(5).max_value(20));
+        let repeated = digit.repeat(count);
+        assert_eq!(normalize_tax_id(&repeated), None);
+        assert_eq!(normalize_tax_id(&format!("{digit}-{repeated}")), None);
+        let tax_id = format!("{repeated}A");
+        assert_eq!(normalize_tax_id(&tax_id), Some(tax_id.clone()));
+
+        let padding = " ".repeat(MAX_INPUT_BYTES.saturating_sub(tax_id.len()));
+        let padded = format!("{tax_id}{padding}");
+        assert_eq!(normalize_tax_id(&padded), Some(tax_id));
+        assert!(normalize_name(&padded).is_some());
+        let oversized = format!("{padded} ");
+        assert_eq!(normalize_tax_id(&oversized), None);
+        assert_eq!(normalize_name(&oversized), None);
+        assert_eq!(blocking_key(&oversized), None);
+        let expanding = "\u{FDFA}".repeat(MAX_INPUT_BYTES.div_euclid(4));
+        assert_eq!(normalize_name(&expanding), None);
+
+        let blank = " ".repeat(MAX_INPUT_BYTES);
+        for valid in ["a@example.test", "DE89370400440532013000"] {
+            assert!(normalize_email(valid).is_some() || normalize_iban(valid).is_some());
+            let oversized = format!("{valid}{blank}");
+            assert_eq!(normalize_email(&oversized), None);
+            assert_eq!(normalize_iban(&oversized), None);
+        }
+        let phone = format!("+201012345678{blank}");
+        assert_eq!(normalize_e164_phone(&phone, "20"), None);
+    });
+}
+
+#[test]
 fn spelling_variants_normalize_alike() {
     assert_hegel(128, |tc| {
         let drawn = tc.draw(gs::integers::<u32>().max_value(99_999_999));
@@ -320,10 +396,14 @@ fn spelling_variants_normalize_alike() {
             format!("2010{subscriber}"),
             format!("0020 10-{subscriber}"),
             format!("+20 (10) {subscriber}"),
+            format!("+20 (0)10 {subscriber}"),
+            format!("(0020) (0) 10-{subscriber}"),
             arabic,
         ] {
             assert_eq!(normalize_e164_phone(&raw, "20"), expected, "{raw:?}");
         }
+        let bare = normalize_e164_phone(&format!("20{subscriber}"), "20");
+        assert_eq!(bare, Some(format!("+2020{subscriber}")));
 
         let (name, _) = tc.draw(gs::sampled_from(NAMES.to_vec()));
         let mark = tc.draw(gs::sampled_from(MARKS.to_vec()));

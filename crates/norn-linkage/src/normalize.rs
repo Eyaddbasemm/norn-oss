@@ -1,5 +1,7 @@
 use unicode_normalization::UnicodeNormalization;
 
+pub const MAX_INPUT_BYTES: usize = 4_096;
+
 const MIN_TAX_ID_LENGTH: usize = 5;
 const MAX_EMAIL_LENGTH: usize = 254;
 const MAX_LOCAL_PART_LENGTH: usize = 64;
@@ -28,10 +30,15 @@ const INVISIBLE: [(char, char); 7] = [
     ('\u{FEFF}', '\u{FEFF}'),
 ];
 const DASHES: &str = "-\u{2010}\u{2011}\u{2012}\u{2013}\u{2014}\u{2015}\u{2212}";
+const BRACKETS: [char; 2] = ['(', ')'];
 const APOSTROPHES: &str = "'`\u{2018}\u{2019}\u{02BC}";
 const QUOTES_AND_BULLETS: &str = "\u{201C}\u{201D}\u{201E}\u{00AB}\u{00BB}\u{00B7}\u{2022}";
 const ARABIC_PUNCTUATION: &str = "\u{060C}\u{061B}\u{061F}\u{066A}\u{06D4}";
 const REFUSED_IN_LOCAL_PART: &str = "()<>[]:;,\\\"@";
+
+fn bounded(raw: &str) -> Option<&str> {
+    (raw.len() <= MAX_INPUT_BYTES).then_some(raw)
+}
 
 fn within(ranges: &[(char, char)], letter: char) -> bool {
     ranges
@@ -65,7 +72,7 @@ fn fold_digit(letter: char) -> char {
 
 fn alphanumeric_key(raw: &str) -> Option<String> {
     let mut key = String::new();
-    for letter in raw.chars().map(fold_digit) {
+    for letter in bounded(raw)?.chars().map(fold_digit) {
         if letter.is_ascii_alphanumeric() {
             key.push(letter.to_ascii_uppercase());
         } else if !(letter.is_whitespace()
@@ -79,9 +86,13 @@ fn alphanumeric_key(raw: &str) -> Option<String> {
     Some(key)
 }
 
+fn is_repeated_digit(id: &str) -> bool {
+    ('0'..='9').any(|digit| id.chars().all(|letter| letter == digit))
+}
+
 #[must_use]
 pub fn normalize_tax_id(raw: &str) -> Option<String> {
-    alphanumeric_key(raw).filter(|id| id.len() >= MIN_TAX_ID_LENGTH)
+    alphanumeric_key(raw).filter(|id| id.len() >= MIN_TAX_ID_LENGTH && !is_repeated_digit(id))
 }
 
 fn is_local_part(local: &str) -> bool {
@@ -108,7 +119,7 @@ fn is_domain(domain: &str) -> bool {
 
 #[must_use]
 pub fn normalize_email(raw: &str) -> Option<String> {
-    let address = raw
+    let address = bounded(raw)?
         .trim_matches(|letter: char| letter.is_whitespace() || is_invisible(letter))
         .to_ascii_lowercase();
     let (local, domain) = address.split_once('@')?;
@@ -130,34 +141,47 @@ pub(crate) fn is_country_code(code: &str) -> bool {
         && code.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+fn is_phone_spacing(letter: char) -> bool {
+    letter.is_whitespace() || is_invisible(letter) || DASHES.contains(letter) || letter == '.'
+}
+
+fn is_international_prefix(text: &str) -> bool {
+    let bare = text.replace(BRACKETS, "");
+    bare.strip_prefix('+')
+        .or_else(|| bare.strip_prefix("00"))
+        .is_some_and(is_country_code)
+}
+
+fn without_optional_trunk(compact: &str) -> String {
+    match compact.split_once("(0)") {
+        Some((prefix, rest)) if is_international_prefix(prefix) => format!("{prefix}{rest}"),
+        _ => compact.to_owned(),
+    }
+}
+
 #[must_use]
 pub fn normalize_e164_phone(raw: &str, default_country_code: &str) -> Option<String> {
     if !is_country_code(default_country_code) {
         return None;
     }
-    let mut international = false;
-    let mut digits = String::new();
-    for letter in raw.chars().map(fold_digit) {
-        if letter.is_ascii_digit() {
-            digits.push(letter);
-        } else if letter == '+' && digits.is_empty() && !international {
-            international = true;
-        } else if !(letter.is_whitespace()
-            || is_invisible(letter)
-            || DASHES.contains(letter)
-            || "().".contains(letter))
-        {
-            return None;
-        }
+    let compact: String = bounded(raw)?
+        .chars()
+        .map(fold_digit)
+        .filter(|&letter| !is_phone_spacing(letter))
+        .collect();
+    let written = without_optional_trunk(&compact).replace(BRACKETS, "");
+    let digits = written.strip_prefix('+').unwrap_or(&written);
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
-    let number = if international {
-        digits
+    let number = if written.starts_with('+') {
+        digits.to_owned()
     } else if let Some(rest) = digits.strip_prefix("00") {
         rest.to_owned()
     } else if let Some(rest) = digits.strip_prefix('0') {
         format!("{default_country_code}{rest}")
     } else if digits.len() > MAX_BARE_NATIONAL_DIGITS && digits.starts_with(default_country_code) {
-        digits
+        digits.to_owned()
     } else {
         format!("{default_country_code}{digits}")
     };
@@ -204,7 +228,7 @@ fn fold_name_letter(letter: char) -> char {
 
 #[must_use]
 pub fn normalize_name(raw: &str) -> Option<String> {
-    let folded: String = raw
+    let folded: String = bounded(raw)?
         .nfkd()
         .flat_map(char::to_lowercase)
         .filter(|&letter| {
@@ -214,5 +238,6 @@ pub fn normalize_name(raw: &str) -> Option<String> {
         .collect();
     let ordered: String = folded.as_str().nfkd().collect();
     let words: Vec<&str> = ordered.split_whitespace().collect();
-    (!words.is_empty()).then(|| words.join(" "))
+    let name = words.join(" ");
+    (!name.is_empty() && name.len() <= MAX_INPUT_BYTES).then_some(name)
 }

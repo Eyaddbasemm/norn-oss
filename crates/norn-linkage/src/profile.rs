@@ -108,7 +108,7 @@ impl fmt::Display for ProfileError {
             Self::WeightOutOfRange { field } => {
                 write!(
                     formatter,
-                    "{field:?}: agreeWeight must not be negative, disagreeWeight not positive"
+                    "{field:?}: use agreeWeight 0..={MAX_WEIGHT}, disagreeWeight -{MAX_WEIGHT}..=0"
                 )
             }
             Self::SimilarityOutOfRange { field } => {

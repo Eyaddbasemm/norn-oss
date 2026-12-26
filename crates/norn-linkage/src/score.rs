@@ -17,6 +17,7 @@ pub enum FieldOutcome {
     Agree,
     Disagree,
     Missing,
+    Invalid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +99,7 @@ fn compare(comparison: &Comparison, left: Option<&str>, right: Option<&str>) -> 
     match agreed {
         Some(true) => FieldOutcome::Agree,
         Some(false) => FieldOutcome::Disagree,
-        None => FieldOutcome::Missing,
+        None => FieldOutcome::Invalid,
     }
 }
 
@@ -125,7 +126,7 @@ pub fn score_pair(profile: &AdmittedProfile, left: &Record, right: &Record) -> P
                 weight: match outcome {
                     FieldOutcome::Agree => rule.agree_weight,
                     FieldOutcome::Disagree => rule.disagree_weight,
-                    FieldOutcome::Missing => 0,
+                    FieldOutcome::Missing | FieldOutcome::Invalid => 0,
                 },
             }
         })
