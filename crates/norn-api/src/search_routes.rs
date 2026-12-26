@@ -75,6 +75,7 @@ pub struct SearchAnswer {
     has_more: bool,
     complete: bool,
     interpretation: Vec<Interpreted>,
+    #[schema(value_type = Vec<CatalogHit>)]
     catalog: BTreeSet<CatalogHit>,
 }
 
@@ -164,7 +165,7 @@ fn decoded(body: &str) -> Result<(String, usize), Refusal> {
     responses(
         (status = 200, description = "The best matching records the caller may read, best first, with the definitions and the meanings the words name. Only fields the caller may read match, rank or appear in a snippet. `hasMore` says that more records match than `limit`, and `complete` is false when the index proposed only part of the possible records.", body = SearchAnswer),
         (status = 400, description = "The text or the limit is out of bounds, or the body is not a search request.", body = Refusal),
-        (status = 403, description = "The caller is unknown or may not read this cell.", body = Refusal),
+        (status = 403, description = "The caller is unknown or may not read the definitions of this cell (`authz.denied`).", body = Refusal),
         (status = 409, description = "The data or the definitions changed during the search (`object.snapshot_moved`, retryable).", body = Refusal),
         (status = 500, description = "Host failure.", body = Refusal),
         (status = 501, description = "This cell keeps no search index (`search.unavailable`).", body = Refusal),
