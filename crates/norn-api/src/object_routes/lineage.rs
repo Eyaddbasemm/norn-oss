@@ -463,7 +463,7 @@ pub(super) struct Trail {
 
 impl Trail {
     pub(super) fn new<E: SqlEngine>(
-        history: &History<'_, E>,
+        history: &History<'_, '_, E>,
         protected: &BTreeSet<String>,
         newest: u64,
         depth: u64,
@@ -490,7 +490,7 @@ impl Trail {
 
     pub(super) fn next<E: SqlEngine>(
         &mut self,
-        history: &History<'_, E>,
+        history: &History<'_, '_, E>,
         start: &mut Pin,
         until: u64,
     ) -> Result<Option<FieldChanges>, Refusal> {
@@ -511,16 +511,16 @@ impl Trail {
 
 pub(super) type Pin = Option<(u64, Option<(u64, u64)>)>;
 
-pub(super) struct History<'a, E: SqlEngine> {
+pub(super) struct History<'a, 's, E: SqlEngine> {
     pub(super) host: &'a DevHost<E>,
     pub(super) access: &'a dyn ObjectAccess,
-    pub(super) settled: &'a Settled<'a, E>,
+    pub(super) settled: &'a Settled<'s, E>,
     pub(super) current: &'a ObjectRecord,
     pub(super) revealed: &'a BTreeSet<String>,
     pub(super) audits: bool,
 }
 
-impl<E: SqlEngine> History<'_, E> {
+impl<E: SqlEngine> History<'_, '_, E> {
     pub(super) fn readable(&self, row: &ObjectRecord) -> bool {
         self.settled.readable(row)
     }

@@ -404,7 +404,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
         admitted
     }
 
-    fn history<'h>(&'h self, current: &'h ObjectRecord) -> History<'h, E> {
+    fn history<'h>(&'h self, current: &'h ObjectRecord) -> History<'h, 'a, E> {
         History {
             host: self.host,
             access: self.access,
