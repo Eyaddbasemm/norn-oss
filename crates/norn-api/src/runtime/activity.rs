@@ -81,13 +81,13 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
 
-    use norn_cell::ObjectRecord;
-    use norn_cell::engine::NativeEngine;
+    use norn_cell::engine::{NativeEngine, SqlEngine as _};
+    use norn_cell::{ObjectRecord, StoreOptions};
     use norn_ir::RuntimeValue;
     use norn_kernel::{
         CellCommit, CellHost as _, FactKey, FactMutation, FactVersion, FactWrite, LogicalTime,
     };
-    use serde_json::{Value, value::RawValue};
+    use serde_json::{Value, json, value::RawValue};
 
     use super::{ActivityParams, CellRuntime};
     use crate::authz::{ReadCapability, read_denied};
@@ -102,12 +102,24 @@ mod tests {
     const READER: &str = "clerk@demo";
     const DAY_MS: u64 = 86_400_000;
     const WINDOW: u64 = 256;
+    const WHOLE: usize = 100;
+    const PUSHED: usize = 4;
+    const LONG: usize = 320;
 
     type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
-    type Written = (u64, usize, u64);
+    type Written = (u64, usize, u64, bool);
+    type Answered = (Option<BTreeSet<String>>, BTreeSet<(String, u64)>);
+
+    struct Case {
+        writes: Vec<Written>,
+        unseen: BTreeSet<String>,
+        released: Option<usize>,
+        limit: usize,
+    }
 
     struct Asked {
         unseen: BTreeSet<String>,
+        walked: Mutex<BTreeSet<(String, u64)>>,
         opened: Mutex<BTreeMap<String, u64>>,
     }
 
@@ -120,6 +132,10 @@ mod tests {
             object_type: &str,
             row: Option<&ObjectRecord>,
         ) -> Result<norn_kernel::authz::AccessRequest, Refusal> {
+            if let Some(row) = row {
+                let mut walked = self.walked.lock().map_err(Refusal::host)?;
+                walked.insert((row.id.clone(), row.version));
+            }
             if let Some(row) = row
                 && self.unseen.contains(&row.id)
             {
@@ -155,42 +171,89 @@ mod tests {
         ))
     }
 
-    fn written(
-        stored: &Path,
-        writes: &[Written],
-    ) -> Test<(CellRuntime<NativeEngine>, BTreeMap<String, u64>)> {
-        let marked: Vec<Value> =
+    fn documents(marked: bool) -> Test<Vec<Value>> {
+        let mut documents: Vec<Value> =
             serde_json::from_str(include_str!("../../tests/fixtures/later_markings.json"))?;
-        let mut plain = marked.clone();
-        let card = plain
+        let card = documents
             .iter_mut()
             .find(|document| document.get("artifactId") == Some(&"sample.Card.entity".into()))
             .ok_or("no card")?;
-        for cost in [
+        card.pointer_mut("/payload/objectType/properties")
+            .and_then(Value::as_array_mut)
+            .ok_or("no fields")?
+            .push(json!({"id": "note", "type": {"kind": "text"}}));
+        card.pointer_mut("/payload/extensions/norn.v2~11.0.0/object/properties")
+            .and_then(Value::as_object_mut)
+            .ok_or("no form")?
+            .insert(
+                "note".to_owned(),
+                json!({"type": {"kind": "text", "maxBytes": 32}}),
+            );
+        for field in [
             "/payload/objectType/properties/0",
+            "/payload/objectType/properties/2",
             "/payload/extensions/norn.v2~11.0.0/object/properties/cost",
+            "/payload/extensions/norn.v2~11.0.0/object/properties/note",
         ] {
-            card.pointer_mut(cost)
-                .and_then(Value::as_object_mut)
-                .and_then(|cost| cost.remove("markings"))
-                .ok_or("no marking")?;
+            let field = card.pointer_mut(field).and_then(Value::as_object_mut);
+            let field = field.ok_or("no field")?;
+            if marked {
+                field.insert("markings".to_owned(), json!(["sample.first"]));
+            } else {
+                field.remove("markings");
+            }
         }
-        let runtime = opened(stored, &plain)?;
+        Ok(documents)
+    }
+
+    fn release(stored: &Path, id: &str, version: u64) -> Test {
+        let engine = NativeEngine::open(stored, StoreOptions::default())?;
+        let version = i64::try_from(version)?;
+        for lifted in include_str!("../../tests/fixtures/release_marking.sql").split(';') {
+            let held = r#"["sample.first"]"#;
+            engine.execute(
+                lifted,
+                &[
+                    CARD.into(),
+                    id.into(),
+                    version.into(),
+                    held.into(),
+                    "note".into(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn written(
+        stored: &Path,
+        case: &Case,
+    ) -> Test<(CellRuntime<NativeEngine>, BTreeMap<String, u64>)> {
+        let runtime = opened(stored, &documents(false)?)?;
         let mut versions = BTreeMap::<String, u64>::new();
         let mut time = DEFAULT_LOCAL_CLOCK_MS;
         let mut cell = said(runtime.host.cell())?;
-        for (days, record, times) in writes {
+        let mut labels = BTreeMap::<String, u64>::new();
+        for (days, record, times, hidden) in &case.writes {
             time = time.saturating_add(days.saturating_mul(DAY_MS));
             for _ in 0..*times {
                 time = time.saturating_add(1);
                 let id = format!("c{record}");
                 let version = versions.entry(id.clone()).or_default();
+                let label = labels.entry(id.clone()).or_default();
+                if !hidden {
+                    *label = label.saturating_add(1);
+                }
                 let values = BTreeMap::from([
                     (
                         "label".to_owned(),
-                        RuntimeValue::from(format!("label {version}").as_str()),
+                        RuntimeValue::from(format!("label {label}").as_str()),
                     ),
-                    ("cost".to_owned(), RuntimeValue::from(7_i64)),
+                    ("note".to_owned(), RuntimeValue::from("kept")),
+                    (
+                        "cost".to_owned(),
+                        RuntimeValue::from(i64::try_from(*version)?),
+                    ),
                 ]);
                 cell.advance_to(LogicalTime::from_millis(time));
                 let commit = cell.commit(CellCommit {
@@ -207,76 +270,88 @@ mod tests {
         }
         drop(cell);
         drop(runtime);
+        let marked = documents(true)?;
+        drop(opened(stored, &marked)?);
+        if let Some(record) = case.released {
+            let id = format!("c{record}");
+            release(stored, &id, *versions.get(&id).ok_or("never saved")?)?;
+        }
         Ok((opened(stored, &marked)?, versions))
     }
 
-    fn charged_for_each_walked_version(writes: &[Written], unseen: &BTreeSet<String>) -> Test {
-        let directory = tempfile::tempdir()?;
-        let (runtime, versions) = written(&directory.path().join("cards.sqlite"), writes)?;
-        let work: u64 = versions
-            .iter()
-            .filter(|(id, _)| !unseen.contains(*id))
-            .map(|(_, version)| version.saturating_add(*version.min(&WINDOW)))
-            .sum();
+    fn page(runtime: &CellRuntime<NativeEngine>, case: &Case, allowed: u64) -> Test<Answered> {
         let scope = ScopeQuery {
             org_id: Some("org_demo".into()),
             environment_id: Some("dev".into()),
         };
         let params = ActivityParams {
-            limit: Some("100".into()),
+            limit: Some(case.limit.to_string()),
             ..ActivityParams::default()
         };
         let reader = LocalActor::new(READER, vec!["clerk".into(), "member".into()]);
-        for (allowed, refused) in [(Some(work), false), (work.checked_sub(1), true)] {
-            let Some(allowed) = allowed else {
-                continue;
-            };
-            let asked = Asked {
-                unseen: unseen.clone(),
-                opened: Mutex::default(),
-            };
-            let page = with_actor(Some(&reader), || {
-                activity_within(
-                    &runtime.host,
-                    &scope,
-                    Some(READER),
-                    &params,
-                    &asked,
-                    allowed,
+        let asked = Asked {
+            unseen: case.unseen.clone(),
+            walked: Mutex::default(),
+            opened: Mutex::default(),
+        };
+        let page = with_actor(Some(&reader), || {
+            let (host, reader) = (&runtime.host, Some(READER));
+            activity_within(host, &scope, reader, &params, &asked, allowed)
+        });
+        let seen = match page {
+            Ok(page) => {
+                let page = serde_json::to_value(&page)?;
+                let entries = page.get("entries").and_then(|entries| entries.as_array());
+                let ids = entries.ok_or("no entries")?.iter();
+                Some(
+                    ids.filter_map(|entry| Some(entry.get("id")?.as_str()?.to_owned()))
+                        .collect(),
                 )
-            });
-            match page {
-                Ok(page) => {
-                    assert!(!refused, "{work} versions were read for {allowed}");
-                    let page = serde_json::to_value(&page)?;
-                    let entries = page.get("entries").and_then(|entries| entries.as_array());
-                    let seen: BTreeSet<&str> = entries
-                        .ok_or("no entries")?
-                        .iter()
-                        .filter_map(|entry| entry.get("id")?.as_str())
-                        .collect();
-                    let readable = versions.keys().filter(|id| !unseen.contains(*id));
-                    assert_eq!(seen, readable.map(String::as_str).collect());
-                }
-                Err(refusal) => {
-                    assert_eq!(refusal.code, "activity.range_too_wide");
-                    assert!(refused, "{work} versions were refused for {allowed}");
-                }
             }
-            let opened = asked
-                .opened
-                .into_inner()
-                .map_err(|error| error.to_string())?;
-            assert!(opened.values().all(|times| *times == 1), "{opened:?}");
+            Err(refusal) => {
+                assert_eq!(refusal.code, "activity.range_too_wide");
+                None
+            }
+        };
+        let opened = asked.opened.into_inner();
+        let opened = opened.map_err(|error| error.to_string())?;
+        assert!(opened.values().all(|times| *times == 1), "{opened:?}");
+        let walked = asked.walked.into_inner();
+        Ok((seen, walked.map_err(|error| error.to_string())?))
+    }
+
+    fn charged_for_each_walked_version(case: &Case) -> Test {
+        let directory = tempfile::tempdir()?;
+        let (runtime, versions) = written(&directory.path().join("cards.sqlite"), case)?;
+        let readable = || versions.iter().filter(|(id, _)| !case.unseen.contains(*id));
+        if case.limit == WHOLE {
+            let work: u64 = readable()
+                .map(|(_, version)| version.saturating_add(*version.min(&WINDOW)))
+                .sum();
+            let (seen, _) = page(&runtime, case, work)?;
+            assert_eq!(seen, Some(readable().map(|(id, _)| id.clone()).collect()));
+            if let Some(less) = work.checked_sub(1) {
+                assert_eq!(page(&runtime, case, less)?.0, None, "{work}");
+            }
+            return Ok(());
         }
+        let (seen, walked) = page(&runtime, case, u64::MAX)?;
+        assert!(seen.is_some());
+        let pushed = format!("c{PUSHED}");
+        let long = walked.iter().filter(|(id, _)| *id == pushed).count();
+        assert!(long > LONG, "{long}");
+        let walked = walked.iter().filter(|(id, _)| !case.unseen.contains(id));
+        let less = u64::try_from(walked.count())?.saturating_sub(1);
+        assert_eq!(page(&runtime, case, less)?.0, None, "{less}");
         Ok(())
     }
 
-    #[hegel::test(crate::hegel_cases(24))]
+    #[hegel::test(crate::hegel_cases(48))]
     fn a_feed_is_charged_for_every_version_it_walks_and_opens_a_record_once(tc: hegel::TestCase) {
-        let writes: Vec<Written> = (0..tc.draw(crate::ints(1_usize, 12)))
+        let pushed = tc.draw(hegel::generators::booleans());
+        let mut writes: Vec<Written> = (0..tc.draw(crate::ints(1_usize, 12)))
             .map(|_| {
-                let long = tc.draw(crate::ints(0_u8, 19)) == 0;
+                let long = !pushed && tc.draw(crate::ints(0_u8, 19)) == 0;
                 let times = if long {
                     tc.draw(crate::ints(250_u64, 300))
                 } else {
@@ -284,18 +359,43 @@ mod tests {
                 };
                 (
                     tc.draw(crate::ints(0_u64, 2)),
-                    tc.draw(crate::ints(0_usize, 4)),
+                    tc.draw(crate::ints(0_usize, PUSHED)),
                     times,
+                    tc.draw(hegel::generators::booleans()),
                 )
             })
             .collect();
-        let unseen: BTreeSet<String> = (0..tc.draw(crate::ints(0_usize, 2)))
-            .map(|_| format!("c{}", tc.draw(crate::ints(0_usize, 4))))
-            .collect();
+        let mut limit = WHOLE;
+        if pushed {
+            limit = tc.draw(crate::ints(1_usize, PUSHED.saturating_sub(1)));
+            let first = (0..=PUSHED).map(|record| (0, record, 1, false));
+            drop(writes.splice(0..0, first));
+            let times = u64::try_from(LONG.saturating_add(tc.draw(crate::ints(0_usize, 40))));
+            let times = times.unwrap_or_default();
+            writes.push((1, PUSHED, 1, false));
+            writes.extend((0..=limit).map(|record| (0, record, 1, true)));
+            writes.push((0, PUSHED, times, false));
+        }
+        let last = if pushed {
+            PUSHED.saturating_sub(1)
+        } else {
+            PUSHED
+        };
+        let case = Case {
+            released: pushed.then_some(PUSHED),
+            unseen: (0..tc.draw(crate::ints(0_usize, 2)))
+                .map(|_| format!("c{}", tc.draw(crate::ints(0_usize, last))))
+                .collect(),
+            writes,
+            limit,
+        };
         assert_eq!(
-            charged_for_each_walked_version(&writes, &unseen).map_err(|error| error.to_string()),
+            charged_for_each_walked_version(&case).map_err(|error| error.to_string()),
             Ok(()),
-            "{writes:?}"
+            "{:?} {:?} {}",
+            case.writes,
+            case.unseen,
+            case.limit
         );
     }
 }
