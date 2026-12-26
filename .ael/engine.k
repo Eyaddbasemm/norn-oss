@@ -1,36 +1,7 @@
 import ael
 import ael.impl
 import ael.ref
-
-schema Law[slug: str](ael.Invariant):
-    id = slug
-    subtype = "norn_law"
-    number: int
-    today: "enforced" | "partly_enforced" | "review_only"
-
-    check:
-        number >= 1 and number <= 7, "Norn has seven laws"
-
-schema AntiPattern[slug: str](ael.Constraint):
-    id = slug
-    subtype = "anti_pattern"
-    category = "policy"
-    law: ael.InvariantRef
-    signal: str
-    instead: str
-    caught_by: "compiler" | "checker" | "ci_guard" | "runtime" | "ael" | "review"
-
-    check:
-        len(signal) > 0, "An anti-pattern must name the signal that reveals it"
-        len(instead) > 0, "An anti-pattern must name the correct move"
-
-schema PlannedCapability[slug: str](ael.Requirement):
-    id = slug
-    subtype = "planned"
-    missing: str
-
-    check:
-        len(missing) > 0, "A planned capability must say what is missing"
+import ext.style
 
 ael.Requirement("raw_data_to_governed_action") {
     title = "Raw data to governed action"
@@ -41,11 +12,6 @@ ael.Requirement("raw_data_to_governed_action") {
 ael.Requirement("one_company_model") {
     title = "One company model"
     statement = "Operations, accounting, analytics, planning, conversation and agents all read and change the same typed company model."
-}
-
-ael.Requirement("change_business_without_engine_build") {
-    title = "Change the business without an engine build"
-    statement = "A builder changes a domain, rule or screen with the installed CLI and sees it live without CI or a Rust build."
 }
 
 ael.Requirement("refuse_illegal_work") {
@@ -83,47 +49,41 @@ ael.Requirement("self_hosted_cell") {
     statement = "An operator runs a signed durable cell from released binaries on their own machine or their own Rivet engine."
 }
 
-PlannedCapability("customer_vpc_package") {
+style.PlannedCapability("customer_vpc_package") {
     title = "One-command customer VPC package"
     statement = "A customer installs all of Norn in their own AWS account with private networking, backup and a tested restore."
     missing = "Releases ship Linux binaries with checksums. There is no container image, Terraform module or Helm chart."
 }
 
-PlannedCapability("live_source_connectors") {
-    title = "Live read-only source connectors"
-    statement = "Postgres, Odoo, Zoho and QuickBooks records arrive continuously as observations with provenance, without write access to the source."
-    missing = "Odoo and ERPNext have mapping packs and recorded REST fixtures only. Postgres is one SQL dialect in live_introspect.rs with no caller. Zoho and QuickBooks appear only as reference entries in registry/standards."
-}
-
-PlannedCapability("solver_in_the_engine") {
+style.PlannedCapability("solver_in_the_engine") {
     title = "General optimisation in the engine"
     statement = "Any typed model can ask for the lowest-cost or least-disruptive plan and receive a proposal the kernel rechecks."
     missing = "The engine has a bounded capacity decision and scores one declared weighted goal. Neither searches for a plan. The older optimisation and process-mining compilers left the tree in #535."
 }
 
-PlannedCapability("omniview_map") {
+style.PlannedCapability("omniview_map") {
     title = "Omniview living map"
     statement = "A person sees the whole operation as a living map, scrubs through time and opens a what-if from any point."
     missing = "Planned. The UI authoring guide states design requirements for a company map. No Omniview code is in the repository."
 }
 
-PlannedCapability("ambient_agent_overlay") {
+style.PlannedCapability("ambient_agent_overlay") {
     title = "Ambient steerable agent overlay"
     statement = "A person watches an agent work over the live screen, redirects it mid-task and takes control at any time."
     missing = "Room bots, agent leases, reviewed proposals and the MCP executor exist. The UI authoring guide states design requirements for an overlay. No overlay or mid-task steering surface exists."
 }
 
-Law("law_1_zero_ci_apps") {
-    number = 1
-    today = "partly_enforced"
-    category = "safety"
-    title = "Law 1: zero-CI dynamic apps"
-    statement = "Only the Norn engine has CI. Apps, domains, authored screens and SDK consumers change through the installed CLI alone."
-    description = "The checker reports NORN-PROJECT-CI for downstream workflow files and NORN-PROJECT-UI for a parallel frontend. A business change must never need a Rust rebuild."
-    scope = [ref.component("cli"), ref.component("authoring"), ref.component("downstream_app"), ref.component("engine_ci")]
+ael.Requirement("trustworthy_fast_change") {
+    title = "Fast change that stays correct"
+    statement = "A contributor learns within minutes that an engine change is wrong, and deep checks attack the same change every night."
 }
 
-Law("law_2_one_typed_model") {
+ael.Requirement("lawbook_checked_with_code") {
+    title = "A lawbook that is checked with the code"
+    statement = "Architecture, style and their exceptions live in typed specs that fail CI when the code moves away from them."
+}
+
+style.Law("law_2_one_typed_model") {
     number = 2
     today = "partly_enforced"
     category = "consistency"
@@ -133,21 +93,7 @@ Law("law_2_one_typed_model") {
     scope = [ref.component("ir"), ref.component("cell"), ref.component("olap"), ref.component("cell_rivet"), ref.component("studio")]
 }
 
-Law("law_3_l0_no_duplicates") {
-    number = 3
-    today = "partly_enforced"
-    category = "consistency"
-    title = "Law 3: L0 ontology, no duplicate concepts"
-    statement = "Every vertical model connects to an L0 primitive of the correct meaning, and no concept is defined twice."
-    description = """
-    L0 names in the registry: Party is canon.Party and core.Agent. Asset is core.Resource. Agreement is agree.Agreement.
-    Commitment is core.Commitment. Event is core.EconomicEvent. Posting is canon.Posting and core.LedgerEffect.
-    The meaning matters: anchoring a courier, a parcel and a payout all to core.Process passes the checker and still breaks this law.
-    """
-    scope = [ref.component("ontology"), ref.component("checker"), ref.component("cli"), ref.component("downstream_app")]
-}
-
-Law("law_4_fail_closed_ifc") {
+style.Law("law_4_fail_closed_ifc") {
     number = 4
     today = "partly_enforced"
     category = "security"
@@ -158,7 +104,7 @@ Law("law_4_fail_closed_ifc") {
     assumes = [ref.assumption("trusted_host")]
 }
 
-Law("law_5_spatial_conversational") {
+style.Law("law_5_spatial_conversational") {
     number = 5
     today = "partly_enforced"
     category = "consistency"
@@ -168,17 +114,17 @@ Law("law_5_spatial_conversational") {
     scope = [ref.component("studio"), ref.component("editable_packs")]
 }
 
-Law("law_6_no_theater") {
+style.Law("law_6_no_theater") {
     number = 6
     today = "partly_enforced"
     category = "safety"
     title = "Law 6: no verification theater"
     statement = "Every assurance claim names one of six evidence classes, and no proof repeats its own code or accepts a precomputed boolean."
-    description = "The classes are checked proof, exhaustive finite, structural, runtime enforced, sampled and unknown. The assurance report keeps release_composition at not-implemented, so nobody may say that Norn as a whole is proved."
+    description = "The classes are checked proof, exhaustive finite, structural, runtime enforced, sampled and unknown. The assurance report keeps release_composition at not-implemented, so nobody may say that Norn as a whole is proved. Nobody may invent a micro-layer to show an empty gap list, or count unit or route membership as proof of a whole journey."
     scope = [ref.component("assurance"), ref.component("guard"), ref.component("engine_ci")]
 }
 
-Law("law_7_customer_sovereign") {
+style.Law("law_7_customer_sovereign") {
     number = 7
     today = "review_only"
     category = "security"
@@ -216,13 +162,6 @@ ael.Invariant("solver_only_proposes") {
     scope = [ref.component("api"), ref.component("downstream_app")]
 }
 
-ael.Invariant("connector_cannot_stop_product") {
-    category = "liveness"
-    title = "A connector cannot stop the product"
-    statement = "Stopping, restarting or breaking any connector leaves sign-in, reads and saves available and shows the source as disconnected."
-    scope = [ref.component("cli"), ref.component("source_systems")]
-}
-
 ael.Invariant("engine_repo_is_public") {
     category = "security"
     title = "The engine repository is public"
@@ -230,57 +169,98 @@ ael.Invariant("engine_repo_is_public") {
     scope = [ref.component("engine_ci")]
 }
 
-AntiPattern("downstream_ci_workflow") {
-    title = "CI scaffolded for an app"
-    statement = "An agent adds a workflow, build pipeline or engine compile step to a downstream Norn app."
-    law = ref.invariant("law_1_zero_ci_apps")
-    signal = "A .github/workflows file, a Dockerfile for the app or a cargo command inside a project with norn.json."
-    instead = "Run norn check, norn test and an authorized norn cell plan with the installed CLI."
-    caught_by = "checker"
-    scope = [ref.component("downstream_app")]
+style.Rule("independent_test_oracle") {
+    today = "partly_enforced"
+    category = "safety"
+    title = "No plain unit or example tests"
+    statement = "Engine behavior is held by proofs, protocol models, properties and simulation with an independent oracle, never by an example that restates the code."
+    description = """
+    The mode is deny, not a slowly shrinking allowance. Accepted oracles are a Verus proof on shipped Rust, a Spock protocol model,
+    a Lean composition theorem, exhaustive interleaving search with DPOR, a Hegel property or state machine, seeded VOPR simulation,
+    a differential run against another implementation and a published conformance corpus.
+    An old example goes only when a sealed type or a proof covers its whole assertion, including errors and conversions.
+    Storage reopen, wire format, network, crypto, concurrency, native and WASM parity and live conformance checks stay.
+    """
+    scope = [ref.component("test_support"), ref.component("assurance"), ref.component("engine_ci")]
 }
 
-AntiPattern("parallel_frontend") {
-    title = "A second frontend"
-    statement = "An agent builds a React, HTML or login screen beside the signed Studio surface."
-    law = ref.invariant("law_5_spatial_conversational")
-    signal = "JSX, a framework dependency, a new login or hardcoded records in an app."
-    instead = "Declare a typed view or page. Record a missing control as a shared renderer gap."
-    caught_by = "checker"
-    scope = [ref.component("downstream_app"), ref.component("studio")]
+style.Rule("fast_pr_brutal_nightly") {
+    today = "partly_enforced"
+    category = "budget"
+    title = "Minimal pull request CI, brutal nightly"
+    statement = "Pull request CI checks only what the change can affect and aims for under five minutes, while nightly and release runs use the full search budget."
+    description = """
+    Pull requests run guards, affected fast checks and proofs on warm machine images. Nightly and release run Hegel with 2,000 cases,
+    the 2,000-seed VOPR sweep and exhaustive interleavings. Only nightly.yml runs cargo-mutants. A test that a run leaves out is listed with its reason.
+    A low-iteration property run on a pull request is not a substitute for the deep run.
+    """
+    scope = [ref.component("engine_ci")]
 }
 
-AntiPattern("bolted_on_stack") {
-    title = "A bolted-on stack"
-    statement = "An agent adds a separate database, Python service, external lake or webhook glue as a second source of truth."
-    law = ref.invariant("law_2_one_typed_model")
-    signal = "A new store that accepts writes of business facts, or a permission check outside the cell."
-    instead = "Land source rows as observations and change business facts only through typed actions."
-    caught_by = "review"
-    scope = [ref.component("cell"), ref.component("olap"), ref.component("downstream_app")]
+style.Rule("sealed_states_not_flags") {
+    today = "partly_enforced"
+    category = "safety"
+    title = "Sealed typestates and explicit enums"
+    statement = "A lifecycle or capability is a private-constructor witness or a named enum, never two booleans, an option pair or a wildcard dispatch arm."
+    description = "A bypass must fail in rustc. The set of syn matchers in the guard should not grow, because a new one means a type is still open."
+    scope = [ref.component("kernel"), ref.component("cell"), ref.component("api"), ref.component("authz"), ref.component("guard")]
 }
 
-AntiPattern("anchor_everything_to_process") {
-    title = "Meaningless L0 anchor"
-    statement = "An agent attaches every object to core.Process because that satisfies strict anchoring."
-    law = ref.invariant("law_3_l0_no_duplicates")
-    signal = "Most objects in a domain implement the same L0 interface."
-    instead = "Choose by meaning: a courier is an Agent, a parcel a Resource, a payout a Commitment, a delivery an EconomicEvent."
-    caught_by = "review"
-    scope = [ref.component("downstream_app"), ref.component("ontology")]
+style.Rule("ring0_total_determinism") {
+    today = "partly_enforced"
+    category = "consistency"
+    title = "Total determinism, no ambient world"
+    statement = "Decision code terminates and depends only on its arguments, so it never reads a clock, random source, environment or unordered map."
+    description = "Entrypoints read configuration once and pass explicit values, clocks and resolvers down. The registry of ambient readers only shrinks."
+    scope = [ref.component("core"), ref.component("checker"), ref.component("kernel"), ref.component("canonical"), ref.component("cell")]
 }
 
-AntiPattern("duplicate_concept") {
-    title = "A renamed duplicate concept"
-    statement = "An agent creates Customer2 or ClientAccount with the shape of an object that already exists."
-    law = ref.invariant("law_3_l0_no_duplicates")
-    signal = "NORN-STRUCTURAL-DUPLICATE, or a distinctFrom waiver with a vague reason."
-    instead = "Reuse or extend the existing object. Waive only for records that are governed separately, and say how."
-    caught_by = "checker"
-    scope = [ref.component("ontology"), ref.component("downstream_app")]
+style.Rule("invariants_always_on") {
+    today = "partly_enforced"
+    category = "safety"
+    title = "Invariants stay on in release"
+    statement = "Storage invariants run in release builds, and a breach stops the affected cell without taking down its neighbors."
+    description = "Use norn_cell_invariant or an equivalent typed refusal. A debug assertion is not a guarantee."
+    scope = [ref.component("cell"), ref.component("cell_rivet")]
 }
 
-AntiPattern("business_content_in_engine") {
+style.Rule("parsers_not_patterns") {
+    today = "review_only"
+    category = "security"
+    title = "Real parsers over text splitting"
+    statement = "A guard that judges code, shell or data uses that language's parser, never a regular expression or a hand-written splitter."
+    description = "Use syn and the rustc lexer for Rust, oxc or tsrs for TypeScript and the shfmt tree for shell. Default to an allowlist, because a blocklist misses the next spelling."
+    scope = [ref.component("guard"), ref.component("engine_ci"), ref.component("authoring")]
+}
+
+style.Rule("rust_and_bun_only") {
+    today = "review_only"
+    category = "consistency"
+    title = "Rust and Bun TypeScript only"
+    statement = "New engine code, tools and scripts are Rust or Bun with Effect TypeScript, with no new Python, shell, JVM, ESLint or raw tsc."
+    description = "The Python SDK is a product surface. Every other Python or shell file is legacy that may be deleted and never extended."
+    scope = [ref.component("engine_ci"), ref.component("guard"), ref.component("reconcile"), ref.component("client_sdk")]
+}
+
+style.Rule("typed_before_text") {
+    today = "partly_enforced"
+    category = "consistency"
+    title = "Typed code, then TOML, then JSON, then Markdown"
+    statement = "Knowledge lives in the most checkable form that fits, and a mistake made twice becomes a type or a lint instead of a paragraph."
+    description = "Generated files say what produced them. Markdown holds orientation and pointers, and no tool reads its configuration from it."
+    scope = [ref.component("engine_ci"), ref.component("guard"), ref.component("assurance")]
+}
+
+style.Rule("code_without_narration") {
+    today = "partly_enforced"
+    category = "consistency"
+    title = "No narration, suppression or attribution"
+    statement = "Source and tests carry no narrative comment, lint suppression or tool attribution, and commits and pull requests carry no attribution footer."
+    description = "Names, types and refusal messages explain the code. Derived docs, executable doctests and binding metadata stay."
+    scope = [ref.component("engine_ci"), ref.component("guard")]
+}
+
+style.AntiPattern("business_content_in_engine") {
     title = "Business content in the engine"
     statement = "An agent adds a company model, vertical pack or company name to the public engine repository."
     law = ref.invariant("engine_repo_is_public")
@@ -290,17 +270,7 @@ AntiPattern("business_content_in_engine") {
     scope = [ref.component("engine_ci"), ref.component("editable_packs"), ref.component("ontology")]
 }
 
-AntiPattern("hidden_in_the_client") {
-    title = "Security by hiding"
-    statement = "An agent hides a field, row or button in the client and treats it as authorization."
-    law = ref.invariant("law_4_fail_closed_ifc")
-    signal = "A role check in Studio code with no matching policy, marking or refusal in the cell."
-    instead = "Declare access and markings in the model, then test the same request with an unauthorized actor."
-    caught_by = "review"
-    scope = [ref.component("studio"), ref.component("downstream_app")]
-}
-
-AntiPattern("syntax_matcher_as_security") {
+style.AntiPattern("syntax_matcher_as_security") {
     title = "String matching as security"
     statement = "An agent adds a regex or syn matcher to detect a bypass that a private constructor would make impossible."
     law = ref.invariant("law_4_fail_closed_ifc")
@@ -310,7 +280,7 @@ AntiPattern("syntax_matcher_as_security") {
     scope = [ref.component("guard"), ref.component("kernel")]
 }
 
-AntiPattern("autonomous_agent_write") {
+style.AntiPattern("autonomous_agent_write") {
     title = "An agent that approves itself"
     statement = "An agent commits, merges a fork or approves its own proposal without a live human grant."
     law = ref.invariant("law_4_fail_closed_ifc")
@@ -320,7 +290,7 @@ AntiPattern("autonomous_agent_write") {
     scope = [ref.component("cell_rivet"), ref.component("studio")]
 }
 
-AntiPattern("mirror_lemma") {
+style.AntiPattern("mirror_lemma") {
     title = "A proof that repeats the code"
     statement = "An agent adds a contract that restates the function body or takes the conclusion as a boolean argument."
     law = ref.invariant("law_6_no_theater")
@@ -330,7 +300,7 @@ AntiPattern("mirror_lemma") {
     scope = [ref.component("assurance"), ref.component("kernel")]
 }
 
-AntiPattern("bare_verified") {
+style.AntiPattern("bare_verified") {
     title = "The bare word verified"
     statement = "An agent reports verified, proven or production-ready without naming the evidence class and its limits."
     law = ref.invariant("law_6_no_theater")
@@ -340,7 +310,7 @@ AntiPattern("bare_verified") {
     scope = [ref.component("assurance"), ref.component("engine_ci")]
 }
 
-AntiPattern("forced_saas_egress") {
+style.AntiPattern("forced_saas_egress") {
     title = "A forced SaaS dependency"
     statement = "An agent makes a feature depend on a Norn-operated or third-party service that a customer cannot replace or switch off."
     law = ref.invariant("law_7_customer_sovereign")
@@ -350,29 +320,144 @@ AntiPattern("forced_saas_egress") {
     scope = [ref.component("cell_rivet"), ref.component("studio"), ref.component("cli")]
 }
 
-AntiPattern("connector_with_write_access") {
-    title = "A connector that can write"
-    statement = "An agent requests write scopes, or runs a connector inside the cell process, for a read-only source."
-    law = ref.invariant("connector_cannot_stop_product")
-    signal = "A source credential that can insert, or a cell that restarts with its connector."
-    instead = "Use a read-only account in a separate process that hands observations over through a durable queue."
+style.AntiPattern("example_unit_test_creep") {
+    title = "One more example test"
+    statement = "A change adds a plain test that feeds one input and asserts the value the code already returns."
+    law = ref.invariant("independent_test_oracle")
+    signal = "A new test attribute or bun test with literal inputs and no property, model, corpus or second implementation."
+    instead = "State the property and let Hegel search it, extend a VOPR or Spock model, or prove it in Verus."
     caught_by = "review"
-    scope = [ref.component("source_systems"), ref.component("reconcile")]
+    scope = [ref.component("test_support"), ref.component("engine_ci")]
 }
 
-ael.Component("downstream_app") {
-    external = True
-    runtime = "typed_source_installed_into_a_cell"
-    title = "Downstream Norn app"
-    statement = "A company's own typed domain, rules and screens, kept in its own repository and installed into its cell."
-    uses = [ael.Use(ref.component("cli")) { purpose = "Checks, tests, plans and applies definitions without CI." }]
-    preserves = [ref.invariant("law_3_l0_no_duplicates")]
+style.AntiPattern("diluted_property_run") {
+    title = "A property test for show"
+    statement = "A property runs a handful of cases on every pull request so that a box is ticked."
+    law = ref.invariant("fast_pr_brutal_nightly")
+    signal = "A case count lowered to make a pull request faster, with no full-budget nightly run of the same property."
+    instead = "Keep the property brutal, run it at full budget at night and let affected selection keep the pull request fast."
+    caught_by = "review"
+    scope = [ref.component("engine_ci"), ref.component("test_support")]
 }
 
-ael.Component("source_systems") {
-    external = True
-    title = "Source systems"
-    statement = "The Postgres, Odoo, Zoho, QuickBooks, ERPNext, Shopify and WhatsApp systems a company already runs."
+style.AntiPattern("silent_test_omission") {
+    title = "A test that quietly did not run"
+    statement = "A pipeline skips, filters or ignores tests and still reports a green result."
+    law = ref.invariant("fast_pr_brutal_nightly")
+    signal = "A passed job whose list of tests that ran is shorter than the inventory and names no reason."
+    instead = "List every omitted test with its reason and fail when one is missing without a reason."
+    caught_by = "ci_guard"
+    scope = [ref.component("engine_ci")]
+}
+
+style.AntiPattern("boolean_state_machine") {
+    title = "A state machine made of booleans"
+    statement = "A struct or function encodes a lifecycle in several booleans or optional fields that can contradict each other."
+    law = ref.invariant("sealed_states_not_flags")
+    signal = "More than one bool on a state struct, a bool argument that selects behavior, or a wildcard arm in transition dispatch."
+    instead = "Name each state in an enum, keep its data in that variant and match every variant."
+    caught_by = "review"
+    scope = [ref.component("kernel"), ref.component("cell"), ref.component("api")]
+}
+
+style.AntiPattern("ambient_world_read") {
+    title = "Reading the world from inside a decision"
+    statement = "Library code reads an environment variable, the clock or random bytes instead of receiving them."
+    law = ref.invariant("ring0_total_determinism")
+    signal = "A new entry in the allowed env, clock or random reader lists of the law registry."
+    instead = "Read it once in the entrypoint and pass a typed value or capability down."
+    caught_by = "ci_guard"
+    scope = [ref.component("core"), ref.component("kernel"), ref.component("cell"), ref.component("api"), ref.component("authz")]
+}
+
+style.AntiPattern("debug_only_invariant") {
+    title = "An invariant that release builds drop"
+    statement = "A storage guarantee is checked only by a debug assertion or by a panic that ends every tenant on the host."
+    law = ref.invariant("invariants_always_on")
+    signal = "debug_assert on ledger or claim state, or a panic on a path that serves many cells."
+    instead = "Return a typed invariant violation for that cell and keep the host serving."
+    caught_by = "review"
+    scope = [ref.component("cell"), ref.component("cell_rivet")]
+}
+
+style.AntiPattern("regex_guard") {
+    title = "A guard that splits text"
+    statement = "A security or policy check tokenizes code or shell with a regular expression and misses quoting, nesting or comments."
+    law = ref.invariant("parsers_not_patterns")
+    signal = "A guard that splits on separators, strips comments by pattern or lists forbidden spellings."
+    instead = "Parse the input with its real grammar, refuse what does not parse and allow only named forms."
+    caught_by = "review"
+    scope = [ref.component("guard"), ref.component("engine_ci")]
+}
+
+style.AntiPattern("script_sprawl") {
+    title = "A new helper in another language"
+    statement = "A change adds a Python, shell or JVM helper for something the Rust gate or a Bun script can do."
+    law = ref.invariant("rust_and_bun_only")
+    signal = "A new .py or .sh file, a Java runtime, an ESLint config or a tsc call in a script or workflow."
+    instead = "Extend norn-gate or write a typed Bun script that uses the shared Effect runtime in scripts/ci/lib."
+    caught_by = "review"
+    scope = [ref.component("engine_ci"), ref.component("guard")]
+}
+
+style.AntiPattern("prose_silo") {
+    title = "Another document to keep in step"
+    statement = "A rule, status or design is explained in a new Markdown file that nothing checks."
+    law = ref.invariant("typed_before_text")
+    signal = "A new handoff, audit, plan or guideline file, or a rule copied into a second document."
+    instead = "Add a decision, rule or anti-pattern to the spec, bind it to its verifier and link to it."
+    caught_by = "review"
+    scope = [ref.component("engine_ci"), ref.component("assurance")]
+}
+
+style.AntiPattern("suppression_creep") {
+    title = "Silencing the lint"
+    statement = "A change allows or expects a safety lint so that a fallible path compiles."
+    law = ref.invariant("code_without_narration")
+    signal = "A new allow or expect attribute, an ignore directive or an extended allowlist."
+    instead = "Handle the fallible branch, or make the bad value impossible to construct."
+    caught_by = "review"
+    scope = [ref.component("engine_ci"), ref.component("kernel"), ref.component("cell")]
+}
+
+style.AntiPattern("narrated_source") {
+    title = "Narrated source"
+    statement = "A change explains itself in source comments."
+    law = ref.invariant("code_without_narration")
+    signal = "A comment that restates the next line."
+    instead = "Rename until the code reads by itself."
+    caught_by = "ci_guard"
+    scope = [ref.component("engine_ci"), ref.component("guard")]
+}
+
+style.AntiPattern("attribution_footer") {
+    title = "Attribution footer"
+    statement = "A change leaves a co-author, tool or review footer in the public history."
+    law = ref.invariant("code_without_narration")
+    signal = "An attribution trailer in a commit or pull request."
+    instead = "Describe only behavior in the commit and pull request."
+    caught_by = "review"
+    scope = [ref.component("engine_ci"), ref.component("guard")]
+}
+
+style.AntiPattern("click_ops_infrastructure") {
+    title = "Infrastructure by hand"
+    statement = "An environment is created in a dashboard, by a deploy script or with a hand-written provider config."
+    law = ref.invariant("law_7_customer_sovereign")
+    signal = "A console step in a runbook, a Wrangler config or a long-lived static secret in CI."
+    instead = "Declare it in Alchemy with typed Effect SDKs and short-lived credentials, so an operator can rebuild it."
+    caught_by = "review"
+    scope = [ref.component("engine_ci"), ref.component("cell_rivet")]
+}
+
+style.AntiPattern("tool_catalog_flood") {
+    title = "A flood of tool schemas"
+    statement = "An agent receives the full schema of every action before it has asked for one."
+    law = ref.invariant("law_4_fail_closed_ifc")
+    signal = "A tools/list answer that grows with every installed action, or a new top-level CLI verb per capability."
+    instead = "Let the agent search, describe and run governed code over only what its caller may see."
+    caught_by = "review"
+    scope = [ref.component("api"), ref.component("cli")]
 }
 
 ael.Component("rivet_engine") {
@@ -430,7 +515,7 @@ ael.Component("core") {
         ael.Forbid(ref.component("api")) { per = [ref.invariant("ring0_purity")] }
         ael.Forbid(ref.component("olap")) { per = [ref.invariant("ring0_purity")] }
     ]
-    preserves = [ref.invariant("ring0_purity")]
+    preserves = [ref.invariant("ring0_purity"), ref.invariant("ring0_total_determinism")]
 }
 
 ael.Component("expr") {
@@ -471,7 +556,11 @@ ael.Component("checker") {
         ael.Forbid(ref.component("olap")) { per = [ref.invariant("ring0_purity")] }
     ]
     satisfies = [ref.requirement("refuse_illegal_work")]
-    preserves = [ref.invariant("ring0_purity"), ref.invariant("law_3_l0_no_duplicates")]
+    preserves = [
+        ref.invariant("ring0_purity"), ref.invariant("ring0_total_determinism"), ref.invariant("law_3_l0_no_duplicates")
+        ref.invariant("packs_only_tighten"), ref.invariant("resources_used_once"), ref.invariant("duties_are_separated")
+        ref.invariant("reads_closed_by_default"), ref.invariant("exact_amounts_with_units")
+    ]
 }
 
 ael.Component("projections") {
@@ -509,7 +598,10 @@ ael.Component("kernel") {
         ael.Forbid(ref.component("rivet_engine")) { per = [ref.invariant("ring0_purity")] }
     ]
     satisfies = [ref.requirement("refuse_illegal_work"), ref.requirement("raw_data_to_governed_action")]
-    preserves = [ref.invariant("ring0_purity"), ref.invariant("law_4_fail_closed_ifc"), ref.invariant("replay_is_harmless")]
+    preserves = [
+        ref.invariant("ring0_purity"), ref.invariant("law_4_fail_closed_ifc"), ref.invariant("replay_is_harmless")
+        ref.invariant("sealed_states_not_flags"), ref.invariant("ring0_total_determinism")
+    ]
 }
 
 ael.Component("cell") {
@@ -524,6 +616,7 @@ ael.Component("cell") {
     preserves = [
         ref.invariant("law_2_one_typed_model"), ref.invariant("law_4_fail_closed_ifc")
         ref.invariant("replay_is_harmless"), ref.invariant("fork_never_leaks")
+        ref.invariant("sealed_states_not_flags"), ref.invariant("invariants_always_on")
     ]
 }
 
@@ -592,7 +685,7 @@ ael.Component("authoring") {
         ael.Forbid(ref.component("cell")) { reason = "Compilation never reads company data." }
     ]
     satisfies = [ref.requirement("change_business_without_engine_build")]
-    preserves = [ref.invariant("law_1_zero_ci_apps")]
+    preserves = [ref.invariant("law_1_zero_ci_apps"), ref.invariant("domain_language_first"), ref.invariant("infer_plumbing_state_meaning"), ref.invariant("exact_amounts_with_units")]
 }
 
 ael.Component("cli") {
@@ -603,6 +696,7 @@ ael.Component("cli") {
     preserves = [
         ref.invariant("law_1_zero_ci_apps"), ref.invariant("law_3_l0_no_duplicates")
         ref.invariant("law_7_customer_sovereign"), ref.invariant("connector_cannot_stop_product")
+        ref.invariant("packs_only_tighten"), ref.invariant("dirty_data_stays_visible")
     ]
 }
 
@@ -643,6 +737,7 @@ ael.Component("studio") {
     preserves = [
         ref.invariant("law_2_one_typed_model"), ref.invariant("law_5_spatial_conversational")
         ref.invariant("law_7_customer_sovereign"), ref.invariant("fork_never_leaks")
+        ref.invariant("data_shape_picks_the_view"), ref.invariant("show_before_telling"), ref.invariant("actions_for_facts_live_text_for_prose")
     ]
 }
 
@@ -650,25 +745,34 @@ ael.Component("assurance") {
     title = "Assurance evidence"
     statement = "Holds the five promises, feature contracts, proof harnesses and protocol models behind every claim."
     satisfies = [ref.requirement("honest_evidence")]
-    preserves = [ref.invariant("law_6_no_theater")]
+    preserves = [ref.invariant("law_6_no_theater"), ref.invariant("independent_test_oracle")]
 }
 
 ael.Component("guard") {
     title = "Engine gate"
     statement = "Enforces crate boundaries, proof enrollment, mediation and evidence rules through norn-gate."
-    satisfies = [ref.requirement("honest_evidence")]
-    preserves = [ref.invariant("law_6_no_theater")]
+    satisfies = [ref.requirement("honest_evidence"), ref.requirement("trustworthy_fast_change")]
+    preserves = [
+        ref.invariant("law_6_no_theater"), ref.invariant("sealed_states_not_flags"), ref.invariant("parsers_not_patterns")
+        ref.invariant("typed_before_text"), ref.invariant("code_without_narration")
+    ]
 }
 
 ael.Component("test_support") {
     title = "Engine test support"
     statement = "Provides shared state-machine templates and the consolidated engine test binaries."
+    preserves = [ref.invariant("independent_test_oracle")]
 }
 
 ael.Component("engine_ci") {
     title = "Engine CI"
     statement = "Runs guards, proofs, tests and releases for the engine repository and for nothing downstream."
-    preserves = [ref.invariant("law_1_zero_ci_apps"), ref.invariant("law_6_no_theater"), ref.invariant("engine_repo_is_public")]
+    satisfies = [ref.requirement("trustworthy_fast_change"), ref.requirement("lawbook_checked_with_code")]
+    preserves = [
+        ref.invariant("law_1_zero_ci_apps"), ref.invariant("law_6_no_theater"), ref.invariant("engine_repo_is_public")
+        ref.invariant("independent_test_oracle"), ref.invariant("fast_pr_brutal_nightly"), ref.invariant("parsers_not_patterns")
+        ref.invariant("rust_and_bun_only"), ref.invariant("typed_before_text"), ref.invariant("code_without_narration")
+    ]
 }
 
 ael.Interface("cell_http_api") {
@@ -814,20 +918,11 @@ ael.Operation(ref.component("cell_rivet"), "agent_propose") {
     preserves = [ref.invariant("law_4_fail_closed_ifc")]
 }
 
-ael.Flow("change_the_business") {
-    mode = "pipeline"
-    title = "Change the business"
-    statement = "A builder edits a typed definition and installs it in a live cell without CI or an engine build."
-    trigger = "A builder or agent edits a downstream app."
-    steps = [
-        ref.component("authoring").operation("compile_source")
-        ref.component("checker").operation("admit_definitions")
-        "norn test runs scenarios with an allowed and an unauthorized actor"
-        "norn cell plan shows the change against the installed revision, and an apply of the same input reuses the accepted check"
-        ref.component("kernel").operation("authorize_and_seal")
-    ]
-    satisfies = [ref.requirement("change_business_without_engine_build")]
-    preserves = [ref.invariant("law_1_zero_ci_apps")]
+ael.Operation(ref.component("cell"), "stop_on_broken_invariant") {
+    title = "Stop on a broken invariant"
+    statement = "Logs the invariant and returns a typed violation for this store in every build."
+    errors = { InvariantViolation = "Stored state contradicts a declared guarantee. Do not retry. Restore or repair the cell." }
+    preserves = [ref.invariant("invariants_always_on")]
 }
 
 ael.Flow("agent_to_human_approval") {
@@ -860,18 +955,6 @@ ael.Flow("optimise_safely") {
         ref.component("kernel").operation("authorize_and_seal")
     ]
     preserves = [ref.invariant("solver_only_proposes"), ref.invariant("fork_never_leaks")]
-}
-
-ael.Decision("typed_data_not_callbacks") {
-    title = "Definitions are data"
-    statement = "Business definitions compile to canonical data, and no user callback survives into the runtime."
-    rationale = "Data can be checked as a whole, compared, migrated and changed live. Code can only be tested."
-    rejected_alternatives = {
-        python_low_code = "Arbitrary code cannot be admitted, explained or given an information-flow label before it runs."
-        rust_per_domain = "Every business change would need an engine build and CI, which breaks Law 1."
-    }
-    motivated_by = [ref.requirement("change_business_without_engine_build"), ref.invariant("law_1_zero_ci_apps")]
-    governs = [ref.component("authoring"), ref.component("ir"), ref.component("downstream_app")]
 }
 
 ael.Decision("one_cell_per_company_scope") {
@@ -917,21 +1000,120 @@ ael.Decision("business_content_outside_engine") {
     governs = [ref.component("engine_ci"), ref.component("editable_packs"), ref.component("ontology"), ref.component("downstream_app")]
 }
 
-ael.Tradeoff("strictness_vs_onboarding") {
-    title = "Strict anchoring versus fast onboarding"
-    statement = "Strict L0 anchoring catches duplicate concepts but slows the first import of a messy source system."
-    rationale = "New projects start strict. A project that omits the flag is not, so every real app must state strictAnchoring true before go-live."
-    via = [ref.component("cli"), ref.component("checker").operation("admit_definitions")]
+ael.Decision("converged_verification_stack") {
+    title = "One converged verification stack"
+    statement = "Verus proves shipped Rust, Spock proves protocols, Lean composes promises, DPOR and Hegel search the rest and VOPR injects faults."
+    rationale = "Each tool answers a question the others cannot, and a second tool for one question produces two specs that drift."
+    rejected_alternatives = {
+        many_provers = "Parallel provers repeated the same claims over copied code and nobody could say which one governed."
+        jvm_model_checkers = "A JVM toolchain in CI for models that Spock and native search already cover."
+        coverage_by_examples = "Thousands of examples pass while the untested interleaving loses a write."
+    }
+    motivated_by = [ref.invariant("independent_test_oracle"), ref.invariant("law_6_no_theater")]
+    governs = [ref.component("assurance"), ref.component("test_support"), ref.component("guard")]
+}
+
+ael.Decision("own_ring0_reuse_the_rest") {
+    title = "Own Ring 0, reuse everything else"
+    statement = "Norn owns its small pure decision core and adopts maintained permissive Rust libraries for every outer concern."
+    rationale = "The decision core must be provable and portable to WASM. Storage, SQL, policy and cryptography already have better owners."
+    rejected_alternatives = {
+        own_everything = "A home-made SQL engine, parser or cipher is a second product with fewer eyes on it."
+        heavy_core = "A native C++ or host dependency in Ring 0 ends browser preview and most proofs."
+    }
+    motivated_by = [ref.invariant("ring0_purity"), ref.invariant("ring0_total_determinism")]
+    governs = [ref.component("core"), ref.component("kernel"), ref.component("checker"), ref.component("olap"), ref.component("authz")]
+}
+
+ael.Decision("effect_for_all_typescript") {
+    title = "Effect for all engine TypeScript"
+    statement = "Scripts, SDK internals and infrastructure use Effect with tagged errors, scoped resources and schemas at every boundary."
+    rationale = "Failure, cleanup and concurrency become part of the type, so a script fails as clearly as the Rust it calls."
+    rejected_alternatives = {
+        raw_promises = "A thrown value has no type, and an interrupted script leaves its temporary state behind."
+    }
+    motivated_by = [ref.invariant("rust_and_bun_only")]
+    governs = [ref.component("engine_ci"), ref.component("client_sdk"), ref.component("reconcile"), ref.component("ts_authoring_sdk")]
+}
+
+ael.Decision("alchemy_for_infrastructure") {
+    title = "Infrastructure as typed programs"
+    statement = "Direction: cloud resources are declared with Alchemy and typed Effect SDKs in the repository that operates them."
+    rationale = "The same program builds our environment and a customer's, and a reviewer reads a typed diff before anything changes."
+    description = "Gap: no file in this repository uses Alchemy yet."
+    rejected_alternatives = {
+        dashboards = "Nobody can review, repeat or restore a click."
+        provider_configs = "Raw provider files are untyped and tie a cell to one vendor."
+    }
+    motivated_by = [ref.requirement("self_hosted_cell"), ref.invariant("law_7_customer_sovereign")]
+    governs = [ref.component("engine_ci"), ref.component("cell_rivet"), ref.component("reconcile")]
+}
+
+ael.Decision("scale_to_zero_by_default") {
+    title = "Scale to zero, sovereign by default"
+    statement = "Direction: an idle cell costs nothing, runs on the operator's own machines, and every always-on service is an explicit choice."
+    rationale = "A small company and a customer data center can then run the same product. A fixed cluster would exclude both."
+    description = "Gap: zero idle cost is a design target. No measurement is bound to it yet."
+    rejected_alternatives = {
+        always_on_warehouse = "A permanent analytics cluster sets the minimum price of every tenant."
+        paid_self_hosting = "Charging for the customer's own hardware contradicts Law 7."
+    }
+    motivated_by = [ref.requirement("self_hosted_cell"), ref.invariant("law_7_customer_sovereign")]
+    governs = [ref.component("cell_rivet"), ref.component("olap"), ref.component("cli")]
+}
+
+ael.Decision("lazy_governed_code_mode") {
+    title = "Governed Code Mode over tool catalogs"
+    statement = "Agents find, describe and run typed capabilities on demand through nornfs instead of loading every tool schema."
+    rationale = "Context stays small as the model grows, and one governed door checks the caller for every step."
+    description = "Direction. Today the MCP route lists the caller's tools, and the nornfs projection has been removed, so a call to it is refused."
+    rejected_alternatives = {
+        flat_tool_list = "Hundreds of schemas crowd out the task and reveal actions the agent may not run."
+        vendor_agent = "Binding Norn to one model vendor removes the customer's choice."
+    }
+    motivated_by = [ref.requirement("agents_work_for_people"), ref.invariant("law_4_fail_closed_ifc")]
+    governs = [ref.component("api"), ref.component("cli"), ref.component("cell_rivet")]
+}
+
+ael.Decision("dogfood_norn_on_norn") {
+    title = "Run Norn on Norn"
+    statement = "Direction: Norn's own releases, governance and operations are modelled as Norn definitions before a separate tool is considered."
+    rationale = "We meet every authoring gap before a customer does."
+    description = "Gap: packs holds only lake-intent, norn-code and studio-ui today."
+    rejected_alternatives = {
+        internal_tools = "A bespoke admin tool hides the missing capability instead of fixing it."
+    }
+    motivated_by = [ref.requirement("one_company_model"), ref.invariant("law_2_one_typed_model")]
+    governs = [ref.component("editable_packs"), ref.component("engine_ci"), ref.component("downstream_app")]
+}
+
+ael.Decision("two_specs_one_lawbook") {
+    title = "Two specs, one lawbook"
+    statement = "Engine style and domain style are separate AEL files in one package, and other documents link to them."
+    rationale = "Engine contributors and app builders need different rules, while laws and references must still resolve across both."
+    rejected_alternatives = {
+        one_file = "An app builder would read engine internals to find the rules for a domain."
+        copied_root_file = "A spec that must be copied before it is checked is checked by nobody."
+    }
+    motivated_by = [ref.requirement("lawbook_checked_with_code"), ref.invariant("typed_before_text")]
+    governs = [ref.component("engine_ci"), ref.component("downstream_app"), ref.component("guard")]
+}
+
+ael.Tradeoff("test_deletion_vs_familiar_coverage") {
+    title = "Fewer tests, stronger oracles"
+    statement = "Removing examples gives up familiar line coverage in exchange for claims that hold over whole input spaces."
+    rationale = "A smaller suite that can disagree with the code is worth more than a large one that repeats it."
+    via = [ref.component("test_support"), ref.component("assurance")]
     sides = [
         ael.TradeoffSide {
-            item = ref.invariant("law_3_l0_no_duplicates")
+            item = ref.invariant("independent_test_oracle")
             direction = "improves"
-            explanation = "Unanchored and structurally duplicated objects are refused before they are installed."
+            explanation = "Every remaining check can fail for a reason the author did not think of."
         }
         ael.TradeoffSide {
-            item = ref.requirement("change_business_without_engine_build")
+            item = ref.requirement("trustworthy_fast_change")
             direction = "degrades"
-            explanation = "A builder must decide what each imported object means before the check passes."
+            explanation = "A property or proof takes longer to write than an example, and deep failures appear at night instead of on the pull request."
         }
     ]
 }
@@ -978,23 +1160,26 @@ impl.Bind(ref.component("editable_packs")) { owns = [impl.glob("packs/**")] }
 impl.Bind(ref.component("studio")) { owns = [impl.glob("apps/studio/**")] }
 impl.Bind(ref.component("assurance")) { owns = [impl.glob("verification/**"), impl.glob("formal/**")] }
 impl.Bind(ref.component("guard")) { owns = [impl.glob("crates/norn-skeleton-guard/**")] }
+
 impl.Bind(ref.component("test_support")) {
     owns = [impl.glob("crates/norn-testkit/**"), impl.glob("crates/norn-tests-core/**"), impl.glob("crates/norn-tests-runtime/**")]
 }
-impl.Bind(ref.component("engine_ci")) { owns = [impl.glob("scripts/**"), impl.glob("tools/lint/**"), impl.glob("benchmarks/**")] }
 
+impl.Bind(ref.component("engine_ci")) { owns = [impl.glob("scripts/**"), impl.glob("tools/lint/**"), impl.glob("benchmarks/**")] }
 impl.Bind(ref.component("rivet_engine")) { packages = ["rivetkit"] }
 impl.Bind(ref.component("datafusion_engine")) { packages = ["datafusion"] }
 
 impl.Bind(ref.component("authoring").operation("compile_source")) {
     code = [impl.symbol("compile_source", file = "crates/norn-authoring/src/compiler/v2/mod.rs")]
 }
+
 impl.Bind(ref.component("checker").operation("admit_definitions")) {
     code = [
         impl.symbol("check_artifact_set_with_receipt", file = "crates/norn-checker/src/receipt.rs")
         impl.symbol("AdmittedSet", file = "crates/norn-api/src/kernel_set.rs", purpose = "Private fields keep an admitted set unchanged after the check.")
     ]
 }
+
 impl.Bind(ref.component("kernel").operation("authorize_and_seal")) {
     code = [
         impl.symbol("Proposed::authorize", file = "crates/norn-kernel/src/commit/mod.rs", purpose = "Fixes the step order. It checks no grant.")
@@ -1005,23 +1190,29 @@ impl.Bind(ref.component("kernel").operation("authorize_and_seal")) {
         impl.symbol("certify", file = "crates/norn-kernel/src/action_commit/v2_witness.rs", purpose = "Runs the branded v2 stages in one order.")
     ]
 }
+
 impl.Bind(ref.component("cell").operation("read_governed")) {
     code = [
         impl.symbol("GovernedReadView::object", file = "crates/norn-cell/src/disclosure/mod.rs")
         impl.symbol("GovernedReadView::list", file = "crates/norn-cell/src/disclosure/mod.rs")
     ]
 }
+
 impl.Bind(ref.component("cell").operation("fork")) { code = [impl.symbol("HostStore::fork", file = "crates/norn-cell/src/fork.rs")] }
+
 impl.Bind(ref.component("cell").operation("restore")) {
     code = [impl.symbol("HostStore::restore_from", file = "crates/norn-cell/src/restore.rs")]
     verified_by = [impl.symbol("restore_reproduces_full_state_and_refuses_tampering_or_drift", file = "crates/norn-cell/tests/restore.rs")]
 }
+
 impl.Bind(ref.component("olap").operation("check_view_labels")) {
     code = [impl.symbol("check_program_ifc", file = "crates/norn-olap-datafusion/src/v2_view_ifc.rs")]
 }
+
 impl.Bind(ref.component("api").operation("apply_capacity_choice")) {
     code = [impl.symbol("apply", file = "crates/norn-api/src/actions/v2/native/capacity.rs")]
 }
+
 impl.Bind(ref.component("api").operation("evaluate_goal")) {
     code = [impl.symbol("evaluate_goal", file = "crates/norn-api/src/goal_routes.rs")]
     verified_by = [
@@ -1029,21 +1220,15 @@ impl.Bind(ref.component("api").operation("evaluate_goal")) {
         impl.symbol("a_goal_is_refused_whole_when_one_objective_is_withheld", file = "crates/norn-cli/src/local/serve_tests/weighted_goal.rs")
     ]
 }
+
 impl.Bind(ref.component("api").operation("reveal_views")) {
     code = [impl.symbol("reveal_views", file = "crates/norn-api/src/view_routes/opening.rs")]
     verified_by = [impl.symbol("a_report_opens_for_those_who_may_and_tells_nobody_else_of_a_hidden_record", file = "crates/norn-api/tests/opened_reports.rs")]
 }
+
 impl.Bind(ref.component("cell_rivet").operation("agent_propose")) {
     code = [impl.symbol("AgentService", file = "crates/norn-cell-rivet/src/agent_actor.rs")]
     verified_by = [impl.symbol("proposals_preserve_attribution_and_bind_scope_room_fork_and_content", file = "crates/norn-cell-rivet/tests/agents.rs")]
-}
-
-impl.Bind(ref.invariant("law_1_zero_ci_apps")) {
-    verified_by = [
-        impl.symbol("project_layout_is_checked_before_source_and_artifact_admission", file = "crates/norn-cli/src/authoring/security_tests.rs", purpose = "Plants a workflow and a frontend in a project and expects both findings.")
-        impl.symbol("warm_runs_recheck_source_permissions_and_project_rules", file = "crates/norn-cli/src/local/scenario_tests/reuse.rs")
-    ]
-    unverified = [impl.Gap { reason = "The check reads local files. A remote cell that receives only compiled artifacts cannot see a workflow in the app repository." }]
 }
 
 impl.Bind(ref.invariant("law_2_one_typed_model")) {
@@ -1054,17 +1239,6 @@ impl.Bind(ref.invariant("law_2_one_typed_model")) {
     unverified = [
         impl.Gap { reason = "Nothing detects a downstream project that keeps business facts in its own database." }
         impl.Gap { reason = "The capacity test starts from synthetic rows, so the step from a committed action to analytics is not covered by it." }
-    ]
-}
-
-impl.Bind(ref.invariant("law_3_l0_no_duplicates")) {
-    verified_by = [
-        impl.symbol("forbid_structural_duplicates_checks_authored_base_original_and_waiver", file = "crates/norn-cli/src/structural_duplicates_tests.rs")
-        impl.symbol("strict_anchoring_requires_a_complete_analysis_and_accepts_empty_findings", file = "crates/norn-cli/src/red_team.rs")
-    ]
-    unverified = [
-        impl.Gap { reason = "norn add --init writes strictAnchoring true, but a hand-written norn.json that omits it is treated as false and passes without the check." }
-        impl.Gap { reason = "The checker accepts any L0 anchor. It cannot tell that a courier anchored to core.Process has the wrong meaning." }
     ]
 }
 
@@ -1131,14 +1305,96 @@ impl.Bind(ref.invariant("solver_only_proposes")) {
     ]
 }
 
-impl.Bind(ref.invariant("connector_cannot_stop_product")) {
-    unverified = [impl.Gap { reason = "norn serve check-services compares the declared service layout. No test kills a live connector under load and watches the product." }]
-}
-
 impl.Bind(ref.invariant("engine_repo_is_public")) {
     verified_by = [
         impl.file("scripts/ci/business-content.ts", purpose = "Refuses new business packs and business type names. Its allowlist may only shrink.")
         impl.file("scripts/ci/name-gate.ts", purpose = "Refuses private names in tracked files and commit messages.")
         impl.file("scripts/ci/secret-scan.ts")
+    ]
+}
+
+impl.Bind(ref.component("cell").operation("stop_on_broken_invariant")) {
+    code = [impl.symbol("HostStore::enforce_invariant_failed", file = "crates/norn-cell/src/invariant.rs")]
+    unverified = [impl.Gap { reason = "The violation is returned to the caller and is not recorded as a durable fence." }]
+}
+
+impl.Bind(ref.invariant("independent_test_oracle")) {
+    verified_by = [
+        impl.symbol("vopr_seeded_simulation_meets_all_floors", file = "crates/norn-cell/tests/vopr/mod.rs", purpose = "Runs eight seeds against an independent oracle and fails below its coverage floors.")
+        impl.symbol("dpor_matches_naive_dependency_orders", file = "crates/norn-cell/tests/dpor_cell_interleavings.rs", purpose = "Compares the reduced interleaving search with the naive one.")
+        impl.file("tools/norn-ts/test-policy.ts", purpose = "Requires a property, oracle or contract in SDK tests. No CI task runs it yet.")
+    ]
+    unverified = [
+        impl.Gap { reason = "Nothing refuses a new plain Rust test. The rule holds only in review." }
+        impl.Gap { reason = "The TypeScript test policy is not part of any CI task, and Studio and script tests are outside it." }
+    ]
+}
+
+impl.Bind(ref.invariant("fast_pr_brutal_nightly")) {
+    verified_by = [
+        impl.file("scripts/ci/affected.test.ts", purpose = "Checks that affected selection loses and duplicates no work.")
+        impl.file("scripts/ci/test-report.test.ts", purpose = "Every test ran, was left out with a reason, or is reported missing.")
+        impl.file("scripts/ci/test-tiers.test.ts", purpose = "Fast and heavy filters cover every active Rust test exactly once.")
+        impl.symbol("vopr_nightly_2000_seed_sweep", file = "crates/norn-cell/tests/vopr/mod.rs")
+    ]
+    unverified = [
+        impl.Gap { reason = "Pull requests still run every tier, and test-tiers.ts requires that, so the heavy tier is not yet left to nightly." }
+        impl.Gap { reason = "No check limits the wall time or the number of jobs of a pull request." }
+    ]
+}
+
+impl.Bind(ref.invariant("sealed_states_not_flags")) {
+    verified_by = [
+        impl.file("Cargo.toml", purpose = "Denies wildcard_enum_match_arm and match_wildcard_for_single_variants for the workspace.")
+        impl.symbol("canonical_key_sealing_rejects_glue_mutations", file = "crates/norn-skeleton-guard/src/assurance/mediation/wiring/canonical_key.rs")
+    ]
+    unverified = [
+        impl.Gap { reason = "No lint counts booleans on a state struct or a boolean argument that selects behavior." }
+        impl.Gap { reason = "The guard does not freeze its own set of syn matchers, so a new one can appear instead of a sealed type." }
+    ]
+}
+
+impl.Bind(ref.invariant("ring0_total_determinism")) {
+    verified_by = [
+        impl.file("crates/norn-skeleton-guard/src/ast_guards.rs", purpose = "Refuses ambient env, clock and random reads outside the registry.")
+        impl.file("crates/norn-skeleton-guard/src/laws/registry.rs", purpose = "Lists every allowed ambient reader.")
+        impl.file("clippy.toml", purpose = "Disallows ambient clocks, host time zones and unordered maps in core crates.")
+    ]
+    unverified = [impl.Gap { reason = "The registry still allows named readers outside entrypoints. Those are debt to remove." }]
+}
+
+impl.Bind(ref.invariant("invariants_always_on")) {
+    unverified = [
+        impl.Gap { reason = "No test breaks one cell on a shared host and confirms that the others keep serving." }
+        impl.Gap { reason = "Nothing refuses a storage guarantee that only debug_assert checks." }
+    ]
+}
+
+impl.Bind(ref.invariant("parsers_not_patterns")) {
+    verified_by = [impl.symbol("rejects_comments_but_accepts_literals", file = "crates/norn-skeleton-guard/src/comments.rs", purpose = "The comment guard lexes Rust, so a comment marker inside a literal passes.")]
+    unverified = [impl.Gap { reason = "Nothing detects a new guard built on text patterns. scripts/ci/business-content.ts and scripts/ci/test-tiers.ts still read source with patterns." }]
+}
+
+impl.Bind(ref.invariant("rust_and_bun_only")) {
+    unverified = [
+        impl.Gap { reason = "No guard refuses a new Python or shell file. The tree still holds legacy scripts in verification, scripts and apps/studio." }
+        impl.Gap { reason = "The Effect boundary lint exists in tools/lint and no task enables it." }
+    ]
+}
+
+impl.Bind(ref.invariant("typed_before_text")) {
+    verified_by = [impl.file("scripts/ci/ael-check.ts", purpose = "Resolves every symbol, file and forbidden dependency in both specs with a pinned AEL release.")]
+    unverified = [impl.Gap { reason = "No budget limits Markdown, and no tool notices a rule that is copied into a second document." }]
+}
+
+impl.Bind(ref.invariant("code_without_narration")) {
+    verified_by = [
+        impl.symbol("doc_attributes_require_a_consumer_or_doctest", file = "crates/norn-skeleton-guard/src/comments.rs")
+        impl.file("tools/lint/comments.json", purpose = "Refuses comments in TypeScript and JavaScript.")
+        impl.file("scripts/ci/name-gate.ts", purpose = "Refuses private terms and process residue in files, commits and pull requests.")
+    ]
+    unverified = [
+        impl.Gap { reason = "The name gate does not look for co-author trailers or generated-by footers." }
+        impl.Gap { reason = "An allow or expect attribute passes when it states a reason. No baseline makes their number shrink." }
     ]
 }
