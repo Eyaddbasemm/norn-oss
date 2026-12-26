@@ -815,7 +815,13 @@ impl<E: SqlEngine> HostStore<E> {
         let Ok(mut live) = self.live_search.try_borrow_mut() else {
             return;
         };
-        if live.external.is_some() && live.note(&self.model, batch, body).is_none() {
+        let marks = live.external.is_some() || live.rules == self.model.model_hash();
+        if marks && live.note(&self.model, batch, body).is_some() {
+            return;
+        }
+        let before = body.commit_seq.saturating_sub(1);
+        live.restart(None, self.model.model_hash().to_owned(), before);
+        if live.note(&self.model, batch, body).is_none() {
             live.restart(None, String::new(), 0);
         }
     }
@@ -830,7 +836,13 @@ impl<E: SqlEngine> HostStore<E> {
         let rules = self.counting_rules()?;
         let head = self.served_reader().head_commit_seq()?;
         let mut live = self.live_search.borrow_mut();
-        if !live.follows(external, &rules, head) {
+        if live.external.is_none()
+            && live.rules == self.model.model_hash()
+            && live.through == head
+        {
+            live.external = Some(external);
+            live.rules = rules;
+        } else if !live.follows(external, &rules, head) {
             live.restart(Some(external), rules, head);
         }
         Ok(true)
