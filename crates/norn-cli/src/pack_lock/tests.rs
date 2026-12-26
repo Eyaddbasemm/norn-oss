@@ -218,7 +218,7 @@ fn editable_app() -> World {
     );
     app.remote(
         "norn.json",
-        r#"{"sources":["authoring"],"renderer":true,"scope":{"orgId":"other","environmentId":"other"}}"#,
+        r#"{"sources":["authoring"],"scope":{"orgId":"other","environmentId":"other"}}"#,
     );
     app.remote("exact/view.contract", "view");
     app.remote("authoring/catalog.ts", r#"import { Norn, T } from "@norn/authoring/v2"
@@ -260,6 +260,11 @@ export const Sample = Norn.object(demo,{name:"Sample",implements:["core.Process"
 #[test]
 fn explicit_installed_inputs_obey_the_consuming_scope_and_layout() {
     let app = editable_app();
+    app.remote(
+        "norn.json",
+        r#"{"sources":["authoring"],"renderer":true,"scope":{"orgId":"other","environmentId":"other"}}"#,
+    );
+    commit_all(&app.upstream, "shared renderer");
     app.added();
     let pack = app.project.join("packs/hr");
     let file = pack.join("authoring/../authoring/catalog.ts");

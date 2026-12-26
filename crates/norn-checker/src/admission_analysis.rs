@@ -489,9 +489,10 @@ mod tests {
     }
 
     #[test]
-    fn anchor_collapse_needs_three_distinct_shapes_on_three_quarters_of_one_foundation_root() {
+    fn anchor_collapse_needs_three_distinct_shapes_on_three_quarters_of_bare_process() {
         let base = [
             interface("core.Process", &[], false),
+            interface("core.Agent", &[], false),
             interface("core.Resource", &[], false),
             interface("steps.Stage", &["core.Process"], false),
             interface("canon.Catalog", &[], false),
@@ -503,6 +504,7 @@ mod tests {
                     ("core.Process", false),
                     ("steps.Stage", true),
                     ("canon.Catalog", true),
+                    ("core.Agent", true),
                 ] {
                     let mut candidates = Vec::new();
                     for index in 0..collapsed {
@@ -542,8 +544,19 @@ mod tests {
             ("custom", true),
             ("owner differs", true),
             ("s e p a r a t e   o w n e r", true),
-            ("a completely separate and different custom object type", true),
-            ("Records have different owners.", false),
+            (
+                "a completely separate and different custom object type",
+                true,
+            ),
+            ("This object is not a duplicate", true),
+            ("These are separate business objects", true),
+            ("TODO explain the difference later", true),
+            ("aaaaaaaaaaaaaaaaaaaa", true),
+            ("aaaaaaaaaaaa bbbbbbbbbbbb", true),
+            ("retention retention retention", true),
+            ("مختلف ومنفصل تماما عن الاخر", true),
+            ("مختلف ومنفصل تمامًا عن الآخر", true),
+            ("Owners and retention rules differ.", false),
             ("Independently governed", false),
             ("سجلات تخضع لجهة رقابية مستقلة", false),
         ] {

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use norn_api::kernel_set::AccessFinding;
 use serde_json::Value;
 
-use crate::authoring::base_packs::AnchoringPolicy;
+use crate::authoring::base_packs::{AnchoringPolicy, ManifestPolicy};
 use crate::authoring::{CommandOutput, ExplicitScope};
 use crate::cache;
 
@@ -14,6 +14,7 @@ enum CheckRule {
     StrictAnchoring,
     StructuralDuplicates,
     AnchoringOptOut,
+    SharedRenderer,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -55,13 +56,16 @@ impl CheckPolicy {
         false
     }
 
-    pub(crate) fn with_manifest(mut self, anchoring: AnchoringPolicy) -> Self {
-        if anchoring == AnchoringPolicy::Strict {
+    pub(crate) fn with_manifest(mut self, manifest: ManifestPolicy) -> Self {
+        if manifest.anchoring == AnchoringPolicy::Strict {
             self.0.insert(CheckRule::StrictAnchoring);
-        } else if anchoring == AnchoringPolicy::OptedOut
+        } else if manifest.anchoring == AnchoringPolicy::OptedOut
             && !self.0.contains(&CheckRule::StrictAnchoring)
         {
             self.0.insert(CheckRule::AnchoringOptOut);
+        }
+        if manifest.renderer {
+            self.0.insert(CheckRule::SharedRenderer);
         }
         if self.0.contains(&CheckRule::StrictAnchoring) {
             self.0.insert(CheckRule::StructuralDuplicates);
@@ -98,6 +102,7 @@ impl CheckPolicy {
                         CheckRule::StrictAnchoring => enforce_strict_anchoring(output),
                         CheckRule::StructuralDuplicates => structural::enforce(output),
                         CheckRule::AnchoringOptOut => warn_anchoring_opt_out(output),
+                        CheckRule::SharedRenderer => warn_shared_renderer(output),
                     };
                 }
                 Ok::<_, String>((output.stdout, output.exit_code == 0))
@@ -515,7 +520,7 @@ fn enforce_strict_anchoring(mut output: CommandOutput) -> CommandOutput {
     output
 }
 
-fn warn_anchoring_opt_out(mut output: CommandOutput) -> CommandOutput {
+fn warn_policy(mut output: CommandOutput, code: &str, message: &str, fix: &str) -> CommandOutput {
     let Ok(mut report) = serde_json::from_str::<Value>(&output.stdout) else {
         return output;
     };
@@ -523,14 +528,32 @@ fn warn_anchoring_opt_out(mut output: CommandOutput) -> CommandOutput {
         &mut report,
         vec![serde_json::json!({
             "severity": "warning",
-            "code": "anchoring.policy.strict_opt_out",
+            "code": code,
             "artifactId": Value::Null,
-            "message": "norn.json sets strictAnchoring to false, so unanchored objects and structural duplicates do not refuse the project",
-            "fix": "Remove strictAnchoring from norn.json, set foundation to true or name a base pack, and anchor every object.",
+            "message": message,
+            "fix": fix,
         })],
     );
     output.stdout = report.to_string();
     output
+}
+
+fn warn_anchoring_opt_out(output: CommandOutput) -> CommandOutput {
+    warn_policy(
+        output,
+        "anchoring.policy.strict_opt_out",
+        "norn.json sets strictAnchoring to false, so unanchored objects do not refuse the project and structural duplicates do so only with --forbid-structural-duplicates",
+        "Remove strictAnchoring from norn.json, set foundation to true or name a base pack, and anchor every object.",
+    )
+}
+
+fn warn_shared_renderer(output: CommandOutput) -> CommandOutput {
+    warn_policy(
+        output,
+        "project.policy.shared_renderer",
+        "norn.json sets renderer to true, so renderer source and host runtime modules do not refuse the project",
+        "Remove renderer from norn.json unless this project is the shared renderer.",
+    )
 }
 
 fn anchoring_unavailable(reason: &str) -> Value {

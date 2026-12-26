@@ -69,7 +69,7 @@
       "message": "mapping {$mapping} map {$map} targets object type {$target} without core.Observation or core.Evidence ancestry"
     },
     "anchoring.domain.anchor_collapse": {
-      "message": "domain {$domain} anchors {$collapsed} of {$total} object types directly to {$anchor} although their fields and lifecycles differ"
+      "message": "domain {$domain} anchors {$collapsed} of {$total} object types directly to core.Process although their fields and lifecycles differ"
     },
     "anchoring.domain.bare_process_escape": {
       "message": "domain object type {$object_type} anchors only to bare core.Process without L2 extension or REA, agent, interval, governance, or agreement semantics"
@@ -93,7 +93,7 @@
       "message": "domain object type {$object_type} duplicates an approval or review lifecycle without composing gov.Approval, gov.Inspection, core.Commitment, or agree.Agreement"
     },
     "anchoring.policy.strict_opt_out": {
-      "message": "norn.json sets strictAnchoring to false, so unanchored objects and structural duplicates do not refuse the project"
+      "message": "norn.json sets strictAnchoring to false, so unanchored objects do not refuse the project and structural duplicates do so only with --forbid-structural-duplicates"
     },
     "artifact_set.access.subtype_read_intersection": {
       "message": "Read access granted on `{$subtype}` also requires a grant on each governing type. Missing roles: {$conflicts}"
@@ -1882,6 +1882,9 @@
     },
     "policy.validation.invalid_payload": {
       "message": "PolicyIR payload is invalid at {$path}: {$detail}"
+    },
+    "project.policy.shared_renderer": {
+      "message": "norn.json sets renderer to true, so renderer source and host runtime modules do not refuse the project"
     },
     "property_type.validation.bound_exceeds_scale": {
       "message": "{$member} {$bound} has more fraction digits than the declared scale {$scale}"

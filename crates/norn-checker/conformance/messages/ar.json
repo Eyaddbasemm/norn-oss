@@ -91,7 +91,7 @@
       "review": "needs_review"
     },
     "anchoring.domain.anchor_collapse": {
-      "message": "يربط النطاق {$domain} عدد {$collapsed} من أصل {$total} من أنواع الكائنات مباشرة بالواجهة {$anchor} رغم اختلاف حقولها ودورات حياتها",
+      "message": "يربط النطاق {$domain} عدد {$collapsed} من أصل {$total} من أنواع الكائنات مباشرة بالواجهة core.Process رغم اختلاف حقولها ودورات حياتها",
       "review": "needs_review"
     },
     "anchoring.domain.bare_process_escape": {
@@ -122,7 +122,7 @@
       "review": "needs_review"
     },
     "anchoring.policy.strict_opt_out": {
-      "message": "يضبط norn.json الخيار strictAnchoring على false، لذلك لا يُرفض المشروع بسبب الكائنات غير المرتبطة بأساس أو التكرارات البنيوية",
+      "message": "يضبط norn.json الخيار strictAnchoring على false، لذلك لا تؤدي الكائنات غير المرتبطة بأساس إلى رفض المشروع، ولا تؤدي التكرارات البنيوية إلى رفضه إلا مع --forbid-structural-duplicates",
       "review": "needs_review"
     },
     "artifact_set.access.subtype_read_intersection": {
@@ -2507,6 +2507,10 @@
     },
     "policy.validation.invalid_payload": {
       "message": "حمولة PolicyIR غير صالحة عند {$path}: {$detail}",
+      "review": "needs_review"
+    },
+    "project.policy.shared_renderer": {
+      "message": "يضبط norn.json الخيار renderer على true، لذلك لا يؤدي مصدر العارض ولا وحدات بيئة تشغيل المضيف إلى رفض المشروع",
       "review": "needs_review"
     },
     "property_type.validation.bound_exceeds_scale": {

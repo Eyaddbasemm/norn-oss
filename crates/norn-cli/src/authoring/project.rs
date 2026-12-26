@@ -161,12 +161,21 @@ pub(super) fn scan_sources(
 struct Layout {
     findings: Vec<Value>,
     renderers: Vec<PathBuf>,
+    hosts: Vec<(String, String)>,
 }
 
 impl Layout {
     fn report(&mut self, file: &str, code: &str, message: &str) {
         self.findings
             .push(json!({"code": code, "severity": "error", "file": file, "message": message}));
+    }
+
+    fn report_stack(&mut self, file: &str, dependency: &str) {
+        self.report(
+            file,
+            "NORN-PROJECT-STACK",
+            &format!("Store records and serve requests through Norn instead of {dependency}."),
+        );
     }
 }
 
@@ -176,11 +185,14 @@ pub(super) fn check_layout(
 ) -> Result<(), AuthoringFailure> {
     let mut layout = Layout::default();
     visit(root, Path::new(""), 0, budget, &mut layout).map_err(AuthoringFailure::Io)?;
-    let renderers = std::mem::take(&mut layout.renderers);
-    if !renderers.is_empty() {
-        let shared = shared_renderers(root, budget).map_err(AuthoringFailure::Io)?;
-        for file in renderers {
-            if !shared.iter().any(|dir| file.starts_with(dir)) {
+    let settled = layout.renderers.is_empty() && layout.hosts.is_empty();
+    if !settled && !shared_renderer(root, budget)? {
+        for (file, module) in std::mem::take(&mut layout.hosts) {
+            layout.report_stack(&file, &module);
+        }
+        let locked = locked_sources(root, budget).map_err(AuthoringFailure::Io)?;
+        for file in std::mem::take(&mut layout.renderers) {
+            if !locked.iter().any(|dir| file.starts_with(dir)) {
                 layout.report(
                     &display_posix_path(&file),
                     "NORN-PROJECT-UI",
@@ -201,21 +213,19 @@ pub(super) fn check_layout(
     ))
 }
 
-fn shared_renderers(
+fn shared_renderer(
+    root: &TrustedDir,
+    budget: &mut InvocationBudget,
+) -> Result<bool, AuthoringFailure> {
+    let (_, policy) = super::base_packs::read_manifest_check_options_from_dir(root, budget)
+        .map_err(AuthoringFailure::Io)?;
+    Ok(policy.renderer)
+}
+
+fn locked_sources(
     root: &TrustedDir,
     budget: &mut InvocationBudget,
 ) -> Result<Vec<PathBuf>, String> {
-    if let Some(raw) = root.try_read_regular_file_rel(Path::new("norn.json"), budget)? {
-        let manifest: Value =
-            serde_json::from_str(&raw).map_err(|error| format!("norn.json: {error}"))?;
-        if let Some(flag) = manifest.get("renderer").filter(|flag| !flag.is_null())
-            && flag
-                .as_bool()
-                .ok_or("norn.json: `renderer` must be a boolean")?
-        {
-            return Ok(vec![PathBuf::new()]);
-        }
-    }
     match root.try_read_regular_file_rel(Path::new("norn-packs.lock.json"), budget)? {
         Some(raw) => crate::pack_lock::project_sources(raw.as_bytes()),
         None => Ok(Vec::new()),
@@ -280,11 +290,11 @@ fn inspect(
             "NORN-PROJECT-CI",
             "Remove the container, compiler or build file. The released Norn runtime builds and runs the project.",
         );
-    } else if extension == "py" {
+    } else if is_python_file(&basename, extension) {
         layout.report(
             &file,
             "NORN-PROJECT-STACK",
-            "Declare the rule, import or calculation in Norn instead of a Python file.",
+            "Declare the rule, import or calculation in Norn instead of a separate Python program.",
         );
     } else if matches!(
         extension,
@@ -314,12 +324,13 @@ fn inspect(
                     layout.report(
                         &file,
                         "NORN-PROJECT-CI",
-                        &format!("Remove the {script} script. The released Norn runtime needs no Cargo or Docker step."),
+                        &format!("Remove the {script} script. The released Norn runtime needs no compiler or container step."),
                     );
                 }
                 norn_authoring::ProjectDependencies {
                     ui: package_dependency(&package, norn_authoring::is_ui_dependency),
                     stack: package_dependency(&package, norn_authoring::is_stack_dependency),
+                    host: None,
                 }
             }
             _ => norn_authoring::scan_project_dependencies(&basename, &content)
@@ -343,24 +354,28 @@ fn report_dependencies(
         );
     }
     if let Some(dependency) = found.stack {
-        layout.report(
-            file,
-            "NORN-PROJECT-STACK",
-            &format!("Store records and serve requests through Norn instead of {dependency}."),
-        );
+        layout.report_stack(file, &dependency);
     }
+    if let Some(module) = found.host {
+        layout.hosts.push((file.to_owned(), module));
+    }
+}
+
+fn is_python_file(name: &str, extension: &str) -> bool {
+    matches!(extension, "py" | "ipynb") || matches!(name, "pyproject.toml" | "requirements.txt")
 }
 
 fn is_build_file(name: &str, extension: &str) -> bool {
     let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
-    matches!(stem, "dockerfile" | "containerfile")
+    let document = matches!(extension, "md" | "mdx" | "txt" | "rst" | "adoc");
+    (matches!(stem, "dockerfile" | "containerfile") && !document)
         || matches!(extension, "dockerfile" | "containerfile" | "rs")
         || matches!(
             name,
-            "cargo.toml" | "makefile" | "gnumakefile" | "justfile" | ".justfile"
+            "cargo.toml" | "go.mod" | "makefile" | "gnumakefile" | "justfile" | ".justfile"
         )
         || (matches!(extension, "yml" | "yaml")
-            && (stem == "compose" || stem.starts_with("docker-compose")))
+            && (matches!(stem, "compose" | "taskfile") || stem.starts_with("docker-compose")))
 }
 
 fn is_pipeline(path: &str, name: &str, ext: &str) -> bool {
@@ -395,12 +410,35 @@ fn package_script(package: &Value) -> Option<&str> {
     let scripts = package.get("scripts")?.as_object()?;
     scripts
         .iter()
-        .find(|(_, command)| {
-            command
-                .as_str()
-                .is_some_and(|text| text.contains("cargo ") || text.contains("docker "))
-        })
+        .find(|(_, command)| command.as_str().is_some_and(runs_build_tool))
         .map(|(name, _)| name.as_str())
+}
+
+pub(super) fn runs_build_tool(script: &str) -> bool {
+    script
+        .split(['&', '|', ';', '(', ')', '`', '\n'])
+        .filter_map(|command| {
+            command
+                .split_whitespace()
+                .map(|word| word.trim_matches(['"', '\'']))
+                .find(|word| !is_command_prefix(word))
+        })
+        .any(|word| {
+            let program = word.rsplit('/').next().unwrap_or(word);
+            matches!(
+                program,
+                "cargo" | "docker" | "docker-compose" | "podman" | "make"
+            )
+        })
+}
+
+fn is_command_prefix(word: &str) -> bool {
+    word.starts_with('-')
+        || word.contains('=')
+        || matches!(
+            word,
+            "" | "bash" | "command" | "cross-env" | "env" | "exec" | "sh" | "sudo" | "time"
+        )
 }
 
 fn package_dependency(package: &Value, matches: fn(&str) -> bool) -> Option<String> {

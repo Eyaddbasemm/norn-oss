@@ -192,6 +192,34 @@ fn a_manifest_is_strict_until_it_opts_out_with_a_warning() -> TestResult {
 }
 
 #[test]
+fn a_shared_renderer_is_admitted_only_with_a_warning() -> TestResult {
+    let ws = TempWorkspace::new("shared-renderer")?;
+    ws.write("src/alpha.ts", &module("alpha", "WorkItem", "", BASE_PROPS))?;
+    ws.write("view/card.contract", "view")?;
+    ws.write("host/store.ts", "import { Database } from 'bun:sqlite'")?;
+    let mut doc: Value = serde_json::from_str(&manifest(None))?;
+    for renderer in [false, true] {
+        doc["renderer"] = json!(renderer);
+        ws.write("norn.json", &doc.to_string())?;
+        let (out, report) = exec_check(&ws, &["norn", "check", "--json"])?;
+        assert_eq!(out.exit_code, u8::from(!renderer), "{report}");
+        let warning = report
+            .pointer("/diagnostics/diagnostics")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["code"] == "project.policy.shared_renderer")
+            });
+        assert_eq!(warning.is_some(), renderer, "{report}");
+        assert!(
+            warning.is_none_or(|row| row["severity"] == "warning"),
+            "{report}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn forbid_structural_duplicates_checks_authored_base_original_and_waiver() -> TestResult {
     let ws = TempWorkspace::new("struct-dup-base")?;
     let pair = ("base_duplicate", "beta.TaskCard", "alpha.WorkItem");

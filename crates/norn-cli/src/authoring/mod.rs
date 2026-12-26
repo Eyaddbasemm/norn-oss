@@ -302,8 +302,7 @@ pub(crate) fn read_norn_manifest_from_dir(
             }
         }
     }
-    let _validated_strict_anchoring =
-        base_packs::parse_manifest_strict_anchoring(&parsed, &manifest_display)?;
+    let _validated_policy = base_packs::parse_manifest_policy(&parsed, &manifest_display)?;
     let _validated_foundation = base_packs::parse_manifest_foundation(&parsed, &manifest_display)?;
     let org_id = parsed
         .pointer("/scope/orgId")
@@ -839,14 +838,14 @@ pub(crate) fn execute_check_source_run(
         Err(failure) => return failure.into_output().into(),
     };
     let start_dir = project::start_dir(&target);
-    let (manifest_base_packs, anchoring, reachability) = match app_root.as_ref() {
+    let (manifest_base_packs, manifest_policy, reachability) = match app_root.as_ref() {
         Some(matched) => {
             match base_packs::read_check_manifest(matched.as_dir(start_dir), &mut budget) {
                 Ok(options) => options,
                 Err(err) => return CommandOutput::usage_or_io_error(&err).into(),
             }
         }
-        None => (Vec::new(), base_packs::AnchoringPolicy::Unset, None),
+        None => (Vec::new(), base_packs::ManifestPolicy::default(), None),
     };
     let (resolved_org, resolved_env, manifest) =
         match resolve_check_source_scope(&target, app_root.as_ref(), req, &mut budget) {
@@ -930,7 +929,7 @@ pub(crate) fn execute_check_source_run(
     {
         return relationship_reachability::refusal(&error).into();
     }
-    let effective_policy = policy.with_manifest(anchoring);
+    let effective_policy = policy.with_manifest(manifest_policy);
     base_packs::run_checked_with_context(
         &effective_policy,
         &artifacts_json,

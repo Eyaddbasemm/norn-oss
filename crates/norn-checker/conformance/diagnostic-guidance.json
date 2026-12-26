@@ -89,7 +89,7 @@
   },
   {
     "code": "anchoring.domain.anchor_collapse",
-    "fix": "Anchor each object type to the interface that states what it is, such as core.Resource, core.Agent, core.EconomicEvent, core.Commitment or core.Observation. Keep core.Process only for records that are processes."
+    "fix": "Keep core.Process only for records that are processes. Anchor every other object type to the interface that states what it is, such as core.Resource, core.Agent, core.EconomicEvent, core.Commitment or core.Observation."
   },
   {
     "code": "anchoring.domain.bare_process_escape",
@@ -105,7 +105,7 @@
   },
   {
     "code": "anchoring.domain.thin_waiver",
-    "fix": "State the concrete difference in at least 20 characters, such as another owner, retention rule or approval path. Otherwise reuse or extend the named object type."
+    "fix": "State the concrete difference in at least 20 characters with at least two specific words, such as another owner, retention rule or approval path. Otherwise reuse or extend the named object type."
   },
   {
     "code": "anchoring.domain.unanchored_object",
@@ -2506,6 +2506,10 @@
   {
     "code": "policy.validation.invalid_payload",
     "fix": "Fix the PolicyIR payload at the reported path to match the access or governance policy schema."
+  },
+  {
+    "code": "project.policy.shared_renderer",
+    "fix": "Remove renderer from norn.json unless this project is the shared renderer."
   },
   {
     "code": "property_type.validation.bound_exceeds_scale",

@@ -77,6 +77,7 @@ fn call_module_specifier(node: P<Node>) -> Option<P<Node>> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectDependencies {
     pub ui: Option<String>,
+    pub host: Option<String>,
     pub stack: Option<String>,
 }
 
@@ -88,6 +89,10 @@ pub fn is_ui_dependency(specifier: &str) -> bool {
 #[must_use]
 pub fn is_stack_dependency(specifier: &str) -> bool {
     names_package(specifier, stack_package)
+}
+
+fn is_host_module(specifier: &str) -> bool {
+    matches!(specifier, "bun:sqlite" | "node:sqlite" | "node:http")
 }
 
 fn names_package(specifier: &str, matches: fn(&str) -> bool) -> bool {
@@ -108,8 +113,17 @@ fn names_package(specifier: &str, matches: fn(&str) -> bool) -> bool {
 
 fn stack_package(specifier: &str) -> bool {
     let candidate = specifier.strip_prefix("npm:").unwrap_or(specifier);
-    if let Some(rest) = candidate.strip_prefix("@prisma/client") {
-        return rest.is_empty() || rest.starts_with(['/', '@']);
+    let scoped = [
+        "@prisma/client",
+        "@libsql/client",
+        "@hono/node-server",
+        "@nestjs/core",
+    ];
+    if candidate.starts_with('@') {
+        return scoped
+            .iter()
+            .filter_map(|name| candidate.strip_prefix(*name))
+            .any(|rest| rest.is_empty() || rest.starts_with(['/', '@']));
     }
     matches!(
         candidate.split(['/', '@']).next(),
@@ -117,7 +131,15 @@ fn stack_package(specifier: &str) -> bool {
             "better-sqlite3"
                 | "sqlite3"
                 | "pg"
+                | "postgres"
+                | "mysql"
                 | "mysql2"
+                | "mongodb"
+                | "mongoose"
+                | "knex"
+                | "kysely"
+                | "typeorm"
+                | "sequelize"
                 | "duckdb"
                 | "drizzle-orm"
                 | "prisma"
@@ -289,6 +311,7 @@ pub fn scan_project_dependencies(
     {
         let (recovered, _) = scan_ts_syntax(source, "/input.tsx", Some(&angles), &mut remaining)?;
         found.ui = recovered.ui;
+        found.host = found.host.or(recovered.host);
         found.stack = found.stack.or(recovered.stack);
     }
     Ok(found)
@@ -331,11 +354,14 @@ fn scan_ts_syntax(
             if found.ui.is_none() && is_ui_dependency(name) {
                 found.ui = Some(name.to_owned());
             }
+            if found.host.is_none() && is_host_module(name) {
+                found.host = Some(name.to_owned());
+            }
             if found.stack.is_none() && is_stack_dependency(name) {
                 found.stack = Some(name.to_owned());
             }
         }
-        if found.ui.is_some() && found.stack.is_some() {
+        if found.ui.is_some() && found.host.is_some() && found.stack.is_some() {
             break;
         }
         if record {
@@ -586,6 +612,7 @@ mod tests {
         ] {
             let expected = ProjectDependencies {
                 ui: ui.map(str::to_owned),
+                host: None,
                 stack: stack.map(str::to_owned),
             };
             assert_eq!(
@@ -596,6 +623,27 @@ mod tests {
         }
         for name in ["pgx", "@types/pg", "expressive", "@prisma/clients"] {
             assert!(!is_stack_dependency(name), "{name}");
+        }
+        for name in [
+            "postgres",
+            "mysql",
+            "mongodb",
+            "mongoose",
+            "knex",
+            "kysely",
+            "typeorm",
+            "sequelize",
+            "@libsql/client/web",
+            "@hono/node-server@1",
+            "@nestjs/core",
+        ] {
+            assert!(is_stack_dependency(name), "{name}");
+        }
+        for name in ["bun:sqlite", "node:sqlite", "node:http"] {
+            let source = format!("import {{ open }} from '{name}'\nimport pg from 'pg'");
+            let found = scan_project_dependencies("entry.ts", &source).unwrap();
+            assert_eq!(found.host.as_deref(), Some(name));
+            assert_eq!(found.stack.as_deref(), Some("pg"));
         }
     }
 

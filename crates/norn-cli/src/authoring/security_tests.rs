@@ -116,12 +116,34 @@ fn project_layout_is_checked_before_source_and_artifact_admission() {
 }
 
 #[test]
+fn build_tools_are_found_as_commands_not_as_text() {
+    for (script, expected) in [
+        ("cargo build", true),
+        ("cd engine && cargo", true),
+        ("RUST_LOG=info /usr/bin/cargo test", true),
+        ("docker compose up", true),
+        ("docker-compose up", true),
+        ("sudo podman run app", true),
+        ("sh -c 'make all'", true),
+        ("norn check; make", true),
+        ("norn check --source packs/air-cargo --json", false),
+        ("norn test scenarios/docker now", false),
+        ("echo \"make it\"", false),
+        ("cargo-free run", false),
+        ("", false),
+    ] {
+        let found = super::project::runs_build_tool(script);
+        assert_eq!(found, expected, "{script}");
+    }
+}
+
+#[test]
 fn project_layout_names_every_separate_stack_file() {
     crate::test_support::assert_hegel(1, |_tc| {
         let ws = TempWorkspace::new("separate-stack")?;
         ws.write("norn.json", &manifest_json("demo", &["src"], false))?;
         for (file, content) in [
-            ("docs/Dockerfiles.md", "FROM scratch"),
+            ("docs/Dockerfile.md", "FROM scratch"),
             ("config/compose.json", "{}"),
             ("lib/express.ts", "export { route } from './pg'"),
             ("app/package.json", r#"{"scripts":{"check":"norn check"}}"#),
@@ -138,6 +160,8 @@ fn project_layout_names_every_separate_stack_file() {
             ("engine/src/main.rs", "", "NORN-PROJECT-CI"),
             ("Makefile", "", "NORN-PROJECT-CI"),
             ("justfile", "", "NORN-PROJECT-CI"),
+            ("Taskfile.yml", "", "NORN-PROJECT-CI"),
+            ("engine/go.mod", "", "NORN-PROJECT-CI"),
             (
                 "engine/package.json",
                 r#"{"scripts":{"build":"cargo build"},"devDependencies":{"prisma":"6"}}"#,
@@ -145,6 +169,14 @@ fn project_layout_names_every_separate_stack_file() {
             ),
             ("engine/package.json", "", "NORN-PROJECT-STACK"),
             ("jobs/load.py", "", "NORN-PROJECT-STACK"),
+            ("jobs/study.ipynb", "", "NORN-PROJECT-STACK"),
+            ("jobs/pyproject.toml", "", "NORN-PROJECT-STACK"),
+            ("jobs/requirements.txt", "", "NORN-PROJECT-STACK"),
+            (
+                "host/store.ts",
+                "import { Database } from 'bun:sqlite'",
+                "NORN-PROJECT-STACK",
+            ),
             (
                 "server/store.ts",
                 "import Database from 'better-sqlite3'",
@@ -186,7 +218,9 @@ fn project_layout_names_every_separate_stack_file() {
                 .collect();
             let expected: BTreeSet<_> = separate
                 .iter()
-                .filter(|(file, ..)| !(exempt && file.starts_with("view/")))
+                .filter(|(file, ..)| {
+                    !(exempt && (file.starts_with("view/") || file.starts_with("host/")))
+                })
                 .map(|&(file, _, code)| (file, code))
                 .collect();
             assert_eq!(found, expected);

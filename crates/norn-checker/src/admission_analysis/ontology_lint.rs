@@ -1,55 +1,87 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use norn_ir::{InterfaceName, ObjectTypeDef};
+use norn_ir::ObjectTypeDef;
 use serde_json::{Value, json};
 
 use super::Ancestry;
 
 const MIN_COLLAPSED: usize = 3;
 const MIN_REASON_CHARACTERS: usize = 20;
-const FOUNDATION_PREFIX: &str = "core.";
-const GENERIC_WORDS: [&str; 64] = [
+const MIN_SPECIFIC_WORDS: usize = 2;
+const PROCESS: &str = "core.Process";
+const GENERIC_WORDS: &[&str] = &[
     "a",
+    "actual",
+    "actually",
+    "all",
+    "also",
     "an",
     "and",
     "another",
     "are",
     "as",
     "because",
+    "between",
     "both",
+    "business",
     "by",
+    "case",
     "class",
+    "clearly",
     "completely",
     "concept",
     "concepts",
     "custom",
     "definition",
+    "differ",
+    "difference",
+    "differences",
     "different",
     "differently",
+    "differs",
     "distinct",
+    "do",
+    "does",
     "domain",
+    "duplicate",
+    "duplicated",
+    "duplicates",
+    "each",
     "entirely",
     "entities",
     "entity",
+    "explain",
+    "explained",
+    "fixme",
     "for",
     "from",
     "has",
     "have",
+    "here",
     "in",
     "intentional",
     "intentionally",
     "is",
     "it",
     "its",
+    "just",
     "kind",
+    "kinds",
+    "later",
     "model",
     "models",
+    "need",
+    "needed",
+    "needs",
     "new",
+    "no",
     "not",
     "object",
     "objects",
     "of",
     "on",
+    "one",
+    "only",
     "or",
     "other",
     "our",
@@ -59,25 +91,95 @@ const GENERIC_WORDS: [&str; 64] = [
     "reason",
     "record",
     "records",
+    "required",
     "same",
     "separate",
     "separately",
+    "should",
+    "so",
+    "something",
     "special",
     "specific",
+    "still",
+    "such",
+    "tbd",
     "that",
     "the",
+    "their",
+    "them",
+    "there",
+    "these",
     "they",
+    "thing",
+    "things",
     "this",
+    "those",
     "to",
+    "todo",
+    "totally",
+    "two",
     "type",
     "types",
     "unique",
+    "use",
+    "used",
     "very",
+    "was",
+    "we",
+    "were",
+    "will",
+    "with",
+    "اختلاف",
+    "اخر",
+    "اخرى",
+    "انواع",
+    "بين",
+    "تماما",
+    "جدا",
+    "جديد",
+    "جديدة",
+    "خاص",
+    "خاصة",
+    "سجل",
+    "سجلات",
+    "شيء",
+    "عن",
+    "غير",
+    "فرق",
+    "فقط",
+    "في",
+    "كائن",
+    "كائنات",
+    "لا",
+    "لاحقا",
+    "ليس",
+    "ليست",
+    "متميز",
+    "متميزة",
+    "مختلف",
+    "مختلفة",
+    "مخصص",
+    "مخصصة",
+    "مستقل",
+    "مع",
+    "مكرر",
+    "مكررة",
+    "مميز",
+    "مميزة",
+    "من",
+    "منفصل",
+    "منفصلة",
+    "نسخة",
+    "نوع",
+    "هذا",
+    "هذه",
+    "هو",
+    "هي",
 ];
 
 struct Candidate {
     artifact_id: String,
-    anchor: Option<InterfaceName>,
+    is_bare_process: bool,
     shape: BTreeSet<String>,
 }
 
@@ -88,11 +190,26 @@ pub(super) struct Lint {
 }
 
 pub(super) fn is_informative(reason: &str) -> bool {
-    reason.chars().filter(|c| !c.is_whitespace()).count() >= MIN_REASON_CHARACTERS
-        && reason
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .any(|word| !GENERIC_WORDS.contains(&word.to_lowercase().as_str()))
+    let words: BTreeSet<_> = reason
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|word| {
+            word.to_lowercase()
+                .replace(['أ', 'إ', 'آ'], "ا")
+                .replace(|c: char| ('\u{64b}'..='\u{652}').contains(&c), "")
+        })
+        .filter(|word| is_specific(word))
+        .collect();
+    words.len() >= MIN_SPECIFIC_WORDS
+        && reason.chars().filter(|c| !c.is_whitespace()).count() >= MIN_REASON_CHARACTERS
+}
+
+fn is_specific(word: &str) -> bool {
+    let letters: BTreeSet<_> = word.chars().collect();
+    let bare = ["وال", "ال", "و"]
+        .iter()
+        .find_map(|prefix| word.strip_prefix(*prefix))
+        .unwrap_or(word);
+    letters.len() > 1 && !GENERIC_WORDS.contains(&word) && !GENERIC_WORDS.contains(&bare)
 }
 
 impl Lint {
@@ -114,10 +231,8 @@ impl Lint {
                 }),
             );
         }
-        let anchor = match (object.implements.as_slice(), &object.extends) {
-            ([only], None) => Some(only.clone()),
-            _ => None,
-        };
+        let is_bare_process = object.extends.is_none()
+            && matches!(object.implements.as_slice(), [only] if only.as_str() == PROCESS);
         let properties = object.properties.iter().map(|item| item.id.as_str());
         let links = object.links.iter().map(|item| item.id.as_str());
         let mut shape: BTreeSet<_> = properties.chain(links).map(str::to_owned).collect();
@@ -133,27 +248,17 @@ impl Lint {
             .or_default()
             .push(Candidate {
                 artifact_id: artifact_id.to_owned(),
-                anchor,
+                is_bare_process,
                 shape,
             });
     }
 
     pub(super) fn report(self, ancestry: &Ancestry) -> Value {
         let mut findings = Vec::new();
-        for (domain, objects) in &self.domains {
-            let mut anchors = BTreeMap::<&str, Vec<&Candidate>>::new();
-            for object in objects {
-                if let Some(anchor) = &object.anchor
-                    && is_foundation_root(ancestry, anchor.as_str())
-                {
-                    anchors.entry(anchor.as_str()).or_default().push(object);
-                }
+        if is_foundation_root(ancestry, PROCESS) {
+            for (domain, objects) in &self.domains {
+                findings.extend(collapse(domain, objects));
             }
-            findings.extend(
-                anchors
-                    .into_iter()
-                    .filter_map(|(anchor, rows)| collapse(domain, anchor, &rows, objects.len())),
-            );
         }
         findings.extend(self.waivers.into_values());
         findings_report(&findings)
@@ -169,24 +274,24 @@ pub(super) fn findings_report(findings: &[Value]) -> Value {
 }
 
 fn is_foundation_root(ancestry: &Ancestry, anchor: &str) -> bool {
-    anchor.starts_with(FOUNDATION_PREFIX)
-        && ancestry.base_names.contains(anchor)
+    ancestry.base_names.contains(anchor)
         && !ancestry.candidate_names.contains(anchor)
         && ancestry.parents.get(anchor).is_some_and(Vec::is_empty)
 }
 
-fn collapse(domain: &str, anchor: &str, rows: &[&Candidate], total: usize) -> Option<Value> {
+fn collapse(domain: &str, objects: &[Candidate]) -> Option<Value> {
+    let rows: Vec<_> = objects.iter().filter(|row| row.is_bare_process).collect();
     let shapes: BTreeSet<_> = rows.iter().map(|row| &row.shape).collect();
-    if shapes.len() < MIN_COLLAPSED || rows.len().saturating_mul(4) < total.saturating_mul(3) {
+    let (collapsed, total) = (rows.len(), objects.len());
+    if shapes.len() < MIN_COLLAPSED || collapsed.saturating_mul(4) < total.saturating_mul(3) {
         return None;
     }
     let artifact_id = rows.iter().map(|row| row.artifact_id.as_str()).min();
-    let collapsed = rows.len();
     Some(json!({
         "severity": "warning",
         "code": "anchoring.domain.anchor_collapse",
         "artifactId": artifact_id,
         "pointer": "/payload/objectType/implements",
-        "message": format!("domain {domain} anchors {collapsed} of {total} object types directly to {anchor} although their fields and lifecycles differ"),
+        "message": format!("domain {domain} anchors {collapsed} of {total} object types directly to {PROCESS} although their fields and lifecycles differ"),
     }))
 }

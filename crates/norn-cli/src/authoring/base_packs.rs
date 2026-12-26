@@ -277,46 +277,47 @@ pub(crate) enum AnchoringPolicy {
     OptedOut,
 }
 
-pub(super) fn parse_manifest_strict_anchoring(
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ManifestPolicy {
+    pub(crate) anchoring: AnchoringPolicy,
+    pub(crate) renderer: bool,
+}
+
+pub(super) fn parse_manifest_policy(
     parsed: &Value,
     manifest_display: &Path,
-) -> Result<AnchoringPolicy, String> {
-    let Some(raw) = parsed.get("strictAnchoring").filter(|raw| !raw.is_null()) else {
-        return Ok(AnchoringPolicy::Strict);
-    };
-    match raw.as_bool() {
-        Some(true) => Ok(AnchoringPolicy::Strict),
-        Some(false) => Ok(AnchoringPolicy::OptedOut),
-        None => Err(format!(
-            "{}: `strictAnchoring` must be a boolean",
-            manifest_display.display()
-        )),
-    }
+) -> Result<ManifestPolicy, String> {
+    let strict = manifest_flag(parsed, manifest_display, "strictAnchoring")?.unwrap_or(true);
+    Ok(ManifestPolicy {
+        anchoring: if strict {
+            AnchoringPolicy::Strict
+        } else {
+            AnchoringPolicy::OptedOut
+        },
+        renderer: manifest_flag(parsed, manifest_display, "renderer")?.unwrap_or(false),
+    })
 }
 
 pub(super) fn parse_manifest_foundation(
     parsed: &Value,
     manifest_display: &Path,
 ) -> Result<bool, String> {
-    let Some(raw) = parsed.get("foundation") else {
-        return Ok(false);
-    };
-    if raw.is_null() {
-        return Ok(false);
+    Ok(manifest_flag(parsed, manifest_display, "foundation")?.unwrap_or(false))
+}
+
+fn manifest_flag(parsed: &Value, display: &Path, key: &str) -> Result<Option<bool>, String> {
+    match parsed.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(format!("{}: `{key}` must be a boolean", display.display())),
     }
-    raw.as_bool().ok_or_else(|| {
-        format!(
-            "{}: `foundation` must be a boolean",
-            manifest_display.display()
-        )
-    })
 }
 
 pub(crate) fn read_manifest_check_options_from_dir(
     app_root: &TrustedDir,
     budget: &mut InvocationBudget,
-) -> Result<(Vec<PathBuf>, AnchoringPolicy), String> {
-    read_manifest_options(app_root, budget).map(|(packs, anchoring, _)| (packs, anchoring))
+) -> Result<(Vec<PathBuf>, ManifestPolicy), String> {
+    read_manifest_options(app_root, budget).map(|(packs, policy, _)| (packs, policy))
 }
 
 pub(super) fn read_check_manifest(
@@ -325,36 +326,36 @@ pub(super) fn read_check_manifest(
 ) -> Result<
     (
         Vec<PathBuf>,
-        AnchoringPolicy,
+        ManifestPolicy,
         Option<super::relationship_reachability::Policy>,
     ),
     String,
 > {
-    let (packs, anchoring, parsed) = read_manifest_options(app_root, budget)?;
-    let policy = parsed
+    let (packs, policy, parsed) = read_manifest_options(app_root, budget)?;
+    let reachability = parsed
         .as_ref()
         .map(super::relationship_reachability::Policy::from_manifest)
         .transpose()?
         .flatten();
-    Ok((packs, anchoring, policy))
+    Ok((packs, policy, reachability))
 }
 
 fn read_manifest_options(
     app_root: &TrustedDir,
     budget: &mut InvocationBudget,
-) -> Result<(Vec<PathBuf>, AnchoringPolicy, Option<Value>), String> {
+) -> Result<(Vec<PathBuf>, ManifestPolicy, Option<Value>), String> {
     let Some(raw) = app_root.try_read_regular_file_rel(Path::new("norn.json"), budget)? else {
-        return Ok((Vec::new(), AnchoringPolicy::Unset, None));
+        return Ok((Vec::new(), ManifestPolicy::default(), None));
     };
     let manifest_display = app_root.display_path().join("norn.json");
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|err| format!("{}: invalid JSON: {err}", manifest_display.display()))?;
     let base_packs = parse_manifest_base_packs(&parsed, &manifest_display)?;
-    let anchoring = parse_manifest_strict_anchoring(&parsed, &manifest_display)?;
+    let policy = parse_manifest_policy(&parsed, &manifest_display)?;
     let foundation = parse_manifest_foundation(&parsed, &manifest_display)?;
     Ok((
         expand_foundation_base(foundation, &base_packs),
-        anchoring,
+        policy,
         Some(parsed),
     ))
 }
