@@ -71,8 +71,9 @@ fn enum_routing() -> Outcome {
             vec![one("c"), Pat::Wild],
         ],
     )?;
-    assert!(analyze_match(&t, DEFAULT_BUDGET)?.overlaps.is_empty());
-    assert!(find_overlaps(&t, DEFAULT_BUDGET)?.is_empty());
+    let none: Vec<[ArmId; 2]> = Vec::new();
+    assert_eq!(analyze_match(&t, DEFAULT_BUDGET)?.overlaps, none);
+    assert_eq!(find_overlaps(&t, DEFAULT_BUDGET)?, none);
     check(
         &t,
         [("a", 0, 1), ("b", 2, 2), ("c", 3, 3)]
