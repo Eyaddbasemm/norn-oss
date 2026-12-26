@@ -231,6 +231,9 @@ impl ActionAuthorizer for Caller<'_> {
     fn reveals_marking(&self, _: &str, marking: &str) -> bool {
         self.cleared && marking == MARKING
     }
+    fn opens_outcome(&self) -> bool {
+        true
+    }
     fn declassifies_marking(&self, _: &str, marking: &str) -> bool {
         self.releases && marking == MARKING
     }
