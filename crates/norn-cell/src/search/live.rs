@@ -1097,8 +1097,8 @@ impl<'a> Shown<'a> {
                 {
                     best = Some(Match {
                         score,
-                        field: *field,
-                        text: *text,
+                        field,
+                        text,
                         start: token.start,
                     });
                 }
