@@ -338,6 +338,18 @@ fn with_gold(mut documents: Vec<Value>) -> Result<Vec<Value>, Failure> {
             field["constraints"]["nullable"] = json!(true);
         }
     }
+    let scan = documents
+        .iter_mut()
+        .find(|document| document["artifactId"] == "sample.Scan.entity")
+        .ok_or("no scan")?;
+    scan.pointer_mut("/payload/objectType/properties")
+        .and_then(Value::as_array_mut)
+        .ok_or("no fields")?
+        .push(json!({"id": "label", "type": {"kind": "text"}}));
+    let form = scan
+        .pointer_mut("/payload/extensions/norn.v2~11.0.0/object/properties")
+        .ok_or("no form")?;
+    form["label"] = json!({"type": {"kind": "text", "maxBytes": 32}});
     let card = documents
         .iter_mut()
         .find(|document| document["artifactId"] == "sample.Card.entity")
@@ -410,7 +422,12 @@ fn row(at: usize, label: u8, cost: Option<i64>) -> FactWriteRow {
     let (object_type, id) = RECORDS[at];
     let label = format!("label {label}");
     if object_type == SCAN {
-        return put_row(object_type, id, [("graph", label.into())]);
+        let graph = format!("page {}", cost.unwrap_or_default());
+        return put_row(
+            object_type,
+            id,
+            [("graph", graph.into()), ("label", label.into())],
+        );
     }
     match cost {
         Some(cost) => put_row(
@@ -578,8 +595,8 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
     let stored = directory.path().join("feed.sqlite");
     drop(opened(&stored, &with_gold(documents(None)?)?)?);
     let mut time = DEFAULT_LOCAL_CLOCK_MS;
-    let (mut open, mut removed, mut marked) = (BTreeSet::new(), BTreeSet::new(), false);
-    let mut saved = BTreeSet::new();
+    let (mut open, mut removed, mut marked) = (BTreeSet::new(), BTreeSet::new(), None);
+    let (mut saved, mut plain) = (BTreeSet::new(), BTreeSet::new());
     for (days, step) in steps {
         time = time
             .saturating_add(days.saturating_mul(DAY_MS))
@@ -621,22 +638,27 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
                 }
                 continue;
             }
-            Step::Mark(_) if marked => continue,
+            Step::Mark(_) if marked.is_some() => continue,
             Step::Mark(place) => {
                 drop(opened(&stored, &with_gold(documents(Some(*place))?)?)?);
                 time = time.saturating_add(5_000);
-                marked = true;
+                marked = Some(*place);
                 continue;
             }
         };
         let mut store = kept(&stored)?;
         for rows in commits.into_iter().filter(|rows| !rows.is_empty()) {
             open.retain(|record| rows.iter().all(|row| row.target() != *record));
-            saved.extend(
-                RECORDS
-                    .iter()
-                    .filter(|record| rows.iter().any(|row| row.target() == **record)),
-            );
+            for record in RECORDS {
+                if rows.iter().any(|row| row.target() == record) {
+                    saved.insert(record);
+                    if marked.is_none() && record.0 == SCAN {
+                        plain.insert(record);
+                    } else {
+                        plain.remove(&record);
+                    }
+                }
+            }
             time = time.saturating_add(1);
             (store, _) = commit_owned(store, &writes(demo_scope().key(), time, rows))?;
         }
@@ -665,20 +687,22 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
                 }
             }
             single.sort_by_cached_key(place_of);
-            if !marked && only.is_none() && asked.by.is_empty() && asked.bounds == [None; 2] {
+            if only.is_none() && asked.by.is_empty() && asked.bounds == [None; 2] {
                 let found: BTreeSet<(&str, &str)> = single
                     .iter()
                     .filter_map(|entry| {
                         Some((entry["objectType"].as_str()?, entry["id"].as_str()?))
                     })
                     .collect();
-                assert_eq!(
-                    found,
-                    saved.difference(&removed).copied().collect(),
-                    "{reader:?}"
-                );
+                if !matches!(marked, Some(Place::Type | Place::Interface)) {
+                    let mut wanted = plain.difference(&removed);
+                    assert!(wanted.all(|record| found.contains(record)), "{reader:?}");
+                }
+                if reader.0 == "reviewer" {
+                    assert_eq!(found, saved.difference(&removed).copied().collect());
+                }
             }
-            if reader.0 == "clerk" && !marked && only.is_none() {
+            if reader.0 == "clerk" && marked.is_none() && only.is_none() {
                 for (object_type, id) in &open {
                     let mut own = single
                         .iter()

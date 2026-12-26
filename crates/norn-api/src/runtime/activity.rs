@@ -78,6 +78,7 @@ impl<E: SqlEngine> CellRuntime<E> {
 #[cfg(all(test, feature = "native", not(target_arch = "wasm32")))]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
     use std::sync::Mutex;
 
     use norn_cell::ObjectRecord;
@@ -86,7 +87,7 @@ mod tests {
     use norn_kernel::{
         CellCommit, CellHost as _, FactKey, FactMutation, FactVersion, FactWrite, LogicalTime,
     };
-    use serde_json::value::RawValue;
+    use serde_json::{Value, value::RawValue};
 
     use super::{ActivityParams, CellRuntime};
     use crate::authz::{ReadCapability, read_denied};
@@ -135,9 +136,9 @@ mod tests {
         outcome.map_err(|refusal| format!("{}: {}", refusal.code, refusal.explanation).into())
     }
 
-    fn written(writes: &[Written]) -> Test<(CellRuntime<NativeEngine>, BTreeMap<String, u64>)> {
+    fn opened(stored: &Path, documents: &[Value]) -> Test<CellRuntime<NativeEngine>> {
         let app_artifacts: Vec<Box<RawValue>> =
-            serde_json::from_str(include_str!("../../tests/fixtures/later_markings.json"))?;
+            serde_json::from_str(&serde_json::to_string(documents)?)?;
         let packs = LocalCellPacks {
             app_artifacts: &app_artifacts,
             ..LocalCellPacks::default()
@@ -146,11 +147,35 @@ mod tests {
             org_id: "org_demo".into(),
             environment_id: "dev".into(),
         };
-        let runtime = said(CellRuntime::open_in_memory(
+        said(CellRuntime::open_file(
+            stored,
             scope,
             DEFAULT_LOCAL_CLOCK_MS,
             &packs,
-        ))?;
+        ))
+    }
+
+    fn written(
+        stored: &Path,
+        writes: &[Written],
+    ) -> Test<(CellRuntime<NativeEngine>, BTreeMap<String, u64>)> {
+        let marked: Vec<Value> =
+            serde_json::from_str(include_str!("../../tests/fixtures/later_markings.json"))?;
+        let mut plain = marked.clone();
+        let card = plain
+            .iter_mut()
+            .find(|document| document.get("artifactId") == Some(&"sample.Card.entity".into()))
+            .ok_or("no card")?;
+        for cost in [
+            "/payload/objectType/properties/0",
+            "/payload/extensions/norn.v2~11.0.0/object/properties/cost",
+        ] {
+            card.pointer_mut(cost)
+                .and_then(Value::as_object_mut)
+                .and_then(|cost| cost.remove("markings"))
+                .ok_or("no marking")?;
+        }
+        let runtime = opened(stored, &plain)?;
         let mut versions = BTreeMap::<String, u64>::new();
         let mut time = DEFAULT_LOCAL_CLOCK_MS;
         let mut cell = said(runtime.host.cell())?;
@@ -181,31 +206,13 @@ mod tests {
             }
         }
         drop(cell);
-        Ok((runtime, versions))
-    }
-
-    fn asked_of(runtime: &CellRuntime<NativeEngine>, reader: &LocalActor) -> String {
-        [
-            "/v1/activity",
-            "/v1/objects/sample.Card/c0",
-            "/v1/objects/sample.Card",
-        ]
-        .map(|path| {
-            let request = super::HttpRequest {
-                method: "GET".into(),
-                path: path.into(),
-                query: "orgId=org_demo&environmentId=dev".into(),
-                headers: BTreeMap::new(),
-                body: String::new(),
-            };
-            let answer = runtime.dispatch(&request, Some(reader));
-            format!("{path} {} {}", answer.status, answer.body)
-        })
-        .join("\n")
+        drop(runtime);
+        Ok((opened(stored, &marked)?, versions))
     }
 
     fn charged_for_each_walked_version(writes: &[Written], unseen: &BTreeSet<String>) -> Test {
-        let (runtime, versions) = written(writes)?;
+        let directory = tempfile::tempdir()?;
+        let (runtime, versions) = written(&directory.path().join("cards.sqlite"), writes)?;
         let work: u64 = versions
             .iter()
             .filter(|(id, _)| !unseen.contains(*id))
@@ -249,12 +256,7 @@ mod tests {
                         .filter_map(|entry| entry.get("id")?.as_str())
                         .collect();
                     let readable = versions.keys().filter(|id| !unseen.contains(*id));
-                    assert_eq!(
-                        seen,
-                        readable.map(String::as_str).collect(),
-                        "{page} {}",
-                        asked_of(&runtime, &reader)
-                    );
+                    assert_eq!(seen, readable.map(String::as_str).collect());
                 }
                 Err(refusal) => {
                     assert_eq!(refusal.code, "activity.range_too_wide");
