@@ -400,7 +400,7 @@ style.AntiPattern("cards_for_a_collection") {
     law = ref.invariant("data_shape_picks_the_view")
     signal = "A pill switcher or card row bound to a query, or a layout that names individual records."
     instead = "Bind the query to a list with detail or a table, and keep pills for a declared enum."
-    caught_by = "ci_guard"
+    caught_by = "review"
     scope = [ref.component("downstream_app"), ref.component("studio")]
 }
 

@@ -99,3 +99,5 @@ Use the existing signed session for reads, preflight and commit, or `withSignedC
 Apps, packs and SDK consumers have **no CI, no build and no separate frontend or login**. If the runtime lacks something, record a shared gap and leave the feature visibly unavailable. For screens follow [norn-ui-authoring](../norn-ui-authoring/SKILL.md).
 
 Report what was admitted, sampled at runtime, proved or left unknown, with the assumptions of any proof.
+
+Worked references in the engine checkout: `packs/README.md` for packs and `tools/norn-ts/examples/signed-project.ts` for a signed trial.

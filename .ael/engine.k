@@ -120,7 +120,7 @@ style.Law("law_6_no_theater") {
     category = "safety"
     title = "Law 6: no verification theater"
     statement = "Every assurance claim names one of six evidence classes, and no proof repeats its own code or accepts a precomputed boolean."
-    description = "The classes are checked proof, exhaustive finite, structural, runtime enforced, sampled and unknown. The assurance report keeps release_composition at not-implemented, so nobody may say that Norn as a whole is proved."
+    description = "The classes are checked proof, exhaustive finite, structural, runtime enforced, sampled and unknown. The assurance report keeps release_composition at not-implemented, so nobody may say that Norn as a whole is proved. Nobody may invent a micro-layer to show an empty gap list, or count unit or route membership as proof of a whole journey."
     scope = [ref.component("assurance"), ref.component("guard"), ref.component("engine_ci")]
 }
 
@@ -191,7 +191,7 @@ style.Rule("fast_pr_brutal_nightly") {
     statement = "Pull request CI checks only what the change can affect and aims for under five minutes, while nightly and release runs use the full search budget."
     description = """
     Pull requests run guards, affected fast checks and proofs on warm machine images. Nightly and release run Hegel with 2,000 cases,
-    the 2,000-seed VOPR sweep, exhaustive interleavings and cargo-mutants. A test that a run leaves out is listed with its reason.
+    the 2,000-seed VOPR sweep and exhaustive interleavings. Only nightly.yml runs cargo-mutants. A test that a run leaves out is listed with its reason.
     A low-iteration property run on a pull request is not a substitute for the deep run.
     """
     scope = [ref.component("engine_ci")]
@@ -202,7 +202,7 @@ style.Rule("sealed_states_not_flags") {
     category = "safety"
     title = "Sealed typestates and explicit enums"
     statement = "A lifecycle or capability is a private-constructor witness or a named enum, never two booleans, an option pair or a wildcard dispatch arm."
-    description = "A bypass must fail in rustc. The set of syn matchers in the guard is frozen, because a new one means a type is still open."
+    description = "A bypass must fail in rustc. The set of syn matchers in the guard should not grow, because a new one means a type is still open."
     scope = [ref.component("kernel"), ref.component("cell"), ref.component("api"), ref.component("authz"), ref.component("guard")]
 }
 
@@ -356,7 +356,7 @@ style.AntiPattern("boolean_state_machine") {
     law = ref.invariant("sealed_states_not_flags")
     signal = "More than one bool on a state struct, a bool argument that selects behavior, or a wildcard arm in transition dispatch."
     instead = "Name each state in an enum, keep its data in that variant and match every variant."
-    caught_by = "compiler"
+    caught_by = "review"
     scope = [ref.component("kernel"), ref.component("cell"), ref.component("api")]
 }
 
@@ -420,13 +420,23 @@ style.AntiPattern("suppression_creep") {
     scope = [ref.component("engine_ci"), ref.component("kernel"), ref.component("cell")]
 }
 
-style.AntiPattern("narration_and_footers") {
-    title = "Narration and attribution"
-    statement = "A change explains itself in comments or leaves a co-author, tool or review footer in the public history."
+style.AntiPattern("narrated_source") {
+    title = "Narrated source"
+    statement = "A change explains itself in source comments."
     law = ref.invariant("code_without_narration")
-    signal = "A comment that restates the next line, or an attribution trailer in a commit or pull request."
-    instead = "Rename until the code reads by itself, and describe only behavior in the commit and pull request."
+    signal = "A comment that restates the next line."
+    instead = "Rename until the code reads by itself."
     caught_by = "ci_guard"
+    scope = [ref.component("engine_ci"), ref.component("guard")]
+}
+
+style.AntiPattern("attribution_footer") {
+    title = "Attribution footer"
+    statement = "A change leaves a co-author, tool or review footer in the public history."
+    law = ref.invariant("code_without_narration")
+    signal = "An attribution trailer in a commit or pull request."
+    instead = "Describe only behavior in the commit and pull request."
+    caught_by = "review"
     scope = [ref.component("engine_ci"), ref.component("guard")]
 }
 
@@ -1028,8 +1038,9 @@ ael.Decision("effect_for_all_typescript") {
 
 ael.Decision("alchemy_for_infrastructure") {
     title = "Infrastructure as typed programs"
-    statement = "Cloud resources are declared with Alchemy and typed Effect SDKs in the repository that operates them."
+    statement = "Direction: cloud resources are declared with Alchemy and typed Effect SDKs in the repository that operates them."
     rationale = "The same program builds our environment and a customer's, and a reviewer reads a typed diff before anything changes."
+    description = "Gap: no file in this repository uses Alchemy yet."
     rejected_alternatives = {
         dashboards = "Nobody can review, repeat or restore a click."
         provider_configs = "Raw provider files are untyped and tie a cell to one vendor."
@@ -1040,8 +1051,9 @@ ael.Decision("alchemy_for_infrastructure") {
 
 ael.Decision("scale_to_zero_by_default") {
     title = "Scale to zero, sovereign by default"
-    statement = "An idle cell costs nothing, runs on the operator's own machines, and every always-on service is an explicit choice."
+    statement = "Direction: an idle cell costs nothing, runs on the operator's own machines, and every always-on service is an explicit choice."
     rationale = "A small company and a customer data center can then run the same product. A fixed cluster would exclude both."
+    description = "Gap: zero idle cost is a design target. No measurement is bound to it yet."
     rejected_alternatives = {
         always_on_warehouse = "A permanent analytics cluster sets the minimum price of every tenant."
         paid_self_hosting = "Charging for the customer's own hardware contradicts Law 7."
@@ -1054,7 +1066,7 @@ ael.Decision("lazy_governed_code_mode") {
     title = "Governed Code Mode over tool catalogs"
     statement = "Agents find, describe and run typed capabilities on demand through nornfs instead of loading every tool schema."
     rationale = "Context stays small as the model grows, and one governed door checks the caller for every step."
-    description = "Direction. Today the MCP route lists the caller's tools, and the nornfs projection returns a refusal while it is rebuilt."
+    description = "Direction. Today the MCP route lists the caller's tools, and the nornfs projection has been removed, so a call to it is refused."
     rejected_alternatives = {
         flat_tool_list = "Hundreds of schemas crowd out the task and reveal actions the agent may not run."
         vendor_agent = "Binding Norn to one model vendor removes the customer's choice."
@@ -1065,8 +1077,9 @@ ael.Decision("lazy_governed_code_mode") {
 
 ael.Decision("dogfood_norn_on_norn") {
     title = "Run Norn on Norn"
-    statement = "Norn's own releases, governance and operations are modelled as Norn definitions before a separate tool is considered."
+    statement = "Direction: Norn's own releases, governance and operations are modelled as Norn definitions before a separate tool is considered."
     rationale = "We meet every authoring gap before a customer does."
+    description = "Gap: packs holds only lake-intent, norn-code and studio-ui today."
     rejected_alternatives = {
         internal_tools = "A bespoke admin tool hides the missing capability instead of fixing it."
     }
@@ -1302,7 +1315,7 @@ impl.Bind(ref.invariant("engine_repo_is_public")) {
 
 impl.Bind(ref.component("cell").operation("stop_on_broken_invariant")) {
     code = [impl.symbol("HostStore::enforce_invariant_failed", file = "crates/norn-cell/src/invariant.rs")]
-    unverified = [impl.Gap { reason = "The operation has no durable fence. A caller that ignores the error or reopens the cell can continue until the next check fails." }]
+    unverified = [impl.Gap { reason = "The violation is returned to the caller and is not recorded as a durable fence." }]
 }
 
 impl.Bind(ref.invariant("independent_test_oracle")) {
