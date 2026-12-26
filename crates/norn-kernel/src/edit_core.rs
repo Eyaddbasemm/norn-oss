@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 
 pub const MAX_TEXT_BYTES: usize = 32_768;
@@ -86,10 +88,7 @@ pub fn apply(text: &str, edit: &TextEdit, max_bytes: usize) -> Result<String, Ed
     Ok(edited)
 }
 
-#[must_use]
-pub fn difference(before: &str, after: &str) -> TextEdit {
-    let old = before.chars().count();
-    let new = after.chars().count();
+fn shared(before: &str, after: &str) -> (usize, usize) {
     let prefix = before
         .chars()
         .zip(after.chars())
@@ -99,9 +98,17 @@ pub fn difference(before: &str, after: &str) -> TextEdit {
         .chars()
         .rev()
         .zip(after.chars().rev())
-        .take(old.min(new).saturating_sub(prefix))
         .take_while(|(left, right)| left == right)
         .count();
+    (prefix, suffix)
+}
+
+#[must_use]
+pub fn difference(before: &str, after: &str) -> TextEdit {
+    let old = before.chars().count();
+    let new = after.chars().count();
+    let (prefix, suffix) = shared(before, after);
+    let suffix = suffix.min(old.min(new).saturating_sub(prefix));
     let kept = prefix.saturating_add(suffix);
     let op = TextOp {
         pos: prefix,
@@ -162,19 +169,48 @@ pub fn transform(edit: &TextEdit, other: &TextEdit, side: Side) -> TextEdit {
     TextEdit(ops)
 }
 
+fn unclear(before: &str, after: &str) -> Range<usize> {
+    let old = before.chars().count();
+    let new = after.chars().count();
+    let (prefix, suffix) = shared(before, after);
+    let kept = prefix.saturating_add(suffix);
+    if before == after {
+        0..0
+    } else if new < old && kept >= new {
+        let removed = old.saturating_sub(new);
+        new.saturating_sub(suffix)..prefix.saturating_add(removed)
+    } else if kept >= old {
+        old.saturating_sub(suffix)..prefix
+    } else {
+        prefix..old.saturating_sub(suffix)
+    }
+}
+
+fn touches(edit: &TextEdit, range: &Range<usize>) -> bool {
+    !range.is_empty()
+        && edit.0.iter().any(|op| {
+            let puts = !op.insert.is_empty() && range.contains(&op.pos);
+            let takes = op.delete > 0 && op.pos < range.end && op.end() > range.start;
+            puts || takes
+        })
+}
+
 pub fn rebase(
     mut edit: TextEdit,
     base: &str,
     later: &[String],
     max_bytes: usize,
-) -> Result<String, EditError> {
+) -> Result<Option<String>, EditError> {
     if !edit.fits(base) {
         return Err(EditError::OutOfBounds);
     }
     let mut text = base;
     for next in later {
+        if touches(&edit, &unclear(text, next)) {
+            return Ok(None);
+        }
         edit = transform(&edit, &difference(text, next), Side::Later);
         text = next;
     }
-    apply(text, &edit, max_bytes)
+    apply(text, &edit, max_bytes).map(Some)
 }

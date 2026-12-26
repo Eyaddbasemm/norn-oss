@@ -123,11 +123,11 @@ pub fn get_prose_text<E: SqlEngine>(
     ),
     request_body = ProseChange,
     responses(
-        (status = 200, description = "The edit was committed, or had been before, by the generated edit action of the field. When the record moved on since `baseVersion`, the splices were first moved over the text changes in between: an insert at the same place goes after one that was committed earlier, and text taken away by either edit stays away.", body = ProseEdited),
+        (status = 200, description = "The edit was committed, or had been before, by the generated edit action of the field. When the record moved on since `baseVersion`, the splices were first moved over the difference between each saved text and the next; they did not overlap a change, and an insert at the place of an earlier insert goes after it.", body = ProseEdited),
         (status = 400, description = "Invalid path, query parameter, body, splice list or idempotency key", body = Refusal),
-        (status = 403, description = "Scope or authority denied, or the caller may not edit the field", body = Refusal),
+        (status = 403, description = "Scope or authority denied, or the caller may not edit the field. This is decided before `baseVersion`, the positions and the length are looked at.", body = Refusal),
         (status = 404, description = "The field cannot be read by the caller, for the same reasons and with the same answer as a read", body = Refusal),
-        (status = 409, description = "`prose.base_stale` (retryable): `baseVersion` is unknown, more than 128 versions back, or a version since then is not open to the caller; these are not told apart, and `currentVersion` names the version to read again. `object.snapshot_moved` (retryable): the cell kept changing. Otherwise the idempotency key belongs to another edit.", body = Refusal),
+        (status = 409, description = "`prose.base_stale` (retryable): the edit cannot be moved to the current text. Either `baseVersion` is unknown or more than 128 versions back, a version since then is not open to the caller, or a change since then overlaps the edit or leaves its place unclear. The answer does not state which; `currentVersion` names the version to read again. `object.snapshot_moved` (retryable): the cell kept changing. Otherwise the idempotency key belongs to another edit.", body = Refusal),
         (status = 413, description = "The edited text is longer than the field holds (`prose.too_long`)", body = Refusal),
         (status = 422, description = "The edit action refused, for example because the text is unchanged", body = Refusal)
     )

@@ -227,7 +227,6 @@ fn staffed(boss: bool, [edits, reveals, releases]: [bool; 3], annexed: bool) -> 
     let (reveal, declassify) = (holders(reveals), holders(releases));
     let annex = r#"export const annex = Norn.access(desk, {
   id: "annex",
-  grants: { boss: [open] },
   reveal: { clerk: ["desk.private"] },
   declassify: { clerk: ["desk.private"] },
 })
@@ -247,32 +246,35 @@ fn staffed(boss: bool, [edits, reveals, releases]: [bool; 3], annexed: bool) -> 
 #[test]
 fn a_role_that_cannot_finish_a_protected_edit_is_reported() -> ResultOf<()> {
     let cases = (0_u8..32).map(|bits| [1_u8, 2, 4, 8, 16].map(|bit| bits & bit != 0));
-    check_oracle(cases, |[boss, edits, reveals, releases, annexed]| -> ResultOf<()> {
-        let source = staffed(boss, [edits, reveals, releases], annexed)?;
-        let (_, artifacts, _) = definitions(&source)?;
-        let findings: Vec<String> = norn_checker::v2_ext::check(&artifacts, &[])
-            .into_iter()
-            .filter(|finding| finding.code.as_str() == "v2.prose.no_editor")
-            .map(|finding| finding.message)
-            .collect();
-        let about = |field: &str| {
-            let subject = format!("{TICKET}.{field}:");
-            findings
-                .iter()
-                .find(|message| message.starts_with(&subject))
-        };
-        for field in ["note", "memo"] {
-            assert_eq!(about(field).is_some(), !boss, "{source}");
-        }
-        let names_clerk = about("secret").map(|message| message.contains("clerk"));
-        let expected = if edits {
-            (!(reveals && releases)).then_some(true)
-        } else {
-            (!boss).then_some(false)
-        };
-        assert_eq!(names_clerk, expected, "{source}");
-        Ok(())
-    })
+    check_oracle(
+        cases,
+        |[boss, edits, reveals, releases, annexed]| -> ResultOf<()> {
+            let source = staffed(boss, [edits, reveals, releases], annexed)?;
+            let (_, artifacts, _) = definitions(&source)?;
+            let findings: Vec<String> = norn_checker::v2_ext::check(&artifacts, &[])
+                .into_iter()
+                .filter(|finding| finding.code.as_str() == "v2.prose.no_editor")
+                .map(|finding| finding.message)
+                .collect();
+            let about = |field: &str| {
+                let subject = format!("{TICKET}.{field}:");
+                findings
+                    .iter()
+                    .find(|message| message.starts_with(&subject))
+            };
+            for field in ["note", "memo"] {
+                assert_eq!(about(field).is_some(), !boss, "{source}");
+            }
+            let names_clerk = about("secret").map(|message| message.contains("clerk"));
+            let expected = if edits {
+                (!(reveals && releases)).then_some(true)
+            } else {
+                (!boss).then_some(false)
+            };
+            assert_eq!(names_clerk, expected, "{source}");
+            Ok(())
+        },
+    )
 }
 
 #[test]

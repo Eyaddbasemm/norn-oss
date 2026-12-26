@@ -65,6 +65,8 @@ mod marked_links;
 mod opened_reports;
 #[cfg(not(target_arch = "wasm32"))]
 mod optional_links;
+#[cfg(not(target_arch = "wasm32"))]
+mod prose_versions;
 mod read_authority;
 #[cfg(not(target_arch = "wasm32"))]
 mod reveal_expected_version;

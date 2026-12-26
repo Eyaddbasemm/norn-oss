@@ -35,6 +35,12 @@ pub(crate) struct ProseEdit {
     input: String,
 }
 
+pub(crate) struct Ground {
+    pub(crate) last: u64,
+    pub(crate) earlier: Option<u64>,
+    pub(crate) expected: Option<Snapshot>,
+}
+
 impl ProseEdit {
     fn generated(action: &ActionRoot) -> Option<Self> {
         let raw = action.extensions.as_ref()?.get(V2_EXTENSION)?;
@@ -115,9 +121,9 @@ pub(crate) fn admits<E: SqlEngine>(
     id: &str,
     text: &str,
     now: u64,
-) -> bool {
+) -> Result<(), Refusal> {
     let body = edit.body(id, text, None);
-    run(host, actor, &edit.action_id, &body, now, true, None).is_ok()
+    run(host, actor, &edit.action_id, &body, now, true, None).map(|_receipt| ())
 }
 
 pub(crate) fn written<E: SqlEngine>(
@@ -160,8 +166,12 @@ pub(crate) fn commit<E: SqlEngine>(
     id: &str,
     (text, idempotency_key): (&str, &str),
     now: u64,
-    expected: Option<Snapshot>,
+    ground: &Ground,
 ) -> Result<ActionReceipt, Refusal> {
+    let expected = ground.expected;
+    if !crate::prose_guard::grounded(ground.last, ground.earlier, expected.is_some()) {
+        return Err(Refusal::host("the edit lost the text it was based on"));
+    }
     let subject = verified_subject(host, actor)?;
     let body = edit.body(id, text, Some(idempotency_key));
     let msg = request(&edit.action_id, &body, false)?;

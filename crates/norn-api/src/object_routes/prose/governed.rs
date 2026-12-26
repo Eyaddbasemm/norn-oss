@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use http::StatusCode;
 use norn_cell::{HostReader, MAIN_WORLD, ObjectRecord, engine::SqlEngine};
@@ -6,9 +6,13 @@ use norn_ir::RuntimeValue;
 use norn_kernel::edit_core::{EditError, MAX_TEXT_OPS, TextEdit, TextOp, rebase};
 
 use super::{Caller, ProseAt, ProseChange, ProseEdited, ProseText};
-use crate::actions::v2::native::prose::{ProseEdit, admits, commit, editor, written};
+use crate::actions::v2::native::prose::{Ground, ProseEdit, admits, editor, written};
+use crate::authz::ReadCapability;
 use crate::host::DevHost;
-use crate::object_routes::{get_queried_object, locked, not_found, row_readable, snapshot_moved};
+use crate::object_routes::lineage::{revealed_markings, withheld_fields};
+use crate::object_routes::{
+    get_queried_object, locked, not_found, permitted, row_readable, snapshot_moved,
+};
 use crate::refusal::{Refusal, RefusalExtra};
 
 const REBASE_WINDOW: u64 = 128;
@@ -20,6 +24,19 @@ struct Opened {
     edit: ProseEdit,
     version: u64,
     text: String,
+}
+
+impl Opened {
+    fn admitted<E: SqlEngine>(
+        &self,
+        host: &DevHost<E>,
+        actor: Option<&str>,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
+        let other = if self.text.is_empty() { "a" } else { "" };
+        admits(host, actor, &self.edit, id, other, now_ms)
+    }
 }
 
 fn stated(values: &BTreeMap<String, RuntimeValue>, field: &str) -> Option<String> {
@@ -93,8 +110,7 @@ pub(super) fn read<E: SqlEngine>(
     now_ms: u64,
 ) -> Result<ProseText, Refusal> {
     let opened = settled(|| open(host, caller, at, &mut None))?;
-    let other = if opened.text.is_empty() { "a" } else { "" };
-    let can_edit = admits(host, caller.actor, &opened.edit, at.id, other, now_ms);
+    let can_edit = opened.admitted(host, caller.actor, at.id, now_ms).is_ok();
     Ok(ProseText {
         text: opened.text,
         version: opened.version,
@@ -163,15 +179,21 @@ fn asked(change: &ProseChange) -> Result<TextEdit, Refusal> {
 fn past<E: SqlEngine>(
     reader: &HostReader<'_, E>,
     at: ProseAt<'_>,
-    version: u64,
+    (version, current): (u64, u64),
+    revealed: &BTreeSet<String>,
 ) -> Option<ObjectRecord> {
-    if !unmarked(reader, at, Some(version)) {
-        return None;
-    }
-    reader
+    let held = (version != current).then_some(version);
+    let row = reader
         .object_at_version(MAIN_WORLD, at.object_type, at.id, version)
         .ok()?
-        .filter(|row| row.object_type == at.object_type && row.version == version)
+        .filter(|row| {
+            row.object_type == at.object_type && row.id == at.id && row.version == version
+        })?;
+    let shown = withheld_fields(reader, &row, held, revealed)
+        .ok()
+        .flatten()
+        .is_some_and(|withheld| !withheld.contains(at.field));
+    (shown && unmarked(reader, at, held)).then_some(row)
 }
 
 fn attempt<E: SqlEngine>(
@@ -183,29 +205,33 @@ fn attempt<E: SqlEngine>(
 ) -> Result<ProseEdited, Refusal> {
     let mut start = None;
     let opened = open(host, caller, at, &mut start)?;
+    if let Err(refusal) = opened.admitted(host, caller.actor, at.id, now_ms)
+        && refusal.status == StatusCode::FORBIDDEN.as_u16()
+    {
+        return Err(refusal);
+    }
     let actor = caller.actor.unwrap_or_default();
     let key = change.idempotency_key.as_str();
     let (base, access) = (change.base_version, caller.access);
     let (earlier, last, rows) = locked(host, access, &mut start, |reader| {
         let earlier = written(reader, actor, &opened.edit, at.id, key)?;
         let last = earlier.map_or(opened.version, |version| version.saturating_sub(1));
-        let near = base > 0
-            && last
-                .checked_sub(base)
-                .is_some_and(|behind| behind <= REBASE_WINDOW);
-        let rows = near
-            .then(|| {
-                (base..=last)
-                    .map(|version| past(reader, at, version))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .flatten();
+        let revealed = revealed_markings(host, actor, &host.marking_catalog(reader)?);
+        let rows = (base..=last.min(base.saturating_add(REBASE_WINDOW)))
+            .map(|version| past(reader, at, (version, opened.version), &revealed))
+            .collect::<Option<Vec<_>>>();
         Ok((earlier, last, rows))
     })?;
     let texts = rows
         .filter(|rows| {
-            rows.iter()
-                .all(|row| row_readable(host, access, actor, row))
+            u64::try_from(rows.len())
+                .is_ok_and(|seen| crate::prose_guard::covered(base, last, REBASE_WINDOW, seen))
+        })
+        .filter(|rows| {
+            rows.iter().all(|row| {
+                row_readable(host, access, actor, row)
+                    && permitted(host, access, actor, row, ReadCapability::Sources)
+            })
         })
         .and_then(|rows| {
             rows.iter()
@@ -217,16 +243,22 @@ fn attempt<E: SqlEngine>(
         return Err(stale(opened.version));
     };
     let max_bytes = opened.edit.max_bytes;
-    let text = rebase(edit.clone(), seen, later, max_bytes).map_err(unusable)?;
-    let expected = start.filter(|_pin| earlier.is_none());
-    let receipt = commit(
+    let text = rebase(edit.clone(), seen, later, max_bytes)
+        .map_err(unusable)?
+        .ok_or_else(|| stale(opened.version))?;
+    let ground = Ground {
+        last,
+        earlier,
+        expected: start.filter(|_pin| earlier.is_none()),
+    };
+    let receipt = crate::actions::v2::native::prose::commit(
         host,
         caller.actor,
         &opened.edit,
         at.id,
         (&text, key),
         now_ms,
-        expected,
+        &ground,
     )?;
     Ok(ProseEdited {
         text,

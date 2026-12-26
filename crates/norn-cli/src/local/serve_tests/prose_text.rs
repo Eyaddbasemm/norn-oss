@@ -31,7 +31,10 @@ fn insert(base: u64, key: &str, pos: u64, text: &str) -> String {
 }
 
 fn number(answer: &Value, name: &str) -> Test<u64> {
-    Ok(answer.get(name).and_then(Value::as_u64).ok_or("no number")?)
+    Ok(answer
+        .get(name)
+        .and_then(Value::as_u64)
+        .ok_or("no number")?)
 }
 
 fn code(answer: &Value) -> Option<&str> {
@@ -137,6 +140,54 @@ fn an_edit_that_cannot_be_placed_or_kept_changes_nothing() -> Test {
         }
         call("reader", NOTE, &insert(version, "k", 0, "x"), 403)?;
         assert_eq!(call("clerk", NOTE, "", 200)?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_reader_who_may_not_edit_learns_nothing_from_a_refused_edit() -> Test {
+    run(|call| {
+        let saved = call("clerk", NOTE, &insert(1, "saved", 0, "ab"), 200)?;
+        let version = number(&saved, "version")?;
+        let refused = call("reader", NOTE, &insert(version, "k", 0, "x"), 403)?;
+        for body in [
+            insert(1, "k", 0, "x"),
+            insert(0, "k", 0, "x"),
+            insert(version.saturating_add(1), "k", 0, "x"),
+            insert(version, "k", 3, "x"),
+            insert(1, "k", 3, "x"),
+            insert(version, "k", 0, &"x".repeat(65)),
+        ] {
+            assert_eq!(call("reader", NOTE, &body, 403)?, refused, "{body}");
+        }
+        let kept = call("clerk", NOTE, "", 200)?;
+        assert_eq!(kept.get("text"), Some(&json!("ab")));
+        Ok(())
+    })
+}
+
+#[test]
+fn an_edit_with_no_certain_place_asks_the_writer_to_read_again() -> Test {
+    run(|call| {
+        let first = insert(1, "first", 0, "one. two. three.");
+        let base = number(&call("clerk", NOTE, &first, 200)?, "version")?;
+        let ends = json!([{"pos": 0, "insert": ">> "}, {"pos": 16, "insert": " <<"}]);
+        call("lead", NOTE, &change(base, "ends", &ends), 200)?;
+        let before = call("clerk", NOTE, "", 200)?;
+        assert_eq!(before.get("text"), Some(&json!(">> one. two. three. <<")));
+        for ops in [
+            json!([{"pos": 8, "insert": "!!"}]),
+            json!([{"pos": 5, "delete": 5}]),
+        ] {
+            let stale = call("clerk", NOTE, &change(base, "middle", &ops), 409)?;
+            assert_eq!(code(&stale), Some("prose.base_stale"));
+            assert_eq!(stale.get("retryable"), Some(&json!(true)));
+            assert_eq!(stale.get("currentVersion"), before.get("version"));
+            assert_eq!(call("clerk", NOTE, "", 200)?, before);
+        }
+        let version = number(&before, "version")?;
+        let again = call("clerk", NOTE, &insert(version, "middle", 11, "!!"), 200)?;
+        assert_eq!(again.get("text"), Some(&json!(">> one. two!!. three. <<")));
         Ok(())
     })
 }
