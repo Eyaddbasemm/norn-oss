@@ -34,6 +34,13 @@ pub enum EvalStep {
     NoMatch,
 }
 
+#[doc = r"```compile_fail,E0451
+use norn_match::{CompiledMatch, eval_match};
+fn bypass(seed: CompiledMatch) {
+    let forged = CompiledMatch { root: u32::MAX, ..seed };
+    let _ = eval_match(&forged, &[], |_| true);
+}
+```"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledMatch {
     collect: bool,
@@ -86,15 +93,30 @@ impl Builder<'_> {
         Ok(id)
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        requires
+            old(self).nodes@.len() <= old(self).max_nodes,
+            old(self).expansions <= old(self).max_nodes,
+            forall|k: MemoKey| old(self).memo@.dom().contains(k)
+                ==> (old(self).memo@[k] as int) < old(self).nodes@.len(),
+        ensures
+            final(self).max_nodes == old(self).max_nodes,
+            final(self).expansions >= old(self).expansions,
+            final(self).expansions <= final(self).max_nodes,
+            final(self).nodes@.len() >= old(self).nodes@.len(),
+            final(self).nodes@.len() <= final(self).max_nodes,
+            forall|k: MemoKey| final(self).memo@.dom().contains(k)
+                ==> (final(self).memo@[k] as int) < final(self).nodes@.len(),
+            result matches Ok(id) ==> (id as int) < final(self).nodes@.len(),
+        decreases usize::MAX as int - old(self).expansions as int, 0,
+    ))]
     fn build(&mut self, rows: &[usize], context: &[AtomSet]) -> Result<u32, MatchError> {
         let key = (rows.to_vec(), context.to_vec());
         if let Some(id) = self.memo.get(&key) {
             return Ok(*id);
         }
-        self.expansions = self.expansions.saturating_add(1);
-        if self.expansions > self.max_nodes {
-            return Err(self.too_large());
-        }
+        self.expansions = crate::soundness::reserve_expansion(self.expansions, self.max_nodes)
+            .ok_or_else(|| self.too_large())?;
         let id = if self.collect {
             self.expand_collect(rows, context)?
         } else {
@@ -104,6 +126,9 @@ impl Builder<'_> {
         Ok(id)
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        decreases usize::MAX as int - old(self).expansions as int, 2,
+    ))]
     fn expand(&mut self, rows: &[usize], context: &[AtomSet]) -> Result<u32, MatchError> {
         let Some((first, rest)) = rows.split_first() else {
             return self.intern(Node::Leaf(None));
@@ -177,6 +202,9 @@ impl Builder<'_> {
         Ok(best_col)
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        decreases usize::MAX as int - old(self).expansions as int, 2,
+    ))]
     fn expand_collect(&mut self, rows: &[usize], context: &[AtomSet]) -> Result<u32, MatchError> {
         let matrix = self.matrix;
         let mut live = Vec::new();
@@ -227,6 +255,23 @@ impl Builder<'_> {
         }
     }
 
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        requires
+            old(self).nodes@.len() <= old(self).max_nodes,
+            old(self).expansions <= old(self).max_nodes,
+            forall|k: MemoKey| old(self).memo@.dom().contains(k)
+                ==> (old(self).memo@[k] as int) < old(self).nodes@.len(),
+        ensures
+            final(self).max_nodes == old(self).max_nodes,
+            final(self).expansions >= old(self).expansions,
+            final(self).expansions <= final(self).max_nodes,
+            final(self).nodes@.len() >= old(self).nodes@.len(),
+            final(self).nodes@.len() <= final(self).max_nodes,
+            forall|k: MemoKey| final(self).memo@.dom().contains(k)
+                ==> (final(self).memo@[k] as int) < final(self).nodes@.len(),
+            result matches Ok(id) ==> (id as int) < final(self).nodes@.len(),
+        decreases usize::MAX as int - old(self).expansions as int, 1,
+    ))]
     fn split(
         &mut self,
         rows: &[usize],
@@ -330,6 +375,15 @@ impl Builder<'_> {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    match result {
+        Ok(tree) => crate::soundness::compiled(table@, tree@)
+            && tree@.nodes.len() <= max_nodes
+            && 0 <= tree@.root < tree@.nodes.len()
+            && crate::soundness::compile_run(tree.events(), max_nodes as nat) == Ok(tree@),
+        Err(_) => true,
+    },
+))]
 pub fn compile_match(table: &MatchTable, max_nodes: usize) -> Result<CompiledMatch, MatchError> {
     let collect = match table.hit_policy {
         HitPolicyV3::Collect => true,
