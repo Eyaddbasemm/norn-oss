@@ -33,6 +33,10 @@ const SECRETS: readonly (readonly [string, RegExp])[] = [
 const rx = (parts: readonly string[]) => new RegExp(parts.join(""), "g")
 
 const RESIDUE: readonly (readonly [string, RegExp])[] = [
+  ["residue-attribution", rx([
+    "(?i:co-auth", String.raw`ored-by\s*:|\bgener`, String.raw`ated\s+(?:with|by)\s+[[*_]*(?:cl`, "aude|co", "dex|cur", "sor|cop", String.raw`ilot|ai)\b|\bnore`,
+    String.raw`ply@(?:anth`, "ropic|op", String.raw`enai)\.com\b)`,
+  ])],
   ["residue-reviewer", rx([String.raw`\b(?:S`, "ol|F", "able|A", "stra|C", "odeRabbit|C", "oderabbit|c", "oderabbit|G", String.raw`reptile)\b`])],
   ["residue-round", rx([String.raw`\b[Rr]`, String.raw`ound \d+\b|\b[rR]\d{1,2} [SB]\d+\b`])],
   ["residue-lane", rx([String.raw`\b[Ll]`, String.raw`ane[- ](?:[A-Z][A-Z0-9]*\b|[a-z]\b|[a-z]+-\d+\b)|\(agent, pr`, String.raw`oposed\)`])],

@@ -34,6 +34,14 @@ tasks:
     deps:
       - "~:install"
       - "lint-ts:install"
+  policy:
+    command: "bun tools/norn-ts/test-policy.ts"
+    inputs: []
+    deps:
+      - "~:install"
+    options:
+      cache: false
+      runFromWorkspaceRoot: true
   prepare:
     command: "noop"
     deps:

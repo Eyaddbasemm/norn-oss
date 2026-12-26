@@ -94,6 +94,8 @@ tasks:
     deps:
       - "~:python"
       - "~:guard-suite"
+      - "authoring:policy"
+      - "lint-ts:effect"
     options:
       cache: false
   core-checks:

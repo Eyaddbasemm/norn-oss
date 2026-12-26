@@ -1,0 +1,48 @@
+{
+  "packages/norn-reconcile/src/actor.ts": {
+    "Use Effect instead of try": 1
+  },
+  "packages/norn-reconcile/src/encryption.ts": {
+    "Use Effect instead of async": 1,
+    "Use Effect instead of throw": 5
+  },
+  "packages/norn-sdk/src/live.ts": {
+    "Use Effect instead of promise": 1
+  },
+  "scripts/ci/business-content.ts": {
+    "Use Effect instead of throw": 1
+  },
+  "scripts/ci/guard-suite.ts": {
+    "Use Effect instead of throw": 2
+  },
+  "scripts/ci/name-gate.test.ts": {
+    "Use Effect instead of async": 1
+  },
+  "tools/norn-ts/src/client/forecast-history.ts": {
+    "Use Effect instead of async": 5,
+    "Use Effect instead of promise": 3,
+    "Use Effect instead of throw": 2
+  },
+  "tools/norn-ts/src/client/http.ts": {
+    "Use Effect instead of async": 1,
+    "Use Effect instead of throw": 1
+  },
+  "tools/norn-ts/src/client/index.ts": {
+    "Use Effect instead of async": 2
+  },
+  "tools/norn-ts/src/client/review.ts": {
+    "Use Effect instead of async": 1
+  },
+  "tools/norn-ts/src/client/wire.ts": {
+    "Use Effect instead of throw": 1
+  },
+  "tools/norn-ts/src/codegen/v2.ts": {
+    "Use Effect instead of throw": 1
+  },
+  "tools/norn-ts/src/testing.ts": {
+    "Use Effect instead of async": 3,
+    "Use Effect instead of promise": 1,
+    "Use Effect instead of throw": 4,
+    "Use Effect instead of try": 1
+  }
+}
