@@ -510,7 +510,7 @@
     "proof:successor_strict": "proof fn successor_strict(version: u64, next: u64)\n        requires successor(version, Some(next)),\n        ensures next > version,"
   },
   "crates/norn-match/src/soundness.rs": {
-    "@specification": "3264c8a811ed63217858f3b71b112ab2cd62ac78b7154687f0f7edfc8cef37fa",
+    "@specification": "68e35f522bf341a1ea6cd76033ff77e01ee6f0554667e257c3f33e4e3b780551",
     "intervals_overlap": "result =>\n    requires a.0 <= a.1, b.0 <= b.1,\n    ensures\n        result == (exists|x: int|\n            holds(Pattern::Interval(0, a.0 as int, a.1 as int), cell(Scalar::Integer(x)))\n            && holds(Pattern::Interval(0, b.0 as int, b.1 as int), cell(Scalar::Integer(x)))),",
     "proof:determinism": "proof fn determinism(table: Table, row: Row, i: int, j: int)\n    requires\n        inside(table.columns, row),\n        pair_certificate(table, Seq::empty()) || (exists|report: Report|\n            analyzed(table, report) && table.policy == Policy::Unique\n            && report.coverage != Coverage::TooLarge && report.pairs.len() == 0),\n        matches_arm(table, row, i),\n        matches_arm(table, row, j),\n    ensures i == j, source_hits(table, row).len() == 1,",
     "proof:exhaustiveness": "proof fn exhaustiveness(table: Table, report: Report, row: Row)\n    requires\n        analyzed(table, report), report.coverage == Coverage::Complete, inside(table.columns, row),\n    ensures\n        eval_table_spec(table, row).is_some(),\n        forall|g: Tree| compiled(table, g) ==> eval_tree_spec(g, row).is_some(),",
