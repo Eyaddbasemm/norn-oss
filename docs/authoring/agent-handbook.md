@@ -60,6 +60,8 @@ Compile the sources with the new CLI as well. It refuses these declarations, whi
 - A grant or `abac` rule in a policy that the action or object does not use. Move it to the policy that admits the action.
 - An `abac` rule on an action that creates its primary record. Use `grants`.
 - A `confidentialOutcome` that names a marking no object or property carries.
+- A timer that starts an action with a `confidentialOutcome`. Let a person or a service start that action.
+- A `confidentialOutcome` on an action that has a `unique` or `noOverlap` rule, or that writes a record type with a `noOverlap` rule. The engine refuses such an action as well.
 - A read rule on a built-in record type.
 - A rule or separation of duties entry that names an action or record type the definitions and their base do not declare. A cell that already holds one still starts and names it in its log, but refuses other definition changes until the policy is corrected.
 
@@ -68,6 +70,8 @@ A person can no longer call `/v2/analytics/range` in a hosted cell. Use an autho
 An action that creates a record answers `action.id_unavailable` for every id it cannot use. A caller that looked for `claim.already_produced` or `claim.already_consumed` after a create should look for that code.
 
 An action whose save isn't confirmed can answer `action.save_unconfirmed` with `retryable: true`. The action may have been saved. Send the same request with the same idempotency key again, so it is not saved twice.
+
+An action answers `commit.link_conflict`, `commit.link_read_conflict` or `commit.predicate_read_conflict` with `retryable: true` when a link or a list it used changed before it was saved. Nothing was saved. Send the same request again.
 
 The foundation no longer holds the `analytics.study.*`, `bi.certified_metric.*` and `data.quality_case.*` actions. No engine ran them. The record types stay. Declare your own actions on them with `@norn/authoring/v2`.
 

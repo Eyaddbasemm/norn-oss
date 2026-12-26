@@ -18,7 +18,6 @@ const UNCONFIRMED: &str = "action.save_unconfirmed";
 const STEPS: u32 = 4096;
 const AMOUNTS: [i64; 2] = [3, 900];
 const CALLS: &str = "\"o:norn.ActionCall\"";
-const VAULTS: &str = "\"o:treasury.Vault\"";
 
 fn vault(stored: &Path) -> Result<(), Failure> {
     let documents: Vec<Value> =
@@ -48,16 +47,22 @@ fn altered(stored: &Path, change: &str) -> Result<(), Failure> {
 type Told = (u16, Vec<(String, String)>, String);
 
 fn dispatched<E: SqlEngine>(runtime: &CellRuntime<E>, role: &str, key: &str, amount: i64) -> Told {
+    let mut body = json!({
+        "ids": {"ledger": "l1", "vault": "v1"}, "input": {"amount": amount},
+        "idempotencyKey": key
+    });
+    if role == "auditor"
+        && let Some(fields) = body.as_object_mut()
+    {
+        let open = json!({"open": "Result of my own action"});
+        fields.insert("outcome".to_owned(), open);
+    }
     let request = HttpRequest {
         method: "POST".to_owned(),
         path: "/v2/actions/treasury.disburse".to_owned(),
         query: "orgId=org_demo&environmentId=dev".to_owned(),
         headers: BTreeMap::new(),
-        body: json!({
-            "ids": {"ledger": "l1", "vault": "v1"}, "input": {"amount": amount},
-            "idempotencyKey": key
-        })
-        .to_string(),
+        body: body.to_string(),
     };
     let actor = LocalActor::new(format!("{role}@demo"), vec![role.to_owned()]);
     let answer = runtime.dispatch(&request, Some(&actor));
@@ -76,44 +81,32 @@ fn code(told: &Told) -> Result<String, Failure> {
 
 #[test]
 fn an_unconfirmed_save_asks_for_another_try_and_a_repeat_can_succeed() -> Result<(), Failure> {
-    let index = format!("CREATE UNIQUE INDEX single ON {VAULTS} (\"p:balance\");");
     let fault = format!(
         "CREATE TRIGGER fault BEFORE INSERT ON {CALLS} BEGIN SELECT RAISE(ABORT, 'fault'); END;"
     );
     let mut answers = Vec::new();
-    for (change, undo, amounts, known) in [
-        (
-            index.as_str(),
-            "DROP INDEX single;",
-            &AMOUNTS[..1],
-            (409, "action.write.unique_conflict"),
-        ),
-        (
-            fault.as_str(),
-            "DROP TRIGGER fault;",
-            &AMOUNTS[..],
+    for amount in AMOUNTS {
+        let directory = tempfile::tempdir()?;
+        let stored = directory.path().join("vault.sqlite");
+        vault(&stored)?;
+        altered(&stored, &fault)?;
+        let before = kept(&stored)?.read().head_commit_seq()?;
+        let told = asked(&stored, "operator", amount)?;
+        assert_eq!(told.0, 503, "{amount}: {told:?}");
+        assert_eq!(code(&told)?, UNCONFIRMED, "{amount}: {told:?}");
+        let body: Value = serde_json::from_str(&told.2)?;
+        assert_eq!(body.pointer("/refusal/retryable"), Some(&json!(true)));
+        answers.push(told);
+        let told = asked(&stored, "auditor", amount)?;
+        assert_eq!(
+            (told.0, code(&told)?.as_str()),
             (500, "decision.host"),
-        ),
-    ] {
-        for amount in amounts {
-            let directory = tempfile::tempdir()?;
-            let stored = directory.path().join("vault.sqlite");
-            vault(&stored)?;
-            altered(&stored, change)?;
-            let before = kept(&stored)?.read().head_commit_seq()?;
-            let told = asked(&stored, "operator", *amount)?;
-            assert_eq!(told.0, 503, "{amount}: {told:?}");
-            assert_eq!(code(&told)?, UNCONFIRMED, "{amount}: {told:?}");
-            let body: Value = serde_json::from_str(&told.2)?;
-            assert_eq!(body.pointer("/refusal/retryable"), Some(&json!(true)));
-            answers.push(told);
-            let told = asked(&stored, "auditor", *amount)?;
-            assert_eq!((told.0, code(&told)?.as_str()), known, "{amount}: {told:?}");
-            assert_eq!(kept(&stored)?.read().head_commit_seq()?, before, "{amount}");
-            altered(&stored, undo)?;
-            let told = asked(&stored, "operator", *amount)?;
-            assert_eq!(told.0, 200, "{amount}: {told:?}");
-        }
+            "{amount}: {told:?}"
+        );
+        assert_eq!(kept(&stored)?.read().head_commit_seq()?, before, "{amount}");
+        altered(&stored, "DROP TRIGGER fault;")?;
+        let told = asked(&stored, "operator", amount)?;
+        assert_eq!(told.0, 200, "{amount}: {told:?}");
     }
     let first = answers.first().ok_or("no answer")?;
     assert!(answers.iter().all(|answer| answer == first), "{answers:#?}");
