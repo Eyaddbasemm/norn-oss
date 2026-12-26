@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
@@ -45,15 +46,23 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: none
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          mkdir -p bins
           cargo build --locked --release -p norn-cli --bin norn
+          cp target/release/norn bins/after
+          git worktree add --detach ../before 63ab9a7fbb1e9c9c9dc6db104f0fbc4fb7c5ee65
+          (cd ../before && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --locked --release -p norn-cli --bin norn)
+          cp target/release/norn bins/before
+          ! cmp bins/before bins/after
       - name: Measure
         run: |
           sudo apt-get update -q && sudo apt-get install -yq linux-tools-azure linux-tools-common > /dev/null
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          set -o pipefail
           mkdir -p traces out
           perf --version
-          bun benchmarks/performance/entries.mjs target/release/norn 2000 "$PWD/traces" | tee out/2000.json
-          ONLY=newest50 bun benchmarks/performance/entries.mjs target/release/norn 30000 "$PWD/traces" | tee out/30000.json
+          AFTER=bins/after bun benchmarks/performance/entries.mjs bins/before 2000 "$PWD/traces" | tee out/2000-both.json
+          AFTER=bins/after ONLY=newest50 bun benchmarks/performance/entries.mjs bins/before 30000 "$PWD/traces" | tee out/30000-both.json
+          bun benchmarks/performance/entries.mjs bins/after 2000 "$PWD/traces" | tee out/2000.json
       - name: Fold
         if: always()
         run: |

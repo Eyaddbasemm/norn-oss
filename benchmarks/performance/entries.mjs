@@ -53,7 +53,27 @@ try {
   out = { count, cases: {} }
   const reads = { newest50: ["&limit=50"], newest100: ["&limit=100"], oneRecord: ["&objectType=ledger.Entry&id=" + id(7) + "&limit=50"] }
   if (process.env.ONLY) for (const name of Object.keys(reads)) if (!process.env.ONLY.split(",").includes(name)) delete reads[name]
-  for (const [name, [path, as]] of Object.entries(reads)) {
+  const after = process.env.AFTER && resolve(process.env.AFTER)
+  if (after) {
+    await running.stop()
+    const seen = {}, rounds = {}
+    for (let round = 0; round < 6; round++)
+      for (const side of round % 2 ? ["after", "before"] : ["before", "after"]) {
+        running = await boot(side === "after" ? after : before, dir + "/data")
+        for (const [name, [path, as]] of Object.entries(reads)) {
+          const full = "/v1/activity" + Q + path, times = []
+          for (let i = 0; i < 5; i++) await running.ask(full, as)
+          for (let i = 0; i < 40; i++) times.push((await running.ask(full, as)).ms)
+          assert.deepEqual((await running.ask(full, as)).value.entries, (seen[name] ??= (await running.ask(full, as)).value.entries))
+          ;((rounds[name] ??= { before: [], after: [] })[side]).push(mid(times))
+        }
+        await running.stop()
+      }
+    out.rounds = rounds
+    for (const name of Object.keys(rounds)) out.cases[name] = { before: mid(rounds[name].before), after: mid(rounds[name].after) }
+    running = undefined
+    console.log(JSON.stringify(out, null, 1))
+  } else for (const [name, [path, as]] of Object.entries(reads)) {
     const full = "/v1/activity" + Q + path
     for (let i = 0; i < 3; i++) await running.ask(full, as)
     const cpu = () => { const f = readFileSync(`/proc/${running.child.pid}/stat`, "utf8").split(") ")[1].split(" "); return (+f[11] + +f[12]) * 10 }
@@ -64,5 +84,5 @@ try {
     out.cases[name] = { entries, asked: times.length, middle: mid(times), p95: high(times), cpuMs: +((cpu() - used) / times.length).toFixed(2) }
     trace.kill("SIGINT"); await trace.exited
   }
-  console.log(JSON.stringify(out, null, 1))
+  if (!after) console.log(JSON.stringify(out, null, 1))
 } finally { await running?.stop(); rmSync(dir, { recursive: true, force: true }) }
