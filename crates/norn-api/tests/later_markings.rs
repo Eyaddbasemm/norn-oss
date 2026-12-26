@@ -765,3 +765,72 @@ fn the_feed_is_the_feeds_of_its_records_put_together(tc: hegel::TestCase) {
         "{steps:?}"
     );
 }
+
+#[test]
+fn probe_of_rewritten_records() {
+    let mut told_all = String::new();
+    for (at, times) in [
+        (4_usize, 1_u16),
+        (4, 2),
+        (4, 3),
+        (4, 101),
+        (4, 257),
+        (4, 282),
+        (0, 1),
+        (0, 2),
+    ] {
+        let run = || -> Result<String, Failure> {
+            let directory = tempfile::tempdir()?;
+            let stored = directory.path().join("probe.sqlite");
+            drop(opened(&stored, &with_gold(documents(None)?)?)?);
+            let mut store = kept(&stored)?;
+            for time in 0..times {
+                let rows = vec![row(at, u8::from(time % 2 == 0), Some(1))];
+                let tick = DEFAULT_LOCAL_CLOCK_MS
+                    .saturating_add(u64::from(time))
+                    .saturating_add(2);
+                (store, _) = commit_owned(store, &writes(demo_scope().key(), tick, rows))?;
+            }
+            let (object_type, id) = RECORDS[at];
+            let held = format!(
+                "{:?} {:?}",
+                store.read().version(MAIN_WORLD, object_type, id)?,
+                store
+                    .read()
+                    .field_and_occurrence_markings(MAIN_WORLD, object_type, id, None)?
+            );
+            drop(store);
+            let runtime = opened(&stored, &[])?;
+            let mut said = held;
+            for role in ROLES {
+                for path in [
+                    format!("/v1/objects/{object_type}/{id}"),
+                    format!("/v1/activity?objectType={object_type}&id={id}&limit=2"),
+                    "/v1/activity?limit=2".to_owned(),
+                ] {
+                    let (path, more) = path.split_once('?').unwrap_or((&path, ""));
+                    let request = HttpRequest {
+                        method: "GET".to_owned(),
+                        path: path.to_owned(),
+                        query: format!("orgId=org_demo&environmentId=dev&{more}"),
+                        headers: BTreeMap::new(),
+                        body: String::new(),
+                    };
+                    let actor = LocalActor::new(
+                        format!("{role}@demo"),
+                        vec![role.to_owned(), "member".to_owned()],
+                    );
+                    let answer = runtime.dispatch(&request, Some(&actor));
+                    let body: String = answer.body.chars().take(500).collect();
+                    said = format!("{said}\n  {role} {path} {more}: {} {body}", answer.status);
+                }
+            }
+            Ok(said)
+        };
+        told_all = format!(
+            "{told_all}\nPROBE {at} {times}: {}",
+            run().unwrap_or_else(|error| error.to_string())
+        );
+    }
+    panic!("{told_all}");
+}
