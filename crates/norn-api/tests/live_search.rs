@@ -363,7 +363,8 @@ fn told<E: SqlEngine>(
             body.to_string()
         },
     };
-    let actor = LocalActor::new(format!("{role}@demo"), vec![role.to_owned()]);
+    let roles = [role, "viewer"].map(str::to_owned).into();
+    let actor = LocalActor::new(format!("{role}@demo"), roles);
     let answer = runtime.dispatch(&request, Some(&actor));
     (answer.status, answer.body)
 }
@@ -870,15 +871,21 @@ fn refuses_without_a_partial_answer(tc: &hegel::TestCase) -> Result<(), Failure>
     if tc.draw(gs::booleans()) {
         settle(&runtime)?;
     }
-    let actor = LocalActor::new("operator@demo", vec!["operator".to_owned()]);
-    let refused = with_actor(Some(&actor), || {
-        let (host, access) = (runtime.host(), &PolicyObjectAccess);
-        search_routes::search(host, &demo_query(), reader, &body, access, Duration::ZERO)
-    });
-    assert_eq!(
-        refused.map_err(|refusal| (refusal.status, refusal.code)),
-        Err((503, "search.deadline".to_owned()))
-    );
+    for (roles, status, code) in [
+        (vec!["operator"], 403, "authz.denied"),
+        (vec!["operator", "viewer"], 503, "search.deadline"),
+    ] {
+        let roles = roles.into_iter().map(str::to_owned).collect();
+        let actor = LocalActor::new("operator@demo", roles);
+        let refused = with_actor(Some(&actor), || {
+            let (host, access) = (runtime.host(), &PolicyObjectAccess);
+            search_routes::search(host, &demo_query(), reader, &body, access, Duration::ZERO)
+        });
+        assert_eq!(
+            refused.map_err(|refusal| (refusal.status, refusal.code)),
+            Err((status, code.to_owned()))
+        );
+    }
     Ok(())
 }
 

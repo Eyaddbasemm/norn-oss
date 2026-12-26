@@ -603,7 +603,8 @@ fn received(heard: Vec<Outgoing>) -> Value {
 }
 
 fn actor(role: &str) -> LocalActor {
-    LocalActor::new(format!("{role}@demo"), vec![role.to_owned()])
+    let roles = [role, "viewer"].map(str::to_owned).into();
+    LocalActor::new(format!("{role}@demo"), roles)
 }
 
 fn ask(
