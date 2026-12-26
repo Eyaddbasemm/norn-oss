@@ -131,7 +131,55 @@ verus! {
             }
         }),
     {
-        admit();
+        let v = s.current_version + 1;
+        if b.base == s.current_version && fault.is_none() {
+            let post = transaction(s, b, fault).0;
+            let goal = apply_all(s, b);
+            let rows = stage(s.records, b.ops, v);
+            assert(b.ops.take(b.ops.len() as int) =~= b.ops);
+            lemma_stage(s, b.ops, v);
+            assert(post.records == rows);
+            assert forall |k: RecordKey| #[trigger] touched(b.ops, k) implies
+                rows[k] == goal.records[k] && rows[k].0 == v && rows[k].1 >= 0 && rows[k].2 <= 7 by {
+                let i = choose |i: int| 0 <= i < b.ops.len() && b.ops[i].key == k;
+                assert(rows[b.ops[i].key] == (v, b.ops[i].value, b.ops[i].label));
+                assert(b.ops[i].value >= 0 && b.ops[i].label <= b.clearance);
+            }
+            assert forall |k: RecordKey| #[trigger] rows.dom().contains(k)
+                <==> goal.records.dom().contains(k) by {}
+            assert forall |k: RecordKey| #[trigger] rows.dom().contains(k) implies
+                rows[k] == goal.records[k] by {
+                if !touched(b.ops, k) {
+                    assert(rows[k] == s.records[k]);
+                }
+            }
+            assert(rows =~= goal.records);
+            assert(post == goal);
+            assert forall |k: RecordKey| #[trigger] post.records.dom().contains(k) implies
+                0 < post.records[k].0 <= post.current_version
+                && post.records[k].1 >= 0 && post.records[k].2 <= 7 by {
+                if !touched(b.ops, k) {
+                    assert(s.records.dom().contains(k));
+                    assert(post.records[k] == s.records[k]);
+                }
+            }
+            assert forall |k: IdemKey| #[trigger] post.replay_log.dom().contains(k) implies
+                k.len() > 0 && post.replay_log[k].0.len() == 32
+                && 0 < post.replay_log[k].1.0 <= post.current_version
+                && post.replay_log[k].1.1 == k
+                && post.replay_log[k].1.2 == post.replay_log[k].0 by {
+                if k != b.key {
+                    assert(s.replay_log.dom().contains(k));
+                    assert(post.replay_log[k] == s.replay_log[k]);
+                }
+            }
+            assert(valid(post));
+            assert forall |i: int| 0 <= i < b.ops.len() implies
+                post.records.dom().contains((#[trigger] b.ops[i]).key)
+                && post.records[b.ops[i].key] == (v, b.ops[i].value, b.ops[i].label) by {
+                assert(touched(b.ops, b.ops[i].key));
+            }
+        }
     }
 
     #[verifier::verify]
@@ -142,7 +190,9 @@ verus! {
                 ResultCode::Replayed(s.replay_log[b.key].1)
             } else { ResultCode::Conflict }),
     {
-        admit();
+        let entry = s.replay_log[b.key];
+        assert(route(Some(entry), b.digest, b.base, s.current_version)
+            == (if entry.0 == b.digest { Route::Reuse(entry.1) } else { Route::Conflict }));
     }
 
     #[verifier::verify]
@@ -150,7 +200,8 @@ verus! {
         requires !s.replay_log.dom().contains(b.key), b.base != s.current_version,
         ensures transaction(s, b, fault) == (s, ResultCode::Conflict),
     {
-        admit();
+        assert(route::<u8, Receipt>(None, b.digest, b.base, s.current_version)
+            == Route::<Receipt>::Conflict);
     }
 
     spec fn initial() -> AbstractStore {
@@ -231,5 +282,79 @@ verus! {
         let second = transaction(first, b, None).0;
         assert(second.replay_log.dom().contains(a.key));
         exactly_once(second, a, None);
+    }
+
+    #[verifier::verify]
+    proof fn lemma_stage(s: AbstractStore, ops: Seq<BatchOp>, v: nat)
+        requires s.records.dom().finite(),
+            forall |i: int, j: int| 0 <= i < j < ops.len() ==> ops[i].key != ops[j].key,
+        ensures stage(s.records, ops, v).dom().finite(),
+            forall |k: RecordKey| #[trigger] stage(s.records, ops, v).dom().contains(k)
+                <==> (s.records.dom().contains(k) || touched(ops, k)),
+            forall |i: int| 0 <= i < ops.len() ==>
+                stage(s.records, ops, v)[(#[trigger] ops[i]).key] == (v, ops[i].value, ops[i].label),
+            forall |k: RecordKey| !touched(ops, k) ==>
+                #[trigger] stage(s.records, ops, v)[k] == s.records[k],
+        decreases ops.len(),
+    {
+        if ops.len() > 0 {
+            let op = ops[0];
+            let rest = ops.drop_first();
+            let next = AbstractStore {
+                records: s.records.insert(op.key, (v, op.value, op.label)),
+                replay_log: s.replay_log,
+                current_version: s.current_version,
+            };
+            assert(rest.len() == ops.len() - 1);
+            assert forall |i: int| 0 <= i < rest.len() implies #[trigger] rest[i] == ops[i + 1] by {}
+            assert forall |i: int, j: int| 0 <= i < j < rest.len() implies
+                rest[i].key != rest[j].key by {
+                assert(ops[i + 1].key != ops[j + 1].key);
+            }
+            assert(next.records.dom() == s.records.dom().insert(op.key));
+            lemma_stage(next, rest, v);
+            let rows = stage(s.records, ops, v);
+            assert(rows == stage(next.records, rest, v));
+            assert forall |k: RecordKey| #[trigger] touched(ops, k)
+                <==> (op.key == k || touched(rest, k)) by {
+                if touched(ops, k) {
+                    let i = choose |i: int| 0 <= i < ops.len() && ops[i].key == k;
+                    if i > 0 {
+                        assert(rest[i - 1].key == k);
+                    }
+                }
+                if op.key == k {
+                    assert(ops[0].key == k);
+                }
+                if touched(rest, k) {
+                    let i = choose |i: int| 0 <= i < rest.len() && rest[i].key == k;
+                    assert(ops[i + 1].key == k);
+                }
+            }
+            if touched(rest, op.key) {
+                let i = choose |i: int| 0 <= i < rest.len() && rest[i].key == op.key;
+                assert(rest[i] == ops[i + 1]);
+                assert(ops[0].key != ops[i + 1].key);
+            }
+            assert(!touched(rest, op.key));
+            assert forall |k: RecordKey| #[trigger] rows.dom().contains(k)
+                <==> (s.records.dom().contains(k) || touched(ops, k)) by {
+                assert(next.records.dom().contains(k)
+                    <==> (k == op.key || s.records.dom().contains(k)));
+            }
+            assert forall |i: int| 0 <= i < ops.len() implies
+                rows[(#[trigger] ops[i]).key] == (v, ops[i].value, ops[i].label) by {
+                if i == 0 {
+                    assert(rows[op.key] == next.records[op.key]);
+                } else {
+                    assert(rest[i - 1] == ops[i]);
+                }
+            }
+            assert forall |k: RecordKey| !touched(ops, k) implies
+                #[trigger] rows[k] == s.records[k] by {
+                assert(k != op.key && !touched(rest, k));
+                assert(rows[k] == next.records[k]);
+            }
+        }
     }
 }
