@@ -836,9 +836,7 @@ impl<E: SqlEngine> HostStore<E> {
         let rules = self.counting_rules()?;
         let head = self.served_reader().head_commit_seq()?;
         let mut live = self.live_search.borrow_mut();
-        if live.external.is_none()
-            && live.rules == self.model.model_hash()
-            && live.through == head
+        if live.external.is_none() && live.rules == self.model.model_hash() && live.through == head
         {
             live.external = Some(external);
             live.rules = rules;

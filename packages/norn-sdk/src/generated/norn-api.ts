@@ -84,13 +84,6 @@ const $NornRevealed = Schema.Struct({ receipt: $NornRevealReceipt, value: Schema
 const $NornRevealedView = Schema.Struct({ fieldMarkings: Schema.Record(Schema.String, Schema.mutable(Schema.Array(Schema.String))), limit: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)), revealPurposes: Schema.Record(Schema.String, Schema.mutable(Schema.Array(Schema.String))), rows: Schema.mutable(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))), snapshotVersion: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)), viewId: Schema.String })
 const $NornViewsRevealReceipt = Schema.Struct({ actor: Schema.String, commitSeq: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)), purpose: Schema.String, receiptHash: Schema.String, revealedAt: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)) })
 const $NornRevealedViews = Schema.Struct({ receipt: $NornViewsRevealReceipt, snapshotVersion: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)), views: Schema.mutable(Schema.Array($NornRevealedView)) })
-const $NornSearchDefinition = Schema.Union([Schema.Struct({ kind: Schema.Literals(["object"]), objectType: Schema.String }), Schema.Struct({ kind: Schema.Literals(["view"]), viewId: Schema.String }), Schema.Struct({ actionId: Schema.String, kind: Schema.Literals(["action"]) }), Schema.Struct({ goalId: Schema.String, kind: Schema.Literals(["goal"]) })])
-const $NornSearchSnippet = Schema.Struct({ field: Schema.String, text: Schema.String })
-const $NornSearchHit = Schema.Struct({ id: Schema.String, score: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)), snippet: Schema.optionalKey(Schema.NullOr($NornSearchSnippet)), type: Schema.String, version: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)) })
-const $NornSearchMeaning = Schema.Union([Schema.Struct({ kind: Schema.Literals(["type"]), objectType: Schema.String }), Schema.Struct({ kind: Schema.Literals(["value"]), objectType: Schema.String, property: Schema.String, value: Schema.String })])
-const $NornSearchInterpretation = Schema.Struct({ meanings: Schema.mutable(Schema.Array($NornSearchMeaning)), text: Schema.String })
-const $NornSearchAnswer = Schema.Struct({ catalog: Schema.mutable(Schema.Array($NornSearchDefinition)), complete: Schema.Boolean, hasMore: Schema.Boolean, hits: Schema.mutable(Schema.Array($NornSearchHit)), interpretation: Schema.mutable(Schema.Array($NornSearchInterpretation)) })
-const $NornSearchRequest = Schema.Struct({ limit: Schema.optionalKey(Schema.NullOr(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(100)))), text: Schema.String })
 const $NornShownRecord = Schema.Struct({ id: Schema.String, masked: Schema.optionalKey(Schema.Record(Schema.String, $NornMaskedProperty)), objectType: Schema.String, scope: Schema.String, values: Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown)), version: Schema.NullOr(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))), withheld: Schema.Boolean, withheldProperties: Schema.mutable(Schema.Array(Schema.String)), seen: Schema.optionalKey(Schema.String) })
 const $NornViewLookup = Schema.Struct({ key: Schema.Record(Schema.String, Schema.String) })
 const $NornViewRows = Schema.Struct({ fieldMarkings: Schema.optionalKey(Schema.Record(Schema.String, Schema.mutable(Schema.Array(Schema.String)))), limit: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)), revealPurposes: Schema.optionalKey(Schema.Record(Schema.String, Schema.mutable(Schema.Array(Schema.String)))), revealable: Schema.optionalKey(Schema.Boolean), rows: Schema.mutable(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))), snapshotVersion: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)), viewId: Schema.String, withheld: Schema.optionalKey(Schema.mutable(Schema.Array(Schema.String))) })
@@ -138,7 +131,6 @@ const $query_decision$body$0 = Schema.Record(Schema.String, Schema.Never)
 const $query_decision$200$0 = Schema.Record(Schema.String, Schema.Never)
 const $lookup_view$query = Schema.Struct({ orgId: Schema.String, environmentId: Schema.String })
 const $lookup_view$path = Schema.Struct({ viewId: Schema.String })
-const $search_records$query = Schema.Struct({ orgId: Schema.String, environmentId: Schema.String })
 
 export const schemas = {
   ActivityEntry: $ActivityEntry,
@@ -211,13 +203,6 @@ export const schemas = {
   NornRevealed: $NornRevealed,
   NornRevealedView: $NornRevealedView,
   NornRevealedViews: $NornRevealedViews,
-  NornSearchAnswer: $NornSearchAnswer,
-  NornSearchDefinition: $NornSearchDefinition,
-  NornSearchHit: $NornSearchHit,
-  NornSearchInterpretation: $NornSearchInterpretation,
-  NornSearchMeaning: $NornSearchMeaning,
-  NornSearchRequest: $NornSearchRequest,
-  NornSearchSnippet: $NornSearchSnippet,
   NornShownRecord: $NornShownRecord,
   NornSortDirection: $NornSortDirection,
   NornSortKey: $NornSortKey,
@@ -519,17 +504,6 @@ export interface paths {
     patch?: never
     trace?: never
   }
-  "/v2/search/query": {
-    parameters: { query?: never; header?: never; path?: never; cookie?: never }
-    get?: never
-    put?: never
-    post: operations["search_records"]
-    delete?: never
-    options?: never
-    head?: never
-    patch?: never
-    trace?: never
-  }
 }
 export type webhooks = Record<string, never>
 export interface components {
@@ -604,13 +578,6 @@ export interface components {
     NornRevealed: typeof $NornRevealed.Type
     NornRevealedView: typeof $NornRevealedView.Type
     NornRevealedViews: typeof $NornRevealedViews.Type
-    NornSearchAnswer: typeof $NornSearchAnswer.Type
-    NornSearchDefinition: typeof $NornSearchDefinition.Type
-    NornSearchHit: typeof $NornSearchHit.Type
-    NornSearchInterpretation: typeof $NornSearchInterpretation.Type
-    NornSearchMeaning: typeof $NornSearchMeaning.Type
-    NornSearchRequest: typeof $NornSearchRequest.Type
-    NornSearchSnippet: typeof $NornSearchSnippet.Type
     NornShownRecord: typeof $NornShownRecord.Type
     NornSortDirection: typeof $NornSortDirection.Type
     NornSortKey: typeof $NornSortKey.Type
@@ -1071,24 +1038,6 @@ export interface operations {
       422: { headers: { [name: string]: unknown }; content: { "application/json": typeof $Refusal.Type } }
       500: { headers: { [name: string]: unknown }; content: { "application/json": typeof $Refusal.Type } }
       501: { headers: { [name: string]: unknown }; content: { "application/json": typeof $Refusal.Type } }
-    }
-  }
-  search_records: {
-    parameters: {
-      query: typeof $search_records$query.Type
-      header?: never
-      path?: never
-      cookie?: never
-    }
-    requestBody: { content: { "application/json": typeof $NornSearchRequest.Type } }
-    responses: {
-      200: { headers: { [name: string]: unknown }; content: { "application/json": typeof $NornSearchAnswer.Type } }
-      400: { headers: { [name: string]: unknown }; content: { "application/json": typeof $Refusal.Type } }
-      403: { headers: { [name: string]: unknown }; content: { "application/json": typeof $Refusal.Type } }
-      409: { headers: { [name: string]: unknown }; content: { "application/json": typeof $Refusal.Type } }
-      500: { headers: { [name: string]: unknown }; content: { "application/json": typeof $Refusal.Type } }
-      501: { headers: { [name: string]: unknown }; content: { "application/json": typeof $Refusal.Type } }
-      503: { headers: { [name: string]: unknown }; content: { "application/json": typeof $Refusal.Type } }
     }
   }
 }

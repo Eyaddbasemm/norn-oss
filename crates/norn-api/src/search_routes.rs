@@ -9,7 +9,6 @@ use norn_cell::search::{
 };
 use norn_cell::{HostReader, HostStore, MAIN_WORLD, Model, ObjectRecord};
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::authz::{ReadCapability, ReadRequest, read_denied};
 use crate::host::DevHost;
@@ -38,26 +37,22 @@ pub const DEADLINE: Duration = Duration::from_secs(5);
 
 type Snapshot = Option<(u64, Option<(u64, u64)>)>;
 
-#[derive(Debug, Deserialize, ToSchema)]
-#[schema(as = NornSearchRequest)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SearchRequest {
+struct SearchRequest {
     text: String,
     #[serde(default)]
-    #[schema(minimum = 1, maximum = 100)]
     limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[schema(as = NornSearchSnippet)]
-pub struct AnswerSnippet {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AnswerSnippet {
     field: String,
     text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[schema(as = NornSearchHit)]
-pub struct AnswerHit {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AnswerHit {
     #[serde(rename = "type")]
     object_type: String,
     id: String,
@@ -67,15 +62,13 @@ pub struct AnswerHit {
     snippet: Option<AnswerSnippet>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[schema(as = NornSearchAnswer)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchAnswer {
     hits: Vec<AnswerHit>,
     has_more: bool,
     complete: bool,
     interpretation: Vec<Interpreted>,
-    #[schema(value_type = Vec<CatalogHit>)]
     catalog: BTreeSet<CatalogHit>,
 }
 
@@ -160,18 +153,6 @@ fn decoded(body: &str) -> Result<(String, usize), Refusal> {
     Ok((asked.text, limit))
 }
 
-#[utoipa::path(post, path = "/v2/search/query", operation_id = "search_records",
-    params(ScopeQuery), request_body = SearchRequest,
-    responses(
-        (status = 200, description = "The best matching records the caller may read, best first, with the definitions and the meanings the words name. Only fields the caller may read match, rank or appear in a snippet. `hasMore` says that more records match than `limit`, and `complete` is false when the index proposed only part of the possible records.", body = SearchAnswer),
-        (status = 400, description = "The text or the limit is out of bounds, or the body is not a search request.", body = Refusal),
-        (status = 403, description = "The caller is unknown or may not read the definitions of this cell (`authz.denied`).", body = Refusal),
-        (status = 409, description = "The data or the definitions changed during the search (`object.snapshot_moved`, retryable).", body = Refusal),
-        (status = 500, description = "Host failure.", body = Refusal),
-        (status = 501, description = "This cell keeps no search index (`search.unavailable`).", body = Refusal),
-        (status = 503, description = "The search took too long (`search.deadline`, retryable). No partial result is returned.", body = Refusal)
-    )
-)]
 pub fn search<E: SqlEngine>(
     host: &DevHost<E>,
     scope: &ScopeQuery,

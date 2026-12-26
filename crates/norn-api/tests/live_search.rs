@@ -822,7 +822,9 @@ fn names_no_unreadable_parent(tc: &hegel::TestCase) -> Result<(), Failure> {
     let [parent, subtype] = [SAFE, CHEST].map(|name| json!({"kind": "object", "objectType": name}));
     let policies: [(bool, fn(&ReadRequest<'_>) -> bool); 2] = [
         (true, |_| true),
-        (false, |request| request.access.resource().object_type != SAFE),
+        (false, |request| {
+            request.access.resource().object_type != SAFE
+        }),
     ];
     for (reads_parent, reads) in policies {
         let store = kept(&stored)?;
