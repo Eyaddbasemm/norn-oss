@@ -3,11 +3,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use hegel::generators as gs;
+use norn_api::authz::ReadRequest;
 use norn_api::policy::{LocalActor, PolicyObjectAccess, with_actor};
 use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest, LocalCellPacks};
 use norn_api::search_routes::{self, DEADLINE};
 use norn_cell::engine::{NativeEngine, ReadIsolation, SqlEngine, SqlValue};
-use norn_cell::{CellError, HostStore, StoreOptions};
+use norn_cell::{CellError, HostStore, ProofStep, StoreOptions};
 use norn_kernel::{FactExpectation, FactKey, FactVersion};
 use serde_json::{Value, json};
 
@@ -220,7 +221,7 @@ fn documents(alias: &str, safe_readers: &[&str]) -> Result<Vec<Value>, Failure> 
     Ok(serde_json::from_value(documents)?)
 }
 
-fn with_a_readable_subtype() -> Result<Vec<Value>, Failure> {
+fn with_a_subtype() -> Result<Vec<Value>, Failure> {
     let mut documents = json!(documents("Till", &["auditor"])?);
     let mut chest = entity_like(part(&documents, "/1"), CHEST)?;
     let [listed, declared] = FORMS;
@@ -232,7 +233,7 @@ fn with_a_readable_subtype() -> Result<Vec<Value>, Failure> {
             object.remove("implements");
         }
     }
-    let read = read_rule(&documents, CHEST, &["operator", "auditor"])?;
+    let read = read_rule(&documents, CHEST, &["auditor"])?;
     push(&mut documents, "/4/payload/rules", read)?;
     push(&mut documents, "", chest)?;
     Ok(serde_json::from_value(documents)?)
@@ -795,6 +796,15 @@ fn every_name_means_the_same(tc: &hegel::TestCase) -> Result<(), Failure> {
     Ok(())
 }
 
+fn rested(store: &HostStore<NativeEngine>) -> Result<(), Failure> {
+    for _ in 0..STEPS_TO_FINISH {
+        if store.prove_next_records(DEFAULT_LOCAL_CLOCK_MS)? == ProofStep::Rested {
+            return Ok(());
+        }
+    }
+    Err("the search index did not finish".into())
+}
+
 fn names_no_unreadable_parent(tc: &hegel::TestCase) -> Result<(), Failure> {
     let directory = tempfile::tempdir()?;
     let stored = directory.path().join("cell.sqlite");
@@ -805,19 +815,30 @@ fn names_no_unreadable_parent(tc: &hegel::TestCase) -> Result<(), Failure> {
     });
     let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
     let batch = writes(demo_scope().key(), time, rows.collect());
-    filled(&stored, &with_a_readable_subtype()?, &batch)?;
-    let runtime = opened(&stored, &[])?;
-    let settled = tc.draw(gs::booleans());
-    if settled {
-        settle(&runtime)?;
-    }
+    filled(&stored, &with_a_subtype()?, &batch)?;
     let chests = (0..notes.len())
         .map(|at| (CHEST.to_owned(), format!("c{at}")))
         .collect::<BTreeSet<_>>();
     let [parent, subtype] = [SAFE, CHEST].map(|name| json!({"kind": "object", "objectType": name}));
-    for role in ["operator", "auditor"] {
-        let reads_parent = role == "auditor";
-        let answer = answered(&runtime, role, &spelled(tc, "safe"), 100)?;
+    let policies: [(bool, fn(&ReadRequest<'_>) -> bool); 2] = [
+        (true, |_| true),
+        (false, |request| request.access.resource().object_type != SAFE),
+    ];
+    for (reads_parent, reads) in policies {
+        let store = kept(&stored)?;
+        let settled = tc.draw(gs::booleans());
+        if settled {
+            rested(&store)?;
+        }
+        let host = dev_host(store, demo_scope(), ReadPolicy(reads))?;
+        let asked = |name: &str| -> Result<Value, Failure> {
+            let body = json!({"text": spelled(tc, name), "limit": 100}).to_string();
+            let (scope, reader) = (demo_query(), Some("reader"));
+            let answer = search_routes::search(&host, &scope, reader, &body, &Mapping, DEADLINE)
+                .map_err(|refusal| format!("{refusal:?}"))?;
+            Ok(serde_json::to_value(answer)?)
+        };
+        let answer = asked("safe")?;
         assert_eq!(answer.to_string().contains(SAFE), reads_parent, "{answer}");
         assert_eq!(lists(&answer, &parent), reads_parent);
         let expected = if reads_parent {
@@ -827,7 +848,7 @@ fn names_no_unreadable_parent(tc: &hegel::TestCase) -> Result<(), Failure> {
         };
         let hits = found(&answer);
         assert!(hits.is_subset(&expected) && (!settled || hits == expected));
-        let answer = answered(&runtime, role, &spelled(tc, "chest"), 100)?;
+        let answer = asked("chest")?;
         let hits = found(&answer);
         assert!(hits.is_subset(&chests) && (!settled || hits == chests));
         assert!(lists(&answer, &subtype));

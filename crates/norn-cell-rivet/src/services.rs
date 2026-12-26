@@ -71,8 +71,7 @@ fn is_loopback_http(uri: &http::Uri) -> bool {
             .authority()
             .is_some_and(|authority| !authority.as_str().contains('@'))
         && uri.host().is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || matches!(host, "127.0.0.1" | "::1" | "[::1]")
+            host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1" | "[::1]")
         })
 }
 
