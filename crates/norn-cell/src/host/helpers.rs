@@ -50,6 +50,13 @@ pub(crate) struct HoldAttachment<'a> {
 }
 
 #[derive(Default)]
+pub(crate) enum Publication<'a> {
+    #[default]
+    Standard,
+    V2(&'a norn_kernel::action_commit::v2_commit::V2Admitted),
+}
+
+#[derive(Default)]
 pub(crate) struct CommitOptions<'a> {
     pub(crate) proofs: CommitProofs,
     pub(crate) attachments: CommitAttachments<'a>,
@@ -59,7 +66,7 @@ pub(crate) struct CommitOptions<'a> {
     pub(crate) write_lineage: Option<&'a norn_kernel::action_commit::ActionWriteLineage>,
     pub(crate) cleared_link_markings: Option<&'a BTreeSet<String>>,
     pub(crate) action_call_markings: BTreeSet<String>,
-    pub(crate) admission: Option<&'a norn_kernel::action_commit::v2_commit::V2Admitted>,
+    pub(super) admission: Publication<'a>,
 }
 
 impl<'a> CommitOptions<'a> {

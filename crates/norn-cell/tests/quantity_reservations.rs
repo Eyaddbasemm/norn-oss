@@ -16,7 +16,10 @@ use norn_kernel::quantity::{
     QuantityError as Refusal, QuantityKey,
     ReservationStatus::{Expired, Open, Posted},
 };
-use norn_kernel::{Command, LogicalTime};
+use norn_kernel::{
+    CellCommit, CellHost, Command, CommitError, FactKey, FactMutation, FactVersion, FactWrite,
+    LogicalTime,
+};
 use norn_testkit::hegel::{Hegel, Settings};
 use serde_json::Value;
 
@@ -707,4 +710,285 @@ fn quantity_boundaries_netting_and_restore_replay_hold() -> Result {
         assert_eq!(balance(&restored, "lot")?, (25, 0));
         Ok::<(), Box<dyn std::error::Error>>(())
     })
+}
+
+fn labelled(label: &str) -> std::collections::BTreeMap<String, norn_ir::RuntimeValue> {
+    let value = norn_ir::RuntimeValue::String(label.to_owned());
+    [("label".to_owned(), value)].into_iter().collect()
+}
+
+fn marker_pair(version: u64, label: &str) -> CellCommit<Value, String, String> {
+    let mut batch = CellCommit::empty();
+    for key in ["left", "right"] {
+        batch.writes.push(FactWrite {
+            key: FactKey::new("fixture.Marker", key),
+            expected: FactVersion(version),
+            mutation: FactMutation::Put {
+                values: labelled(label),
+            },
+        });
+    }
+    batch
+}
+
+fn assert_pair(cell: &Host, version: u64, label: &str) -> Result {
+    for key in ["left", "right"] {
+        let row = cell
+            .owner()
+            .read()
+            .object(WORLD, "fixture.Marker", key)?
+            .ok_or("missing marker")?;
+        assert_eq!(row.version, version);
+        assert_eq!(
+            row.values
+                .get("label")
+                .and_then(norn_ir::RuntimeValue::as_str),
+            Some(label)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_batch_multi_write() -> Result {
+    let mut cell = host(HostStore::open_in_memory(model())?)?;
+    let before = cell.owner().read().head_commit_seq()?;
+    let receipt = cell.commit_with_partition_postings(marker_pair(0, "one"), &[define()], "first")?;
+    assert_eq!(before.checked_add(1), Some(receipt.seq.0));
+    assert_eq!(receipt.written.len(), 2);
+    assert_pair(&cell, 1, "one")
+}
+
+#[test]
+fn checked_batch_retry() -> Result {
+    let mut cell = host(HostStore::open_in_memory(model())?)?;
+    let first = cell.commit_with_partition_postings(marker_pair(0, "one"), &[define()], "first")?;
+    let recorded = cell
+        .owner()
+        .read()
+        .receipt_by_idempotency_key(WORLD, "first")?
+        .ok_or("receipt")?;
+    cell.commit(marker_pair(1, "two"))?;
+    let before = cell.owner().read().dump()?;
+    let retry = cell.commit_with_partition_postings(marker_pair(0, "one"), &[define()], "first")?;
+    assert_eq!(first, retry);
+    assert_eq!(cell.owner().read().dump()?, before, "retry changed store");
+    assert_eq!(
+        cell.owner()
+            .read()
+            .receipt_by_idempotency_key(WORLD, "first")?,
+        Some(recorded)
+    );
+    assert_pair(&cell, 2, "two")
+}
+
+#[test]
+fn checked_batch_chain() -> Result {
+    let mut cell = host(HostStore::open_in_memory(model())?)?;
+    let first = cell.commit_with_partition_postings(marker_pair(0, "one"), &[define()], "first")?;
+    let second = fenced(cell.owner(), post(0, "credit", "fund", 10));
+    let next = cell.commit_with_partition_postings(marker_pair(1, "two"), &[second], "second")?;
+    assert_eq!(first.seq.0.checked_add(1), Some(next.seq.0));
+    assert_eq!(cell.owner().read().head_commit_seq()?, next.seq.0);
+    assert_eq!(balance(&cell, "lot")?, (10, 0));
+    assert_pair(&cell, 2, "two")
+}
+
+#[test]
+fn checked_batch_conflict() -> Result {
+    let mut cell = host(HostStore::open_in_memory(model())?)?;
+    cell.commit_with_partition_postings(marker_pair(0, "one"), &[define()], "first")?;
+    let before = cell.owner().read().dump()?;
+    let changed =
+        cell.commit_with_partition_postings(marker_pair(0, "other"), &[define()], "first");
+    assert!(
+        matches!(
+            changed,
+            Err(CommitError::Host(CellError::IdempotencyConflict(_)))
+        ),
+        "wrong digest accepted"
+    );
+    assert_eq!(cell.owner().read().dump()?, before);
+    Ok(())
+}
+
+#[test]
+fn checked_batch_stale() -> Result {
+    let mut cell = host(HostStore::open_in_memory(model())?)?;
+    cell.commit(marker_pair(0, "one"))?;
+    let before = cell.owner().read().dump()?;
+    let stale = cell.commit(marker_pair(0, "other"));
+    assert!(
+        matches!(stale, Err(CommitError::Conflict { .. })),
+        "stale overwrite accepted"
+    );
+    assert_eq!(cell.owner().read().dump()?, before);
+    Ok(())
+}
+
+#[test]
+fn checked_batch_rollback() -> Result {
+    use crate::test_door::TestCommit;
+    let mut store = HostStore::open_in_memory(model())?;
+    let before = store.read().dump()?;
+    let writes = ["left", "right"]
+        .map(|key| crate::FactWriteRow::Put {
+            object_type: "fixture.Marker".into(),
+            key: key.into(),
+            values: labelled("one"),
+        })
+        .to_vec();
+    let batch = crate::CommitBatch {
+        scope: SCOPE.into(),
+        world: WORLD.into(),
+        writes,
+        ..Default::default()
+    };
+    let failed = store.commit_probed(&batch, &mut |point| {
+        if matches!(point, crate::CommitPoint::FactsApplied) {
+            return Err(CellError::Engine("write fault".into()));
+        }
+        Ok(())
+    });
+    let Err(CellError::Engine(message)) = failed else {
+        return Err("write fault accepted".into());
+    };
+    assert_eq!(message, "write fault");
+    assert_eq!(
+        store.read().version(WORLD, "fixture.Marker", "left")?,
+        0,
+        "partial write escaped"
+    );
+    assert_eq!(store.read().dump()?, before);
+    Ok(())
+}
+
+fn event_submission(
+    store: &HostStore,
+) -> Result<(crate::CommitBatch, crate::host::VerifiedSubmission, u64)> {
+    let reader = store.read();
+    let base = reader.head_commit_seq()?;
+    let mut event = CellCommit::<norn_ir::RuntimeValue, (), ()>::empty();
+    event.events.push(norn_ir::RuntimeValue::String("entry".into()));
+    let batch = crate::CommitBatch {
+        scope: SCOPE.into(),
+        world: WORLD.into(),
+        events: event.events.clone(),
+        ..Default::default()
+    };
+    let catalog = reader.model().type_catalog();
+    let checked = norn_kernel::Proposed::new(&event)
+        .authorize::<CellError>(None, None)?
+        .check(
+            &norn_kernel::CommitModel::new(&catalog),
+            &crate::host::GuardView(&reader),
+        )?;
+    let proof = crate::host::VerifiedSubmission::event(checked, &batch, base)?;
+    Ok((batch, proof, base))
+}
+
+fn extra_write() -> crate::FactWriteRow {
+    crate::FactWriteRow::Put {
+        object_type: "fixture.Marker".into(),
+        key: "extra".into(),
+        values: labelled("extra"),
+    }
+}
+
+#[test]
+fn checked_batch_submission() -> Result {
+    let store = HostStore::open_in_memory(model())?;
+    let (mut batch, proof, base) = event_submission(&store)?;
+    batch.events.clear();
+    let denied = crate::store::probe_batch_admission(&batch, batch.clone(), Some(proof), base);
+    assert!(
+        matches!(denied, Err(CellError::DefinitionSnapshotConflict)),
+        "unbound submission accepted"
+    );
+    Ok(())
+}
+
+#[test]
+fn checked_batch_operations() -> Result {
+    let store = HostStore::open_in_memory(model())?;
+    let (batch, proof, base) = event_submission(&store)?;
+    let mut ops = batch.clone();
+    ops.writes.push(extra_write());
+    let denied = crate::store::probe_batch_admission(&batch, ops, Some(proof), base);
+    assert!(
+        matches!(denied, Err(CellError::DefinitionSnapshotConflict)),
+        "substituted writes accepted"
+    );
+    Ok(())
+}
+
+#[test]
+fn checked_batch_internal() {
+    let batch = crate::CommitBatch {
+        scope: SCOPE.into(),
+        world: WORLD.into(),
+        writes: vec![extra_write()],
+        ..Default::default()
+    };
+    let denied = crate::store::probe_batch_admission(&batch, batch.clone(), None, 0);
+    assert!(
+        matches!(denied, Err(CellError::DefinitionSnapshotConflict)),
+        "internal writes accepted"
+    );
+}
+
+fn assert_submission_refused(
+    store: &mut HostStore,
+    batch: &crate::CommitBatch,
+    proof: crate::host::VerifiedSubmission,
+    message: &str,
+) -> Result {
+    let before = store.read().dump()?;
+    let outcome = store.commit_guarded_submitted(
+        batch,
+        None,
+        None,
+        |_| Ok::<_, CellError>(proof),
+        &mut |_| Ok(()),
+    );
+    assert!(
+        matches!(
+            outcome,
+            Err(crate::store::GuardedError::Store(
+                CellError::DefinitionSnapshotConflict
+            ))
+        ),
+        "{message}"
+    );
+    assert_eq!(before, store.read().dump()?);
+    Ok(())
+}
+
+#[test]
+fn checked_batch_receipt() -> Result {
+    let mut store = HostStore::open_in_memory(model())?;
+    let (batch, mut proof, _) = event_submission(&store)?;
+    proof.inject_written_version(norn_kernel::WrittenVersion {
+        key: FactKey::new("fixture.Marker", "extra"),
+        version: FactVersion(1),
+    });
+    assert_submission_refused(&mut store, &batch, proof, "wrong receipt accepted")
+}
+
+#[test]
+fn checked_batch_snapshot() -> Result {
+    let mut cell = host(HostStore::open_in_memory(model())?)?;
+    let (batch, proof, base) = event_submission(cell.owner())?;
+    cell.commit(marker_pair(0, "intervening"))?;
+    assert_eq!(
+        base.checked_add(1),
+        Some(cell.owner().read().head_commit_seq()?)
+    );
+    assert_pair(&cell, 1, "intervening")?;
+    assert_submission_refused(
+        &mut cell.into_store(),
+        &batch,
+        proof,
+        "intervening commit ignored",
+    )
 }
