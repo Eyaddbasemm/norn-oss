@@ -1,6 +1,6 @@
 # Norn feature map
 
-Statuses were reviewed at [`077b74e1a`](https://github.com/Norn-cloud/norn-oss/commit/077b74e1a28018b780f516ed8acab1b2b271f839), 26 December 2026. The [C4 architecture](C4.md) shows how the parts fit together. The [engine](../../.ael/engine.k) and [domain](../../.ael/domain.k) specs hold the checked rules and list what no check covers.
+Statuses were reviewed at [`077b74e1a`](https://github.com/Norn-cloud/norn-oss/commit/077b74e1a28018b780f516ed8acab1b2b271f839), 26 December 2026. Rows that cite #800 or later also describe those newer changes. The [C4 architecture](C4.md) shows how the parts fit together. The [engine](../../.ael/engine.k) and [domain](../../.ael/domain.k) specs hold the checked rules and list what no check covers.
 
 **Status labels.** *Live & Proven* means it runs and engine CI exercises it. It does not mean formally proved. *Wired / Needs Polish* means it works end to end but is off by default, lacks a screen or needs refinement. *Partial / Gap* means that a part is missing. *Planned* means that no working code exists here. The evidence column says which kind of evidence exists.
 
@@ -15,7 +15,7 @@ Statuses were reviewed at [`077b74e1a`](https://github.com/Norn-cloud/norn-oss/c
 | Sealed identity and admission types | Live & Proven | Structural | `VerifiedPrincipal` and `AdmittedSet` have private fields (#756). The host authenticates the credential |
 | Commit order: authorize, check, seal | Live & Proven | Structural for the step order, some checked proofs | `crates/norn-kernel/src/commit`. `Proposed::authorize` fixes the order and checks no grant. The grant check runs separately in `crates/norn-kernel/src/action_commit/v2_exec.rs` |
 | Laws inherited from interfaces | Live & Proven | Runtime enforced, sampled | `crates/norn-kernel/tests/interface_laws.rs` (#772, #780, #783) |
-| Harmless replay of a repeated command | Live & Proven | Runtime enforced, sampled, checked proof of the replay decision | `crates/norn-kernel/src/action_commit/v2_commit.rs` (#787) |
+| Harmless replay of a repeated command | Live & Proven | Runtime enforced, sampled, checked proof of the replay decision | `crates/norn-kernel/src/action_commit/v2_commit.rs` (#787). Repeating a processed call with a request to open its confidential result does not run the action again, but records another opening (#815) |
 | Row and field disclosure, uniform denial | Live & Proven | Structural for the sealed types, sampled | `crates/norn-cell/src/disclosure`. End-to-end secrecy for every observer is unknown |
 | Markings carried through types and extensions | Live & Proven | Runtime enforced, sampled | `crates/norn-api/tests/carried_markings.rs` (#771). `norn check` names a marking on a link, or on a field of a link, that has no effect (#779, #791) |
 | Protected report openings | Wired / Needs Polish | Runtime enforced, sampled | `POST /v1/views/reveal` (#793). Up to eight views at one snapshot with a recorded reason. The first opening raises storage to version 17. Studio opens one view at a time |
