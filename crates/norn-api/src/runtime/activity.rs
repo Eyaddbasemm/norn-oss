@@ -535,7 +535,9 @@ mod tests {
             time = time.saturating_add(HALF_DAY_MS);
             let records: BTreeMap<(&str, String), u64> = records
                 .iter()
-                .filter_map(|(ty, id, label)| Some(((*TYPES.get(*ty)?, format!("r{id}")), *label)))
+                .filter_map(|(ty, id, label)| {
+                    Some(((*TYPES.get(*ty)?, format!("r{ty}-{id}")), *label))
+                })
                 .collect();
             let first = records.keys().next().cloned();
             let mut writes = Vec::new();
