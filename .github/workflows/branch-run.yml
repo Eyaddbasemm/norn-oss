@@ -27,9 +27,13 @@ on:
         description: Number of cases each property test draws, or empty for its own number
         type: string
         default: ""
+      seed:
+        description: Seed for the drawn cases, or empty for the usual ones
+        type: string
+        default: ""
 permissions: {}
 concurrency:
-  group: one-test-${{ inputs.sha }}-${{ inputs.package }}-${{ inputs.target }}-${{ inputs.filter }}-${{ inputs.features }}-${{ inputs.cases }}
+  group: one-test-${{ inputs.sha }}-${{ inputs.package }}-${{ inputs.target }}-${{ inputs.filter }}-${{ inputs.features }}-${{ inputs.cases }}-${{ inputs.seed }}
   cancel-in-progress: true
 jobs:
   run:
@@ -46,6 +50,7 @@ jobs:
       FILTER: ${{ inputs.filter }}
       FEATURES: ${{ inputs.features }}
       CASES: ${{ inputs.cases }}
+      SEED: ${{ inputs.seed }}
       RUSTUP_TOOLCHAIN: 1.100.0
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -61,6 +66,7 @@ jobs:
           [[ $FILTER =~ ^[A-Za-z0-9_:]+$ ]]
           [[ -z $FEATURES || $FEATURES =~ ^[a-z][a-z0-9,-]*$ ]]
           [[ -z $CASES || $CASES =~ ^[1-9][0-9]{0,4}$ ]]
+          [[ -z $SEED || $SEED =~ ^[1-9][0-9]{0,8}$ ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha }}
@@ -87,6 +93,7 @@ jobs:
           if [[ $TARGET == bins ]]; then target=(--bins); fi
           if [[ -n $FEATURES ]]; then target+=(--features "$FEATURES"); fi
           if [[ -n $CASES ]]; then export HEGEL_TEST_CASES="$CASES"; fi
+          if [[ -n $SEED ]]; then export HEGEL_SEED="$SEED"; fi
           cargo test --locked -p "$PACKAGE" "${target[@]}" -- "$FILTER" 2>&1 | tee "$RUNNER_TEMP/log"
           grep -qE '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/log" || { echo "No test matches $FILTER"; exit 1; }
   trace:
