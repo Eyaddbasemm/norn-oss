@@ -520,7 +520,7 @@ verus! {
             use vstd::arithmetic::div_mod::*;
             use vstd::arithmetic::power2::*;
             if k == 0 {
-                assert(pow2(0) == 1) by (compute);
+                vstd::arithmetic::power2::lemma2_to64();
             } else {
                 let j = (k - 1) as nat;
                 let a = pow2(j);
@@ -549,7 +549,7 @@ verus! {
             decreases k,
         {
             if k == 0 {
-                assert(pow2(0) == 1) by (compute);
+                vstd::arithmetic::power2::lemma2_to64();
             } else {
                 let j = (k - 1) as nat;
                 extract(w, off, j);
@@ -621,7 +621,7 @@ verus! {
             decreases k,
         {
             if k == 0 {
-                assert(pow2(0) == 1) by (compute);
+                vstd::arithmetic::power2::lemma2_to64();
             } else {
                 let j = (k - 1) as nat;
                 assemble(fs, state, off, j);
@@ -647,7 +647,7 @@ verus! {
             vstd::arithmetic::power2::lemma_pow2_pos(span_at(fs, o, f).width as nat);
             if let Some(obj) = state[o] {
                 if f == -2 {
-                    assert(pow2(2) == 4) by (compute);
+                    vstd::arithmetic::power2::lemma2_to64();
                 } else if f >= 0 {
                     let slot = fs[o].slots[f];
                     assert(slot_sound(slot));
@@ -661,94 +661,122 @@ verus! {
             }
         }
 
-        let w = Seq::new(len, |j: int| block(frames, s, 64 * j, 64) as u64);
-        vstd::bits::lemma_unsigned_int_max_is_pow2_minus_1();
-        assert forall |at: int| 0 <= at < 64 * len implies #[trigger] bit(w, at) == stream(frames, s, at) by {
-            let j = at / 64;
-            let i = (at % 64) as nat;
-            assemble(frames, s, 64 * j, 64);
-            assert(w[j] == block(frames, s, 64 * j, 64));
-            assert(digit(block(frames, s, 64 * j, 64), i) == stream(frames, s, at));
-        }
-        assert forall |o: int, f: int| #[trigger] is_cell(frames, o, f) implies
-            field(w, span_at(frames, o, f)) == code(frames, s, o, f) by {
-            let sp = span_at(frames, o, f);
-            cell(frames, s, len, o, f);
-            assert(within(sp, len));
-            assert forall |i: nat| i < sp.width implies #[trigger] bit(w, sp.offset + i)
-                == digit(code(frames, s, o, f), i) by {
-                let at = sp.offset + i;
-                assert(covers(sp, at));
-                assert(exists |p: int, g: int| #[trigger] is_cell(frames, p, g) && covers(span_at(frames, p, g), at));
-                let (p, g) = choose |p: int, g: int| #[trigger] is_cell(frames, p, g) && covers(span_at(frames, p, g), at);
-                assert(p == o && g == f);
-                assert(bit(w, at) == stream(frames, s, at));
+        proof fn build_words(frames: Seq<FrameView>, len: nat, s: State) -> (w: Seq<u64>)
+            requires layout_ok(frames, len), typed(frames, s),
+            ensures w.len() == len && represents(frames, w, s),
+        {
+            let w = Seq::new(len, |j: int| block(frames, s, 64 * j, 64) as u64);
+            vstd::bits::lemma_unsigned_int_max_is_pow2_minus_1();
+            assert forall |at: int| 0 <= at < 64 * len implies #[trigger] bit(w, at) == stream(frames, s, at) by {
+                let j = at / 64;
+                let i = (at % 64) as nat;
+                assemble(frames, s, 64 * j, 64);
+                assert(w[j] == block(frames, s, 64 * j, 64));
+                assert(digit(block(frames, s, 64 * j, 64), i) == stream(frames, s, at));
             }
-            reconstruct(w, sp.offset as int, sp.width as nat, code(frames, s, o, f));
-        }
-        assert forall |o: int| 0 <= o < s.len() implies #[trigger] object_stored(frames, w, s, o) by {
-            assert(object_typed(frames, s, o));
-            assert(is_cell(frames, o, -2) && is_cell(frames, o, -1));
-            if let Some(obj) = s[o] {
-                assert forall |f: int| 0 <= f < obj.fields.len() implies
-                    value_at(frames[o].slots[f].domain, field(w, frames[o].slots[f].span))
-                        == Some(#[trigger] obj.fields[f]) by {
-                    cell(frames, s, len, o, f);
+            assert forall |o: int, f: int| #[trigger] is_cell(frames, o, f) implies
+                field(w, span_at(frames, o, f)) == code(frames, s, o, f) by {
+                let sp = span_at(frames, o, f);
+                cell(frames, s, len, o, f);
+                assert(within(sp, len));
+                assert forall |i: nat| i < sp.width implies #[trigger] bit(w, sp.offset + i)
+                    == digit(code(frames, s, o, f), i) by {
+                    let at = sp.offset + i;
+                    assert(covers(sp, at));
+                    assert(exists |p: int, g: int| #[trigger] is_cell(frames, p, g) && covers(span_at(frames, p, g), at));
+                    let (p, g) = choose |p: int, g: int| #[trigger] is_cell(frames, p, g) && covers(span_at(frames, p, g), at);
+                    assert(p == o && g == f);
+                    assert(bit(w, at) == stream(frames, s, at));
                 }
+                reconstruct(w, sp.offset as int, sp.width as nat, code(frames, s, o, f));
             }
-        }
-        assert forall |at: int| 0 <= at < 64*len
-            && (forall |o: int, f: int| #[trigger] is_cell(frames, o, f) ==> !covers(span_at(frames, o, f), at))
-            implies #[trigger] bit(w, at) == 0 by {
-            assert(stream(frames, s, at) == 0);
-        }
-        assert(represents(frames, w, s));
-        assert forall |v: Seq<u64>| v.len() == len && #[trigger] represents(frames, v, s)
-            implies decode(frames, v) == Some(s) by {
-            assert forall |o: int| 0 <= o < frames.len() implies decode_object(#[trigger] frames[o], v) == Some(s[o]) by {
-                assert(object_stored(frames, v, s, o));
+            assert forall |o: int| 0 <= o < s.len() implies #[trigger] object_stored(frames, w, s, o) by {
                 assert(object_typed(frames, s, o));
-                assert(is_cell(frames, o, -2));
+                assert(is_cell(frames, o, -2) && is_cell(frames, o, -1));
                 if let Some(obj) = s[o] {
-                    let slots = frames[o].slots;
-                    assert forall |f: int| 0 <= f < slots.len() implies
-                        value_at((#[trigger] slots[f]).domain, field(v, slots[f].span)).is_some() by {
-                        assert(value_at(slots[f].domain, field(v, slots[f].span)) == Some(obj.fields[f]));
+                    assert forall |f: int| 0 <= f < obj.fields.len() implies
+                        value_at(frames[o].slots[f].domain, field(w, frames[o].slots[f].span))
+                            == Some(#[trigger] obj.fields[f]) by {
+                        cell(frames, s, len, o, f);
                     }
-                    assert(Seq::new(slots.len(), |f: int|
-                        value_at(slots[f].domain, field(v, slots[f].span)).unwrap()) =~= obj.fields);
                 }
             }
-            assert(decode(frames, v).is_some());
-            assert(decode(frames, v).unwrap() =~= s);
+            assert forall |at: int| 0 <= at < 64*len
+                && (forall |o: int, f: int| #[trigger] is_cell(frames, o, f) ==> !covers(span_at(frames, o, f), at))
+                implies #[trigger] bit(w, at) == 0 by {
+                assert(stream(frames, s, at) == 0);
+            }
+            w
         }
-        assert forall |v: Seq<u64>| v.len() == len && #[trigger] represents(frames, v, s) implies v == w by {
-            assert forall |at: int| 0 <= at < 64 * len implies #[trigger] bit(v, at) == bit(w, at) by {
-                if exists |o: int, f: int| #[trigger] is_cell(frames, o, f) && covers(span_at(frames, o, f), at) {
-                    let (o, f) = choose |o: int, f: int| #[trigger] is_cell(frames, o, f) && covers(span_at(frames, o, f), at);
-                    let sp = span_at(frames, o, f);
-                    cell(frames, s, len, o, f);
+
+        proof fn decode_represented(frames: Seq<FrameView>, len: nat, s: State)
+            requires layout_ok(frames, len), typed(frames, s),
+            ensures
+                forall |v: Seq<u64>| v.len() == len && #[trigger] represents(frames, v, s)
+                    ==> decode(frames, v) == Some(s),
+        {
+            assert forall |v: Seq<u64>| v.len() == len && #[trigger] represents(frames, v, s)
+                implies decode(frames, v) == Some(s) by {
+                assert forall |o: int| 0 <= o < frames.len() implies decode_object(#[trigger] frames[o], v) == Some(s[o]) by {
                     assert(object_stored(frames, v, s, o));
-                    assert(field(v, sp) == field(w, sp));
-                    extract(v, sp.offset as int, sp.width as nat);
-                    extract(w, sp.offset as int, sp.width as nat);
-                    let i = (at - sp.offset) as nat;
-                    assert(bit(v, sp.offset + i) == bit(w, sp.offset + i));
+                    assert(object_typed(frames, s, o));
+                    assert(is_cell(frames, o, -2));
+                    if let Some(obj) = s[o] {
+                        let slots = frames[o].slots;
+                        assert forall |f: int| 0 <= f < slots.len() implies
+                            value_at((#[trigger] slots[f]).domain, field(v, slots[f].span)).is_some() by {
+                            assert(value_at(slots[f].domain, field(v, slots[f].span)) == Some(obj.fields[f]));
+                        }
+                        assert(Seq::new(slots.len(), |f: int|
+                            value_at(slots[f].domain, field(v, slots[f].span)).unwrap()) =~= obj.fields);
+                    }
                 }
+                assert(decode(frames, v).is_some());
+                assert(decode(frames, v).unwrap() =~= s);
             }
-            assert forall |j: int| 0 <= j < len implies #[trigger] v[j] == w[j] by {
-                assert forall |i: nat| i < 64 implies #[trigger] bit(v, 64*j + i) == digit(w[j] as nat, i) by {
-                    assert(bit(v, 64*j + i) == bit(w, 64*j + i));
-                }
-                reconstruct(v, 64*j, 64, w[j] as nat);
-                reconstruct(v, 64*j, 64, v[j] as nat);
-            }
-            assert(v =~= w);
         }
-        assert forall |t: State, a: Seq<u64>, b: Seq<u64>| a.len() == len && b.len() == len
-            && #[trigger] represents(frames, a, s) && #[trigger] represents(frames, b, t)
-            implies ((s == t) <==> (a == b)) by {
-            if a == b {
+
+        proof fn unique_encoding(frames: Seq<FrameView>, len: nat, s: State, w: Seq<u64>)
+            requires layout_ok(frames, len), typed(frames, s), w.len() == len, represents(frames, w, s),
+            ensures
+                forall |v: Seq<u64>| v.len() == len && #[trigger] represents(frames, v, s) ==> v == w,
+        {
+            vstd::bits::lemma_unsigned_int_max_is_pow2_minus_1();
+            assert forall |v: Seq<u64>| v.len() == len && #[trigger] represents(frames, v, s) implies v == w by {
+                assert forall |at: int| 0 <= at < 64 * len implies #[trigger] bit(v, at) == bit(w, at) by {
+                    if exists |o: int, f: int| #[trigger] is_cell(frames, o, f) && covers(span_at(frames, o, f), at) {
+                        let (o, f) = choose |o: int, f: int| #[trigger] is_cell(frames, o, f) && covers(span_at(frames, o, f), at);
+                        let sp = span_at(frames, o, f);
+                        cell(frames, s, len, o, f);
+                        assert(object_stored(frames, v, s, o));
+                        assert(field(v, sp) == field(w, sp));
+                        extract(v, sp.offset as int, sp.width as nat);
+                        extract(w, sp.offset as int, sp.width as nat);
+                        let i = (at - sp.offset) as nat;
+                        assert(bit(v, sp.offset + i) == bit(w, sp.offset + i));
+                    }
+                }
+                assert forall |j: int| 0 <= j < len implies #[trigger] v[j] == w[j] by {
+                    assert forall |i: nat| i < 64 implies #[trigger] bit(v, 64*j + i) == digit(w[j] as nat, i) by {
+                        assert(bit(v, 64*j + i) == bit(w, 64*j + i));
+                    }
+                    reconstruct(v, 64*j, 64, w[j] as nat);
+                    reconstruct(v, 64*j, 64, v[j] as nat);
+                }
+                assert(v =~= w);
+            }
+        }
+
+        proof fn same_represented_state(frames: Seq<FrameView>, len: nat, s: State)
+            requires layout_ok(frames, len), typed(frames, s),
+            ensures
+                forall |t: State, a: Seq<u64>, b: Seq<u64>| a.len() == len && b.len() == len
+                    && #[trigger] represents(frames, a, s) && #[trigger] represents(frames, b, t)
+                    && a == b ==> s == t,
+        {
+            assert forall |t: State, a: Seq<u64>, b: Seq<u64>| a.len() == len && b.len() == len
+                && #[trigger] represents(frames, a, s) && #[trigger] represents(frames, b, t)
+                && a == b implies s == t by {
                 assert forall |o: int| 0 <= o < t.len() implies #[trigger] t[o] == s[o] by {
                     assert(object_stored(frames, b, t, o) && object_stored(frames, a, s, o));
                     assert(is_cell(frames, o, -2));
@@ -766,6 +794,11 @@ verus! {
                 assert(t =~= s);
             }
         }
+
+        let w = build_words(frames, len, s);
+        decode_represented(frames, len, s);
+        unique_encoding(frames, len, s, w);
+        same_represented_state(frames, len, s);
     }
 
     #[verifier::verify]
@@ -794,7 +827,7 @@ verus! {
                 let sp = fs[o].claim;
                 assert(sp.width == 2);
                 reveal_with_fuel(bits, 3);
-                assert(pow2(0) == 1 && pow2(1) == 2) by (compute);
+                vstd::arithmetic::power2::lemma2_to64();
                 assert(bit(w, sp.offset as int) <= 1 && bit(w, sp.offset + 1) <= 1);
                 assert(bit(w, sp.offset as int) * 1 <= 1 && bit(w, sp.offset + 1) * 2 <= 2);
                 assert(field(w, sp) <= 3);
@@ -1206,7 +1239,7 @@ verus! {
         let frames = wide_frames();
         let s = pair(i64::MIN as int, i64::MAX as int);
         vstd::bits::lemma_unsigned_int_max_is_pow2_minus_1();
-        assert(pow2(0) == 1) by (compute);
+        vstd::arithmetic::power2::lemma2_to64();
         assert forall |o: int, f: int| #[trigger] is_cell(frames, o, f) implies within(span_at(frames, o, f), 3) by {
             assert(o == 0 && (f == -2 || f == -1 || f == 0 || f == 1));
         }
@@ -1470,7 +1503,7 @@ fn plan_slot(domain: Domain, cursor: usize) -> Option<Slot> {
     let span = span_at_cursor(cursor, width)?;
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert(pow2(1) == 2) by (compute);
+        vstd::arithmetic::power2::lemma2_to64();
         assert forall |code: nat| (#[trigger] value_at(domain, code)).is_some()
             implies code < pow2(span.width as nat) by {
             match domain {
@@ -1652,7 +1685,7 @@ pub(crate) fn plan(shapes: Vec<Shape>) -> Option<(Vec<Frame>, usize)> {
     #[cfg(verus_keep_ghost)]
     proof! {
         vstd::bits::lemma_usize_shr_is_div((cursor + 63) as usize, 6);
-        assert(pow2(6) == 64) by (compute);
+        vstd::arithmetic::power2::lemma2_to64();
         assert(len == (cursor + 63) / 64);
         assert(cursor <= 64 * len);
         let fs = layout(frames@);
@@ -1681,7 +1714,7 @@ pub(crate) fn read_bits(words: &[u64], span: Span) -> u64 {
     proof! {
         vstd::bits::lemma_usize_shr_is_div(span.offset, 6);
         vstd::bits::lemma_usize_low_bits_mask_is_mod(span.offset, 6);
-        assert(pow2(6) == 64 && vstd::bits::low_bits_mask(6) == 63) by (compute);
+        vstd::arithmetic::power2::lemma2_to64();
         assert((span.offset >> 6usize) == span.offset / 64);
         assert((span.offset & 63usize) == span.offset % 64);
     }
@@ -1722,7 +1755,7 @@ pub(crate) fn read_bits(words: &[u64], span: Span) -> u64 {
             decreases n,
         {
             if n == 0 {
-                assert(pow2(0) == 1) by (compute);
+                vstd::arithmetic::power2::lemma2_to64();
             } else {
                 let j = (n-1) as nat;
                 combine(w, off, j, x);
@@ -1792,7 +1825,7 @@ fn write_bits(words: Vec<u64>, span: Span, code: u64) -> Vec<u64> {
     if span.width == 0 {
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert(pow2(0) == 1) by (compute);
+            vstd::arithmetic::power2::lemma2_to64();
         }
         return words;
     }
@@ -1800,7 +1833,7 @@ fn write_bits(words: Vec<u64>, span: Span, code: u64) -> Vec<u64> {
     proof! {
         vstd::bits::lemma_usize_shr_is_div(span.offset, 6);
         vstd::bits::lemma_usize_low_bits_mask_is_mod(span.offset, 6);
-        assert(pow2(6) == 64 && vstd::bits::low_bits_mask(6) == 63) by (compute);
+        vstd::arithmetic::power2::lemma2_to64();
         assert((span.offset >> 6usize) == span.offset / 64);
         assert((span.offset & 63usize) == span.offset % 64);
     }
@@ -1828,7 +1861,7 @@ fn write_bits(words: Vec<u64>, span: Span, code: u64) -> Vec<u64> {
             decreases n,
         {
             if n == 0 {
-                assert(pow2(0) == 1) by (compute);
+                vstd::arithmetic::power2::lemma2_to64();
             } else {
                 let j = (n-1) as nat;
                 combine(w, off, j, x);
@@ -2077,7 +2110,7 @@ pub(crate) fn pack(
     }
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert(pow2(2) == 4) by (compute);
+        vstd::arithmetic::power2::lemma2_to64();
         assert forall |at: int| 0 <= at < 64*words@.len() implies #[trigger] bit(words@, at) == 0 by {
             assert(words@[at/64] == 0);
             vstd::arithmetic::power2::lemma_pow2_pos((at%64) as nat);
@@ -2129,7 +2162,7 @@ pub(crate) fn pack(
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(is_cell(layout(frames@), at as int, -2) && is_cell(layout(frames@), at as int, -1));
-                assert(pow2(2) == 4) by (compute);
+                vstd::arithmetic::power2::lemma2_to64();
             }
             let claimed = write_bits(out, frame.claim, image.claim);
             let timed = write_bits(claimed, frame.clock, u64::from(image.clock));
