@@ -635,7 +635,13 @@ fn reviewed_evidence_never_says_who_has_access() -> Result<(), Failure> {
                 .cloned()
                 .partition(|document| document["kind"] == "action");
             rest.push(declared.clone());
-            for (own, base) in [(vec![declared], documents.clone()), (actions, rest)] {
+            let whole = [documents.clone(), vec![declared.clone()]].concat();
+            for (own, base) in [
+                (vec![declared], documents.clone()),
+                (actions, rest),
+                (whole.clone(), Vec::new()),
+                (Vec::new(), whole),
+            ] {
                 let found = membership_faults(&own, &base)?;
                 let fits = !found
                     .iter()

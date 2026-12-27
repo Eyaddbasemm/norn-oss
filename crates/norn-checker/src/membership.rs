@@ -189,18 +189,21 @@ fn evidence_faults(
     };
     let (own, installed) = (reviewed(artifacts), reviewed(base));
     let mut out = Vec::new();
-    for (at, root) in declared(artifacts) {
-        let subjects: BTreeSet<&str> = own
-            .iter()
-            .chain(&installed)
-            .map(|(_action, subject)| subject.as_str())
-            .filter(|subject| overlap(at, &root, subject))
-            .collect();
-        out.extend(
-            subjects
-                .into_iter()
-                .map(|subject| fault(at, subject, "/payload/objectType")),
-        );
+    for (set, with_own) in [(artifacts, true), (base, false)] {
+        for (at, root) in declared(set) {
+            let subjects: BTreeSet<&str> = own
+                .iter()
+                .filter(|_review| with_own)
+                .chain(&installed)
+                .map(|(_action, subject)| subject.as_str())
+                .filter(|subject| overlap(at, &root, subject))
+                .collect();
+            out.extend(
+                subjects
+                    .into_iter()
+                    .map(|subject| fault(at, subject, "/payload/objectType")),
+            );
+        }
     }
     let place = format!("{}/action/review/subjectType", crate::v2_ext::SLOT);
     for (_declaration, root) in declared(base) {
