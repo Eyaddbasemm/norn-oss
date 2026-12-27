@@ -2447,6 +2447,39 @@
           "default": [],
           "values": []
         },
+        "emergency_access": {
+          "long": "emergency-access",
+          "short": null,
+          "aliases": [],
+          "positional": false,
+          "takes_value": true,
+          "multiple": false,
+          "required": false,
+          "default": [],
+          "values": []
+        },
+        "emergency_operator": {
+          "long": "emergency-operator",
+          "short": null,
+          "aliases": [],
+          "positional": false,
+          "takes_value": true,
+          "multiple": false,
+          "required": false,
+          "default": [],
+          "values": []
+        },
+        "emergency_reason": {
+          "long": "emergency-reason",
+          "short": null,
+          "aliases": [],
+          "positional": false,
+          "takes_value": true,
+          "multiple": false,
+          "required": false,
+          "default": [],
+          "values": []
+        },
         "env": {
           "long": "env",
           "short": null,
