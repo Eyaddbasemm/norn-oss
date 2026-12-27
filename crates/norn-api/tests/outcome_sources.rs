@@ -24,20 +24,16 @@ enum Later {
     Aside,
     StatedField,
     StatedBeside,
-    Recreated,
-    MarkedRecreated,
     CallRewritten,
 }
 
-const LATER: [Later; 9] = [
+const LATER: [Later; 7] = [
     Later::Nothing,
     Later::Used,
     Later::Unused,
     Later::Aside,
     Later::StatedField,
     Later::StatedBeside,
-    Later::Recreated,
-    Later::MarkedRecreated,
     Later::CallRewritten,
 ];
 
@@ -51,12 +47,8 @@ enum Wanted {
 impl Later {
     const fn wanted(self) -> Wanted {
         match self {
-            Self::Nothing | Self::Aside | Self::Recreated => Wanted::Opens,
-            Self::Used
-            | Self::Unused
-            | Self::StatedField
-            | Self::StatedBeside
-            | Self::MarkedRecreated => Wanted::NeedsBoth,
+            Self::Nothing | Self::Aside => Wanted::Opens,
+            Self::Used | Self::Unused | Self::StatedField | Self::StatedBeside => Wanted::NeedsBoth,
             Self::CallRewritten => Wanted::Stays,
         }
     }
@@ -91,6 +83,18 @@ fn definitions() -> Result<Vec<Value>, Failure> {
     put(&mut seal, &format!("{RULES}/object"), "name", json!(SEAL))?;
     documents.push(seal);
     stated(&mut documents, "treasury.Seal.entity", (0, "note"))?;
+    let rules = part(&mut documents, "treasury.policy.policy")?
+        .pointer_mut("/payload/rules")
+        .and_then(Value::as_array_mut)
+        .ok_or("no rules")?;
+    let mut read = rules
+        .iter()
+        .find(|rule| rule.get("ruleId") == Some(&json!("read_Ledger")))
+        .cloned()
+        .ok_or("no read rule")?;
+    put(&mut read, "", "ruleId", json!("read_Seal"))?;
+    put(&mut read, "", "resourceType", json!(SEAL))?;
+    rules.push(read);
     Ok(documents)
 }
 
@@ -137,28 +141,6 @@ fn resaved(
     saved(stored, from_seal, vec![row])
 }
 
-fn recreated(stored: &Path) -> Result<(), Failure> {
-    let held = values(stored, VAULT_TYPE, "v1")?;
-    let (object_type, key) = (VAULT_TYPE.to_owned(), "v1".to_owned());
-    saved(
-        stored,
-        false,
-        vec![FactWriteRow::Delete {
-            object_type: object_type.clone(),
-            key: key.clone(),
-        }],
-    )?;
-    saved(
-        stored,
-        false,
-        vec![FactWriteRow::Put {
-            object_type,
-            key,
-            values: held,
-        }],
-    )
-}
-
 fn changed(stored: &Path, later: Later, keys: &[String]) -> Result<(), Failure> {
     let label = || Some(("label", RuntimeValue::from("later")));
     let vault = (VAULT_TYPE, "v1");
@@ -181,11 +163,6 @@ fn changed(stored: &Path, later: Later, keys: &[String]) -> Result<(), Failure> 
             }
             drop(opened(stored, &documents)?);
             Ok(())
-        }
-        Later::Recreated => recreated(stored),
-        Later::MarkedRecreated => {
-            resaved(stored, true, vault, label())?;
-            recreated(stored)
         }
         Later::CallRewritten => {
             for key in keys {
@@ -283,7 +260,7 @@ fn check(later: Later, restored: bool, first: Choice) -> Result<(), Failure> {
     Ok(())
 }
 
-#[hegel::test(crate::hegel_cases(36))]
+#[hegel::test(crate::hegel_cases(28))]
 fn a_result_opens_again_for_whoever_may_see_its_sources_now(tc: hegel::TestCase) {
     let later = tc.draw(gs::sampled_from(LATER.to_vec()));
     let restored = tc.draw(gs::booleans());

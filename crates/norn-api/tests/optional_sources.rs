@@ -1,9 +1,10 @@
 use hegel::generators as gs;
 use norn_cell::engine::SqlEngine as _;
-use norn_cell::{FactWriteRow, MAIN_WORLD};
+use norn_cell::{CellError, FactWriteRow, MAIN_WORLD};
 use norn_kernel::action_commit::v2_exec::{ResultSources, source_markings};
 use norn_kernel::{
-    CellCommit, CellHost as _, FactExpectation, FactVersion, LinkKey, LinkMutation, LinkWrite,
+    CellCommit, CellHost as _, CommitError, FactExpectation, FactVersion, LinkKey, LinkMutation,
+    LinkWrite,
 };
 use serde_json::{Value, json};
 
@@ -188,12 +189,12 @@ fn shaped(mut asked: Vec<Value>, course: &Course) -> Result<Asked, Failure> {
     Asked::of(&asked)
 }
 
-fn later(
+fn tried(
     yard: &mut Yard,
     marked: bool,
     rows: &[FactWriteRow],
     link: Option<(LinkKey, LinkMutation)>,
-) -> Result<(), Failure> {
+) -> Result<Result<(), CommitError<CellError>>, Failure> {
     yard.asked = yard.asked.saturating_add(1);
     yard.cell
         .advance_to(LogicalTime::from_millis(yard.asked.saturating_add(10_000)));
@@ -222,15 +223,22 @@ fn later(
             mutation,
         });
     }
-    yard.cell
-        .commit(CellCommit {
-            reads,
-            writes,
-            links,
-            ..CellCommit::empty()
-        })
-        .map_err(|refusal| format!("{refusal:?}"))?;
-    Ok(())
+    let saved = yard.cell.commit(CellCommit {
+        reads,
+        writes,
+        links,
+        ..CellCommit::empty()
+    });
+    Ok(saved.map(|_receipt| ()))
+}
+
+fn later(
+    yard: &mut Yard,
+    marked: bool,
+    rows: &[FactWriteRow],
+    link: Option<(LinkKey, LinkMutation)>,
+) -> Result<(), Failure> {
+    tried(yard, marked, rows, link)?.map_err(|refusal| format!("{refusal:?}").into())
 }
 
 fn written(key: &FactKey, values: BTreeMap<String, RuntimeValue>) -> FactWriteRow {
@@ -375,7 +383,13 @@ fn changed(yard: &mut Yard, course: &Course, about: &FactKey) -> Result<(), Fail
         later(yard, false, &[row], None)?;
     }
     if course.has(Step::Again) {
-        later(yard, false, &[written(about, values)], None)?;
+        let removed = yard.cell.load(about)?.version;
+        let again = tried(yard, false, &[written(about, values)], None)?;
+        assert!(
+            matches!(again, Err(CommitError::IdentityReuse)),
+            "{again:?}"
+        );
+        assert_eq!(yard.cell.load(about)?.version, removed);
     }
     Ok(())
 }
