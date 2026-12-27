@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs"
 import { join } from "node:path"
-import { mbxRemoteCacheWarning, readCompilerSessions } from "./affected.ts"
+import { mbxBypassWarnings, mbxRemoteCacheWarning, readCompilerSessions } from "./affected.ts"
 import {
   type AppError,
   Effect,
@@ -10,6 +10,7 @@ import {
   currentEnv,
   currentProcess,
   defaultTempRoot,
+  exactEnv,
   existsSync,
   isExecutableFile,
   isRegularFile,
@@ -29,6 +30,26 @@ import {
   writeStdout,
 } from "./lib/runtime.ts"
 
+export function stripMbxIncompatibleRustflags(flags: string): string {
+  const tokens = flags.trim().split(/\s+/).filter(Boolean)
+  const kept: string[] = []
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!
+    if (token === "-Clinker-features=-lld" || token === "-Clink-arg=-fuse-ld=mold") {
+      continue
+    }
+    if (token === "-C" && i + 1 < tokens.length) {
+      const next = tokens[i + 1]!
+      if (next === "linker-features=-lld" || next === "link-arg=-fuse-ld=mold") {
+        i += 1
+        continue
+      }
+    }
+    kept.push(token)
+  }
+  return kept.join(" ")
+}
+
 function isDir(path: string): boolean {
   return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false
 }
@@ -41,7 +62,7 @@ function runMoonWithDiagnostics(
   return Effect.callback<number, ScriptError>(resume => {
     const child = spawn("moon", ["run", ...args], {
       cwd,
-      env: { ...currentEnv(), ...env } as Record<string, string>,
+      env: exactEnv(env),
       stdio: ["inherit", "pipe", "pipe"],
     })
     const errors: string[] = []
@@ -200,6 +221,7 @@ export function runMoonGroup(argv: readonly string[]): Effect.Effect<number, App
       env.NORN_MBX_BUCKET && env.NORN_MBX_ENDPOINT && env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY,
     )
 
+    let mbxActive = false
     if ((mbxHasRemote || isDir(mbxCacheDir)) && which("mbx", env)) {
       if (mbxHasRemote) {
         env.MBX_REMOTE_URL = `s3://${env.NORN_MBX_BUCKET!}/mbx-oss`
@@ -211,7 +233,6 @@ export function runMoonGroup(argv: readonly string[]): Effect.Effect<number, App
         env.AWS_EC2_METADATA_DISABLED = "true"
       }
       env.MBX_TARGET_VIEWS = "false"
-      delete env.CARGO_INCREMENTAL
       env.MBX_GC_MIN_FREE_SIZE = "4GiB"
       const cacheLimit =
         profile === "warm" ? "24GiB" : group === "native-1" ? "12GiB" : group === "checks" ? "16GiB" : "20GiB"
@@ -220,10 +241,7 @@ export function runMoonGroup(argv: readonly string[]): Effect.Effect<number, App
       env.MBX_DISPLAY = "plain"
       env.MBX_SUMMARY = "short"
       if (env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS) {
-        const cleaned = env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
-          .replaceAll("-C linker-features=-lld", "")
-          .replaceAll("-C link-arg=-fuse-ld=mold", "")
-          .trim()
+        const cleaned = stripMbxIncompatibleRustflags(env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS)
         if (cleaned) {
           env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = cleaned
         } else {
@@ -233,10 +251,11 @@ export function runMoonGroup(argv: readonly string[]): Effect.Effect<number, App
       yield* runChecked(["mbx", "setup", "--yes"], { cwd: root, env })
       const mbxShimDir = join(mbxDataDir, "bin")
       if (isExecutableFile(join(mbxShimDir, "cargo"))) {
+        mbxActive = true
         env.PATH = `${mbxShimDir}:${env.PATH ?? ""}`
         env.CARGO = join(mbxShimDir, "cargo")
         env.CARGO_PROFILE_TEST_LTO = env.CARGO_PROFILE_TEST_LTO || "off"
-        env.MBX_SHARED_INCREMENTAL = env.MBX_SHARED_INCREMENTAL || "true"
+        env.MBX_SHARED_INCREMENTAL = env.MBX_SHARED_INCREMENTAL || "false"
         if (mbxHasRemote) {
           yield* writeLine(
             `::notice title=mbx remote cache::enabled (mode=${env.MBX_REMOTE_MODE}, namespace=${env.MBX_REMOTE_NAMESPACE})`,
@@ -249,7 +268,7 @@ export function runMoonGroup(argv: readonly string[]): Effect.Effect<number, App
 
     const runMoon = (moonArgs: readonly string[]): Effect.Effect<number, AppError> => {
       const needsReports = Boolean(
-        (env.GITHUB_STEP_SUMMARY || mbxHasRemote) && (group === "checks" || group === "native-1" || group === "native-2"),
+        (env.GITHUB_STEP_SUMMARY || mbxActive) && (group === "checks" || group === "native-1" || group === "native-2"),
       )
       const execute = (reportsDir: string | undefined): Effect.Effect<number, AppError> =>
         Effect.gen(function* () {
@@ -264,20 +283,29 @@ export function runMoonGroup(argv: readonly string[]): Effect.Effect<number, App
               ? yield* runMoonWithDiagnostics(moonArgs, root, passEnv)
               : yield* runInherit(["moon", "run", ...moonArgs], { cwd: root, env: passEnv })
 
-          if (mbxHasRemote && reportsDir) {
+          if (mbxActive && reportsDir) {
             yield* Effect.ignoreCause(
               Effect.gen(function* () {
-                const warning = yield* Effect.try({
-                  try: () =>
-                    mbxRemoteCacheWarning(readCompilerSessions(reportsDir), {
+                const sessions = yield* Effect.sync(() => readCompilerSessions(reportsDir))
+                if (mbxHasRemote) {
+                  const warning = yield* Effect.sync(() =>
+                    mbxRemoteCacheWarning(sessions, {
                       remoteEnabled: true,
                       ...(env.MBX_REMOTE_MODE ? { remoteMode: env.MBX_REMOTE_MODE } : {}),
                       ...(env.MBX_REMOTE_NAMESPACE ? { namespace: env.MBX_REMOTE_NAMESPACE } : {}),
                     }),
-                  catch: cause => cause,
-                })
-                if (warning) {
-                  yield* writeLine(`::warning title=mbx remote cache degraded::${warning}`)
+                  )
+                  if (warning) {
+                    yield* writeLine(`::warning title=mbx remote cache degraded::${warning}`)
+                  }
+                }
+                const bypassWarnings = yield* Effect.sync(() =>
+                  mbxBypassWarnings(sessions, {
+                    ...(env.MBX_REMOTE_NAMESPACE ? { namespace: env.MBX_REMOTE_NAMESPACE } : {}),
+                  }),
+                )
+                for (const warning of bypassWarnings) {
+                  yield* writeLine(`::warning title=mbx cache mostly bypassed::${warning}`)
                 }
               }),
             )

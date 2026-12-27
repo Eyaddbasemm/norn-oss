@@ -780,12 +780,21 @@ const SHARED_STATE_KEYS = [
   "pack_duration_ns",
 ] as const
 
+const ROUTINE_BYPASS_PROBES = new Set([
+  "compiler-query",
+  "standard-input",
+  "cc-compiler-query",
+  "cc-standard-input",
+])
+
 export interface CompilerSessionStats {
   readonly session: string
   readonly durationNs: number
   readonly hits: number
   readonly misses: number
   readonly unconsulted: number
+  readonly bypasses: number
+  readonly topBypassReason: string | null
   readonly prefetchedActions: number
   readonly downloadedBytes: number
   readonly uploadedBytes: number
@@ -857,6 +866,30 @@ export function readCompilerSessions(directory: string): CompilerSessionStats[] 
       remoteFailures,
       remoteSkipped,
     ] = nums as [number, number, number, number, number, number, number, number, number, number, number]
+    let bypassesBig = 0n
+    let topBypassReason: string | null = null
+    if (stats.bypasses !== undefined) {
+      if (!isRecord(stats.bypasses)) continue
+      let topCount = 0
+      let bypassValid = true
+      for (const [kind, count] of Object.entries(stats.bypasses)) {
+        if (!isU64Int(count)) {
+          bypassValid = false
+          break
+        }
+        if (ROUTINE_BYPASS_PROBES.has(kind)) continue
+        bypassesBig += BigInt(count)
+        if (
+          count > topCount ||
+          (count === topCount && count > 0 && (topBypassReason === null || kind < topBypassReason))
+        ) {
+          topCount = count
+          topBypassReason = kind
+        }
+      }
+      if (!bypassValid) continue
+    }
+    const bypasses = Number(bypassesBig)
     const stateVals = SHARED_STATE_KEYS.map(k => stats[`shared_state_${k}`])
     const sharedState = stateVals.every(isU64Int)
       ? (stateVals as [number, number, number, number, number, number, number])
@@ -867,6 +900,8 @@ export function readCompilerSessions(directory: string): CompilerSessionStats[] 
       hits,
       misses,
       unconsulted,
+      bypasses,
+      topBypassReason,
       prefetchedActions,
       downloadedBytes,
       uploadedBytes,
@@ -878,6 +913,10 @@ export function readCompilerSessions(directory: string): CompilerSessionStats[] 
     })
   }
   return sessions
+}
+
+function sanitizeAnnotationValue(v: string | undefined, fallback: string): string {
+  return (v ?? fallback).replace(/[\r\n%]/g, "").trim() || fallback
 }
 
 export function mbxRemoteCacheWarning(
@@ -909,15 +948,47 @@ export function mbxRemoteCacheWarning(
   const majorityDegraded = attempts > 0n && degraded * 2n > attempts
   const writerUploadsZero = opts.remoteMode === "read-write" && misses >= 10 && uploadedBytes === 0
   if (!majorityDegraded && !writerUploadsZero) return null
-  const sanitize = (v: string | undefined, fallback: string) =>
-    (v ?? fallback).replace(/[\r\n%]/g, "").trim() || fallback
-  const ns = sanitize(opts.namespace, "unknown")
-  const mode = sanitize(opts.remoteMode, "read-only")
+  const ns = sanitizeAnnotationValue(opts.namespace, "unknown")
+  const mode = sanitizeAnnotationValue(opts.remoteMode, "read-only")
   return (
     `mbx remote cache degraded (${ns}, mode=${mode}): ${remoteFailures} failures, ${remoteSkipped} skipped, ` +
     `${hits} hits, ${misses} misses, ${(downloadedBytes / 2 ** 20).toFixed(1)} MiB downloaded, ` +
     `${(uploadedBytes / 2 ** 20).toFixed(1)} MiB uploaded`
   )
+}
+
+export function mbxBypassWarnings(
+  sessions: readonly Pick<
+    CompilerSessionStats,
+    "session" | "hits" | "misses" | "unconsulted" | "bypasses" | "topBypassReason"
+  >[],
+  opts?: { readonly namespace?: string },
+): string[] {
+  const ns = sanitizeAnnotationValue(opts?.namespace, "unknown")
+  const warnings: string[] = []
+  for (const s of sessions) {
+    if (
+      !isU64Int(s.bypasses) ||
+      !isU64Int(s.hits) ||
+      !isU64Int(s.misses) ||
+      !isU64Int(s.unconsulted) ||
+      s.bypasses < 10
+    ) {
+      continue
+    }
+    const bypassed = BigInt(s.bypasses)
+    const total = BigInt(s.hits) + BigInt(s.misses) + BigInt(s.unconsulted) + bypassed
+    if (total === 0n || bypassed * 2n <= total) continue
+    const pct = Number((bypassed * 1000n) / total) / 10
+    const session = sanitizeAnnotationValue(s.session, "unknown")
+    const reason = s.topBypassReason ? sanitizeAnnotationValue(s.topBypassReason, "") : ""
+    const reasonPart = reason ? `, top=${reason}` : ""
+    warnings.push(
+      `mbx cache mostly bypassed (${session}, ${ns}): ${s.bypasses}/${total} compilations bypassed ` +
+        `(${pct.toFixed(1)}%${reasonPart}), ${s.hits} hits, ${s.misses} misses, ${s.unconsulted} not looked up`,
+    )
+  }
+  return warnings
 }
 
 export function compilerSessions(
@@ -930,7 +1001,7 @@ export function compilerSessions(
   let incremental: string[] = []
   for (const s of sessions) {
     rows.push(
-      `| ${s.session} | ${(s.durationNs / 1e9).toFixed(1)} | ${s.hits} | ${s.misses} | ${s.unconsulted} | ${s.prefetchedActions} | ${(s.downloadedBytes / 2 ** 20).toFixed(1)} | ` +
+      `| ${s.session} | ${(s.durationNs / 1e9).toFixed(1)} | ${s.hits} | ${s.misses} | ${s.unconsulted} | ${s.bypasses} | ${s.prefetchedActions} | ${(s.downloadedBytes / 2 ** 20).toFixed(1)} | ` +
         `${(s.uploadedBytes / 2 ** 20).toFixed(1)} | ${s.predictionsLoaded} | ${s.remoteManifestLookups} | ${s.remoteFailures} | ${s.remoteSkipped} |`,
     )
     if (s.sharedState) {
@@ -941,8 +1012,15 @@ export function compilerSessions(
       )
     }
   }
-  const warning = mbxRemoteCacheWarning(sessions, opts)
-  const warningBlock = warning ? ["", "> [!WARNING]", `> ${warning}`] : []
+  const remoteWarning = mbxRemoteCacheWarning(sessions, opts)
+  const warnings = [
+    ...(remoteWarning ? [remoteWarning] : []),
+    ...mbxBypassWarnings(sessions, opts),
+  ]
+  const warningBlock =
+    warnings.length > 0
+      ? ["", "> [!WARNING]", ...warnings.flatMap((w, i) => (i === 0 ? [`> ${w}`] : [">", `> ${w}`]))]
+      : []
   if (incremental.length > 0) {
     incremental = [
       "",
@@ -956,8 +1034,8 @@ export function compilerSessions(
   return [
     ...warningBlock,
     "",
-    "| Compiler session | Seconds | Hits | Misses | No lookup | Prefetched | Download MiB | Upload MiB | Predictions | Manifest lookups | Remote errors | Remote skipped |",
-    `|---|${"---:|".repeat(11)}`,
+    "| Compiler session | Seconds | Hits | Misses | No lookup | Bypassed | Prefetched | Download MiB | Upload MiB | Predictions | Manifest lookups | Remote errors | Remote skipped |",
+    `|---|${"---:|".repeat(12)}`,
     ...rows,
     ...incremental,
   ]
