@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use norn_cell::engine::{NativeEngine, SqlEngine as _, SqlValue};
-use norn_cell::{LinkChange, Model, SqliteCell, StoreOptions};
+use norn_cell::{LinkChange, MAIN_WORLD, Model, SqliteCell, StoreOptions};
 use norn_ir::{ActionRoot, ArtifactEnvelope, RuntimeObject, RuntimeValue};
 use norn_kernel::action_commit::{preflight_action, v2_exec::V2Policy};
 use norn_kernel::{
@@ -717,6 +717,22 @@ fn a_held_marking_follows_the_record_and_the_link() -> Result<(), Failure> {
         stores(&[filled], held, |yard| {
             let asked = Asked::of(&documents(1, Use::Written, [false; 4], false)?)?;
             assert_eq!(yard.answer(&asked, false, filled)?, UNCLEARED, "{held:?}");
+            Ok(())
+        })?;
+    }
+    for (held, follows) in [(Held::Record(BAY), true), (Held::Nothing, false)] {
+        stores(&[End::Filled], held, |yard| {
+            let asked = Asked::of(&documents(1, Use::Governed, [false; 4], true)?)?;
+            let told = yard.answer(&asked, true, End::Filled)?;
+            assert_eq!(told, saved(Use::Governed, 1, End::Filled), "{held:?}");
+            let call = &yard.last[1];
+            let version = yard.cell.load(call)?.version;
+            let read = yard.cell.owner().read();
+            let marks = read
+                .fact_occurrence_markings(MAIN_WORLD, ACTION_CALL_TYPE, &call.key, Some(version.0))?
+                .ok_or("the call is not saved")?;
+            assert_eq!(marks.contains(MARKING), follows, "{held:?}");
+            assert!(follows || marks.is_empty(), "{marks:?}");
             Ok(())
         })?;
     }
