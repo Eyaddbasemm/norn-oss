@@ -13,8 +13,8 @@ use serde::Serialize;
 use utoipa::ToSchema;
 
 use super::lineage::{
-    DAY_MS, FieldChanges, History, Pin, Trail, WINDOW, calendar_day, recorded_calls,
-    revealed_markings, withheld_fields, written_calls,
+    DAY_MS, FieldChanges, History, Pin, Settled, Trail, WINDOW, calendar_day, revealed_markings,
+    withheld_fields, written_calls,
 };
 use super::{Cursor, ObjectAccess, Population, continued, locked, mapped, not_found};
 use crate::authz::{ReadRequest, read_denied};
@@ -312,6 +312,7 @@ pub(crate) struct ChangeReader<'a, E: SqlEngine> {
     actor: &'a str,
     audits: bool,
     revealed: Rc<BTreeSet<String>>,
+    settled: Rc<Settled<'a, E>>,
     start: Pin,
     types: BTreeMap<String, bool>,
     records: BTreeMap<(String, String), Option<Known>>,
@@ -345,6 +346,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
             actor,
             audits: host.audits(actor),
             revealed: Rc::new(revealed),
+            settled: Rc::new(Settled::new(host, access, actor)),
             start,
             types: BTreeMap::new(),
             records: BTreeMap::new(),
@@ -402,11 +404,11 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
         admitted
     }
 
-    fn history<'h>(&'h self, current: &'h ObjectRecord) -> History<'h, E> {
+    fn history<'h>(&'h self, current: &'h ObjectRecord) -> History<'h, 'a, E> {
         History {
             host: self.host,
             access: self.access,
-            actor: self.actor,
+            settled: &self.settled,
             current,
             revealed: &self.revealed,
             audits: self.audits,
@@ -706,12 +708,14 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
         self.spend(1)?;
         let (current, key) = (&known.current, &known.current.id);
         let object_type = current.object_type.as_str();
+        let settled = Rc::clone(&self.settled);
         let (written, calls, body, row) = self.read(|reader| {
             let (row, receipt) = reader
                 .object_and_receipt_at_version(MAIN_WORLD, object_type, key, seen.version)
                 .map_err(|_error| not_found())?;
             let receipt = receipt.ok_or_else(not_found)?;
-            let calls = recorded_calls(reader, current, &receipt)?
+            let calls = settled
+                .calls(reader, current, &receipt)?
                 .iter()
                 .filter_map(|call| ActionCallRecord::from_values(&call.values))
                 .collect::<Vec<_>>();
