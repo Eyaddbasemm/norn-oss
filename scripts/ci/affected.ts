@@ -263,15 +263,15 @@ export class Plan {
         group === "checks-runtime" ||
         group === "checks-cell"
       ) {
-        if (full) {
-          return yield* Effect.fail(new ScriptError({ message: "PR shards require affected scope", exitCode: 1 }))
-        }
         let shard: string[]
         if (group.startsWith("native-")) {
           const primary = group === "native-tests"
-          const native2 = yield* getTargets("native-2")
+          const native2 = full ? getDeps("scripts:native-2") : yield* getTargets("native-2")
           shard = native2.filter(target => (target === "rust:tests-2") === primary)
         } else {
+          if (full) {
+            return yield* Effect.fail(new ScriptError({ message: "PR shards require affected scope", exitCode: 1 }))
+          }
           const checks = yield* getTargets("checks")
           const cell = splitCell(checks)
           shard = checks.filter(target => {
@@ -361,6 +361,7 @@ export class Plan {
   groups(opts?: { readonly splitChecks?: boolean }): Effect.Effect<readonly string[], AppError> {
     const { full } = this
     const getTargets = (g: string) => this.targets(g)
+    const getDeps = (t: string) => this.deps(t)
     return Effect.gen(function* () {
       const splitChecks = opts?.splitChecks ?? false
       const groups: string[] = []
@@ -368,8 +369,8 @@ export class Plan {
         const t = yield* getTargets(group)
         if (t.length > 0) groups.push(group)
       }
-      if (splitChecks && !full && groups.includes("native-2")) {
-        const native2 = new Set(yield* getTargets("native-2"))
+      if (splitChecks && groups.includes("native-2")) {
+        const native2 = new Set(full ? getDeps("scripts:native-2") : yield* getTargets("native-2"))
         if (native2.has("rust:tests-2") && native2.has("rivet-rust:check") && native2.has("rust:features")) {
           const idx = groups.indexOf("native-2")
           groups.splice(idx, 1, "native-tests", "native-aux")
