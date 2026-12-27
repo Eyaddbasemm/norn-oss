@@ -64,6 +64,7 @@ export type {
 export type { AffineAction, DerivationBound, Expr, LawDefinition, Native, Operand, RuleDefinition, SliceEntry, TypeSpec, UnknownPolicy } from "./builders.ts"
 export type { FieldPresentation, Presentation, Tone } from "./presentation.ts"
 export type { GoalDef, GoalObjective } from "./goal.ts"
+export type { ConflictPolicy, RankedSources, Resolution, ResolutionPolicy, Review, SourceOrder, UnrankedSources } from "./resolve.ts"
 export { Agg } from "./view.ts"
 export type { AggFn, Aggregate, OrderKey, ViewColumn, ViewDef, ViewLimit } from "./view.ts"
 export type {

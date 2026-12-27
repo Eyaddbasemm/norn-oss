@@ -16,6 +16,7 @@ import { Define, link, marking } from "./define.ts"
 import type { DomainDef, DomainLaw, ObjectDef, ObjectView, ProseSpec } from "./define.ts"
 import { goal } from "./goal.ts"
 import { lexicon } from "./lexicon.ts"
+import { resolve, review } from "./resolve.ts"
 import { view } from "./view.ts"
 
 declare const valueType: unique symbol
@@ -138,6 +139,8 @@ export const E = {
   if: <V>(cond: Operand<boolean>, then: Operand<V>, otherwise: Operand<V>): Native<V> => expr("if", cond, then, otherwise),
   dateAddMonths: (date: Operand<CalendarDate>, months: Operand<number>, mode: "clamp" | "reject"): Native<CalendarDate> =>
     expr("dateAddMonths", date, months, mode),
+  addDays: (date: Operand<CalendarDate>, days: Operand<number>): Native<CalendarDate> => expr("addDays", date, days),
+  daysBetween: (from: Operand<CalendarDate>, to: Operand<CalendarDate>): Native<number> => expr("daysBetween", from, to),
   intervalsOverlap: (aStart: Operand<string>, aEnd: Operand<string>, bStart: Operand<string>, bEnd: Operand<string>): Native<boolean> =>
     expr("intervalsOverlap", aStart, aEnd, bStart, bEnd),
   at: <El>(list: Expr<ReadonlyArray<El>> & (null extends El ? never : unknown), index: Operand<number>): Expr<El | null> =>
@@ -278,4 +281,6 @@ export const Norn = {
   lexicon,
   refuseIf: Define.refuseIf,
   match: Define.match,
+  resolve,
+  review,
 } as const

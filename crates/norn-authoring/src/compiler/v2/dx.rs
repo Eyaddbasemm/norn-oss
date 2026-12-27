@@ -916,6 +916,20 @@ fn refusal(
     })
 }
 
+pub(super) fn declared_property<'a>(
+    scope: &Scope,
+    registry: &'a Registry,
+    node: P<Node>,
+) -> Option<&'a PropertyDecl> {
+    let (root, segments) = flatten(node)?;
+    let ["properties", property] = segments.as_slice() else {
+        return None;
+    };
+    let key = scope.symbol(root.text())?;
+    let name = registry.locals.object_bindings.get(key)?;
+    registry.local_object(&name.0)?.properties.get(*property)
+}
+
 pub(super) fn value_type(
     scope: &Scope,
     registry: &Registry,
@@ -923,15 +937,7 @@ pub(super) fn value_type(
 ) -> Result<CoreType, CompileError> {
     let node = Scope::unwrap(input);
     if node.kind() == Kind::PropertyAccessExpression {
-        if let Some((root, segments)) = flatten(node)
-            && let ["properties", property] = segments.as_slice()
-            && let Some(type_name) = scope
-                .symbol(root.text())
-                .and_then(|key| registry.locals.object_bindings.get(key))
-            && let Some(prop) = registry
-                .local_object(&type_name.0)
-                .and_then(|decl| decl.properties.get(*property))
-        {
+        if let Some(prop) = declared_property(scope, registry, node) {
             return Ok(prop.ty.clone());
         }
         return Err(CompileError::new(
@@ -999,6 +1005,7 @@ pub(super) fn row_program(
         objects: &registry.objects,
         base_objects: &registry.base_objects,
         settings: &registry.locals.settings,
+        money: None,
     };
     let (core, ty) = Core::program(scope, &env, row.result)?;
     let slice = vec![SliceDeclaration {
