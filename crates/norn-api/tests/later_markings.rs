@@ -275,16 +275,11 @@ fn a_later_marking_covers_reviews_and_repeated_reveals(tc: hegel::TestCase) {
     );
 }
 
-fn without_card(documents: &[Value]) -> Result<Vec<Value>, Failure> {
-    let mut left = documents.to_vec();
-    left.retain(|document| document["artifactId"] != "sample.Card.entity");
-    left.iter_mut()
-        .find(|document| document["artifactId"] == "sample.people.policy")
-        .and_then(|document| document.pointer_mut("/payload/rules"))
-        .and_then(Value::as_array_mut)
-        .ok_or("no rules")?
-        .retain(|rule| rule["resourceType"] != "sample.Card");
-    Ok(left)
+fn card_replaced(documents: &[Value]) -> Result<Vec<Value>, Failure> {
+    let given = json!(documents).to_string();
+    let replaced = given.replace(r#""sample.Card""#, r#""sample.Note""#);
+    assert_ne!(given, replaced);
+    Ok(serde_json::from_str(&replaced)?)
 }
 
 fn without_cost(documents: &[Value]) -> Result<Vec<Value>, Failure> {
@@ -326,7 +321,7 @@ fn returned(place: Place, cost: i64, used: bool) -> Result<(), Failure> {
             &writes(demo_scope().key(), time, vec![removed]),
         )?;
     }
-    drop(opened(&stored, &without_card(&marked)?)?);
+    drop(opened(&stored, &card_replaced(&marked)?)?);
     let plain = opened(&stored, &documents(None)?).map(drop);
     if !used {
         return plain;
