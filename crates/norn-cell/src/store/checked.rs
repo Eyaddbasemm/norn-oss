@@ -1,4 +1,6 @@
-use super::{CellError, CommitBatch, CommitOrigin, HostStore, Model, Receipt, SqlEngine, hash_json};
+use super::{
+    CellError, CommitBatch, CommitOrigin, HostStore, Model, Receipt, SqlEngine, hash_json,
+};
 use crate::host::VerifiedSubmission;
 use crate::link_lineage::WriterLinkContext;
 use std::collections::BTreeSet;

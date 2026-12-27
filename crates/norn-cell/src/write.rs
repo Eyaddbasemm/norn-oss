@@ -639,9 +639,14 @@ impl<'a, E: SqlEngine> Writer<'a, E> {
                     if self.reader().root_row(self.world, ty, key)?.is_some() {
                         return Err(self.obj_missing(ty, key));
                     }
-                    concrete = self
-                        .reader()
-                        .deleted_type(self.world, self.recorded, ty, key, current, version)?;
+                    concrete = self.reader().deleted_type(
+                        self.world,
+                        self.recorded,
+                        ty,
+                        key,
+                        current,
+                        version,
+                    )?;
                     self.persist_marking_snapshot(&concrete, key, version)?;
                     self.record_version(&concrete, key, version)?;
                     self.clear_current_markings(&concrete, key)?;

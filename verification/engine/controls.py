@@ -905,11 +905,34 @@ def check_batch_runtime(work):
         print(run.stdout, file=sys.stderr)
         if run.returncode or f"test result: ok. {count} passed;" not in run.stdout:
             raise ValueError(f"expected {count} passing tests for {pattern}")
-    deps = target / "debug/deps"
-    library, = deps.glob("libnorn_cell-*.rlib")
+    build = subprocess.run(
+        ["cargo", "build", "--lib", "--locked", "-p", "norn-cell", "--target-dir", str(target),
+         "--message-format=json-render-diagnostics"],
+        cwd=work, check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
+    )
+    library = None
+    directories = set()
+    for line in build.stdout.splitlines():
+        record = json.loads(line)
+        if record.get("reason") != "compiler-artifact":
+            continue
+        for filename in record["filenames"]:
+            path = Path(filename)
+            if path.suffix not in {".rlib", ".rmeta", ".so"}:
+                continue
+            directories.add(path.parent)
+            if (path.parent / "deps").is_dir():
+                directories.add(path.parent / "deps")
+            if record["target"]["name"] in {"norn-cell", "norn_cell"} and path.suffix == ".rlib":
+                if library is not None and not library.samefile(path):
+                    raise ValueError(f"ambiguous norn_cell artifacts: {library}, {path}")
+                library = path.resolve(strict=True)
+    if library is None:
+        raise ValueError("missing norn_cell rlib artifact")
+    search = [arg for directory in sorted(directories) for arg in ("-L", f"dependency={directory}")]
     for code, example in examples:
         probe = subprocess.run(["rustc", "--edition=2024", "--crate-type=lib", "--emit=metadata",
-                                "-L", f"dependency={deps}", "--extern", f"norn_cell={library}", "-"],
+                                *search, "--extern", f"norn_cell={library}", "-"],
                                input=example, cwd=work, text=True, capture_output=True, timeout=120)
         if probe.returncode != 1 or re.findall(r"^error\[(E\d+)\]", probe.stderr, re.M) != [code]:
             raise ValueError(f"expected only {code}\n{probe.stderr}")

@@ -753,7 +753,8 @@ fn assert_pair(cell: &Host, version: u64, label: &str) -> Result {
 fn checked_batch_multi_write() -> Result {
     let mut cell = host(HostStore::open_in_memory(model())?)?;
     let before = cell.owner().read().head_commit_seq()?;
-    let receipt = cell.commit_with_partition_postings(marker_pair(0, "one"), &[define()], "first")?;
+    let receipt =
+        cell.commit_with_partition_postings(marker_pair(0, "one"), &[define()], "first")?;
     assert_eq!(before.checked_add(1), Some(receipt.seq.0));
     assert_eq!(receipt.written.len(), 2);
     assert_pair(&cell, 1, "one")
@@ -869,7 +870,9 @@ fn event_submission(
     let reader = store.read();
     let base = reader.head_commit_seq()?;
     let mut event = CellCommit::<norn_ir::RuntimeValue, (), ()>::empty();
-    event.events.push(norn_ir::RuntimeValue::String("entry".into()));
+    event
+        .events
+        .push(norn_ir::RuntimeValue::String("entry".into()));
     let batch = crate::CommitBatch {
         scope: SCOPE.into(),
         world: WORLD.into(),
