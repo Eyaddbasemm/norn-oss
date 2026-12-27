@@ -369,7 +369,7 @@ impl Ahead {
             }
             assert_eq!(more, unread.is_empty() || self == Self::Everything);
             let left = store.unread_definitions(candidate)?;
-            assert_eq!(left, Vec::new(), "{self:?}");
+            assert_eq!(left, Vec::<u64>::new(), "{self:?}");
         }
         Ok(unread.len())
     }
