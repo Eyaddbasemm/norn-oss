@@ -176,7 +176,7 @@
     "selects_live_revision": "result => ensures\n    result == replaces(candidate, prior, tombstone),"
   },
   "crates/norn-cell/src/search/visibility_core.rs": {
-    "@specification": "87c1be0c090ae4fc87fb785113449c4584917494d4e703a9a1f6fa08420d6603",
+    "@specification": "5e3a3d347a15267cce49201a71f5907c87960821dacaf65512f938b56830d1d5",
     "decide_field": "result => ensures\n    result == field_decision(restricted, matches_current),\n    restricted ==> result == FieldDecision::Exclude,\n    !restricted && matches_current ==> result == FieldDecision::Accept,\n    !restricted && !matches_current ==> result == FieldDecision::RejectDocument,",
     "include_bound_document": "r => ensures\n    r == permitted_binding(access, predicate_visible, fieldwise, expected, actual),\n    r == (predicate_visible && access != Access::Denied && (access != Access::Limited || fieldwise)\n        && match expected {\n            Some(bound) => bound.segment_idx == actual.segment_idx\n                && bound.doc_id == actual.doc_id\n                && bound.version == actual.version,\n            None => false,\n        }),\n    r ==> predicate_visible && access != Access::Denied,\n    r && access == Access::Limited ==> fieldwise,\n    expected matches Some(bound) ==> (\n        r ==> (\n            bound.segment_idx == actual.segment_idx\n                && bound.doc_id == actual.doc_id\n                && bound.version == actual.version\n        )\n    ),\n    expected is None ==> !r,",
     "include_document": "r => ensures\n    r == permitted(access, predicate_visible, fieldwise),\n    r ==> predicate_visible && access != Access::Denied,\n    r && access == Access::Limited ==> fieldwise,\n    predicate_visible && access == Access::Full ==> r,\n    predicate_visible && fieldwise && access == Access::Limited ==> r,",
@@ -529,7 +529,7 @@
     "reserve_expansion": "result => ensures\n    result.is_some() == (used < limit),\n    result matches Some(next) ==> next as int == used as int + 1 && next <= limit,\n    forall|events: Events, slots: nat, nodes: Seq<Node>|\n        used <= limit && events(0) == Event::Expand ==>\n        #[trigger] run(events, 0, (limit - used) as nat, slots, nodes) == match result {\n            Some(next) => run(events, 1, (limit - next) as nat, slots, nodes),\n            None => Err(()),\n        },"
   },
   "crates/norn-mc/src/compact_core.rs": {
-    "@specification": "04bee2e228dcbebb455ccfd97a28d5b6c334a217478727df645e230ffdf52503",
+    "@specification": "cd38f237f46aa2188d12a87f7282f1c7539235b944e437d49436091e622437db",
     "all_distinct": "result => ensures\n    result == forall |i: int, j: int| 0 <= i && i < j && j < values@.len()\n        ==> #[trigger] values@[i]@ != #[trigger] values@[j]@,",
     "bits_for_span": "result => ensures\n    result <= 64,\n    (span as nat) < pow2(result as nat),",
     "decode_value": "result => ensures\n    match result {\n        Some(raw) => value_at(*domain, code as nat) == Some(raw_value(raw)),\n        None => value_at(*domain, code as nat).is_none(),\n    },",

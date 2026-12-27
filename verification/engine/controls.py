@@ -892,11 +892,17 @@ def check_runtime(work):
     for path, digest in material["inputs_sha256"].items():
         if sha((work / path).read_bytes()) != digest:
             raise ValueError(f"changed runtime input {path}")
+    env = {
+        **os.environ,
+        "CARGO_INCREMENTAL": "1",
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+    }
 
     def cargo(suite, tests):
         return subprocess.run(["cargo", "test", "--locked", *SUITES[suite][0], "--target-dir", str(work / "target"),
                                "--", "--exact", *tests],
-                              cwd=work, text=True, capture_output=True, timeout=1800)
+                              cwd=work, env=env, text=True, capture_output=True, timeout=1800)
 
     for suite, (_, prefix, _) in SUITES.items():
         tests = sorted({prefix + test for owner, test, *_ in ENGINE_RUNTIME.values() if owner == suite})
@@ -1478,7 +1484,74 @@ class ControlFailures(RuntimeError):
         super().__init__(f"{len(failures)} independent engine proof control job(s) failed\n{details}")
 
 
-def run(work):
+def run_formal(work):
+    policy = json.loads(POLICY.read_bytes())
+    if {law for _, law, *_ in CONTROLS} != set(policy["laws"]):
+        raise ValueError("each required law needs a negative control")
+    modules = json.loads((ROOT / "crates/norn-skeleton-guard/verus-manifest.json").read_bytes())["modules"]
+    grouped, names = {}, set()
+    for name, law, unit, function, before, after in CONTROLS:
+        if unit not in modules or name in names:
+            raise ValueError(f"{name}: unregistered module or duplicate control")
+        names.add(name)
+        grouped.setdefault(unit, []).append((name, law, function, before, after))
+    audited, controls, handoffs, local = {}, {}, {}, {}
+    if set(BRIDGES) & set(LOCAL_COMPOSITIONS):
+        raise ValueError("ambiguous composition identity")
+    failures = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        links = {key: pool.submit(check_bridge, work / key, key) for key in COMPOSITIONS}
+        jobs = {unit: pool.submit(check_module, work / str(i), unit, cases)
+                for i, (unit, cases) in enumerate(grouped.items())}
+        for unit, job in jobs.items():
+            try:
+                audited[unit], results = job.result()
+                controls.update(results)
+            except Exception:
+                failures.append((f"Verus module {unit}", traceback.format_exc()))
+        for key, job in links.items():
+            try:
+                group = handoffs if key in BRIDGES else local
+                group[key] = job.result()
+            except Exception:
+                failures.append((f"Verus composition {key}", traceback.format_exc()))
+    if failures:
+        raise ControlFailures(failures)
+    return {"scope": "sampled implementation mutations", "policy_sha256": sha(POLICY.read_bytes()),
+            "modules": audited, "controls": controls, "handoffs": handoffs, "local_compositions": local}
+
+
+def run_runtime(work):
+    failures = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        match_job = pool.submit(check_match, work / "match")
+        engine = pool.submit(check_runtime, work / "runtime")
+        batch = pool.submit(check_batch_runtime, work / "batch")
+        try:
+            match_results = match_job.result()
+        except Exception:
+            failures.append(("match runtime", traceback.format_exc()))
+        try:
+            runtime = engine.result()
+        except Exception:
+            failures.append(("runtime mutations", traceback.format_exc()))
+        try:
+            batch_results = batch.result()
+        except Exception:
+            failures.append(("checked batch runtime", traceback.format_exc()))
+    if failures:
+        raise ControlFailures(failures)
+    return {"scope": "sampled runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
+            "match_runtime": match_results, "batch_runtime": batch_results, "runtime": runtime}
+
+
+def run(work, mode="all"):
+    if mode == "formal":
+        return run_formal(work)
+    if mode == "runtime":
+        return run_runtime(work)
+    if mode != "all":
+        raise ValueError(f"unsupported controls mode: {mode}")
     policy = json.loads(POLICY.read_bytes())
     if {law for _, law, *_ in CONTROLS} != set(policy["laws"]):
         raise ValueError("each required law needs a negative control")
@@ -1532,10 +1605,25 @@ def run(work):
             "runtime": runtime}
 
 
-def main():
+def parse_mode(argv):
+    if not argv:
+        return "all"
+    if argv == ["--formal"]:
+        return "formal"
+    if argv == ["--runtime"]:
+        return "runtime"
+    raise ValueError("usage: controls.py [--formal|--runtime]")
+
+
+def main(argv=None):
+    try:
+        mode = parse_mode(sys.argv[1:] if argv is None else argv)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            report = run(Path(tmp))
+            report = run(Path(tmp), mode=mode)
     except ControlFailures as error:
         print(str(error), file=sys.stderr)
         return 1

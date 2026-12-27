@@ -68,7 +68,7 @@ verus! {
         pub(crate) slots: Seq<Slot>,
     }
 
-    pub(crate) open spec fn frame_view(frame: Frame) -> FrameView {
+    pub(crate) closed spec fn frame_view(frame: Frame) -> FrameView {
         FrameView {
             claim: frame.claim,
             clock: frame.clock,
@@ -77,11 +77,11 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn layout(frames: Seq<Frame>) -> Seq<FrameView> {
+    pub(crate) closed spec fn layout(frames: Seq<Frame>) -> Seq<FrameView> {
         Seq::new(frames.len(), |o: int| frame_view(frames[o]))
     }
 
-    pub(crate) enum Value {
+    pub enum Value {
         Flag(bool),
         Number(int),
         Name(Seq<char>),
@@ -103,11 +103,11 @@ verus! {
 
     pub(crate) type Successors = spec_fn(Seq<u64>) -> Seq<Seq<u64>>;
 
-    pub(crate) open spec fn bit(words: Seq<u64>, at: int) -> nat {
+    pub(crate) closed spec fn bit(words: Seq<u64>, at: int) -> nat {
         ((words[at / 64] as nat / pow2((at % 64) as nat)) % 2) as nat
     }
 
-    pub(crate) open spec fn bits(words: Seq<u64>, offset: int, width: nat) -> nat
+    pub(crate) closed spec fn bits(words: Seq<u64>, offset: int, width: nat) -> nat
         decreases width,
     {
         if width == 0 {
@@ -118,19 +118,19 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn field(words: Seq<u64>, span: Span) -> nat {
+    pub(crate) closed spec fn field(words: Seq<u64>, span: Span) -> nat {
         bits(words, span.offset as int, span.width as nat)
     }
 
-    pub(crate) open spec fn within(span: Span, len: nat) -> bool {
+    pub(crate) closed spec fn within(span: Span, len: nat) -> bool {
         span.width <= 64 && span.offset + span.width <= 64 * len
     }
 
-    pub(crate) open spec fn covers(span: Span, at: int) -> bool {
+    pub(crate) closed spec fn covers(span: Span, at: int) -> bool {
         span.offset <= at && at < span.offset + span.width
     }
 
-    pub(crate) open spec fn admits(domain: Domain, value: Value) -> bool {
+    pub(crate) closed spec fn admits(domain: Domain, value: Value) -> bool {
         match (domain, value) {
             (Domain::Bool, Value::Flag(_)) => true,
             (Domain::Int { lo, hi }, Value::Number(n)) => lo <= n && n <= hi,
@@ -140,7 +140,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn value_at(domain: Domain, code: nat) -> Option<Value> {
+    pub(crate) closed spec fn value_at(domain: Domain, code: nat) -> Option<Value> {
         match domain {
             Domain::Bool => if code <= 1 { Some(Value::Flag(code == 1)) } else { None },
             Domain::Int { lo, hi } => if lo + code <= hi { Some(Value::Number(lo + code)) } else { None },
@@ -152,11 +152,11 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn is_cell(frames: Seq<FrameView>, o: int, f: int) -> bool {
+    pub(crate) closed spec fn is_cell(frames: Seq<FrameView>, o: int, f: int) -> bool {
         0 <= o < frames.len() && -2 <= f < frames[o].slots.len()
     }
 
-    pub(crate) open spec fn span_at(frames: Seq<FrameView>, o: int, f: int) -> Span {
+    pub(crate) closed spec fn span_at(frames: Seq<FrameView>, o: int, f: int) -> Span {
         if f == -2 {
             frames[o].claim
         } else if f == -1 {
@@ -166,7 +166,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn names_distinct(domain: Domain) -> bool {
+    pub(crate) closed spec fn names_distinct(domain: Domain) -> bool {
         match domain {
             Domain::Enum { values } => forall |i: int, j: int| 0 <= i < j < values@.len()
                 ==> #[trigger] values@[i]@ != #[trigger] values@[j]@,
@@ -174,13 +174,13 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn slot_sound(slot: Slot) -> bool {
+    pub(crate) closed spec fn slot_sound(slot: Slot) -> bool {
         &&& names_distinct(slot.domain)
         &&& forall |code: nat| (#[trigger] value_at(slot.domain, code)).is_some()
             ==> code < pow2(slot.span.width as nat)
     }
 
-    pub(crate) open spec fn room(shapes: Seq<Shape>) -> nat
+    pub(crate) closed spec fn room(shapes: Seq<Shape>) -> nat
         decreases shapes.len(),
     {
         if shapes.len() == 0 {
@@ -190,13 +190,13 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn plannable(shapes: Seq<Shape>) -> bool {
+    pub(crate) closed spec fn plannable(shapes: Seq<Shape>) -> bool {
         &&& room(shapes) + 63 <= usize::MAX
         &&& forall |o: int, f: int| 0 <= o < shapes.len() && 0 <= f < shapes[o].domains@.len()
             ==> names_distinct(#[trigger] shapes[o].domains@[f])
     }
 
-    pub(crate) open spec fn planned(shapes: Seq<Shape>, frames: Seq<FrameView>) -> bool {
+    pub(crate) closed spec fn planned(shapes: Seq<Shape>, frames: Seq<FrameView>) -> bool {
         &&& frames.len() == shapes.len()
         &&& forall |o: int| 0 <= o < frames.len() ==>
             (#[trigger] frames[o]).max_clock == shapes[o].max_clock
@@ -205,7 +205,7 @@ verus! {
             ==> (#[trigger] frames[o].slots[f]).domain == shapes[o].domains@[f]
     }
 
-    pub(crate) open spec fn layout_ok(frames: Seq<FrameView>, len: nat) -> bool {
+    pub(crate) closed spec fn layout_ok(frames: Seq<FrameView>, len: nat) -> bool {
         &&& forall |o: int, f: int| #[trigger] is_cell(frames, o, f) ==> within(span_at(frames, o, f), len)
         &&& forall |o: int, f: int, p: int, g: int, at: int|
             #[trigger] is_cell(frames, o, f) && #[trigger] is_cell(frames, p, g) && (o != p || f != g)
@@ -218,7 +218,7 @@ verus! {
             ==> slot_sound(#[trigger] frames[o].slots[f])
     }
 
-    pub(crate) open spec fn object_typed(frames: Seq<FrameView>, s: State, o: int) -> bool {
+    pub(crate) closed spec fn object_typed(frames: Seq<FrameView>, s: State, o: int) -> bool {
         0 <= o < frames.len() && o < s.len() && match s[o] {
             None => true,
             Some(object) => {
@@ -231,12 +231,12 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn typed(frames: Seq<FrameView>, s: State) -> bool {
+    pub(crate) closed spec fn typed(frames: Seq<FrameView>, s: State) -> bool {
         s.len() == frames.len()
             && forall |o: int| 0 <= o < s.len() ==> #[trigger] object_typed(frames, s, o)
     }
 
-    pub(crate) open spec fn object_stored(frames: Seq<FrameView>, words: Seq<u64>, s: State, o: int) -> bool {
+    pub(crate) closed spec fn object_stored(frames: Seq<FrameView>, words: Seq<u64>, s: State, o: int) -> bool {
         match s[o] {
             None => forall |f: int| #[trigger] is_cell(frames, o, f) ==> field(words, span_at(frames, o, f)) == 0,
             Some(object) => {
@@ -250,7 +250,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn represents(frames: Seq<FrameView>, words: Seq<u64>, s: State) -> bool {
+    pub(crate) closed spec fn represents(frames: Seq<FrameView>, words: Seq<u64>, s: State) -> bool {
         &&& s.len() == frames.len()
         &&& forall |o: int| 0 <= o < s.len() ==> #[trigger] object_stored(frames, words, s, o)
         &&& forall |at: int| 0 <= at < 64 * words.len()
@@ -258,7 +258,7 @@ verus! {
             ==> #[trigger] bit(words, at) == 0
     }
 
-    pub(crate) open spec fn decode_object(frame: FrameView, words: Seq<u64>) -> Option<Option<Object>> {
+    pub(crate) closed spec fn decode_object(frame: FrameView, words: Seq<u64>) -> Option<Option<Object>> {
         let claim = field(words, frame.claim);
         let clock = field(words, frame.clock);
         if claim == 0 {
@@ -278,7 +278,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn decode(frames: Seq<FrameView>, words: Seq<u64>) -> Option<State> {
+    pub(crate) closed spec fn decode(frames: Seq<FrameView>, words: Seq<u64>) -> Option<State> {
         if forall |o: int| 0 <= o < frames.len() ==> decode_object(#[trigger] frames[o], words).is_some() {
             Some(Seq::new(frames.len(), |o: int| decode_object(frames[o], words).unwrap()))
         } else {
@@ -286,7 +286,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn raw_value(raw: Raw) -> Value {
+    pub(crate) closed spec fn raw_value(raw: Raw) -> Value {
         match raw {
             Raw::Bool(flag) => Value::Flag(flag),
             Raw::Int(number) => Value::Number(number as int),
@@ -294,7 +294,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn image_object(image: Image) -> Object {
+    pub(crate) closed spec fn image_object(image: Image) -> Object {
         Object {
             claim: image.claim as nat,
             clock: image.clock as nat,
@@ -302,23 +302,23 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn images(objects: Seq<Option<Image>>) -> State {
+    pub(crate) closed spec fn images(objects: Seq<Option<Image>>) -> State {
         Seq::new(objects.len(), |o: int| match objects[o] {
             Some(image) => Some(image_object(image)),
             None => None,
         })
     }
 
-    pub(crate) open spec fn targets(write: Assignment, o: int, f: int) -> bool {
+    pub(crate) closed spec fn targets(write: Assignment, o: int, f: int) -> bool {
         write.object == o && write.field == f
     }
 
-    pub(crate) open spec fn separate(writes: Seq<Assignment>) -> bool {
+    pub(crate) closed spec fn separate(writes: Seq<Assignment>) -> bool {
         forall |i: int, j: int| 0 <= i < j < writes.len()
             ==> !targets(#[trigger] writes[i], (#[trigger] writes[j]).object, writes[j].field)
     }
 
-    pub(crate) open spec fn writes_into(frames: Seq<FrameView>, s: State, write: Assignment, value: Value) -> bool {
+    pub(crate) closed spec fn writes_into(frames: Seq<FrameView>, s: State, write: Assignment, value: Value) -> bool {
         &&& 0 <= write.object < s.len() && write.object < frames.len()
         &&& s[write.object].is_some()
         &&& 0 <= write.field < s[write.object].unwrap().fields.len()
@@ -326,7 +326,7 @@ verus! {
         &&& admits(frames[write.object].slots[write.field].domain, value)
     }
 
-    pub(crate) open spec fn field_after(s: State, writes: Seq<Assignment>, o: int, f: int, old: Value) -> Value {
+    pub(crate) closed spec fn field_after(s: State, writes: Seq<Assignment>, o: int, f: int, old: Value) -> Value {
         if exists |i: int| 0 <= i < writes.len() && targets(#[trigger] writes[i], o, f) {
             let i = choose |i: int| 0 <= i < writes.len() && targets(#[trigger] writes[i], o, f);
             (writes[i].rhs)(s).unwrap()
@@ -335,7 +335,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn ref_step(frames: Seq<FrameView>, s: State, writes: Seq<Assignment>) -> Option<State> {
+    pub(crate) closed spec fn ref_step(frames: Seq<FrameView>, s: State, writes: Seq<Assignment>) -> Option<State> {
         if forall |i: int| 0 <= i < writes.len() ==>
             ((#[trigger] writes[i]).rhs)(s).is_some()
                 && writes_into(frames, s, writes[i], (writes[i].rhs)(s).unwrap())
@@ -354,7 +354,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn evaluate(s: State, writes: Seq<Assignment>) -> Option<Seq<Value>>
+    pub(crate) closed spec fn evaluate(s: State, writes: Seq<Assignment>) -> Option<Seq<Value>>
         decreases writes.len(),
     {
         if writes.len() == 0 {
@@ -367,7 +367,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn store_field(s: State, write: Assignment, value: Value) -> State {
+    pub(crate) closed spec fn store_field(s: State, write: Assignment, value: Value) -> State {
         let object = s[write.object].unwrap();
         s.update(write.object, Some(Object {
             claim: object.claim,
@@ -376,7 +376,7 @@ verus! {
         }))
     }
 
-    pub(crate) open spec fn assign(
+    pub(crate) closed spec fn assign(
         frames: Seq<FrameView>, s: State, writes: Seq<Assignment>, values: Seq<Value>,
     ) -> Option<State>
         decreases writes.len(),
@@ -390,7 +390,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn packed_step(
+    pub(crate) closed spec fn packed_step(
         frames: Seq<FrameView>, words: Seq<u64>, writes: Seq<Assignment>,
     ) -> Option<State> {
         match decode(frames, words) {
@@ -402,7 +402,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn absorb(
+    pub(crate) closed spec fn absorb(
         seen: Seq<Seq<u64>>, found: Seq<Seq<u64>>, limit: nat,
     ) -> Option<Seq<Seq<u64>>>
         decreases found.len(),
@@ -418,7 +418,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn explore(
+    pub(crate) closed spec fn explore(
         next: Successors, seen: Seq<Seq<u64>>, node: nat, limit: nat,
     ) -> Option<Seq<Seq<u64>>>
         decreases limit - node,
@@ -435,23 +435,23 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn search(next: Successors, start: Seq<u64>, limit: nat) -> Option<Seq<Seq<u64>>> {
+    pub(crate) closed spec fn search(next: Successors, start: Seq<u64>, limit: nat) -> Option<Seq<Seq<u64>>> {
         match absorb(Seq::empty(), seq![start], limit) {
             Some(seen) => explore(next, seen, 0, limit),
             None => None,
         }
     }
 
-    pub(crate) open spec fn is_path(next: Successors, start: Seq<u64>, path: Seq<Seq<u64>>) -> bool {
+    pub(crate) closed spec fn is_path(next: Successors, start: Seq<u64>, path: Seq<Seq<u64>>) -> bool {
         &&& path.len() > 0 && path[0] == start
         &&& forall |i: int| 0 <= i && i + 1 < path.len() ==> next(#[trigger] path[i]).contains(path[i + 1])
     }
 
-    pub(crate) open spec fn reachable(next: Successors, start: Seq<u64>, words: Seq<u64>) -> bool {
+    pub(crate) closed spec fn reachable(next: Successors, start: Seq<u64>, words: Seq<u64>) -> bool {
         exists |path: Seq<Seq<u64>>| #[trigger] is_path(next, start, path) && path.last() == words
     }
 
-    pub(crate) open spec fn more_than(next: Successors, start: Seq<u64>, limit: nat) -> bool {
+    pub(crate) closed spec fn more_than(next: Successors, start: Seq<u64>, limit: nat) -> bool {
         exists |some: Seq<Seq<u64>>| #[trigger] some.no_duplicates() && some.len() == limit + 1
             && forall |i: int| 0 <= i < some.len() ==> reachable(next, start, #[trigger] some[i])
     }
@@ -1154,7 +1154,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn wide_frames() -> Seq<FrameView> {
+    pub(crate) closed spec fn wide_frames() -> Seq<FrameView> {
         let domain = Domain::Int { lo: i64::MIN, hi: i64::MAX };
         seq![FrameView {
             claim: Span { offset: 0, width: 2 },
@@ -1167,11 +1167,11 @@ verus! {
         }]
     }
 
-    pub(crate) open spec fn pair(a: int, b: int) -> State {
+    pub(crate) closed spec fn pair(a: int, b: int) -> State {
         seq![Some(Object { claim: 1, clock: 0, fields: seq![Value::Number(a), Value::Number(b)] })]
     }
 
-    pub(crate) open spec fn copy_of(field: int, from: int) -> Assignment {
+    pub(crate) closed spec fn copy_of(field: int, from: int) -> Assignment {
         Assignment {
             object: 0,
             field,
@@ -1183,7 +1183,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn ring(size: u64) -> Successors {
+    pub(crate) closed spec fn ring(size: u64) -> Successors {
         |words: Seq<u64>| if words.len() == 1 && words[0] < size {
             seq![seq![((words[0] + 1) % size as int) as u64], words]
         } else {
@@ -1480,6 +1480,10 @@ fn plan_slot(domain: Domain, cursor: usize) -> Option<Slot> {
     Some(Slot { span, domain })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline Verus loop invariants and proof steps exceed the line limit"
+)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     match result {
         Some((frames, len)) => layout_ok(layout(frames@), len as nat) && planned(shapes@, layout(frames@)) && len >= 1,
@@ -1767,6 +1771,10 @@ pub(crate) fn read_bits(words: &[u64], span: Span) -> u64 {
     result
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline Verus bit-level proof steps exceed the line limit"
+)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires
         within(span, words@.len()),
@@ -1967,6 +1975,10 @@ fn decode_value(domain: &Domain, code: u64) -> Option<Raw<'_>> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline Verus loop invariants and proof steps exceed the line limit"
+)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires
         frames@.len() == objects@.len(),

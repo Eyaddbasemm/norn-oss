@@ -1170,13 +1170,30 @@ def rekeyed_admission(replay, scopes, backend, unit_id, admission):
     return {**replay, "units": updated_units, "key": aggregate}, updated_scopes
 
 
+RUNTIME_CONTROL_KEYS = ("match_runtime", "batch_runtime", "runtime")
+
+
+def merge_runtime_controls(controls, runtime_controls):
+    require(runtime_controls.get("policy_sha256") == controls.get("policy_sha256"),
+            "mismatched runtime control policy")
+    require(not any(key in controls for key in RUNTIME_CONTROL_KEYS),
+            "duplicate runtime control entries")
+    require(all(key in runtime_controls for key in RUNTIME_CONTROL_KEYS),
+            "incomplete runtime control entries")
+    return {**controls, **{key: runtime_controls[key] for key in RUNTIME_CONTROL_KEYS}}
+
+
 def combine(folder, revision, base, expected):
     names = ("engine", "lean", "verus", "spock", "controls")
     files = {name: folder / (name + ".json") for name in names}
+    if "runtime_controls" in expected:
+        files["runtime_controls"] = folder / "runtime-controls.json"
     digests = {name: digest(file) for name, file in files.items()}
     for name, pinned in expected.items():
         require(digests[name] == pinned, f"wrong job output for {name}")
     engine, lean, verus, spock, controls = [read(files[name]) for name in names]
+    if "runtime_controls" in expected:
+        controls = merge_runtime_controls(controls, read(files["runtime_controls"]))
     check_binding(engine, revision)
     policy = read(POLICY)
     require(policy == engine["review"]["policy"], "policy differs across tools")
@@ -1567,6 +1584,13 @@ class ReportTest(unittest.TestCase):
         check_lean(synthetic_lean, policy)
         reject(lambda: check_lean({**synthetic_lean, "checked_declarations": ["unrelated"]}, policy), "irrelevant")
         reject(lambda: check_lean({**synthetic_lean, "modules": {}}, policy), "missing modules")
+        formal = {"policy_sha256": "abc", "controls": {}}
+        runtime = {"policy_sha256": "abc", "match_runtime": {"a": 1}, "batch_runtime": {"b": 2}, "runtime": {"c": 3}}
+        merged = merge_runtime_controls(formal, runtime)
+        self.assertEqual(merged["runtime"], {"c": 3})
+        reject(lambda: merge_runtime_controls(formal, {**runtime, "policy_sha256": "def"}), "policy mismatch")
+        reject(lambda: merge_runtime_controls({**formal, "runtime": {}}, runtime), "duplicate runtime")
+        reject(lambda: merge_runtime_controls(formal, {"policy_sha256": "abc", "match_runtime": {}}), "missing runtime")
 
 
 class TestSpockPins(unittest.TestCase):
@@ -1640,6 +1664,19 @@ class TestSpockPins(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    folder, revision, base, verus, spock, controls = sys.argv[1:]
-    report = combine(Path(folder), revision, base, {"verus": verus, "spock": spock, "controls": controls})
+    args = sys.argv[1:]
+    if len(args) == 6:
+        folder, revision, base, verus, spock, controls = args
+        expected = {"verus": verus, "spock": spock, "controls": controls}
+    elif len(args) == 7:
+        folder, revision, base, verus, spock, controls, runtime_controls = args
+        expected = {
+            "verus": verus,
+            "spock": spock,
+            "controls": controls,
+            "runtime_controls": runtime_controls,
+        }
+    else:
+        raise SystemExit("usage: report.py FOLDER REVISION BASE VERUS SPOCK CONTROLS [RUNTIME_CONTROLS]")
+    report = combine(Path(folder), revision, base, expected)
     print(json.dumps(report, indent=2, sort_keys=True))

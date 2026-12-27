@@ -7,7 +7,7 @@ use vstd::prelude::*;
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 #[derive(Clone, Copy)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) enum Access {
+pub enum Access {
     Denied,
     Limited,
     Full,
@@ -25,10 +25,10 @@ pub(crate) enum FieldDecision {
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
 #[derive(Clone, Copy)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) struct DocumentBinding {
-    pub(crate) segment_idx: usize,
-    pub(crate) doc_id: u32,
-    pub(crate) version: u64,
+pub struct DocumentBinding {
+    pub segment_idx: usize,
+    pub doc_id: u32,
+    pub version: u64,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -242,7 +242,7 @@ verus! {
         field_result_matches_visible_projection(right);
     }
 
-    pub(crate) open spec fn permitted(access: Access, predicate_visible: bool, fieldwise: bool) -> bool {
+    pub open spec fn permitted(access: Access, predicate_visible: bool, fieldwise: bool) -> bool {
         predicate_visible && match access {
             Access::Denied => false,
             Access::Limited => fieldwise,
@@ -284,7 +284,7 @@ verus! {
             =~= (before + after).filter(row_contributes()));
     }
 
-    pub(crate) open spec fn exact_binding(
+    pub open spec fn exact_binding(
         expected: DocumentBinding,
         actual: DocumentBinding,
     ) -> bool {
@@ -293,7 +293,7 @@ verus! {
             && expected.version == actual.version
     }
 
-    pub(crate) open spec fn binding_matches(
+    pub open spec fn binding_matches(
         expected: Option<DocumentBinding>,
         actual: DocumentBinding,
     ) -> bool {
@@ -303,7 +303,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn is_nan_bits(bits: u64) -> bool {
+    pub open spec fn is_nan_bits(bits: u64) -> bool {
         if bits < 0x8000_0000_0000_0000 {
             bits > 0x7ff0_0000_0000_0000
         } else {
@@ -311,7 +311,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn score_key(bits: u64) -> int {
+    pub open spec fn score_key(bits: u64) -> int {
         if bits == 0x8000_0000_0000_0000 {
             0
         } else if bits < 0x8000_0000_0000_0000 {
@@ -321,7 +321,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn scan_settled(
+    pub open spec fn scan_settled(
         top_k: nat, kept: nat, bound: int, lowest: Option<int>,
     ) -> bool {
         top_k == 0 || (kept >= top_k && match lowest {
@@ -330,7 +330,7 @@ verus! {
         })
     }
 
-    pub(crate) open spec fn scan_settled_bits(
+    pub open spec fn scan_settled_bits(
         top_k: nat, kept: nat, bound: u64, lowest: Option<u64>,
     ) -> bool {
         top_k == 0 || (kept >= top_k && match lowest {
@@ -340,7 +340,7 @@ verus! {
         })
     }
 
-    pub(crate) open spec fn permitted_binding(
+    pub open spec fn permitted_binding(
         access: Access,
         predicate_visible: bool,
         fieldwise: bool,
