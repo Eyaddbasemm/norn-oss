@@ -489,7 +489,12 @@ impl<E: SqlEngine> Writer<'_, E> {
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use norn_ir::{RuntimeValue as Value, runtime_object};
-    use norn_kernel::world::outbox_ledger::{OutboxLedgerRefusal, ReconciliationDecision};
+    use norn_kernel::world::outbox::Queue;
+    use norn_kernel::world::outbox_ledger::{
+        DispatchProof, OutboxLedgerRefusal, ReconciliationDecision,
+    };
+    use norn_testkit::hegel::generators as gs;
+    use norn_testkit::{assert_hegel, finite};
 
     use super::{
         RestoreFence, check_outcome_matches, restore_consumed_result, write_result_and_run,
@@ -508,11 +513,71 @@ mod tests {
 
     const SCOPE: &str = "org_demo/dev";
 
+    #[derive(Clone, Copy)]
+    enum TargetKind {
+        Fifo,
+        SettledFifo,
+        Parked,
+        Missing,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ClaimPosition {
+        BeforeEnqueue,
+        AtEnqueue,
+        AfterEnqueue,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StoredResult {
+        None,
+        Same,
+        Different,
+    }
+
+    #[derive(Clone, Copy)]
+    enum DecisionKind {
+        ConfirmedOutcome,
+        AuthorizeReissue,
+        RequireCompensation,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RestorePerturbation {
+        CommitSeqChanged,
+        CommandChanged,
+        RunsEmptyUnsettled,
+        RunAttemptNotOne,
+        RunAlreadyConsumed,
+        RunOutcomeDiffers,
+        StoredResultDiffers,
+        SettledWithBadRun,
+        MissingExistingRun,
+    }
+
+    impl RestorePerturbation {
+        const ALL: [Self; 9] = [
+            Self::CommitSeqChanged,
+            Self::CommandChanged,
+            Self::RunsEmptyUnsettled,
+            Self::RunAttemptNotOne,
+            Self::RunAlreadyConsumed,
+            Self::RunOutcomeDiffers,
+            Self::StoredResultDiffers,
+            Self::SettledWithBadRun,
+            Self::MissingExistingRun,
+        ];
+    }
+
     fn open_empty() -> Result<HostStore<NativeEngine>, CellError> {
         HostStore::open_in_memory(Model::from_definitions(&[], &[])?)
     }
 
-    fn make_command(command_id: &str, generation: u64, function: &str) -> OutboxCommand {
+    fn make_command(command_id: &str, generation: u64, queue: Queue) -> OutboxCommand {
+        let function = match queue {
+            Queue::Fifo => "pay.charge",
+            Queue::Parked => "norn.decision",
+        };
         OutboxCommand {
             enqueue_position: None,
             command_id: command_id.to_owned(),
@@ -527,14 +592,6 @@ mod tests {
                 }
             },
         }
-    }
-
-    fn fifo_command(command_id: &str, generation: u64) -> OutboxCommand {
-        make_command(command_id, generation, "pay.charge")
-    }
-
-    fn parked_command(command_id: &str, generation: u64) -> OutboxCommand {
-        make_command(command_id, generation, "norn.decision")
     }
 
     fn enqueue(
@@ -586,11 +643,53 @@ mod tests {
         )
     }
 
+    fn seed_stored_result(
+        store: &HostStore<NativeEngine>,
+        command_id: &str,
+        stored: StoredResult,
+        same: &Value,
+        different: &Value,
+    ) -> Result<(), CellError> {
+        match stored {
+            StoredResult::None => Ok(()),
+            StoredResult::Same => set_outbox_result(store, command_id, same),
+            StoredResult::Different => set_outbox_result(store, command_id, different),
+        }
+    }
+
+    fn canonical_safe_generation(raw: &str) -> Option<u64> {
+        let max = u64::try_from(MAX_SAFE_INTEGER).unwrap_or(0);
+        raw.parse::<u64>()
+            .ok()
+            .filter(|&n| n <= max && n.to_string() == raw)
+    }
+
+    fn check_fence_text(store: &HostStore<NativeEngine>, raw: &str) {
+        let write = store.conn.execute(
+            &format!("INSERT OR REPLACE INTO \"{META}\" (\"key\",\"value\") VALUES (?1,?2)"),
+            params!["restore:perform_fence:prop", raw],
+        );
+        assert!(write.is_ok(), "meta write failed for {raw:?}");
+        let loaded = RestoreFence::load(&store.conn, "prop");
+        match canonical_safe_generation(raw) {
+            Some(expected) => {
+                let want = RestoreFence::FencedAt {
+                    generation: expected,
+                };
+                assert!(matches!(loaded, Ok(got) if got == want), "{raw:?}");
+            }
+            None => assert!(
+                matches!(loaded, Err(CellError::LedgerCorrupt { .. })),
+                "{raw:?}"
+            ),
+        }
+    }
+
     fn setup_restore_case(
         ok_val: &Value,
     ) -> Result<(HostStore<NativeEngine>, ExportRecord, JournalResult), CellError> {
         let mut store = open_empty()?;
-        let seq = enqueue(&mut store, 10, fifo_command("r1", 0))?;
+        let seq = enqueue(&mut store, 10, make_command("r1", 0, Queue::Fifo))?;
         let head = store
             .read()
             .pending_command("r1")?
@@ -615,82 +714,89 @@ mod tests {
         Ok((store, record, row))
     }
 
-    fn check_restore_mismatch(
-        store: &mut HostStore<NativeEngine>,
-        record: &ExportRecord,
-        row: &JournalResult,
-    ) {
-        let mismatch = || CellError::Encoding("mismatch".to_owned());
-        let result = restore_consumed_result(store, record, row, &mismatch);
-        assert!(matches!(result, Err(CellError::Encoding(msg)) if msg == "mismatch"));
+    fn apply_perturbation(
+        store: &HostStore<NativeEngine>,
+        row: &mut JournalResult,
+        perturbation: RestorePerturbation,
+        ok_val: &Value,
+        other_val: &Value,
+    ) -> Result<(), CellError> {
+        match perturbation {
+            RestorePerturbation::CommitSeqChanged => {
+                row.commit_seq = row.commit_seq.saturating_add(1);
+            }
+            RestorePerturbation::CommandChanged => {
+                row.command.idempotency_key = "different".to_owned();
+            }
+            RestorePerturbation::RunsEmptyUnsettled => row.runs.clear(),
+            RestorePerturbation::RunAttemptNotOne => {
+                if let Some(first) = row.runs.first_mut() {
+                    first.attempt = 2;
+                }
+            }
+            RestorePerturbation::RunAlreadyConsumed => {
+                let encoded = crate::codec::canonical_json(ok_val)?;
+                store.conn.execute(
+                    &format!("INSERT INTO \"{RUN}\" (\"command_id\",\"generation\",\"attempt\",\"outcome\",\"consumed_commit_seq\") VALUES ('r1',0,1,?1,9)"),
+                    params![encoded],
+                )?;
+                if let Some(first) = row.runs.first_mut() {
+                    first.consumed_commit_seq = Some(9);
+                }
+            }
+            RestorePerturbation::RunOutcomeDiffers => {
+                if let Some(first) = row.runs.first_mut() {
+                    first.outcome = other_val.clone();
+                }
+            }
+            RestorePerturbation::StoredResultDiffers => {
+                set_outbox_result(store, "r1", other_val)?;
+            }
+            RestorePerturbation::SettledWithBadRun => {
+                set_outbox_result(store, "r1", ok_val)?;
+                if let Some(first) = row.runs.first_mut() {
+                    first.outcome = other_val.clone();
+                }
+            }
+            RestorePerturbation::MissingExistingRun => {
+                write_result_and_run(&store.conn, "r1", 0, ok_val, false)?;
+                row.runs.clear();
+            }
+        }
+        Ok(())
     }
 
     #[test]
-    fn restore_fence_generation_blocks_and_load_laws() -> Result<(), CellError> {
-        assert_eq!(RestoreFence::Unfenced.generation(), None);
-        assert_eq!(
-            RestoreFence::FencedAt { generation: 0 }.generation(),
-            Some(0)
-        );
-        assert_eq!(
-            RestoreFence::FencedAt { generation: 1 }.generation(),
-            Some(1)
-        );
-        assert_eq!(
-            RestoreFence::FencedAt { generation: 7 }.generation(),
-            Some(7)
-        );
+    fn restore_fence_state_generation_law() {
+        let fences = [
+            RestoreFence::Unfenced,
+            RestoreFence::FencedAt { generation: 0 },
+            RestoreFence::FencedAt { generation: 1 },
+            RestoreFence::FencedAt { generation: 2 },
+        ];
+        let domain = fences
+            .into_iter()
+            .flat_map(|fence| (0_u64..=3).map(move |candidate| (fence, candidate)));
+        finite::check_property(domain, |(fence, candidate)| {
+            let expected = match fence {
+                RestoreFence::Unfenced => None,
+                RestoreFence::FencedAt { generation } => Some(generation),
+            };
+            assert_eq!(fence.generation(), expected);
+            assert_eq!(
+                fence.blocks(candidate),
+                expected.is_some_and(|f| candidate <= f)
+            );
+        });
+    }
 
-        assert!(!RestoreFence::Unfenced.blocks(0));
-        assert!(RestoreFence::FencedAt { generation: 2 }.blocks(1));
-        assert!(RestoreFence::FencedAt { generation: 2 }.blocks(2));
-        assert!(!RestoreFence::FencedAt { generation: 2 }.blocks(3));
-
+    #[test]
+    fn restore_fence_text_roundtrip_property() -> Result<(), CellError> {
         let store = open_empty()?;
         assert_eq!(
-            RestoreFence::load(&store.conn, "c0")?,
+            RestoreFence::load(&store.conn, "unset")?,
             RestoreFence::Unfenced
         );
-
-        let set_meta = |cmd: &str, val: &str| {
-            store.conn.execute(
-                &format!("INSERT OR REPLACE INTO \"{META}\" (\"key\",\"value\") VALUES (?1,?2)"),
-                params![format!("restore:perform_fence:{cmd}"), val],
-            )
-        };
-        set_meta("zero", "0")?;
-        assert_eq!(
-            RestoreFence::load(&store.conn, "zero")?,
-            RestoreFence::FencedAt { generation: 0 }
-        );
-        set_meta("num", "42")?;
-        assert_eq!(
-            RestoreFence::load(&store.conn, "num")?,
-            RestoreFence::FencedAt { generation: 42 }
-        );
-        let max = u64::try_from(MAX_SAFE_INTEGER).unwrap_or(0);
-        set_meta("max", &max.to_string())?;
-        assert_eq!(
-            RestoreFence::load(&store.conn, "max")?,
-            RestoreFence::FencedAt { generation: max }
-        );
-        let over_max = max.saturating_add(1).to_string();
-        for (id, bad) in [
-            ("empty", ""),
-            ("alpha", "1a"),
-            ("lead0", "01"),
-            ("lead00", "00"),
-            ("over", over_max.as_str()),
-        ] {
-            set_meta(id, bad)?;
-            assert!(
-                matches!(
-                    RestoreFence::load(&store.conn, id),
-                    Err(CellError::LedgerCorrupt { .. })
-                ),
-                "{id}:{bad}"
-            );
-        }
         store.conn.execute(
             &format!("INSERT OR REPLACE INTO \"{META}\" (\"key\",\"value\") VALUES (?1,X'37')"),
             params!["restore:perform_fence:blobval"],
@@ -699,297 +805,451 @@ mod tests {
             RestoreFence::load(&store.conn, "blobval"),
             Err(CellError::LedgerCorrupt { .. })
         ));
+
+        let max = u64::try_from(MAX_SAFE_INTEGER).unwrap_or(0);
+        let max_text = max.to_string();
+        let over_text = max.saturating_add(1).to_string();
+        for boundary in ["", "0", "00", "01", "1a", &max_text, &over_text] {
+            check_fence_text(&store, boundary);
+        }
+
+        assert_hegel(64, |tc| {
+            let raw = match tc.draw(gs::integers::<u8>().max_value(4)) {
+                0 => tc.draw(gs::integers::<u64>().max_value(max)).to_string(),
+                1 => tc
+                    .draw(gs::integers::<u64>().min_value(max.saturating_add(1)))
+                    .to_string(),
+                2 => format!("0{}", tc.draw(gs::integers::<u64>().max_value(max))),
+                3 => format!("{}a", tc.draw(gs::integers::<u64>().max_value(999))),
+                _ => tc.draw(gs::text().max_size(32)),
+            };
+            check_fence_text(&store, &raw);
+        });
         Ok(())
     }
 
     #[test]
-    fn effect_row_expiry_timer_id_and_outcome_match_laws() -> Result<(), CellError> {
-        let sched = EffectRow::Schedule {
-            timer: TimerEntry {
-                timer_id: "t-sched".to_owned(),
-                due: 100,
-                timer: runtime_object! {},
-            },
-        };
-        assert_eq!(sched.expiry_timer_id(), Some("t-sched"));
-        let cancel = EffectRow::CancelTimer {
-            timer_id: "t-cancel".to_owned(),
-        };
-        assert_eq!(cancel.expiry_timer_id(), Some("t-cancel"));
-        let claim_row = EffectRow::ClaimPerform {
-            command_id: "c1".to_owned(),
+    fn effect_row_expiry_timer_id_law() -> Result<(), CellError> {
+        let operation = outbox_ledger::operation_key_for_cell(None, "c1")?;
+        let proof = DispatchProof {
+            operation,
             generation: 0,
+            claim_commit_seq: 1,
         };
-        assert_eq!(claim_row.expiry_timer_id(), None);
-
-        let ok_val = runtime_object! { "ok" => true, "v" => 1_i64 };
-        let err_val = runtime_object! { "ok" => false, "v" => 1_i64 };
-        let ok_digest = outbox_ledger::outcome_digest(&ok_val)?;
-        let err_digest = outbox_ledger::outcome_digest(&err_val)?;
-
-        check_outcome_matches("c1", 0, &ok_val, true, ok_digest)?;
-        check_outcome_matches("c1", 0, &err_val, false, err_digest)?;
-        assert!(matches!(
-            check_outcome_matches("c1", 0, &ok_val, false, ok_digest),
-            Err(CellError::OutboxLedgerRefused {
-                refusal: OutboxLedgerRefusal::OutcomeDiverged,
-                ..
-            })
-        ));
-        assert!(matches!(
-            check_outcome_matches("c1", 0, &ok_val, true, err_digest),
-            Err(CellError::OutboxLedgerRefused {
-                refusal: OutboxLedgerRefusal::OutcomeDiverged,
-                ..
-            })
-        ));
-        assert!(matches!(
-            check_outcome_matches("c1", 0, &ok_val, false, err_digest),
-            Err(CellError::OutboxLedgerRefused {
-                refusal: OutboxLedgerRefusal::OutcomeDiverged,
-                ..
-            })
-        ));
+        let rows = [
+            (
+                EffectRow::Schedule {
+                    timer: TimerEntry {
+                        timer_id: "t-sched".to_owned(),
+                        due: 100,
+                        timer: runtime_object! {},
+                    },
+                },
+                Some("t-sched"),
+            ),
+            (
+                EffectRow::CancelTimer {
+                    timer_id: "t-cancel".to_owned(),
+                },
+                Some("t-cancel"),
+            ),
+            (
+                EffectRow::Enqueue {
+                    command: make_command("c1", 0, Queue::Fifo),
+                },
+                None,
+            ),
+            (
+                EffectRow::ClaimPerform {
+                    command_id: "c1".to_owned(),
+                    generation: 0,
+                },
+                None,
+            ),
+            (
+                EffectRow::ReconcileOutbox {
+                    command_id: "c1".to_owned(),
+                    generation: 0,
+                    decision: ReconciliationDecision::RequireCompensation,
+                    confirmed_outcome: None,
+                    fenced_at: None,
+                },
+                None,
+            ),
+            (
+                EffectRow::RecordCompensation {
+                    command_id: "c1".to_owned(),
+                    generation: 0,
+                    ok: true,
+                    fenced_at: None,
+                },
+                None,
+            ),
+            (
+                EffectRow::RecordLateOutcome {
+                    command_id: "c1".to_owned(),
+                    proof,
+                    ok: true,
+                    outcome: runtime_object! { "ok" => true },
+                },
+                None,
+            ),
+        ];
+        finite::check_property(rows, |(row, expected)| {
+            assert_eq!(row.expiry_timer_id(), expected);
+        });
         Ok(())
     }
 
     #[test]
-    fn write_result_and_run_and_record_parked_laws() -> Result<(), CellError> {
-        let mut store = open_empty()?;
-        enqueue(&mut store, 10, fifo_command("f1", 0))?;
-        enqueue(&mut store, 11, fifo_command("f2", 0))?;
-        enqueue(&mut store, 12, parked_command("p1", 0))?;
+    fn outcome_match_property() {
+        assert_hegel(32, |tc| {
+            let num = tc.draw(gs::integers::<i64>());
+            let note = tc.draw(gs::text().max_size(16));
+            let ok_val = runtime_object! { "ok" => true, "v" => num, "n" => note.as_str() };
+            let err_val = runtime_object! { "ok" => false, "v" => num, "n" => note.as_str() };
+            let ok_digest = outbox_ledger::outcome_digest(&ok_val).expect("ok digest");
+            let err_digest = outbox_ledger::outcome_digest(&err_val).expect("err digest");
+            let domain = [false, true].into_iter().flat_map(|actual_ok| {
+                [false, true].into_iter().flat_map(move |claimed_ok| {
+                    [false, true]
+                        .into_iter()
+                        .map(move |digest_ok| (actual_ok, claimed_ok, digest_ok))
+                })
+            });
+            finite::check_property(domain, |(actual_ok, claimed_ok, digest_ok)| {
+                let value = if actual_ok { &ok_val } else { &err_val };
+                let digest = if actual_ok == digest_ok {
+                    ok_digest
+                } else {
+                    err_digest
+                };
+                let result = check_outcome_matches("c1", 0, value, claimed_ok, digest);
+                if claimed_ok == actual_ok && digest_ok {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(CellError::OutboxLedgerRefused {
+                            refusal: OutboxLedgerRefusal::OutcomeDiverged,
+                            ..
+                        })
+                    ));
+                }
+            });
+        });
+    }
 
+    #[test]
+    fn write_result_and_parked_recording_laws() -> Result<(), CellError> {
         let v1 = runtime_object! { "ok" => true, "step" => 1_i64 };
         let v2 = runtime_object! { "ok" => true, "step" => 2_i64 };
 
-        write_result_and_run(&store.conn, "f1", 0, &v1, true)?;
-        assert_eq!(store.read().runs("f1")?.len(), 1);
-        write_result_and_run(&store.conn, "f1", 0, &v2, true)?;
-        assert_eq!(store.read().runs("f1")?.len(), 1);
-        write_result_and_run(&store.conn, "f1", 0, &v2, false)?;
-        assert_eq!(store.read().runs("f1")?.len(), 2);
+        let run_cases = [false, true].into_iter().flat_map(|seeded| {
+            [false, true]
+                .into_iter()
+                .map(move |only_if_empty| (seeded, only_if_empty))
+        });
+        finite::check_oracle(run_cases, |(seeded, only_if_empty)| -> Result<(), CellError> {
+            let mut store = open_empty()?;
+            enqueue(&mut store, 10, make_command("f1", 0, Queue::Fifo))?;
+            if seeded {
+                write_result_and_run(&store.conn, "f1", 0, &v1, false)?;
+            }
+            write_result_and_run(&store.conn, "f1", 0, &v2, only_if_empty)?;
+            let expected = if seeded && !only_if_empty { 2 } else { 1 };
+            assert_eq!(store.read().runs("f1")?.len(), expected);
+            Ok(())
+        })?;
 
-        assert!(!store.record_parked_in_tx("f2", 0, &v1)?);
-        assert!(!store.record_parked_in_tx("p1", 1, &v1)?);
-        assert!(store.record_parked_in_tx("p1", 0, &v1)?);
-        let parked = store
-            .read()
-            .pending_command("p1")?
-            .ok_or_else(|| CellError::Encoding("missing p1".to_owned()))?;
-        assert_eq!(parked.result, Some(v1.clone()));
-        assert_eq!(store.read().runs("p1")?.len(), 1);
-        assert!(!store.record_parked_in_tx("p1", 0, &v2)?);
-        assert!(!store.store_result("p1", 0, &v1)?);
-        Ok(())
+        let parked_cases = [Queue::Fifo, Queue::Parked].into_iter().flat_map(|queue| {
+            [false, true].into_iter().flat_map(move |gen_match| {
+                [false, true]
+                    .into_iter()
+                    .map(move |settled| (queue, gen_match, settled))
+            })
+        });
+        finite::check_oracle(parked_cases, |(queue, gen_match, settled)| {
+            let mut store = open_empty()?;
+            enqueue(&mut store, 10, make_command("cmd", 0, queue))?;
+            if settled {
+                if queue == Queue::Parked {
+                    assert!(store.record_parked_in_tx("cmd", 0, &v1)?);
+                } else {
+                    write_result_and_run(&store.conn, "cmd", 0, &v1, false)?;
+                }
+            }
+            let req_gen = u64::from(!gen_match);
+            let recorded = store.record_parked_in_tx("cmd", req_gen, &v2)?;
+            let should_record = queue == Queue::Parked && gen_match && !settled;
+            assert_eq!(recorded, should_record);
+            if should_record {
+                assert_eq!(
+                    store.read().pending_command("cmd")?.and_then(|p| p.result),
+                    Some(v2.clone())
+                );
+                assert_eq!(store.read().runs("cmd")?.len(), 1);
+                assert!(!store.store_result("cmd", 0, &v2)?);
+                assert_eq!(store.read().runs("cmd")?.len(), 1);
+            }
+            Ok(())
+        })
     }
 
     #[test]
-    fn claim_perform_queue_generation_and_sequence_laws() -> Result<(), CellError> {
-        let mut store = open_empty()?;
-        let seq_f = enqueue(&mut store, 10, fifo_command("f1", 0))?;
-        enqueue(&mut store, 11, parked_command("p1", 0))?;
+    fn claim_perform_eligibility_and_order_laws() -> Result<(), CellError> {
+        let targets = [
+            TargetKind::Fifo,
+            TargetKind::SettledFifo,
+            TargetKind::Parked,
+            TargetKind::Missing,
+        ];
+        let settled_val = runtime_object! { "ok" => true, "v" => 1_i64 };
+        let cases = targets
+            .into_iter()
+            .flat_map(|target| [false, true].into_iter().map(move |gm| (target, gm)));
+        finite::check_oracle(cases, |(target, gen_match)| -> Result<(), CellError> {
+            let mut store = open_empty()?;
+            let seq_f = enqueue(&mut store, 10, make_command("f", 0, Queue::Fifo))?;
+            enqueue(&mut store, 11, make_command("p", 0, Queue::Parked))?;
+            if matches!(target, TargetKind::SettledFifo) {
+                set_outbox_result(&store, "f", &settled_val)?;
+            }
+            let id = match target {
+                TargetKind::Fifo | TargetKind::SettledFifo => "f",
+                TargetKind::Parked => "p",
+                TargetKind::Missing => "missing",
+            };
+            let result = claim(&mut store, 12, id, u64::from(!gen_match));
+            match (target, gen_match) {
+                (TargetKind::Fifo, true) => assert!(matches!(result, Ok(seq) if seq > seq_f)),
+                (TargetKind::Parked, true) => {
+                    assert!(matches!(result, Err(CellError::ParkedClaimUnsupported { .. })));
+                }
+                (
+                    TargetKind::Fifo
+                    | TargetKind::SettledFifo
+                    | TargetKind::Parked
+                    | TargetKind::Missing,
+                    false,
+                )
+                | (TargetKind::SettledFifo | TargetKind::Missing, true) => {
+                    assert!(matches!(result, Err(CellError::PerformClaimNotPending { .. })));
+                }
+            }
+            Ok(())
+        })?;
 
-        assert!(matches!(
-            claim(&mut store, 12, "f1", 1),
-            Err(CellError::PerformClaimNotPending { .. })
-        ));
-        assert!(matches!(
-            claim(&mut store, 12, "p1", 0),
-            Err(CellError::ParkedClaimUnsupported { .. })
-        ));
-        assert!(matches!(
-            claim(&mut store, 12, "p1", 1),
-            Err(CellError::PerformClaimNotPending { .. })
-        ));
-        assert!(matches!(
-            claim(&mut store, 12, "unknown", 0),
-            Err(CellError::PerformClaimNotPending { .. })
-        ));
-
-        let claim_seq = claim(&mut store, 13, "f1", 0)?;
-        assert!(claim_seq > seq_f);
-        assert!(matches!(
-            claim(&mut store, 14, "f1", 0),
-            Err(CellError::PerformAlreadyClaimed { .. })
-        ));
-
-        let seq_sql = i64::try_from(seq_f).unwrap_or(1);
-        store.conn.execute(
-            &format!("UPDATE \"{PERFORM_CLAIM}\" SET \"commit_seq\"=?1 WHERE \"command_id\"='f1' AND \"generation\"=0"),
-            params![seq_sql],
-        )?;
-        assert!(matches!(
-            claim(&mut store, 15, "f1", 0),
-            Err(CellError::PerformAlreadyClaimed { .. })
-        ));
-
-        let pre_sql = seq_sql.saturating_sub(1);
-        store.conn.execute(
-            &format!("UPDATE \"{PERFORM_CLAIM}\" SET \"commit_seq\"=?1 WHERE \"command_id\"='f1' AND \"generation\"=0"),
-            params![pre_sql],
-        )?;
-        assert!(matches!(
-            claim(&mut store, 16, "f1", 0),
-            Err(CellError::LedgerCorrupt { .. })
-        ));
-        Ok(())
+        let positions = [
+            ClaimPosition::BeforeEnqueue,
+            ClaimPosition::AtEnqueue,
+            ClaimPosition::AfterEnqueue,
+        ];
+        finite::check_oracle(positions, |pos| -> Result<(), CellError> {
+            let mut store = open_empty()?;
+            let seq_f = enqueue(&mut store, 10, make_command("f", 0, Queue::Fifo))?;
+            let claim_seq = claim(&mut store, 11, "f", 0)?;
+            let stored_seq = match pos {
+                ClaimPosition::BeforeEnqueue => seq_f.saturating_sub(1),
+                ClaimPosition::AtEnqueue => seq_f,
+                ClaimPosition::AfterEnqueue => claim_seq,
+            };
+            store.conn.execute(
+                &format!("UPDATE \"{PERFORM_CLAIM}\" SET \"commit_seq\"=?1 WHERE \"command_id\"='f' AND \"generation\"=0"),
+                params![i64::try_from(stored_seq).unwrap_or(0)],
+            )?;
+            let second = claim(&mut store, 12, "f", 0);
+            match pos {
+                ClaimPosition::BeforeEnqueue => {
+                    assert!(matches!(second, Err(CellError::LedgerCorrupt { .. })));
+                }
+                ClaimPosition::AtEnqueue | ClaimPosition::AfterEnqueue => {
+                    assert!(matches!(second, Err(CellError::PerformAlreadyClaimed { .. })));
+                }
+            }
+            Ok(())
+        })
     }
 
     #[test]
-    fn restore_consumed_result_checks_command_and_run_invariants() -> Result<(), CellError> {
+    fn restore_consumed_result_perturbation_and_idempotence_laws() -> Result<(), CellError> {
         let mismatch = || CellError::Encoding("mismatch".to_owned());
         let ok_val = runtime_object! { "ok" => true, "v" => 10_i64 };
         let other_val = runtime_object! { "ok" => true, "v" => 20_i64 };
 
         let (mut store, record, row) = setup_restore_case(&ok_val)?;
         restore_consumed_result(&mut store, &record, &row, &mismatch)?;
+        let once_result = store.read().pending_command("r1")?.and_then(|p| p.result);
+        let once_runs = store.read().runs("r1")?;
+        assert_eq!(once_result, Some(ok_val.clone()));
+        assert_eq!(once_runs, row.runs);
+        restore_consumed_result(&mut store, &record, &row, &mismatch)?;
         assert_eq!(
             store.read().pending_command("r1")?.and_then(|p| p.result),
-            Some(ok_val.clone())
+            once_result
         );
-        restore_consumed_result(&mut store, &record, &row, &mismatch)?;
-        let runs = store.read().runs("r1")?;
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs.first().map(|r| &r.outcome), Some(&ok_val));
-
-        let (mut store, record, mut bad_seq) = setup_restore_case(&ok_val)?;
-        bad_seq.commit_seq = bad_seq.commit_seq.saturating_add(1);
-        check_restore_mismatch(&mut store, &record, &bad_seq);
-
-        let (mut store, record, mut bad_cmd) = setup_restore_case(&ok_val)?;
-        bad_cmd.command.idempotency_key = "different".to_owned();
-        check_restore_mismatch(&mut store, &record, &bad_cmd);
-
-        let (mut store, record, mut empty_runs) = setup_restore_case(&ok_val)?;
-        empty_runs.runs.clear();
-        check_restore_mismatch(&mut store, &record, &empty_runs);
-
-        let (mut store, record, mut bad_attempt) = setup_restore_case(&ok_val)?;
-        if let Some(first) = bad_attempt.runs.first_mut() {
-            first.attempt = 2;
-        }
-        check_restore_mismatch(&mut store, &record, &bad_attempt);
-
-        let (mut store, record, mut bad_consumed) = setup_restore_case(&ok_val)?;
-        let encoded_ok = crate::codec::canonical_json(&ok_val)?;
-        store.conn.execute(
-            &format!("INSERT INTO \"{RUN}\" (\"command_id\",\"generation\",\"attempt\",\"outcome\",\"consumed_commit_seq\") VALUES ('r1',0,1,?1,9)"),
-            params![encoded_ok],
-        )?;
-        if let Some(first) = bad_consumed.runs.first_mut() {
-            first.consumed_commit_seq = Some(9);
-        }
-        check_restore_mismatch(&mut store, &record, &bad_consumed);
-
-        let (mut store, record, mut bad_outcome) = setup_restore_case(&ok_val)?;
-        if let Some(first) = bad_outcome.runs.first_mut() {
-            first.outcome = other_val;
-        }
-        check_restore_mismatch(&mut store, &record, &bad_outcome);
-        Ok(())
-    }
-
-    #[test]
-    fn restore_consumed_result_checks_settled_and_existing_runs() -> Result<(), CellError> {
-        let mismatch = || CellError::Encoding("mismatch".to_owned());
-        let ok_val = runtime_object! { "ok" => true, "v" => 10_i64 };
-        let other_val = runtime_object! { "ok" => true, "v" => 20_i64 };
+        assert_eq!(store.read().runs("r1")?, once_runs);
 
         let (mut store, record, mut settled_legacy) = setup_restore_case(&ok_val)?;
         set_outbox_result(&store, "r1", &ok_val)?;
         settled_legacy.runs.clear();
         restore_consumed_result(&mut store, &record, &settled_legacy, &mismatch)?;
 
-        let (mut store, record, row_diff) = setup_restore_case(&ok_val)?;
-        set_outbox_result(&store, "r1", &other_val)?;
-        check_restore_mismatch(&mut store, &record, &row_diff);
-
-        let (mut store, record, mut settled_bad_run) = setup_restore_case(&ok_val)?;
-        set_outbox_result(&store, "r1", &ok_val)?;
-        if let Some(first) = settled_bad_run.runs.first_mut() {
-            first.outcome = other_val;
-        }
-        check_restore_mismatch(&mut store, &record, &settled_bad_run);
-
-        let (mut store, record, mut missing_existing_run) = setup_restore_case(&ok_val)?;
-        write_result_and_run(&store.conn, "r1", 0, &ok_val, false)?;
-        missing_existing_run.runs.clear();
-        check_restore_mismatch(&mut store, &record, &missing_existing_run);
-        Ok(())
+        finite::check_oracle(RestorePerturbation::ALL, |perturbation| {
+            let (mut store, record, mut row) = setup_restore_case(&ok_val)?;
+            apply_perturbation(&store, &mut row, perturbation, &ok_val, &other_val)?;
+            let result = restore_consumed_result(&mut store, &record, &row, &mismatch);
+            assert!(matches!(result, Err(CellError::Encoding(msg)) if msg == "mismatch"));
+            Ok(())
+        })
     }
 
     #[test]
-    fn reconcile_outbox_confirmed_reissue_and_divergence_laws() -> Result<(), CellError> {
+    fn reconcile_outbox_decision_matrix_law() -> Result<(), CellError> {
         let ok_val = runtime_object! { "ok" => true, "v" => 1_i64 };
         let other_val = runtime_object! { "ok" => true, "v" => 2_i64 };
         let ok_digest = outbox_ledger::outcome_digest(&ok_val)?;
-        let decision = ReconciliationDecision::ConfirmedOutcome {
-            ok: true,
-            outcome_digest: ok_digest,
-        };
-
-        let mut s1 = open_empty()?;
-        enqueue(&mut s1, 10, fifo_command("c1", 0))?;
-        claim(&mut s1, 11, "c1", 0)?;
-        set_outbox_result(&s1, "c1", &ok_val)?;
-        assert!(
-            s1.reconcile_outbox(SCOPE, 12, "c1", 1, decision, None)
-                .is_err()
-        );
-        let outcome = s1.reconcile_outbox(SCOPE, 13, "c1", 0, decision, None)?;
-        let rec = s1
-            .export_record(outcome.receipt().body.commit_seq)?
-            .ok_or_else(|| CellError::Encoding("missing reconcile record".to_owned()))?;
-        assert!(matches!(
-            rec.batch.effects.first(),
-            Some(EffectRow::ReconcileOutbox {
-                confirmed_outcome: Some(val),
-                ..
-            }) if val == &ok_val
-        ));
-
-        let mut s2 = open_empty()?;
-        enqueue(&mut s2, 10, fifo_command("c2", 0))?;
-        claim(&mut s2, 11, "c2", 0)?;
-        set_outbox_result(&s2, "c2", &ok_val)?;
-        let reissue = ReconciliationDecision::AuthorizeReissue { next_generation: 1 };
-        let outcome = s2.reconcile_outbox(SCOPE, 12, "c2", 0, reissue, None)?;
-        let rec = s2
-            .export_record(outcome.receipt().body.commit_seq)?
-            .ok_or_else(|| CellError::Encoding("missing reissue record".to_owned()))?;
-        assert!(matches!(
-            rec.batch.effects.first(),
-            Some(EffectRow::ReconcileOutbox {
-                confirmed_outcome: None,
-                ..
+        let decisions = [
+            DecisionKind::ConfirmedOutcome,
+            DecisionKind::AuthorizeReissue,
+            DecisionKind::RequireCompensation,
+        ];
+        let stored_states = [
+            StoredResult::None,
+            StoredResult::Same,
+            StoredResult::Different,
+        ];
+        let cases = decisions.into_iter().flat_map(|decision_kind| {
+            stored_states.into_iter().flat_map(move |stored| {
+                [false, true]
+                    .into_iter()
+                    .map(move |gen_match| (decision_kind, stored, gen_match))
             })
-        ));
-
-        let mut s3 = open_empty()?;
-        enqueue(&mut s3, 10, fifo_command("c3", 0))?;
-        claim(&mut s3, 11, "c3", 0)?;
-        set_outbox_result(&s3, "c3", &other_val)?;
-        let at = At {
-            world: MAIN_WORLD,
-            scope: SCOPE,
-            logical_time: 12,
-        };
-        let bad_reconcile = SystemWrite::Effect(EffectRow::ReconcileOutbox {
-            command_id: "c3".to_owned(),
-            generation: 0,
-            decision,
-            confirmed_outcome: None,
-            fenced_at: None,
         });
-        assert!(matches!(
-            s3.apply_system(&at, bad_reconcile),
-            Err(CellError::OutboxLedgerRefused {
-                refusal: OutboxLedgerRefusal::OutcomeDiverged,
-                ..
-            })
-        ));
-        Ok(())
+        finite::check_oracle(cases, |(kind, stored, gen_match)| -> Result<(), CellError> {
+            let mut store = open_empty()?;
+            enqueue(&mut store, 10, make_command("c", 0, Queue::Fifo))?;
+            claim(&mut store, 11, "c", 0)?;
+            seed_stored_result(&store, "c", stored, &ok_val, &other_val)?;
+            let decision = match kind {
+                DecisionKind::ConfirmedOutcome => ReconciliationDecision::ConfirmedOutcome {
+                    ok: true,
+                    outcome_digest: ok_digest,
+                },
+                DecisionKind::AuthorizeReissue => {
+                    ReconciliationDecision::AuthorizeReissue { next_generation: 1 }
+                }
+                DecisionKind::RequireCompensation => ReconciliationDecision::RequireCompensation,
+            };
+            let req_gen = u64::from(!gen_match);
+            let res = store.reconcile_outbox(SCOPE, 12, "c", req_gen, decision, None);
+            if !gen_match {
+                assert!(matches!(
+                    res,
+                    Err(CellError::OutboxLedgerRefused {
+                        refusal: OutboxLedgerRefusal::UnknownGeneration,
+                        ..
+                    })
+                ));
+                return Ok(());
+            }
+            match (kind, stored) {
+                (DecisionKind::ConfirmedOutcome, StoredResult::None) => assert!(matches!(
+                    res,
+                    Err(CellError::OutboxLedgerRefused {
+                        refusal: OutboxLedgerRefusal::NotPending,
+                        ..
+                    })
+                )),
+                (DecisionKind::ConfirmedOutcome, StoredResult::Different) => assert!(matches!(
+                    res,
+                    Err(CellError::OutboxLedgerRefused {
+                        refusal: OutboxLedgerRefusal::OutcomeDiverged,
+                        ..
+                    })
+                )),
+                (DecisionKind::ConfirmedOutcome, StoredResult::Same) => {
+                    let rec = store
+                        .export_record(res?.receipt().body.commit_seq)?
+                        .ok_or_else(|| CellError::Encoding("missing record".to_owned()))?;
+                    assert!(matches!(
+                        rec.batch.effects.first(),
+                        Some(EffectRow::ReconcileOutbox {
+                            confirmed_outcome: Some(val),
+                            ..
+                        }) if val == &ok_val
+                    ));
+                }
+                (
+                    DecisionKind::AuthorizeReissue | DecisionKind::RequireCompensation,
+                    StoredResult::None | StoredResult::Same | StoredResult::Different,
+                ) => {
+                    let rec = store
+                        .export_record(res?.receipt().body.commit_seq)?
+                        .ok_or_else(|| CellError::Encoding("missing record".to_owned()))?;
+                    assert!(matches!(
+                        rec.batch.effects.first(),
+                        Some(EffectRow::ReconcileOutbox {
+                            confirmed_outcome: None,
+                            ..
+                        })
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn reconcile_outbox_direct_stored_result_law() -> Result<(), CellError> {
+        let ok_val = runtime_object! { "ok" => true, "v" => 1_i64 };
+        let other_val = runtime_object! { "ok" => true, "v" => 2_i64 };
+        let ok_digest = outbox_ledger::outcome_digest(&ok_val)?;
+        let stored_states = [
+            StoredResult::None,
+            StoredResult::Same,
+            StoredResult::Different,
+        ];
+        finite::check_oracle(stored_states, |stored| -> Result<(), CellError> {
+            let mut store = open_empty()?;
+            enqueue(&mut store, 10, make_command("c", 0, Queue::Fifo))?;
+            claim(&mut store, 11, "c", 0)?;
+            seed_stored_result(&store, "c", stored, &ok_val, &other_val)?;
+            let at = At {
+                world: MAIN_WORLD,
+                scope: SCOPE,
+                logical_time: 12,
+            };
+            let write = SystemWrite::Effect(EffectRow::ReconcileOutbox {
+                command_id: "c".to_owned(),
+                generation: 0,
+                decision: ReconciliationDecision::ConfirmedOutcome {
+                    ok: true,
+                    outcome_digest: ok_digest,
+                },
+                confirmed_outcome: None,
+                fenced_at: None,
+            });
+            let res = store.apply_system(&at, write);
+            match stored {
+                StoredResult::Same => assert!(res.is_ok()),
+                StoredResult::None => assert!(matches!(
+                    res,
+                    Err(CellError::OutboxLedgerRefused {
+                        refusal: OutboxLedgerRefusal::NotPending,
+                        ..
+                    })
+                )),
+                StoredResult::Different => assert!(matches!(
+                    res,
+                    Err(CellError::OutboxLedgerRefused {
+                        refusal: OutboxLedgerRefusal::OutcomeDiverged,
+                        ..
+                    })
+                )),
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -997,50 +1257,50 @@ mod tests {
         let ok_val = runtime_object! { "ok" => true, "v" => 1_i64 };
         let other_val = runtime_object! { "ok" => true, "v" => 2_i64 };
 
-        let mut s4 = open_empty()?;
-        enqueue(&mut s4, 10, fifo_command("c4", 0))?;
-        claim(&mut s4, 11, "c4", 0)?;
-        let proof = s4
-            .read()
-            .outbox_ledger("c4")?
-            .and_then(|l| l.active().dispatch())
-            .ok_or_else(|| CellError::Encoding("missing dispatch proof".to_owned()))?;
-        let _outcome = s4.record_late_outcome(SCOPE, 12, "c4", proof, true, &ok_val)?;
-        assert_eq!(
-            s4.read().pending_command("c4")?.and_then(|p| p.result),
-            Some(ok_val.clone())
-        );
-        assert_eq!(s4.read().runs("c4")?.len(), 1);
+        let stored_states = [
+            StoredResult::None,
+            StoredResult::Same,
+            StoredResult::Different,
+        ];
+        finite::check_oracle(stored_states, |stored| -> Result<(), CellError> {
+            let mut store = open_empty()?;
+            enqueue(&mut store, 10, make_command("c", 0, Queue::Fifo))?;
+            claim(&mut store, 11, "c", 0)?;
+            let proof = store
+                .read()
+                .outbox_ledger("c")?
+                .and_then(|l| l.active().dispatch())
+                .ok_or_else(|| CellError::Encoding("missing dispatch proof".to_owned()))?;
+            seed_stored_result(&store, "c", stored, &ok_val, &other_val)?;
+            let _outcome = store.record_late_outcome(SCOPE, 12, "c", proof, true, &ok_val)?;
+            let (expected_result, expected_runs) = match stored {
+                StoredResult::None => (Some(ok_val.clone()), 1),
+                StoredResult::Same => (Some(ok_val.clone()), 0),
+                StoredResult::Different => (Some(other_val.clone()), 0),
+            };
+            assert_eq!(
+                store.read().pending_command("c")?.and_then(|p| p.result),
+                expected_result
+            );
+            assert_eq!(store.read().runs("c")?.len(), expected_runs);
+            Ok(())
+        })?;
 
-        let mut s5 = open_empty()?;
-        enqueue(&mut s5, 10, fifo_command("c5", 0))?;
-        claim(&mut s5, 11, "c5", 0)?;
-        let proof5 = s5
-            .read()
-            .outbox_ledger("c5")?
-            .and_then(|l| l.active().dispatch())
-            .ok_or_else(|| CellError::Encoding("missing dispatch proof 5".to_owned()))?;
-        set_outbox_result(&s5, "c5", &other_val)?;
-        let _outcome = s5.record_late_outcome(SCOPE, 12, "c5", proof5, true, &ok_val)?;
-        assert_eq!(
-            s5.read().pending_command("c5")?.and_then(|p| p.result),
-            Some(other_val)
-        );
-        assert_eq!(s5.read().runs("c5")?.len(), 0);
-
-        let mut s6 = open_empty()?;
-        enqueue(&mut s6, 10, fifo_command("c6", 0))?;
-        claim(&mut s6, 11, "c6", 0)?;
-        let _outcome = s6.reconcile_outbox(
-            SCOPE,
-            12,
-            "c6",
-            0,
-            ReconciliationDecision::RequireCompensation,
-            None,
-        )?;
-        let _outcome = s6.record_outbox_compensation(SCOPE, 13, "c6", 0, true)?;
-        assert!(s6.read().pending_command("c6")?.is_none());
-        Ok(())
+        finite::check_oracle([false, true], |ok| {
+            let mut store = open_empty()?;
+            enqueue(&mut store, 10, make_command("c", 0, Queue::Fifo))?;
+            claim(&mut store, 11, "c", 0)?;
+            let _outcome = store.reconcile_outbox(
+                SCOPE,
+                12,
+                "c",
+                0,
+                ReconciliationDecision::RequireCompensation,
+                None,
+            )?;
+            let _outcome = store.record_outbox_compensation(SCOPE, 13, "c", 0, ok)?;
+            assert_eq!(store.read().pending_command("c")?.is_none(), ok);
+            Ok(())
+        })
     }
 }
