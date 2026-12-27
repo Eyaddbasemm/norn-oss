@@ -1,6 +1,6 @@
 import { describe, test } from "bun:test"
 import assert from "node:assert/strict"
-import { dirname, join } from "node:path"
+import { basename, dirname, join, relative, resolve } from "node:path"
 import {
   Arbitrary,
   Effect,
@@ -35,6 +35,7 @@ import {
   docsOnly,
   isDocsOnly,
   loadPlan,
+  mbxBypassWarnings,
   mbxRemoteCacheWarning,
   plannedSelection,
   privateSuiteOwner,
@@ -51,6 +52,7 @@ import {
   plan as moonCratesPlan,
   runMoonCrates,
 } from "./moon-crates.ts"
+import { stripMbxIncompatibleRustflags } from "./moon-group.ts"
 import { checksCacheEnv, nativeCacheEnv } from "./task-env.ts"
 import {
   type AppError,
@@ -58,11 +60,15 @@ import {
   ScriptError,
   cpuCount,
   currentEnv,
+  defaultTempRoot,
+  exactEnv,
+  isRegularFile,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   runCapture,
+  which,
   writeFileSync,
 } from "./lib/runtime.ts"
 
@@ -1178,6 +1184,844 @@ describe("GraphDrift", () => {
             assert(!withoutRemote.some(line => line.includes("[!WARNING]")))
           }),
         )
+      }),
+    ))
+
+  test("runCapture passes exact env so deleted keys stay unset, and stripMbxIncompatibleRustflags removes mold flags", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        assert.equal(
+          stripMbxIncompatibleRustflags("-C   linker-features=-lld   -C  link-arg=-fuse-ld=mold"),
+          "",
+        )
+        assert.equal(
+          stripMbxIncompatibleRustflags("-Clinker-features=-lld -C target-cpu=x86-64 -Clink-arg=-fuse-ld=mold"),
+          "-C target-cpu=x86-64",
+        )
+        assert.equal(
+          stripMbxIncompatibleRustflags("-Clink-arg=-fuse-ld=mold-custom -C link-arg=-fuse-ld=mold,-x"),
+          "-Clink-arg=-fuse-ld=mold-custom -C link-arg=-fuse-ld=mold,-x",
+        )
+        assert.deepEqual(exactEnv({ A: "1", B: undefined, C: "3" }), { A: "1", C: "3" })
+
+        yield* checkProperty(
+          "exactEnv returns exactly the remaining defined keys after arbitrary deletions and undefined overrides",
+          Arbitrary.all({
+            presentMask: between(0, (1 << 8) - 1),
+            deleteMask: between(0, (1 << 8) - 1),
+            undefinedMask: between(0, (1 << 8) - 1),
+            valSeed: between(0, 999),
+          }),
+          c =>
+            Effect.sync(() => {
+              const keys = ["K0", "K1", "K2", "K3", "K4", "K5", "K6", "K7"] as const
+              const input: Record<string, string | undefined> = {}
+              const expected: Record<string, string> = {}
+              for (let i = 0; i < keys.length; i += 1) {
+                const k = keys[i]!
+                const present = ((c.presentMask >> i) & 1) === 1
+                const del = ((c.deleteMask >> i) & 1) === 1
+                const undef = ((c.undefinedMask >> i) & 1) === 1
+                if (present) {
+                  const val = `v${c.valSeed}_${i}`
+                  input[k] = val
+                  if (del) {
+                    delete input[k]
+                  } else if (undef) {
+                    input[k] = undefined
+                  } else {
+                    expected[k] = val
+                  }
+                } else if (undef) {
+                  input[k] = undefined
+                }
+              }
+              assert.deepEqual(exactEnv(input), expected)
+            }),
+          { runs: 200 },
+        )
+
+        assert.equal(which("bun", {}), undefined)
+        assert.notEqual(defaultTempRoot({ RUNNER_TEMP: undefined, TMPDIR: undefined }), "/nonexistent-runner-temp")
+
+        const probeScript = [
+          'import { Effect, currentEnv, defaultTempRoot, runCapture } from "./scripts/ci/lib/runtime.ts"',
+          'const checkCmd = ["bun", "-e", "import { getEnv } from \\"./scripts/ci/lib/runtime.ts\\"; console.log(getEnv(\\"NORN_EXACT_ENV_SENTINEL\\") ?? \\"UNSET\\")"]',
+          'const run = Effect.gen(function* () {',
+          '  const viaDelete = { ...currentEnv() }',
+          '  delete viaDelete.NORN_EXACT_ENV_SENTINEL',
+          '  const r1 = yield* runCapture(checkCmd, { env: viaDelete })',
+          '  const r2 = yield* runCapture(checkCmd, { env: { ...currentEnv(), NORN_EXACT_ENV_SENTINEL: undefined } })',
+          '  const r3 = yield* runCapture(checkCmd)',
+          '  const t = defaultTempRoot({})',
+          '  console.log(JSON.stringify({ d: r1.stdout.trim(), u: r2.stdout.trim(), i: r3.stdout.trim(), t }))',
+          '})',
+          'await Effect.runPromise(run)',
+        ].join("\n")
+
+        const probe = yield* runCapture(["bun", "-e", probeScript], {
+          cwd: REPO,
+          env: {
+            ...currentEnv(),
+            NORN_EXACT_ENV_SENTINEL: "present",
+            RUNNER_TEMP: "/nonexistent-runner-temp",
+            TMPDIR: "/nonexistent-tmpdir",
+          },
+        })
+        assert.equal(probe.exitCode, 0, probe.stderr)
+        const parsed = JSON.parse(probe.stdout.trim()) as { d: string; u: string; i: string; t: string }
+        assert.equal(parsed.d, "UNSET")
+        assert.equal(parsed.u, "UNSET")
+        assert.equal(parsed.i, "present")
+        assert.notEqual(parsed.t, "/nonexistent-runner-temp")
+        assert.notEqual(parsed.t, "/nonexistent-tmpdir")
+      }),
+    ))
+
+  test("mbxBypassWarnings judges sessions individually, ignores routine probes, and renders summary alerts", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const mixed = mbxBypassWarnings(
+          [
+            { session: "wasm-cell", hits: 0, misses: 2, unconsulted: 116, bypasses: 4, topBypassReason: "unknown-codegen-option" },
+            { session: "shard-1", hits: 0, misses: 0, unconsulted: 2, bypasses: 342, topBypassReason: "unknown-codegen-option" },
+            { session: "clippy", hits: 403, misses: 180, unconsulted: 4, bypasses: 1090, topBypassReason: "unknown-codegen-option" },
+            { session: "tiny", hits: 0, misses: 0, unconsulted: 0, bypasses: 9, topBypassReason: "unknown-codegen-option" },
+            { session: "half", hits: 10, misses: 0, unconsulted: 0, bypasses: 10, topBypassReason: "unknown-codegen-option" },
+            { session: "over-half", hits: 9, misses: 0, unconsulted: 0, bypasses: 10, topBypassReason: "unknown-codegen-option" },
+          ],
+          { namespace: "norn-oss-checks" },
+        )
+        assert.equal(mixed.length, 3)
+        assert(mixed[0]!.includes("(shard-1, norn-oss-checks): 342/344 compilations bypassed (99.4%, top=unknown-codegen-option)"))
+        assert(mixed[1]!.includes("(clippy, norn-oss-checks): 1090/1677 compilations bypassed (64.9%, top=unknown-codegen-option)"))
+        assert(mixed[2]!.includes("(over-half, norn-oss-checks): 10/19 compilations bypassed (52.6%, top=unknown-codegen-option)"))
+
+        yield* checkProperty(
+          "mbxBypassWarnings warns iff bypasses >= 10 and strictly over half of session compilations, without control chars",
+          Arbitrary.all({
+            hits: between(0, 40),
+            misses: between(0, 40),
+            unconsulted: between(0, 40),
+            bypasses: between(0, 60),
+          }),
+          s =>
+            Effect.sync(() => {
+              const out = mbxBypassWarnings(
+                [{ session: "task\n1%0A", ...s, topBypassReason: "unknown-codegen-option\r%20" }],
+                { namespace: "norn-oss-native-1" },
+              )
+              const total = s.hits + s.misses + s.unconsulted + s.bypasses
+              const expected = s.bypasses >= 10 && s.bypasses * 2 > total
+              assert.equal(out.length, expected ? 1 : 0)
+              if (out[0]) {
+                assert(!out[0].includes("\n") && !out[0].includes("\r") && !out[0].includes("%0A") && !out[0].includes("%20"))
+              }
+            }),
+          { runs: 200 },
+        )
+
+        assert.deepEqual(
+          mbxBypassWarnings([
+            { session: "nan", hits: 0, misses: 0, unconsulted: 0, bypasses: Number.NaN, topBypassReason: null },
+            { session: "frac", hits: 0, misses: 0, unconsulted: 0, bypasses: 12.5, topBypassReason: null },
+          ]),
+          [],
+        )
+
+        yield* withTempDir("mbx-bypass-", root =>
+          Effect.sync(() => {
+            writeFile(
+              root,
+              "checker.100.json",
+              JSON.stringify({
+                version: 6,
+                session_duration_ns: 1_000_000_000,
+                hits: 0,
+                misses: 0,
+                unconsulted: 0,
+                prefetched_actions: 0,
+                downloaded_bytes: 0,
+                uploaded_bytes: 0,
+                predictions_loaded: 0,
+                remote_manifest_lookups: 0,
+                remote_failures: 0,
+                remote_skipped: 0,
+                bypasses: { "unknown-codegen-option": -1 },
+              }),
+            )
+            writeFile(
+              root,
+              "cell.101.json",
+              JSON.stringify({
+                version: 6,
+                session_duration_ns: 1_000_000_000,
+                hits: 0,
+                misses: 0,
+                unconsulted: 1,
+                prefetched_actions: 0,
+                downloaded_bytes: 0,
+                uploaded_bytes: 0,
+                predictions_loaded: 0,
+                remote_manifest_lookups: 0,
+                remote_failures: 0,
+                remote_skipped: 0,
+                bypasses: {
+                  "compiler-query": 50,
+                  "standard-input": 10,
+                  "cc-compiler-query": 20,
+                  "cc-standard-input": 5,
+                },
+              }),
+            )
+            writeFile(
+              root,
+              "shard-1.102.json",
+              JSON.stringify({
+                version: 6,
+                session_duration_ns: 2_000_000_000,
+                hits: 0,
+                misses: 0,
+                unconsulted: 2,
+                prefetched_actions: 0,
+                downloaded_bytes: 0,
+                uploaded_bytes: 2_600_000,
+                predictions_loaded: 0,
+                remote_manifest_lookups: 0,
+                remote_failures: 5,
+                remote_skipped: 100,
+                bypasses: {
+                  "compiler-query": 12,
+                  "unknown-codegen-option": 342,
+                },
+              }),
+            )
+            const sessions = readCompilerSessions(root)
+            assert.equal(sessions.length, 2)
+            assert.equal(sessions[0]!.session, "cell")
+            assert.equal(sessions[0]!.bypasses, 0)
+            assert.equal(sessions[0]!.topBypassReason, null)
+            assert.equal(sessions[1]!.session, "shard-1")
+            assert.equal(sessions[1]!.bypasses, 342)
+            assert.equal(sessions[1]!.topBypassReason, "unknown-codegen-option")
+            const summary = compilerSessions(root, { remoteEnabled: true, remoteMode: "read-write", namespace: "norn-oss-native-1" })
+            const markerIdx = summary.indexOf("> [!WARNING]")
+            assert(markerIdx >= 0)
+            assert(summary[markerIdx + 1]!.startsWith("> mbx remote cache degraded (norn-oss-native-1, mode=read-write):"))
+            assert.equal(summary[markerIdx + 2], ">")
+            assert(summary[markerIdx + 3]!.includes("mbx cache mostly bypassed (shard-1, norn-oss-native-1): 342/344"))
+            assert(summary.some(line => line.includes("| No lookup | Bypassed | Prefetched |")))
+          }),
+        )
+      }),
+    ))
+
+  test("cross-package Rust include_str!/include_bytes! and TypeScript imports are covered by Moon task inputs", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const blankExceptNewlines = (text: string): string => text.replace(/[^\n]/g, " ")
+
+        const scanRust = (source: string): { readonly noComments: string; readonly codeOnly: string } => {
+          let noComments = ""
+          let codeOnly = ""
+          let i = 0
+          while (i < source.length) {
+            const ch = source[i]!
+            const next = source[i + 1]
+            if (ch === "/" && next === "/") {
+              const start = i
+              while (i < source.length && source[i] !== "\n") i += 1
+              const blanks = blankExceptNewlines(source.slice(start, i))
+              noComments += blanks
+              codeOnly += blanks
+              continue
+            }
+            if (ch === "/" && next === "*") {
+              const start = i
+              let depth = 1
+              i += 2
+              while (i < source.length && depth > 0) {
+                if (source[i] === "/" && source[i + 1] === "*") {
+                  depth += 1
+                  i += 2
+                } else if (source[i] === "*" && source[i + 1] === "/") {
+                  depth -= 1
+                  i += 2
+                } else {
+                  i += 1
+                }
+              }
+              const blanks = blankExceptNewlines(source.slice(start, i))
+              noComments += blanks
+              codeOnly += blanks
+              continue
+            }
+            if (
+              (ch === "r" || (ch === "b" && next === "r") || (ch === "c" && next === "r")) &&
+              (i === 0 || !/[A-Za-z0-9_]/.test(source[i - 1]!))
+            ) {
+              const start = i
+              let j = ch === "r" ? i + 1 : i + 2
+              let hashes = 0
+              while (j < source.length && source[j] === "#") {
+                hashes += 1
+                j += 1
+              }
+              if (source[j] === '"') {
+                j += 1
+                const closing = `"${"#".repeat(hashes)}`
+                const end = source.indexOf(closing, j)
+                const stop = end === -1 ? source.length : end + closing.length
+                const rawLit = source.slice(start, stop)
+                noComments += rawLit
+                codeOnly += blankExceptNewlines(rawLit)
+                i = stop
+                continue
+              }
+            }
+            if (ch === "'" || (ch === "b" && next === "'")) {
+              const charMatch = /^b?'(?:[^'\\\n]|\\(?:.|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))'/.exec(source.slice(i))
+              if (charMatch) {
+                noComments += charMatch[0]
+                codeOnly += blankExceptNewlines(charMatch[0])
+                i += charMatch[0].length
+                continue
+              }
+            }
+            if (ch === '"') {
+              const start = i
+              i += 1
+              while (i < source.length) {
+                const c = source[i]!
+                i += 1
+                if (c === "\\" && i < source.length) {
+                  i += 1
+                } else if (c === '"') {
+                  break
+                }
+              }
+              const lit = source.slice(start, i)
+              noComments += lit
+              codeOnly += blankExceptNewlines(lit)
+              continue
+            }
+            noComments += ch
+            codeOnly += ch
+            i += 1
+          }
+          return { noComments, codeOnly }
+        }
+
+        const parseRustStringLiteral = (raw: string): string | null => {
+          const trimmed = raw.trim()
+          if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+            try {
+              const parsed = JSON.parse(trimmed) as unknown
+              return typeof parsed === "string" ? parsed : null
+            } catch {
+              return trimmed.slice(1, -1)
+            }
+          }
+          const rawMatch = /^b?r(#*)"([\s\S]*)"\1$/.exec(trimmed)
+          return rawMatch ? rawMatch[2]! : null
+        }
+
+        const splitTopLevelArgs = (argList: string): string[] => {
+          const parts: string[] = []
+          let current = ""
+          let depth = 0
+          let inString = false
+          for (let i = 0; i < argList.length; i += 1) {
+            const ch = argList[i]!
+            if (inString) {
+              current += ch
+              if (ch === "\\" && i + 1 < argList.length) {
+                i += 1
+                current += argList[i]!
+              } else if (ch === '"') {
+                inString = false
+              }
+              continue
+            }
+            if (ch === '"') {
+              inString = true
+              current += ch
+            } else if (ch === "(" || ch === "[" || ch === "{") {
+              depth += 1
+              current += ch
+            } else if (ch === ")" || ch === "]" || ch === "}") {
+              depth -= 1
+              current += ch
+            } else if (ch === "," && depth === 0) {
+              if (current.trim().length > 0) parts.push(current.trim())
+              current = ""
+            } else {
+              current += ch
+            }
+          }
+          if (current.trim().length > 0) parts.push(current.trim())
+          return parts
+        }
+
+        const isCfgTestPredicate = (expr: string): boolean => {
+          const trimmed = expr.trim()
+          if (trimmed === "test") return true
+          const allMatch = /^all\s*\(([\s\S]*)\)$/.exec(trimmed)
+          if (allMatch) {
+            return splitTopLevelArgs(allMatch[1]!).some(isCfgTestPredicate)
+          }
+          const anyMatch = /^any\s*\(([\s\S]*)\)$/.exec(trimmed)
+          if (anyMatch) {
+            const args = splitTopLevelArgs(anyMatch[1]!)
+            return args.length > 0 && args.every(isCfgTestPredicate)
+          }
+          return false
+        }
+
+        const findGuardedItemBodyRange = (codeOnly: string, attrEnd: number): readonly [number, number] | null => {
+          let i = attrEnd
+          while (i < codeOnly.length) {
+            while (i < codeOnly.length && /\s/.test(codeOnly[i]!)) i += 1
+            if (codeOnly[i] === "#" && codeOnly[i + 1] === "[") {
+              let bracketDepth = 1
+              i += 2
+              while (i < codeOnly.length && bracketDepth > 0) {
+                if (codeOnly[i] === "[") bracketDepth += 1
+                else if (codeOnly[i] === "]") bracketDepth -= 1
+                i += 1
+              }
+              continue
+            }
+            break
+          }
+          let parenDepth = 0
+          let bracketDepth = 0
+          while (i < codeOnly.length) {
+            const ch = codeOnly[i]!
+            if (ch === "(") parenDepth += 1
+            else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1)
+            else if (ch === "[") bracketDepth += 1
+            else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1)
+            else if (parenDepth === 0 && bracketDepth === 0) {
+              if (ch === "{") break
+              if (ch === ";" || ch === "," || ch === "}") return null
+            }
+            i += 1
+          }
+          if (codeOnly[i] !== "{") return null
+          const start = i
+          let braceDepth = 1
+          i += 1
+          while (i < codeOnly.length && braceDepth > 0) {
+            if (codeOnly[i] === "{") braceDepth += 1
+            else if (codeOnly[i] === "}") braceDepth -= 1
+            i += 1
+          }
+          return [start, i] as const
+        }
+
+        const findTestItemRanges = (codeOnly: string): Array<readonly [number, number]> => {
+          const ranges: Array<readonly [number, number]> = []
+          const attrRe = /#\[(?:cfg\s*\(|(?:[A-Za-z0-9_]+::)*test\b)/g
+          let m: RegExpExecArray | null
+          while ((m = attrRe.exec(codeOnly)) !== null) {
+            let isTestGuard = false
+            let attrEnd = -1
+            if (m[0].includes("cfg")) {
+              let idx = m.index + m[0].length
+              let depth = 1
+              while (idx < codeOnly.length && depth > 0) {
+                if (codeOnly[idx] === "(") depth += 1
+                else if (codeOnly[idx] === ")") depth -= 1
+                idx += 1
+              }
+              const inner = codeOnly.slice(m.index + m[0].length, idx - 1)
+              while (idx < codeOnly.length && /\s/.test(codeOnly[idx]!)) idx += 1
+              if (codeOnly[idx] === "]" && isCfgTestPredicate(inner)) {
+                isTestGuard = true
+                attrEnd = idx + 1
+              }
+            } else {
+              let idx = m.index + 2
+              let bracketDepth = 1
+              while (idx < codeOnly.length && bracketDepth > 0) {
+                if (codeOnly[idx] === "[") bracketDepth += 1
+                else if (codeOnly[idx] === "]") bracketDepth -= 1
+                idx += 1
+              }
+              isTestGuard = true
+              attrEnd = idx
+            }
+            if (isTestGuard && attrEnd !== -1) {
+              const range = findGuardedItemBodyRange(codeOnly, attrEnd)
+              if (range !== null) ranges.push(range)
+            }
+          }
+          return ranges
+        }
+
+        const extractRustIncludes = (
+          filePath: string,
+          rawSource: string,
+        ): {
+          readonly resolved: Array<{ readonly target: string; readonly inTest: boolean }>
+          readonly unresolved: string[]
+        } => {
+          const { noComments, codeOnly } = scanRust(rawSource)
+          const testRanges = findTestItemRanges(codeOnly)
+          const resolved: Array<{ readonly target: string; readonly inTest: boolean }> = []
+          const unresolved: string[] = []
+          const re = /\binclude_(?:str|bytes)!\s*([([{])/g
+          const closeFor: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" }
+          let match: RegExpExecArray | null
+          while ((match = re.exec(codeOnly)) !== null) {
+            const openDelim = match[1]!
+            const closeDelim = closeFor[openDelim]!
+            let idx = match.index + match[0].length
+            let depth = 1
+            while (idx < codeOnly.length && depth > 0) {
+              if (codeOnly[idx] === openDelim) depth += 1
+              else if (codeOnly[idx] === closeDelim) depth -= 1
+              idx += 1
+            }
+            const rawArg = noComments.slice(match.index + match[0].length, idx - 1).trim()
+            const arg = rawArg.replace(/,\s*$/, "").trim()
+            const crateDir = filePath.split("/").slice(0, 2).join("/")
+            let targetPath: string | null = null
+            const direct = parseRustStringLiteral(arg)
+            if (direct !== null) {
+              targetPath = relative(REPO, resolve(REPO, dirname(filePath), direct)).replaceAll("\\", "/")
+            } else {
+              const concatMatch = /^concat!\s*\(([\s\S]*)\)$/.exec(arg)
+              if (concatMatch) {
+                const args = splitTopLevelArgs(concatMatch[1]!)
+                if (args.some(part => /env!\s*\(\s*"OUT_DIR"\s*\)/.test(part))) {
+                  continue
+                }
+                const manifestFirst = args.length > 0 && /env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)/.test(args[0]!)
+                const literals = (manifestFirst ? args.slice(1) : args).map(parseRustStringLiteral)
+                if (literals.every((item): item is string => item !== null)) {
+                  const joined = literals.join("")
+                  const baseDir = manifestFirst ? resolve(REPO, crateDir) : resolve(REPO, dirname(filePath))
+                  const relPart = manifestFirst ? joined.replace(/^\/+/, "") : joined
+                  targetPath = relative(REPO, resolve(baseDir, relPart)).replaceAll("\\", "/")
+                }
+              }
+            }
+            if (targetPath !== null && isRegularFile(join(REPO, targetPath))) {
+              const inTest =
+                filePath.includes("/tests/") ||
+                testRanges.some(([start, end]) => match!.index >= start && match!.index < end)
+              resolved.push({ target: targetPath, inTest })
+            } else {
+              unresolved.push(rawArg)
+            }
+          }
+          return { resolved, unresolved }
+        }
+
+        const isCfgTestSubmodule = (filePath: string, fileCache: Map<string, string>): boolean => {
+          const stem = basename(filePath, ".rs")
+          const parentDir = dirname(filePath)
+          const candidates = [
+            `${parentDir}.rs`,
+            join(parentDir, "mod.rs").replaceAll("\\", "/"),
+            join(parentDir, "lib.rs").replaceAll("\\", "/"),
+          ]
+          const modDeclRe = new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${stem}\\s*;`)
+          const cfgRe = /#\[cfg\s*\(/g
+          for (const candidate of candidates) {
+            const abs = join(REPO, candidate)
+            if (!isRegularFile(abs)) continue
+            let content = fileCache.get(candidate)
+            if (content === undefined) {
+              content = scanRust(readFileSync(abs, "utf8")).codeOnly
+              fileCache.set(candidate, content)
+            }
+            cfgRe.lastIndex = 0
+            let m: RegExpExecArray | null
+            while ((m = cfgRe.exec(content)) !== null) {
+              let idx = m.index + m[0].length
+              let depth = 1
+              while (idx < content.length && depth > 0) {
+                if (content[idx] === "(") depth += 1
+                else if (content[idx] === ")") depth -= 1
+                idx += 1
+              }
+              const inner = content.slice(m.index + m[0].length, idx - 1)
+              while (idx < content.length && /\s/.test(content[idx]!)) idx += 1
+              if (content[idx] === "]" && isCfgTestPredicate(inner) && modDeclRe.test(content.slice(idx + 1))) {
+                return true
+              }
+            }
+          }
+          return false
+        }
+
+        const tsScanner = new Bun.Transpiler({ loader: "ts" })
+        const tsxScanner = new Bun.Transpiler({ loader: "tsx" })
+
+        const resolveTsRelativeTarget = (fromFile: string, spec: string): string | null => {
+          const base = relative(REPO, resolve(REPO, dirname(fromFile), spec)).replaceAll("\\", "/")
+          const candidates: string[] = [base]
+          if (/\.(?:js|mjs|cjs)$/.test(base)) {
+            const stem = base.replace(/\.(?:js|mjs|cjs)$/, "")
+            candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.mts`, `${stem}.d.ts`)
+          } else {
+            candidates.push(
+              `${base}.ts`,
+              `${base}.tsx`,
+              `${base}.mts`,
+              `${base}.d.ts`,
+              `${base}.js`,
+              `${base}.mjs`,
+              `${base}.json`,
+              `${base}/index.ts`,
+              `${base}/index.tsx`,
+              `${base}/index.mts`,
+              `${base}/index.d.ts`,
+              `${base}/index.js`,
+              `${base}/index.mjs`,
+            )
+          }
+          return candidates.find(candidate => isRegularFile(join(REPO, candidate))) ?? null
+        }
+
+        const extractTsRelativeImports = (filePath: string, rawSource: string): string[] => {
+          const specs = new Set<string>()
+          const scanSource = rawSource.startsWith("#!") ? rawSource.replace(/^#![^\n]*/, "") : rawSource
+          const scanner = filePath.endsWith(".tsx") ? tsxScanner : tsScanner
+          for (const entry of scanner.scanImports(scanSource)) {
+            if (entry.path.startsWith(".")) specs.add(entry.path)
+          }
+          const typeImportRes = [
+            /(?:^|\n)[ \t]*(?:import|export)\s+type\s+[^;'"`]*?\s+from\s+["'](\.[^"']+)["']/g,
+            /(?:^|\n)[ \t]*(?:import|export)\s+\{[^;'"`]*?\btype\b[^;'"`]*?\}\s+from\s+["'](\.[^"']+)["']/g,
+          ]
+          for (const re of typeImportRes) {
+            let match: RegExpExecArray | null
+            while ((match = re.exec(rawSource)) !== null) {
+              specs.add(match[1]!)
+            }
+          }
+          const targets: string[] = []
+          for (const spec of specs) {
+            const resolved = resolveTsRelativeTarget(filePath, spec)
+            if (resolved !== null) targets.push(resolved)
+          }
+          return targets
+        }
+
+        assert.equal(isCfgTestPredicate("test"), true)
+        assert.equal(isCfgTestPredicate("all(test, not(target_arch = \"wasm32\"))"), true)
+        assert.equal(isCfgTestPredicate("not(test)"), false)
+        assert.equal(isCfgTestPredicate("any(test, feature = \"native\")"), false)
+        const syntheticRust = extractRustIncludes(
+          "crates/norn-api/src/sample.rs",
+          [
+            "#[cfg(test)] mod t { const A: &str = include_str!(\"../../../README.md\"); }",
+            "#[cfg(not(test))] const B: &str = include_str![\"../../../README.md\",];",
+            "fn m(x: u8) -> &'static str { match x { #[cfg(test)] 0 => \"a\", _ => { include_str!{\"../../../README.md\"} } } }",
+            "const FAKE: &str = r#\"include_str!(\"../../../nonexistent.txt\")\"#;",
+          ].join("\n"),
+        )
+        assert.deepEqual(syntheticRust.unresolved, [])
+        assert.deepEqual(
+          syntheticRust.resolved.map(r => [r.target, r.inTest]),
+          [
+            ["README.md", true],
+            ["README.md", false],
+            ["README.md", false],
+          ],
+        )
+        const syntheticUnresolved = extractRustIncludes(
+          "crates/norn-api/src/sample.rs",
+          "const BAD: &str = include_str!{env!(\"OTHER\")};",
+        )
+        assert.equal(syntheticUnresolved.unresolved.length, 1)
+        assert(
+          extractTsRelativeImports(
+            "apps/studio/scripts/open-screen.ts",
+            readFileSync(join(REPO, "apps/studio/scripts/open-screen.ts"), "utf8"),
+          ).includes("apps/studio/scripts/emit-mcp.ts"),
+        )
+        assert.equal(
+          resolveTsRelativeTarget("packages/norn-sdk/src/client.ts", "../../../tools/norn-ts/src/client/index.js"),
+          "tools/norn-ts/src/client/index.ts",
+        )
+        assert.equal(
+          resolveTsRelativeTarget("packages/norn-sdk/src/client.ts", "../../../tools/norn-ts/src/client"),
+          "tools/norn-ts/src/client/index.ts",
+        )
+
+        const allYml = Bun.YAML.parse(readFileSync(join(REPO, ".moon/tasks/all.yml"), "utf8")) as {
+          implicitInputs?: string[]
+          fileGroups?: Record<string, string[]>
+        }
+        const workspaceYml = Bun.YAML.parse(readFileSync(join(REPO, ".moon/workspace.yml"), "utf8")) as {
+          projects: Record<string, string>
+        }
+        const implicitInputs = allYml.implicitInputs ?? []
+        const fileGroups = allYml.fileGroups ?? {}
+
+        const expandInputs = (
+          inputs: readonly string[],
+          projectRel: string,
+          includeImplicit: boolean,
+          seenGroups: ReadonlySet<string> = new Set(),
+        ): string[] => {
+          const source = includeImplicit ? [...implicitInputs, ...inputs] : inputs
+          const expanded: string[] = []
+          for (const raw of source) {
+            if (raw.startsWith("$")) continue
+            if (raw.startsWith("group://")) {
+              const name = raw.slice("group://".length)
+              if (seenGroups.has(name)) continue
+              const group = fileGroups[name]
+              assert(Array.isArray(group), `unknown Moon fileGroup ${name}`)
+              const nextSeen = new Set(seenGroups)
+              nextSeen.add(name)
+              expanded.push(...expandInputs(group, projectRel, false, nextSeen))
+              continue
+            }
+            const negated = raw.startsWith("!")
+            const pattern = negated ? raw.slice(1) : raw
+            const normalized = pattern.startsWith("/")
+              ? pattern.slice(1)
+              : projectRel === "." || projectRel === ""
+                ? pattern
+                : `${projectRel}/${pattern}`
+            expanded.push(negated ? `!${normalized}` : normalized)
+          }
+          return expanded
+        }
+
+        const matchesMoonInputs = (filePath: string, expandedPatterns: readonly string[]): boolean => {
+          let matched = false
+          for (const raw of expandedPatterns) {
+            const negated = raw.startsWith("!")
+            const pattern = negated ? raw.slice(1) : raw
+            if (new Bun.Glob(pattern).match(filePath)) {
+              matched = !negated
+            }
+          }
+          return matched
+        }
+
+        const taskInputs = new Map<string, readonly string[]>()
+        for (const [projectId, projectRel] of Object.entries(workspaceYml.projects)) {
+          const ymlPath = projectRel === "." ? "moon.yml" : `${projectRel}/moon.yml`
+          const abs = join(REPO, ymlPath)
+          if (!isRegularFile(abs)) continue
+          const doc = Bun.YAML.parse(readFileSync(abs, "utf8")) as {
+            tasks?: Record<string, { inputs?: string[] }>
+          }
+          for (const [taskName, def] of Object.entries(doc.tasks ?? {})) {
+            if (Array.isArray(def.inputs)) {
+              taskInputs.set(`${projectId}:${taskName}`, expandInputs(def.inputs, projectRel, true))
+            }
+          }
+        }
+
+        const ls = yield* runCapture(["git", "ls-files"], { cwd: REPO })
+        assert.equal(ls.exitCode, 0, ls.stderr)
+        const trackedFiles = ls.stdout.trim().split("\n").filter(Boolean)
+        const fileCache = new Map<string, string>()
+        const gaps = new Set<string>()
+        const recordGap = (gap: string) => {
+          gaps.add(gap)
+        }
+
+        const workspaceRustTasks = ["rust:tests-1", "rust:tests-2", "rust:clippy", "rust:doc", "rust:doctest"] as const
+        const nonTestRustTasks = ["wasm:target", "wasm:cell", "wasm:checker", "wasm:cell-oracle", "rivet-rust:check"] as const
+
+        for (const filePath of trackedFiles) {
+          if (!filePath.startsWith("crates/") || !filePath.endsWith(".rs")) continue
+          if (filePath.startsWith("crates/norn-skeleton-guard/")) continue
+          const crateDir = filePath.split("/").slice(0, 2).join("/")
+          const raw = readFileSync(join(REPO, filePath), "utf8")
+          const extracted = extractRustIncludes(filePath, raw)
+          for (const bad of extracted.unresolved) {
+            recordGap(`unresolved Rust include in ${filePath}: ${bad}`)
+          }
+          if (extracted.resolved.length === 0) continue
+          const cfgTestFile = isCfgTestSubmodule(filePath, fileCache)
+
+          for (const item of extracted.resolved) {
+            if (item.target.startsWith(`${crateDir}/`)) continue
+            if (filePath.startsWith("crates/norn-cell-rivet/")) {
+              const pats = taskInputs.get("rivet-rust:check")!
+              if (!matchesMoonInputs(item.target, pats)) {
+                recordGap(`rivet-rust:check missing ${item.target} (included by ${filePath})`)
+              }
+              continue
+            }
+            for (const taskId of workspaceRustTasks) {
+              const pats = taskInputs.get(taskId)!
+              if (!matchesMoonInputs(item.target, pats)) {
+                recordGap(`${taskId} missing ${item.target} (included by ${filePath})`)
+              }
+            }
+            if (!item.target.startsWith("crates/")) {
+              const sharedPats = taskInputs.get("rust:shared")!
+              if (!matchesMoonInputs(item.target, sharedPats)) {
+                recordGap(`rust:shared missing ${item.target} (included by ${filePath})`)
+              }
+            }
+            const featuresPats = taskInputs.get("rust:features")!
+            if (matchesMoonInputs(`${crateDir}/Cargo.toml`, featuresPats) && !matchesMoonInputs(item.target, featuresPats)) {
+              recordGap(`rust:features missing ${item.target} (included by ${filePath})`)
+            }
+            if (!item.inTest && !cfgTestFile) {
+              for (const taskId of nonTestRustTasks) {
+                const pats = taskInputs.get(taskId)!
+                if (matchesMoonInputs(filePath, pats) && !matchesMoonInputs(item.target, pats)) {
+                  recordGap(`${taskId} missing ${item.target} (included by ${filePath})`)
+                }
+              }
+            }
+          }
+        }
+
+        const tsTaskSpecs: readonly { readonly projectDir: string; readonly taskId: string }[] = [
+          { projectDir: "tools/norn-ts", taskId: "authoring:typecheck" },
+          { projectDir: "tools/norn-ts", taskId: "authoring:lint" },
+          { projectDir: "tools/norn-ts", taskId: "authoring:suite" },
+          { projectDir: "packages/norn-sdk", taskId: "sdk:lint" },
+          { projectDir: "packages/norn-sdk", taskId: "sdk:test" },
+          { projectDir: "packages/norn-reconcile", taskId: "reconcile:test" },
+          { projectDir: "apps/studio", taskId: "studio:ui-gates" },
+        ]
+        const tsFileRe = /\.(?:ts|tsx|mts|js|mjs)$/
+
+        for (const spec of tsTaskSpecs) {
+          const pats = taskInputs.get(spec.taskId)
+          assert(pats !== undefined, `missing Moon task inputs for ${spec.taskId}`)
+          const visited = new Set<string>()
+          const queue: string[] = []
+          for (const filePath of trackedFiles) {
+            if (!filePath.startsWith(`${spec.projectDir}/`) || !tsFileRe.test(filePath)) continue
+            if (!matchesMoonInputs(filePath, pats)) continue
+            visited.add(filePath)
+            queue.push(filePath)
+          }
+          while (queue.length > 0) {
+            const current = queue.shift()!
+            if (!tsFileRe.test(current)) continue
+            const raw = readFileSync(join(REPO, current), "utf8")
+            for (const target of extractTsRelativeImports(current, raw)) {
+              if (!target.startsWith(`${spec.projectDir}/`) && !matchesMoonInputs(target, pats)) {
+                recordGap(`${spec.taskId} missing ${target} (imported by ${current})`)
+              }
+              if (!visited.has(target)) {
+                visited.add(target)
+                queue.push(target)
+              }
+            }
+          }
+        }
+
+        assert.deepEqual([...gaps].sort(), [])
       }),
     ))
 })
