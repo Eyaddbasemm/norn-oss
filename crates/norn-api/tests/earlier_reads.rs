@@ -1,0 +1,266 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::rc::Rc;
+
+use norn_api::policy::LocalActor;
+use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest, LocalCellPacks};
+use norn_cell::engine::{NativeEngine, SqlEngine, SqlValue};
+use norn_cell::{CellError, FactWriteRow, StoreOptions};
+use serde_json::{Value, json};
+
+use crate::carried_markings::{Failure, filled, kept, opened};
+use crate::cell_fixture::{demo_scope, put_row, retained, writes};
+
+const RECORD: &str = r#"SELECT "hash", "record" FROM "_norn_export_journal""#;
+const SAVED: &str = "GROUP BY fv.object_type";
+
+#[derive(Debug, Default)]
+struct Reads {
+    records: BTreeMap<i64, usize>,
+    saved: usize,
+}
+
+struct Counting {
+    inner: NativeEngine,
+    reads: Rc<RefCell<Reads>>,
+}
+
+impl SqlEngine for Counting {
+    forward_engine_metadata!();
+    fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<(), CellError> {
+        self.inner.execute(sql, params)
+    }
+    fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, CellError> {
+        let mut reads = self.reads.borrow_mut();
+        if sql.starts_with(RECORD)
+            && let Some(SqlValue::Integer(commit)) = params.first()
+        {
+            let count = reads.records.entry(*commit).or_default();
+            *count = count.saturating_add(1);
+        }
+        if sql.contains(SAVED) {
+            reads.saved = reads.saved.saturating_add(1);
+        }
+        drop(reads);
+        self.inner.query(sql, params)
+    }
+    fn transaction<T, X: From<CellError>>(&self, f: impl FnOnce() -> Result<T, X>) -> Result<T, X> {
+        self.inner.transaction(f)
+    }
+}
+
+type Counted = (CellRuntime<Counting>, Rc<RefCell<Reads>>);
+
+fn counting(stored: &Path) -> Result<Counted, Failure> {
+    let reads = Rc::new(RefCell::new(Reads::default()));
+    let engine = Counting {
+        inner: NativeEngine::open(stored, StoreOptions::default())?,
+        reads: Rc::clone(&reads),
+    };
+    let packs = LocalCellPacks {
+        base_artifacts: &[],
+        app_artifacts: &[],
+    };
+    let runtime =
+        CellRuntime::open_engine(engine, demo_scope(), DEFAULT_LOCAL_CLOCK_MS, &packs, None)
+            .map_err(|error| format!("{error:?}"))?;
+    Ok((runtime, reads))
+}
+
+fn asked(
+    (runtime, reads): &Counted,
+    verb: &str,
+    artifacts: &[Value],
+    version: Option<u64>,
+) -> Result<Reads, Failure> {
+    drop(reads.take());
+    let request = HttpRequest {
+        method: "POST".to_owned(),
+        path: format!("/v1/cell/definitions:{verb}"),
+        query: "orgId=org_demo&environmentId=dev".to_owned(),
+        headers: BTreeMap::new(),
+        body: json!({"artifacts": artifacts, "expectedVersion": version}).to_string(),
+    };
+    let admin = LocalActor::new("admin@demo", vec!["admin".to_owned()]);
+    let answer = runtime.dispatch(&request, Some(&admin));
+    if answer.status == 200 {
+        Ok(reads.take())
+    } else {
+        Err(format!("{verb} {}: {}", answer.status, answer.body).into())
+    }
+}
+
+fn documents() -> Result<Vec<Value>, Failure> {
+    Ok(serde_json::from_str(include_str!(
+        "fixtures/later_markings.json"
+    ))?)
+}
+
+fn renamed<T: serde::de::DeserializeOwned>(
+    given: &impl serde::Serialize,
+    from: &str,
+    to: &str,
+) -> Result<T, Failure> {
+    let given = serde_json::to_string(given)?;
+    let changed = given.replace(from, to);
+    assert_ne!(given, changed);
+    Ok(serde_json::from_str(&changed)?)
+}
+
+fn named<'a>(documents: &'a [Value], id: &str) -> Result<&'a Value, Failure> {
+    let found = documents
+        .iter()
+        .find(|document| document.get("artifactId").and_then(Value::as_str) == Some(id));
+    Ok(found.ok_or("no such document")?)
+}
+
+fn installed(stored: &Path, sets: &[Vec<Value>]) -> Result<(), Failure> {
+    let mut store = kept(stored)?;
+    let head = store.read().head_commit_seq()?;
+    for (set, tick) in sets.iter().zip(head.saturating_mul(10)..) {
+        let artifacts: Vec<norn_ir::ArtifactEnvelope> = serde_json::from_value(json!(set))?;
+        let model = norn_api::kernel_set::serving_model(&artifacts)?;
+        let canonical = norn_ir::RuntimeValue::from_json(json!(set))?.canonical_json()?;
+        let input = retained(
+            String::from_utf8(canonical)?,
+            format!("edition-{tick}"),
+            DEFAULT_LOCAL_CLOCK_MS.saturating_add(tick),
+        );
+        let version = store.read().active_definitions_version()?;
+        let _installed = store.install_definitions(model, input, version, &demo_scope().key())?;
+    }
+    Ok(())
+}
+
+fn card_saved_and_removed(stored: &Path) -> Result<(), Failure> {
+    let saved = put_row(
+        "sample.Card",
+        "c1",
+        [("label", "one".into()), ("cost", 5_i64.into())],
+    );
+    let removed = FactWriteRow::Delete {
+        object_type: "sample.Card".to_owned(),
+        key: "c1".to_owned(),
+    };
+    for (row, tick) in [(saved, 10), (removed, 11)] {
+        let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(tick);
+        filled(stored, &[], &writes(demo_scope().key(), time, vec![row]))?;
+    }
+    Ok(())
+}
+
+fn returning(versions: usize) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let first = documents()?;
+    drop(opened(&stored, &first)?);
+    card_saved_and_removed(&stored)?;
+    let mut held = first.clone();
+    let mut sets = Vec::new();
+    for number in 2..versions {
+        let more = renamed(
+            named(&first, "sample.Carded.entity")?,
+            "Carded",
+            &format!("More{number}"),
+        )?;
+        held.push(more);
+        sets.push(held.clone());
+    }
+    let gone: Vec<Value> = renamed(&held, r#""sample.Card""#, r#""sample.Note""#)?;
+    sets.push(gone.clone());
+    installed(&stored, &sets)?;
+
+    let cell = counting(&stored)?;
+    let active = cell.0.active_definitions_version();
+    let active = active.map_err(|refusal| refusal.message)?;
+    let store = kept(&stored)?;
+    let mut earlier = store.read().installed_definition_versions()?;
+    assert_eq!(earlier.len(), versions);
+    let _active = earlier.pop();
+    drop(store);
+    let back: Vec<Value> = held
+        .iter()
+        .filter(|document| !gone.contains(document))
+        .cloned()
+        .collect();
+    let mut read = BTreeMap::new();
+    for (verb, version) in [("plan", None), ("plan", None), ("apply", active)] {
+        let found = asked(&cell, verb, &back, version)?;
+        assert!(found.saved <= 1, "{versions} {verb}: {found:?}");
+        for (commit, count) in found.records {
+            let total: &mut usize = read.entry(commit).or_default();
+            *total = total.saturating_add(count);
+        }
+    }
+    for version in earlier.iter().filter(|version| version.commit_seq > 1) {
+        let commit = i64::try_from(version.commit_seq)?;
+        assert_eq!(read.get(&commit), Some(&1), "{versions} {commit}: {read:?}");
+    }
+    Ok(())
+}
+
+fn added(types: usize, roots: &[&str]) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let first = documents()?;
+    drop(opened(&stored, &first)?);
+    let cell = counting(&stored)?;
+    let active = cell.0.active_definitions_version();
+    let active = active.map_err(|refusal| refusal.message)?;
+    let mut new = Vec::new();
+    for root in roots {
+        let base = named(&first, &format!("sample.{root}.entity"))?;
+        for number in 0..types {
+            let name = format!("{root}{number}");
+            let mut more = base.clone();
+            for (from, to) in [
+                ("artifactId", format!("sample.{name}.entity")),
+                ("name", name),
+            ] {
+                *more.get_mut(from).ok_or("no field")? = json!(to);
+            }
+            for path in [
+                "/payload/objectType",
+                "/payload/extensions/norn.v2~11.0.0/object",
+            ] {
+                let part = more.pointer_mut(path).and_then(Value::as_object_mut);
+                let part = part.ok_or("no part")?;
+                let own = part.get("properties").ok_or("no fields")?.is_array();
+                part.insert("name".to_owned(), json!(format!("sample.{root}{number}")));
+                part.insert("extends".to_owned(), json!(format!("sample.{root}")));
+                if own {
+                    part.insert("properties".to_owned(), json!([]));
+                }
+            }
+            new.push(more);
+        }
+    }
+    for (verb, version) in [("plan", None), ("plan", None), ("apply", active)] {
+        let found = asked(&cell, verb, &new, version)?;
+        assert!(
+            found.saved <= roots.len(),
+            "{types} {roots:?} {verb}: {found:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn each_earlier_version_is_read_once() -> Result<(), Failure> {
+    for versions in [10, 50] {
+        returning(versions)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_types_are_asked_once_per_root_type() -> Result<(), Failure> {
+    for types in [1, 20] {
+        added(types, &["Scan"])?;
+        added(types, &["Scan", "Card"])?;
+    }
+    Ok(())
+}

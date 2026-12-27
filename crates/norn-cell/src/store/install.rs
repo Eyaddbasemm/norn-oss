@@ -1,9 +1,9 @@
 use super::{
-    CellError, CommitBatch, DefinitionInstallContext, DefinitionPreflight, HostReader, HostStore,
-    InstalledDefinitionSet, MAIN_WORLD, Model, Receipt, SqlEngine, check_returning_types,
-    definition_by_version, definition_event, preflight_marking_definition_changes,
-    preflight_reveal_policy_changes, validate_readmission, validate_readmission_transition,
-    verify_admission_receipt,
+    CellError, CommitBatch, DefinitionInstallContext, DefinitionPreflight, EarlierMarkings,
+    HostReader, HostStore, InstalledDefinitionSet, MAIN_WORLD, Model, Receipt, RefCell, SqlEngine,
+    check_returning_types, definition_by_version, definition_event,
+    preflight_marking_definition_changes, preflight_reveal_policy_changes, validate_readmission,
+    validate_readmission_transition, verify_admission_receipt,
 };
 
 use norn_ir::ArtifactEnvelope;
@@ -105,7 +105,7 @@ pub(crate) fn preflight_definition_install<E: SqlEngine>(
     install: &DefinitionInstallContext<'_>,
     actual_version: Option<u64>,
     retained: Option<&crate::export::ExportRecord>,
-    cell_scope: Option<&str>,
+    (cell_scope, earlier): (Option<&str>, &RefCell<EarlierMarkings>),
 ) -> Result<DefinitionPreflight, CellError> {
     if install
         .expected_version
@@ -159,7 +159,7 @@ pub(crate) fn preflight_definition_install<E: SqlEngine>(
     )?;
     if retained.is_none() {
         preflight_marking_definition_changes(previous_model, candidate)?;
-        check_returning_types(engine, previous_model, candidate)?;
+        check_returning_types(engine, previous_model, candidate, earlier)?;
     }
     preflight_reveal_policy_changes(
         engine,

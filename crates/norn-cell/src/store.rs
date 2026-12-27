@@ -6,11 +6,11 @@ mod system_write;
 
 pub use install::DefinitionSnapshot;
 pub(crate) use install::preflight_definition_install;
-pub use marking_changes::{DroppedMarking, MOST_LINKS_COUNTED, MarkingChanges};
+pub use marking_changes::{DroppedMarking, MOST_LINKS_COUNTED, MarkingChanges, StoredDefinitions};
+use marking_changes::{EarlierMarkings, check_returning_types, marked_after_saving};
 pub(crate) use marking_changes::{
     active_model, links_marked_by_this_release, markings_to_state_again,
 };
-use marking_changes::{check_returning_types, marked_after_saving};
 pub(crate) use optional_fields::is_zero;
 pub use optional_fields::{
     AtomicBackfillSpan, QuantityIntentPin, ReceiptQuantityRequests, ReceiptQuantityResults,
@@ -793,6 +793,7 @@ pub struct HostStore<E: SqlEngine = DefaultEngine> {
     pub(crate) verified_receipts: RefCell<crate::history::VerifiedReceipts>,
     pub(crate) record_proofs: RefCell<crate::record_proof::RecordProofs>,
     pub(crate) kept_counts: RefCell<crate::kept_count::KeptCounts>,
+    pub(crate) earlier_markings: RefCell<EarlierMarkings>,
     pub(crate) quantity_boundary: Cell<Option<crate::quantity::FormatBoundary>>,
     boundary_validated: Cell<Option<BoundaryValidationStamp>>,
     pub(crate) fork: Option<crate::fork::ForkPin>,
@@ -1163,6 +1164,7 @@ impl<E: SqlEngine> HostStore<E> {
             verified_receipts: RefCell::default(),
             record_proofs: RefCell::default(),
             kept_counts: RefCell::default(),
+            earlier_markings: RefCell::default(),
             quantity_boundary: Cell::new(None),
             boundary_validated: Cell::new(None),
             fork: None,
@@ -1769,7 +1771,7 @@ impl<E: SqlEngine> HostStore<E> {
             &install,
             active_definition_version(&self.conn)?,
             None,
-            scope,
+            (scope, &self.earlier_markings),
         )?;
         self.law_checked.set(preflight.migration.law_checked);
         Ok(preflight.installed)
@@ -1902,7 +1904,8 @@ impl<E: SqlEngine> HostStore<E> {
             }
             let (version, install_record, synthetic_batch) = if let Some(install) = &installation {
                 let preflight = preflight_definition_install(
-                    &self.conn, &self.model, install, actual_version, retained, Some(batch.scope.as_str()),
+                    &self.conn, &self.model, install, actual_version, retained,
+                    (Some(batch.scope.as_str()), &self.earlier_markings),
                 )?;
                 crate::definition_scope::check_install_policy(&self.conn, install.input, matches!(origin, CommitOrigin::Provisioning(..)))?;
                 crate::definition_scope::bind_cell_scope(&self.conn, batch.scope.as_str())?;

@@ -1,9 +1,11 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::{HostStore, InstalledDefinitionSet};
 use crate::engine::{SqlEngine, SqlRow, SqlValue, params};
 use crate::error::CellError;
-use crate::model::{Model, ModelDefinitionSnapshot};
+use crate::model::Model;
 use crate::read::{HostReader, to_i64, to_u64};
 use crate::system::{FACT_VALUES, LINK_VERSIONS, MARKING_OCCURRENCE, VERSIONS};
 use norn_projections::sqlite_ddl::{
@@ -11,6 +13,144 @@ use norn_projections::sqlite_ddl::{
 };
 
 pub const MOST_LINKS_COUNTED: u64 = 1_000_000;
+const MOST_MARKINGS_KEPT: usize = 32_768;
+
+type MarkedPlaces = BTreeMap<String, Vec<(String, bool)>>;
+type MarkedTypes = BTreeMap<String, Arc<MarkedPlaces>>;
+type FirstSaved = BTreeMap<String, u64>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StoredDefinitions {
+    commit_seq: u64,
+    version: u64,
+    checksum: String,
+}
+
+impl StoredDefinitions {
+    fn of(installed: &InstalledDefinitionSet) -> Result<Self, CellError> {
+        let definitions = (&installed.model_hash, &installed.canonical_set);
+        Ok(Self {
+            commit_seq: installed.commit_seq,
+            version: installed.version,
+            checksum: crate::codec::hash_json(&definitions)?,
+        })
+    }
+}
+
+fn stored_definitions<E: SqlEngine>(
+    engine: &E,
+    model: &Model,
+) -> Result<Vec<StoredDefinitions>, CellError> {
+    HostReader::new(engine, model)
+        .installed_definition_versions()?
+        .iter()
+        .map(StoredDefinitions::of)
+        .collect()
+}
+
+#[derive(Debug)]
+pub(crate) struct EarlierMarkings {
+    pub(crate) most: usize,
+    held: usize,
+    full: bool,
+    versions: BTreeMap<StoredDefinitions, Arc<MarkedTypes>>,
+    known: BTreeSet<Arc<MarkedPlaces>>,
+    saved_at: Option<(u64, String)>,
+    saved: BTreeMap<String, Arc<FirstSaved>>,
+}
+
+impl Default for EarlierMarkings {
+    fn default() -> Self {
+        Self {
+            most: MOST_MARKINGS_KEPT,
+            held: 0,
+            full: false,
+            versions: BTreeMap::new(),
+            known: BTreeSet::new(),
+            saved_at: None,
+            saved: BTreeMap::new(),
+        }
+    }
+}
+
+impl EarlierMarkings {
+    fn keep(&mut self, stored: &StoredDefinitions, found: MarkedTypes) -> Arc<MarkedTypes> {
+        let mut size = found.len().saturating_add(1);
+        let mut unknown = Vec::new();
+        let mut shared = MarkedTypes::new();
+        for (name, places) in found {
+            let places = if let Some(known) = self.known.get(&places) {
+                Arc::clone(known)
+            } else {
+                size = places
+                    .values()
+                    .map(Vec::len)
+                    .fold(size, usize::saturating_add);
+                unknown.push(Arc::clone(&places));
+                places
+            };
+            shared.insert(name, places);
+        }
+        let shared = Arc::new(shared);
+        let held = self.held.saturating_add(size);
+        if held > self.most {
+            self.full = true;
+        } else {
+            self.held = held;
+            self.known.extend(unknown);
+            self.versions.insert(stored.clone(), Arc::clone(&shared));
+        }
+        shared
+    }
+}
+
+fn marked_types(model: &Model) -> Result<MarkedTypes, CellError> {
+    let mut found = MarkedTypes::new();
+    for object in model.object_types() {
+        let name = object.name.as_str();
+        let mut places = MarkedPlaces::new();
+        for (place, markings) in model.definition_markings(name)? {
+            if !markings.is_empty() {
+                let markings = markings
+                    .into_iter()
+                    .map(|marking| {
+                        let loose = model.is_loose_marking(name, &place, &marking);
+                        (marking, loose)
+                    })
+                    .collect();
+                places.insert(place, markings);
+            }
+        }
+        if !places.is_empty() {
+            found.insert(name.to_owned(), Arc::new(places));
+        }
+    }
+    Ok(found)
+}
+
+fn stated_in<E: SqlEngine>(
+    engine: &E,
+    stored: &StoredDefinitions,
+    earlier: &RefCell<EarlierMarkings>,
+) -> Result<Arc<MarkedTypes>, CellError> {
+    if let Some(found) = earlier.borrow().versions.get(stored) {
+        return Ok(Arc::clone(found));
+    }
+    let corrupt = |reason: &str| CellError::LedgerCorrupt {
+        seq: stored.commit_seq,
+        reason: reason.to_owned(),
+    };
+    let install = crate::export_journal::read_record(engine, stored.commit_seq)?
+        .and_then(|record| record.definition_install)
+        .ok_or_else(|| corrupt("installed definitions version has no typed export record"))?;
+    if StoredDefinitions::of(&install.installed)? != *stored {
+        return Err(corrupt(
+            "installed definitions version differs from its export record",
+        ));
+    }
+    let found = marked_types(&Model::from_retained_install(&install)?)?;
+    Ok(earlier.borrow_mut().keep(stored, found))
+}
 
 pub(super) fn marked_after_saving<E: SqlEngine>(
     engine: &E,
@@ -67,32 +207,49 @@ fn first_saved<'a, E: SqlEngine>(
     engine: &E,
     model: &'a Model,
     names: &BTreeSet<&'a str>,
+    earlier: &RefCell<EarlierMarkings>,
 ) -> Result<BTreeMap<&'a str, u64>, CellError> {
-    let mut roots: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    if names.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let head = crate::export_journal::head_hash(engine)?;
+    if earlier.borrow().saved_at != head {
+        let mut earlier = earlier.borrow_mut();
+        earlier.saved.clear();
+        earlier.saved_at = head;
+    }
+    let mut first = BTreeMap::new();
     for &name in names {
         let root = crate::history_selection::storage_root(name, model.chain(name)?)
             .ok_or_else(|| CellError::UnknownObjectType(name.to_owned()))?;
-        roots.entry(root).or_default().insert(name);
-    }
-    let mut first = BTreeMap::new();
-    for (root, names) in roots {
-        let saved = engine.query(
-            &format!(
-                r#"WITH RECURSIVE held(world) AS (
-                    SELECT MIN(world) FROM "{VERSIONS}"
-                    UNION ALL SELECT (SELECT MIN(world) FROM "{VERSIONS}" WHERE world > held.world)
-                    FROM held WHERE held.world IS NOT NULL)
-                SELECT fv.object_type, MIN(fv.commit_seq) FROM held CROSS JOIN "{FACT_VALUES}" AS fv
-                    ON fv.world = held.world AND fv.root_type = ?1
-                GROUP BY fv.object_type"#
-            ),
-            params![root],
-        )?;
-        for row in saved.into_iter().map(SqlRow) {
-            let object_type: String = row.get(0)?;
-            if let Some(&name) = names.get(object_type.as_str()) {
-                let _replaced = first.insert(name, to_u64(row.get(1)?, "commit_seq")?);
-            }
+        let known = earlier.borrow().saved.get(root).cloned();
+        let saved = if let Some(saved) = known {
+            saved
+        } else {
+            let rows = engine.query(
+                &format!(
+                    r#"WITH RECURSIVE held(world) AS (
+                        SELECT MIN(world) FROM "{VERSIONS}"
+                        UNION ALL SELECT (SELECT MIN(world) FROM "{VERSIONS}" WHERE world > held.world)
+                        FROM held WHERE held.world IS NOT NULL)
+                    SELECT fv.object_type, MIN(fv.commit_seq) FROM held CROSS JOIN "{FACT_VALUES}" AS fv
+                        ON fv.world = held.world AND fv.root_type = ?1
+                    GROUP BY fv.object_type"#
+                ),
+                params![root],
+            )?;
+            let saved = rows
+                .into_iter()
+                .map(SqlRow)
+                .map(|row| Ok((row.get(0)?, to_u64(row.get(1)?, "commit_seq")?)))
+                .collect::<Result<FirstSaved, CellError>>()?;
+            let saved = Arc::new(saved);
+            let mut earlier = earlier.borrow_mut();
+            earlier.saved.insert(root.to_owned(), Arc::clone(&saved));
+            saved
+        };
+        if let Some(seq) = saved.get(name) {
+            first.insert(name, *seq);
         }
     }
     Ok(first)
@@ -107,30 +264,31 @@ struct Lost {
 impl Lost {
     fn note(
         &mut self,
-        before: &Model,
+        before: &MarkedTypes,
         (candidate, now): (&Model, &BTreeMap<&str, BTreeMap<String, Vec<String>>>),
         until: u64,
-    ) -> Result<(), CellError> {
+    ) {
         for (&name, now) in now {
-            if !before.has_type(name) {
+            let Some(before) = before.get(name) else {
                 continue;
-            }
-            let whole = before.object_markings(name)?;
+            };
+            let whole = before.get(MARKING_OCCURRENCE);
             let kept_whole = now.get(MARKING_OCCURRENCE).map_or_default(Vec::as_slice);
-            for (place, markings) in before.definition_markings(name)? {
-                let kept = now.get(&place).map_or_default(Vec::as_slice);
-                for marking in markings {
-                    let loose = before.is_loose_marking(name, &place, &marking);
+            for (place, markings) in before.iter() {
+                let kept = now.get(place).map_or_default(Vec::as_slice);
+                for (marking, loose) in markings {
+                    let loose = *loose;
                     let holds = |place: &str, kept: &[String]| {
-                        kept.contains(&marking)
-                            && (loose || !candidate.is_loose_marking(name, place, &marking))
+                        kept.contains(marking)
+                            && (loose || !candidate.is_loose_marking(name, place, marking))
                     };
-                    if holds(&place, kept) || holds(MARKING_OCCURRENCE, kept_whole) {
+                    if holds(place, kept) || holds(MARKING_OCCURRENCE, kept_whole) {
                         continue;
                     }
                     let named_by_the_type = place != MARKING_OCCURRENCE
-                        && whole.contains(&marking)
-                        && (loose || !before.is_loose_marking(name, MARKING_OCCURRENCE, &marking));
+                        && whole
+                            .and_then(|whole| whole.iter().find(|(held, _)| held == marking))
+                            .is_some_and(|(_, whole_loose)| loose || !whole_loose);
                     if named_by_the_type {
                         continue;
                     }
@@ -143,13 +301,12 @@ impl Lost {
                         .entry(DroppedMarking {
                             object_type: name.to_owned(),
                             property: (place != MARKING_OCCURRENCE).then(|| place.clone()),
-                            marking,
+                            marking: marking.clone(),
                         })
                         .or_insert(until);
                 }
             }
         }
-        Ok(())
     }
 
     fn with_records(mut self, first: &BTreeMap<&str, u64>) -> Self {
@@ -169,10 +326,10 @@ fn lost_markings<E: SqlEngine>(
     engine: &E,
     candidate: &Model,
     names: &BTreeSet<&str>,
-    without: Option<&str>,
+    earlier: &RefCell<EarlierMarkings>,
 ) -> Result<Lost, CellError> {
     let mut lost = Lost::default();
-    let first = first_saved(engine, candidate, names)?;
+    let first = first_saved(engine, candidate, names, earlier)?;
     if first.is_empty() {
         return Ok(lost);
     }
@@ -180,43 +337,19 @@ fn lost_markings<E: SqlEngine>(
         .keys()
         .map(|&name| Ok((name, candidate.definition_markings(name)?)))
         .collect::<Result<BTreeMap<_, _>, CellError>>()?;
-    let holds = |snapshot: &ModelDefinitionSnapshot| {
-        let mut types = snapshot.object_types.iter();
-        types.any(|object| now.contains_key(object.name.as_str()))
-    };
-    let mut without: BTreeSet<String> = without.map(str::to_owned).into_iter().collect();
     let mut until = u64::MAX;
-    let versions = HostReader::new(engine, candidate).installed_definition_versions()?;
-    for installed in versions.into_iter().rev() {
-        if !without.contains(&installed.ddl_hash) {
-            let install = crate::export_journal::read_record(engine, installed.commit_seq)?
-                .and_then(|record| record.definition_install)
-                .ok_or_else(|| CellError::LedgerCorrupt {
-                    seq: installed.commit_seq,
-                    reason: "installed definitions version has no typed export record".to_owned(),
-                })?;
-            if holds(&install.model) {
-                lost.note(
-                    &Model::from_retained_install(&install)?,
-                    (candidate, &now),
-                    until,
-                )?;
-            } else {
-                without.insert(installed.ddl_hash);
-            }
-        }
-        until = installed.commit_seq;
+    let versions = stored_definitions(engine, candidate)?;
+    for stored in versions.iter().rev() {
+        let before = stated_in(engine, stored, earlier)?;
+        lost.note(&before, (candidate, &now), until);
+        until = stored.commit_seq;
     }
     if until > 1
         && let Some(record) = crate::export_journal::read_record(engine, 1)?
         && let Some(initial) = record.initial_model.as_ref()
-        && holds(initial)
     {
-        lost.note(
-            &Model::from_initial_snapshot(initial)?,
-            (candidate, &now),
-            until,
-        )?;
+        let before = marked_types(&Model::from_initial_snapshot(initial)?)?;
+        lost.note(&before, (candidate, &now), until);
     }
     Ok(lost.with_records(&first))
 }
@@ -233,9 +366,10 @@ pub(super) fn check_returning_types<E: SqlEngine>(
     engine: &E,
     previous: &Model,
     candidate: &Model,
+    earlier: &RefCell<EarlierMarkings>,
 ) -> Result<(), CellError> {
     let added = added_types(previous, candidate);
-    let lost = lost_markings(engine, candidate, &added, Some(previous.ddl_hash()))?;
+    let lost = lost_markings(engine, candidate, &added, earlier)?;
     let (mut unmarked, mut missing) = (Vec::new(), Vec::new());
     for found in lost.stated.keys() {
         let name = found.object_type.as_str();
@@ -279,7 +413,7 @@ pub(crate) fn markings_to_state_again<E: SqlEngine>(
         .object_types()
         .map(|object| object.name.as_str())
         .collect();
-    let lost = lost_markings(engine, &model, &names, None)?;
+    let lost = lost_markings(engine, &model, &names, &RefCell::default())?;
     Ok(lost.stated.into_keys().collect())
 }
 
@@ -474,11 +608,33 @@ fn dropped_markings(
 }
 
 impl<E: SqlEngine> HostStore<E> {
+    pub fn unread_definitions(
+        &self,
+        candidate: &Model,
+    ) -> Result<Vec<StoredDefinitions>, CellError> {
+        self.read().check_live()?;
+        let added = added_types(&self.model, candidate);
+        let earlier = &self.earlier_markings;
+        let full = earlier.borrow().full;
+        if full || first_saved(&self.conn, candidate, &added, earlier)?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut versions = stored_definitions(&self.conn, &self.model)?;
+        versions.retain(|stored| !earlier.borrow().versions.contains_key(stored));
+        Ok(versions)
+    }
+
+    pub fn read_definitions_ahead(&self, stored: &StoredDefinitions) -> Result<bool, CellError> {
+        self.read().check_live()?;
+        let _found = stated_in(&self.conn, stored, &self.earlier_markings)?;
+        Ok(!self.earlier_markings.borrow().full)
+    }
+
     pub fn marking_changes(&self, candidate: &Model) -> Result<MarkingChanges, CellError> {
         self.read().check_live()?;
         let mut dropped = dropped_markings(&self.model, candidate)?;
         let added = added_types(&self.model, candidate);
-        let lost = lost_markings(&self.conn, candidate, &added, Some(self.model.ddl_hash()))?;
+        let lost = lost_markings(&self.conn, candidate, &added, &self.earlier_markings)?;
         dropped.extend(lost.loose.into_keys());
         Ok(MarkingChanges {
             marked_after_saving: marked_after_saving(&self.conn, &self.model, candidate)?,

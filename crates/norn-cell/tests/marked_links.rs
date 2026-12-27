@@ -5,7 +5,8 @@ use norn_cell::model::{ModelDefinitionSnapshot, StatedMarkings};
 use norn_cell::system::MARKING_OCCURRENCE;
 use norn_cell::test_door::TestCommit as _;
 use norn_cell::{
-    CommitOutcome, DroppedMarking, HostStore, LinkChange, MAIN_WORLD, Model, StoreOptions,
+    CommitOutcome, DroppedMarking, HostStore, InstalledDefinitionInput, LinkChange, MAIN_WORLD,
+    Model, StoreOptions,
 };
 use norn_ir::v2::ingress::V2_EXTENSION_SLOT;
 use norn_ir::{ArtifactEnvelope, InterfaceDef, ObjectTypeDef, RuntimeValue};
@@ -170,14 +171,18 @@ impl Edition {
         Ok(Model::from_snapshot(&self.snapshot()?, &stated)?)
     }
 
-    fn install(self, store: &mut HostStore, time: u64) -> Outcome<()> {
+    fn input(self, time: u64) -> Outcome<InstalledDefinitionInput> {
         let canonical = RuntimeValue::from_json(json!(self.artifacts()))?.canonical_json()?;
-        let input = install_input(
+        Ok(install_input(
             String::from_utf8(canonical)?,
             format!("receipt-{time}"),
             json!({}),
             time,
-        );
+        ))
+    }
+
+    fn install(self, store: &mut HostStore, time: u64) -> Outcome<()> {
+        let input = self.input(time)?;
         let live = store.read().active_definitions_version()?;
         let _installed = store.install_definitions(
             self.model()?,
@@ -342,6 +347,108 @@ fn a_type_marked_as_a_whole_is_named_exactly_when_its_records_have_links() {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ahead {
+    Nothing,
+    Everything,
+    Full,
+}
+
+const AHEAD: [Ahead; 3] = [Ahead::Nothing, Ahead::Everything, Ahead::Full];
+
+impl Ahead {
+    fn read(self, store: &HostStore, candidate: &Model) -> Outcome<usize> {
+        let unread = store.unread_definitions(candidate)?;
+        if self == Self::Full {
+            store.earlier_markings.borrow_mut().most = 2;
+        }
+        if self != Self::Nothing {
+            let mut more = true;
+            for stored in &unread {
+                more = store.read_definitions_ahead(stored)?;
+            }
+            assert_eq!(more, unread.is_empty() || self == Self::Everything);
+            let left = store.unread_definitions(candidate)?;
+            assert_eq!(left, Vec::new(), "{self:?}");
+        }
+        Ok(unread.len())
+    }
+}
+
+fn marked_in_between(place: usize, saved: bool) -> Outcome<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let marked = Edition {
+        marks: [true, false, false, false],
+        in_form: [true; 4],
+        ..unmarked
+    };
+    let gone = |edition: Edition| Edition {
+        boxes: Boxes::Gone,
+        ..edition
+    };
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    let save_and_remove = |store: &mut HostStore, time: u64| -> Outcome<()> {
+        let label = BTreeMap::from([("label".to_owned(), RuntimeValue::from("one"))]);
+        for (row, time) in [put_row(BOX, BOX, label), delete_row(BOX, BOX)]
+            .into_iter()
+            .zip(time..)
+        {
+            let written = store.commit(&writes_batch(SCOPE, time, vec![row]))?;
+            assert!(matches!(written, CommitOutcome::Committed(_)));
+        }
+        Ok(())
+    };
+    let between = |store: &mut HostStore, at: usize| -> Outcome<()> {
+        if at == place {
+            marked.install(store, 20)?;
+            if !saved {
+                save_and_remove(store, 21)?;
+            }
+            gone(marked).install(store, 23)?;
+        }
+        Ok(())
+    };
+    unmarked.install(&mut store, 2)?;
+    if saved {
+        save_and_remove(&mut store, 3)?;
+    }
+    gone(unmarked).install(&mut store, 5)?;
+    let candidate = unmarked.model()?;
+    let unread = Ahead::Everything.read(&store, &candidate)?;
+    assert_eq!(unread > 0, saved, "{place}");
+    between(&mut store, 0)?;
+    let live = store.read().active_definitions_version()?;
+    let planned = store.check_definitions(&candidate, &unmarked.input(30)?, live);
+    assert_eq!(planned.is_err(), place == 0, "{place} {saved}: {planned:?}");
+    between(&mut store, 1)?;
+    let installed = unmarked.install(&mut store, 30);
+    assert_eq!(
+        installed.is_err(),
+        place < 2,
+        "{place} {saved}: {installed:?}"
+    );
+    if let Err(refused) = installed {
+        let named = format!("`{MARK}` on `{BOX}`");
+        assert!(refused.to_string().contains(&named), "{refused}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_version_installed_in_between_is_compared_too() {
+    for place in 0..3 {
+        for saved in [true, false] {
+            assert_eq!(
+                marked_in_between(place, saved).map_err(|error| error.to_string()),
+                Ok(()),
+                "{place} {saved}"
+            );
+        }
+    }
+}
+
 fn returning_types_keep_markings(tc: &TestCase) -> Outcome<()> {
     let flag = || draw(tc, 0..2_u8) == 0;
     let (declared, saved_later, marked_label) = (flag(), flag(), flag());
@@ -379,6 +486,13 @@ fn returning_types_keep_markings(tc: &TestCase) -> Outcome<()> {
         ..marked
     }
     .install(&mut store, 6)?;
+
+    let ahead = AHEAD
+        .into_iter()
+        .nth(usize::from(draw(tc, 0..3_u8)))
+        .ok_or("no such state")?;
+    let unread = ahead.read(&store, &unmarked.model()?)?;
+    assert_eq!(unread > 0, !saved.is_empty(), "{ahead:?} {saved:?}");
 
     let named_by_the_plan: BTreeSet<DroppedMarking> = saved
         .iter()
