@@ -143,6 +143,7 @@ fn documents() -> Result<Vec<Value>, Failure> {
     let mut documents: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/later_markings.json"))?;
     let property = |id: &str, kind: &str| json!({"id": id, "type": {"kind": kind}});
+    let optional = |id: &str, kind: &str| json!({"id": id, "type": {"kind": kind}, "constraints": {"nullable": true}});
     documents.push(artifact(
         "sample.Member.entity",
         "entity",
@@ -151,8 +152,8 @@ fn documents() -> Result<Vec<Value>, Failure> {
         &json!({"entityVersion": "2.0", "objectType": {
             "name": MEMBER,
             "properties": [
-                property("person", "text"), property("role", "text"), property("status", "text"),
-                property("starts", "date"), property("ends", "date")
+                property("person", "text"), property("role", "text"), optional("status", "text"),
+                optional("starts", "date"), optional("ends", "date")
             ]
         }}),
     ));
@@ -800,7 +801,8 @@ fn acted(
 ) -> Result<(u16, Value), Failure> {
     let path = format!("/v2/actions/sample.{action}");
     let (status, told) = posted(runtime, &person(NAMES[by]), &path, body)?;
-    Ok((status, told["code"].clone()))
+    let code = told.pointer("/refusal/code").unwrap_or(&told["code"]);
+    Ok((status, code.clone()))
 }
 
 fn declared(
