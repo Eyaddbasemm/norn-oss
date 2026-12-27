@@ -1241,6 +1241,7 @@ impl Feed<'_> {
         let mut after = open.first.saturating_sub(1);
         while after < open.last {
             let page = reader.receipts(after, open.last.saturating_add(1))?;
+            reader.look(u64::try_from(page.len()).unwrap_or(u64::MAX))?;
             for receipt in &page {
                 if receipt.body.logical_time.div_euclid(DAY_MS) != day {
                     continue;

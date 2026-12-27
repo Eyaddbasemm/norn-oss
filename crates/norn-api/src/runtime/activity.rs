@@ -368,8 +368,19 @@ mod tests {
         let long = walked.iter().filter(|(id, _)| *id == pushed).count();
         assert!(long > LONG, "{long}");
         let walked = walked.iter().filter(|(id, _)| !case.unseen.contains(id));
-        let less = u64::try_from(walked.count())?.saturating_sub(1);
-        assert_eq!(page(&runtime, case, less)?.0, None, "{less}");
+        let start = case.writes.iter().rposition(|(days, ..)| *days > 0);
+        let day = case.writes.get(start.unwrap_or_default()..);
+        let again: u64 = day
+            .ok_or("no day")?
+            .iter()
+            .map(|(_, _, times, _)| times)
+            .sum();
+        let least = u64::try_from(walked.count())?.saturating_add(again);
+        assert_eq!(
+            page(&runtime, case, least.saturating_sub(1))?.0,
+            None,
+            "{least}"
+        );
         Ok(())
     }
 
