@@ -683,7 +683,25 @@
       "/diagnostics/10/start/line": 77,
       "/diagnostics/11/code": "NORN-V2-PROSE",
       "/diagnostics/11/start/line": 82,
-      "/diagnostics/12": null
+      "/diagnostics/12/code": "NORN-V2-EXTENDS",
+      "/diagnostics/12/start/line": 92,
+      "/diagnostics/13/code": "NORN-V2-PROSE",
+      "/diagnostics/13/start/line": 101,
+      "/diagnostics/14/code": "NORN-V2-PROSE",
+      "/diagnostics/14/start/line": 122,
+      "/diagnostics/15/code": "NORN-V2-PROSE",
+      "/diagnostics/15/start/line": 141,
+      "/diagnostics/16/code": "NORN-V2-PROSE",
+      "/diagnostics/16/start/line": 159,
+      "/diagnostics/17/code": "NORN-V2-PROSE",
+      "/diagnostics/17/start/line": 178,
+      "/diagnostics/18/code": "NORN-V2-PROSE",
+      "/diagnostics/18/start/line": 196,
+      "/diagnostics/19/code": "NORN-V2-PROSE",
+      "/diagnostics/19/start/line": 229,
+      "/diagnostics/20/code": "NORN-V2-PROSE",
+      "/diagnostics/20/start/line": 249,
+      "/diagnostics/21": null
     }
   },
   {

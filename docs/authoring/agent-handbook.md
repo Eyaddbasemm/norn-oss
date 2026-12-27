@@ -138,7 +138,7 @@ The policy's `roles` may use every edit action of its domain. In `grants` and in
 
 A protected field compares the new text with the saved text and releases only whether they are equal. Give each role that edits it the marking in `declassify`, and in `reveal` so that the role can read the text. A caller without `declassify` is refused, also on a direct call. The `declassify` right is not limited to editing: it covers every release of that marking, including releases in views and other actions. If no role has the marking in `declassify`, publishing fails with the error `v2.ifc.flow`. A field can carry one marking, its own or that of its object.
 
-`NORN-V2-PROSE` refuses such a field as a unique key, a `noOverlap` key or bound, a naming series, a row key, `titleProperty`, an access condition, or a requester or actor in maker-checker and separation of duties. It also refuses `T.prose` inside a list, a record or an action input.
+`NORN-V2-PROSE` refuses such a field as a unique key, a `noOverlap` key or bound, a naming series, a row key, `titleProperty`, an access condition, a requester or actor in maker-checker and separation of duties, one of the `immutableTerms` of a prior approval, or the actor, principal, issuer, scope or source key field of a count. It also refuses `T.prose` inside a list, a record or an action input. A subtype cannot redeclare an inherited `T.text` field as `T.prose`, or the reverse (`NORN-V2-EXTENDS`).
 
 ### Display names, scores and refusal messages
 

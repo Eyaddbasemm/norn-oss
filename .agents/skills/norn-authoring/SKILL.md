@@ -68,7 +68,7 @@ export const duties = Norn.access(leave, {
 - **State meaning, let the compiler infer plumbing.** Thresholds, currencies, roles, transitions and refusals are explicit. Write lists, versions and idempotency are inferred.
 - **Anchor by meaning.** Set `"foundation": true` and `"strictAnchoring": true`. A courier is a `core.Agent`, a parcel a `core.Resource`, a payout a `core.Commitment`. `core.Process` is for work that moves through stages, not a default. Reuse a reported duplicate. `distinctFrom` needs a real reason.
 - **Use actions for facts.** Stock, money, payouts, approvals and status change only through typed actions with balanced, append-only events.
-- **Use live text for prose.** Notes, briefs and messages are edited together by default. `T.prose` is the planned name and is not in the SDK. Today use `collaborative(T.text({ maxBytes }), { checkpointAction })`.
+- **Use live text for prose.** Notes, briefs and messages are edited together by default. Type them as `T.prose({ maxBytes })`, up to 32,768 bytes, and grant the generated edit action with `Norn.edits(Object, "field")`. Use `T.text` for names, codes and keys.
 - **Put each rule in one place.** Always true is an invariant. A stop is a named refusal. Who may act is a grant. Who must differ is `separationOfDuties`. A screen enforces nothing.
 - **Spend holds and approvals once.** Declare them affine or linear.
 - **Keep amounts exact.** Use bounded decimals, a currency source and `T.link` instead of copied names.

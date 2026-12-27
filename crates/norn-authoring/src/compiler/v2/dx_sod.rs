@@ -189,6 +189,12 @@ fn prior_approval(
             let mut terms = Vec::new();
             for item in scope.list(list)? {
                 let field = scope.string(item)?;
+                super::dx_prose::refuse(
+                    registry.object(&resource_type.0),
+                    field,
+                    "an immutable approval term",
+                    item,
+                )?;
                 if property(registry, &resource_type, field).is_none() {
                     return Err(sod_error(
                         item,
