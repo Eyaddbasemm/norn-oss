@@ -285,11 +285,11 @@ fn saved(stored: &Path) -> Result<u64, Failure> {
 fn only_a_record_in_force_opens_the_workspace() -> Result<(), Failure> {
     let directory = tempfile::tempdir()?;
     let stored = directory.path().join("sample.sqlite");
-    let mut rows = vec![put_row(
-        "sample.Card",
-        "c1",
-        [("label", "one".into()), ("cost", 5_i64.into())],
-    )];
+    let card = || {
+        let values = [("label", "one".into()), ("cost", 5_i64.into())];
+        put_row("sample.Card", "c1", values)
+    };
+    let mut rows = vec![card()];
     let callers = callers(&mut rows)?;
     let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
     filled(
@@ -329,6 +329,19 @@ fn only_a_record_in_force_opens_the_workspace() -> Result<(), Failure> {
     drop(runtime);
     assert_eq!(saved(&stored)?, before);
     assert_eq!(callers.iter().filter(|(_, allowed)| *allowed).count(), 30);
+    let empty = directory.path().join("empty.sqlite");
+    filled(
+        &empty,
+        &documents()?,
+        &writes(demo_scope().key(), time, vec![card()]),
+    )?;
+    let runtime = opened(&empty, &[])?;
+    let owner = person("first");
+    let clerk = LocalActor::new(owner.user_id.clone(), roles().split_off(2));
+    let shown = (200, Value::Null);
+    for (actor, wanted) in [(&owner, &shown), (&clerk, &refused), (&owner, &shown)] {
+        assert_eq!(&asked(&runtime, Some(actor), cards), wanted, "{actor:?}");
+    }
     Ok(())
 }
 
