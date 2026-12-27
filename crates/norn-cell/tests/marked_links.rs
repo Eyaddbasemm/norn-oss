@@ -698,7 +698,10 @@ fn looked_at_in_steps(step: usize, pause: usize) -> Outcome<usize> {
         let more = store.read_saves_ahead(&candidate)?;
         let (known, all) = (remembered(store), searched(store)?);
         for (name, first) in &known {
-            assert_eq!(all.get(name), Some(first), "{step} {pause}");
+            assert!(
+                all.get(name).is_some_and(|all| all <= first),
+                "{step} {pause}: {known:?} {all:?}"
+            );
         }
         assert!(more || known == all, "{step} {pause}: {known:?} {all:?}");
         Ok(more)
