@@ -908,7 +908,10 @@ verus! {
                     }
                 }
             }
-            let Some(value) = (head.rhs)(src) else { return; };
+            if (head.rhs)(src).is_none() {
+                return;
+            }
+            let value = (head.rhs)(src).unwrap();
             if !writes_into(fs, cur, head, value) {
                 assert(!writes_into(fs, src, head, value));
                 if let Some(rest) = evaluate(src, tail) {
@@ -1950,7 +1953,7 @@ fn encode_value(domain: &Domain, value: Raw<'_>) -> Option<u64> {
 fn decode_value(domain: &Domain, code: u64) -> Option<Raw<'_>> {
     #[cfg(verus_keep_ghost)]
     proof! {
-        if let Domain::Enum { values } = *domain {
+        if let Domain::Enum { values } = domain {
             assert(values@.len() == values.len());
             if code > usize::MAX { assert(value_at(*domain, code as nat).is_none()); }
         }
@@ -2172,7 +2175,7 @@ pub(crate) fn pack(
                 proof! {
                     assert(is_cell(layout(frames@), at as int, index as int));
                     assert(slot_sound(*slot));
-                    if let Domain::Enum { values } = slot.domain {
+                    if let Domain::Enum { values } = &slot.domain {
                         assert(code < values@.len());
                         assert(value_at(slot.domain, code as nat) == Some(Value::Name(values@[code as int]@)));
                     }
