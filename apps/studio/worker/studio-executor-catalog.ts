@@ -8,6 +8,32 @@ export type Data = Record<string,unknown>
 export const record = (v:unknown):v is Data => !!v && typeof v === "object" && !Array.isArray(v)
 export function refuse():never { throw Error("Unavailable executor operation") }
 type Send = (path:string,body?:Data)=>Promise<Data>
+const assistantResultReason = "Result for an assistant acting for me"
+
+class RouteUnavailable extends Error {
+  readonly code: unknown
+  constructor(code:unknown) {
+    super("Unavailable route")
+    this.code = code
+  }
+}
+
+async function refusedCode(response:Response) {
+  if (response.status !== 400 || !response.headers.get("content-type")?.includes("application/json")) {
+    await response.body?.cancel()
+    return null
+  }
+  const answer:unknown = await response.json().catch(()=>null)
+  return record(answer) && record(answer.refusal) ? answer.refusal.code : null
+}
+
+async function saveAction(send:Send,route:string,call:Data) {
+  try { return await send(route,call) } catch(error) {
+    if (!(error instanceof RouteUnavailable) || error.code !== "action.outcome_choice_required") throw error
+    return send(route,{...call,outcome:{open:assistantResultReason}})
+  }
+}
+
 type Installed = ReturnType<typeof installedCatalog>
 type Tool = Data & {name:string}
 type Execute = (input:Data,key:string)=>Promise<unknown>
@@ -90,10 +116,8 @@ export async function projectExecutor(session:Session) {
     const response = path.startsWith("/api/connectors/") && connectors ?
       await connectors(request,path,{...init,headers:{"x-norn-expected-org":org,"x-norn-expected-env":env}}) :
       await host.fetch(new Request(url.origin+scopedPath(path,query),init))
-    if (response.status !== 200 || response.redirected || !response.headers.get("content-type")?.includes("application/json")) {
-      await response.body?.cancel()
-      throw Error("Unavailable route")
-    }
+    if (response.status !== 200 || response.redirected || !response.headers.get("content-type")?.includes("application/json"))
+      throw new RouteUnavailable(await refusedCode(response))
     const data:unknown = await response.json()
     if (!record(data)) throw Error("Invalid host response")
     return data
@@ -186,7 +210,7 @@ async function catalog(defs:Installed|null,native:Tool[],extra:Tool[],send:Send,
       inputSchema:payload.inputSchema,outputSchema:schema({receiptHash:{type:"string"},
         output:record(payload.outputSchema) ? payload.outputSchema : {type:"object"}}),
       requiresConfirmation:true,authorize,async run(args,idempotencyKey) {
-        const result = await send(route,{...args,idempotencyKey})
+        const result = await saveAction(send,route,{...args,idempotencyKey})
         if (result.ok !== true || !record(result.output) || typeof result.receiptHash !== "string" ||
             !/^sha256:[a-f0-9]{64}$/.test(result.receiptHash)) refuse()
         return {receiptHash:result.receiptHash,output:result.output}
@@ -209,12 +233,14 @@ async function catalog(defs:Installed|null,native:Tool[],extra:Tool[],send:Send,
       const result = await send("/v1/views/"+id+"?limit="+count)
       if (result.viewId !== id || !Array.isArray(result.rows) || result.rows.length > count ||
           result.rows.some(row=>!record(row) || Object.keys(row).some(k=>!columns.some(c=>c.name === k)))) refuse()
-      return {rows:result.rows}
+      const withheld = result.withheld ?? []
+      if (!Array.isArray(withheld) || withheld.some(k=>!columns.some(c=>c.name === k))) refuse()
+      return {rows:result.rows,withheld}
     }
     try { await run({limit:1}) } catch { continue }
     add({path:"tools."+id,summary:"Read "+id,requiresConfirmation:false,
       inputSchema:schema({limit:{type:"integer",minimum:1,maximum:limit}},[]),
-      outputSchema:schema({rows:{type:"array",items:schema(Object.fromEntries(columns.map(c=>[c.name,{}])))}}),run})
+      outputSchema:schema({rows:{type:"array",items:schema(Object.fromEntries(columns.map(c=>[c.name,{}])),[])},withheld:{type:"array",items:{type:"string"}}}),run})
   }
   return {entries,bindings:[...bindings]}
 }

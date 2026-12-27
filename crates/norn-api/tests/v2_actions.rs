@@ -75,6 +75,28 @@ mod declassify {
             (band && m == "pii.salary/band") || (whole && m == "pii.salary")
         }
     }
+    fn open_view(
+        host: &norn_api::host::DevHost<NativeEngine>,
+        actor: &str,
+        limit: Option<u32>,
+    ) -> Result<norn_api::view_routes::opening::NornRevealedView, Refusal> {
+        let view = limit.map_or_else(
+            || json!({"viewId": "hr.v"}),
+            |limit| json!({"viewId": "hr.v", "limit": limit}),
+        );
+        let key = format!("{limit:?}");
+        let body = json!({"views": [view], "purpose": "review", "idempotencyKey": key});
+        let mut opened = norn_api::view_routes::opening::reveal_views(
+            host,
+            (&demo_query(), Some(actor)),
+            &body.to_string(),
+            &super::super::hosted_read::Mapping,
+        )?;
+        opened
+            .views
+            .pop()
+            .ok_or_else(|| Refusal::invalid("no view"))
+    }
     fn hr_docs(purpose: &str, raw_use: u8) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
         let mut docs: Vec<Value> =
             serde_json::from_str(include_str!("fixtures/v2_hr_declassify.json"))?;
@@ -175,30 +197,21 @@ mod declassify {
                 demo_scope(),
                 Grants([[true, false, false], [false; 3]]),
             )?;
-            let query = demo_query();
-            let run = |actor, limit| {
-                norn_api::view_routes::query_view(
-                    &host,
-                    (&query, Some(actor)),
-                    "hr.v",
-                    Some(limit),
-                    &super::super::hosted_read::Mapping,
-                )
-            };
+            let run = |actor, limit| open_view(&host, actor, Some(limit));
             let winner = json!({"dept":"alpha","high":true,"salary":120_000});
-            let answer = run("a", "1").map_err(super::refused)?;
+            let answer = run("a", 1).map_err(super::refused)?;
             assert_eq!(
                 serde_json::to_value(answer.rows)?,
                 json!([winner]),
                 "{count}"
             );
-            let tied = run("a", "2").map_err(super::refused)?;
+            let tied = run("a", 2).map_err(super::refused)?;
             assert_eq!(
                 serde_json::to_value(tied.rows)?,
                 json!([winner, {"dept":"zulu","high":true,"salary":100_000}]),
                 "{count}"
             );
-            assert!(run("b", "1").is_err_and(|error| error.code == "view.withheld"));
+            assert!(run("b", 1).is_err_and(|error| error.code == "view.withheld"));
         }
         Ok(())
     }
@@ -206,9 +219,27 @@ mod declassify {
     #[test]
     fn decisions_use_the_same_disclosure_boundary_as_views()
     -> Result<(), Box<dyn std::error::Error>> {
+        decide_over_periods(true)?;
+        decide_over_periods(false)
+    }
+
+    fn decide_over_periods(marked: bool) -> Result<(), Box<dyn std::error::Error>> {
         let mut docs: Vec<Value> = serde_json::from_str(
             &serde_json::to_string(&hr_docs("band", 0)?)?.replace("\"salary\"", "\"period\""),
         )?;
+        for path in [
+            "/payload/objectType/properties/1",
+            "/payload/extensions/norn.v2~11.0.0/object/properties/period",
+        ] {
+            let property = docs
+                .get_mut(1)
+                .and_then(|document| document.pointer_mut(path))
+                .and_then(Value::as_object_mut)
+                .ok_or("period")?;
+            if !marked {
+                property.remove("markings");
+            }
+        }
         let view = docs
             .get_mut(1)
             .and_then(|d| d.pointer_mut("/payload/extensions/norn.v2~11.0.0/views/0"))
@@ -252,14 +283,21 @@ mod declassify {
                 &super::super::hosted_read::Mapping,
             )
         };
+        if marked {
+            for actor in ["a", "b"] {
+                let refused = run(actor)
+                    .err()
+                    .map(|error| (error.code, error.explanation));
+                assert!(refused.is_some_and(|(code, reason)| {
+                    code == "view.withheld" && reason.ends_with("a plan or goal can't use it.")
+                }));
+            }
+            return Ok(());
+        }
         let answer = run("a").map_err(super::refused)?;
         assert_eq!(
             answer.pointer("/forecast/frontier/0/index"),
             Some(&json!(1))
-        );
-        assert_eq!(
-            run("b").err().map(|e| e.code),
-            Some("view.withheld".to_owned())
         );
         assert_eq!(run("a").map_err(super::refused)?, answer);
         Ok(())
@@ -293,35 +331,68 @@ mod declassify {
                 demo_query(),
                 &super::super::hosted_read::Mapping,
             );
+            let before = host.verified_head().map_err(super::refused)?.commits;
+            let mut openings = 0_u64;
             for actor in ["a", "b", "a"] {
                 let [rev, band, whole] = g.of(actor);
-                let ok = rev || (raw == 0 && (whole || (band && !export)));
+                let declared = whole || (band && !export);
+                let ok = rev || (raw == 0 && declared);
+                let row = |(_, dept, salary): (&str, &str, i64), high: bool, own: bool| {
+                    let mut row = serde_json::Map::new();
+                    row.insert("dept".into(), json!(dept));
+                    if high {
+                        row.insert("high".into(), json!(salary >= 100_000));
+                    }
+                    if own {
+                        row.insert("salary".into(), json!(salary));
+                    }
+                    row
+                };
                 match norn_api::view_routes::query_view(&host, (&q, Some(actor)), "hr.v", None, m) {
+                    Ok(read) => {
+                        assert!(raw < 2, "{actor} read rows a salary decides");
+                        let shown = ppl.map(|person| row(person, declared, false));
+                        assert_eq!(read.rows, shown.to_vec());
+                        let mut closed = Vec::new();
+                        if !declared {
+                            closed.push("high".to_owned());
+                        }
+                        if raw == 1 {
+                            closed.push("salary".to_owned());
+                        }
+                        assert_eq!(read.revealable, rev && !closed.is_empty());
+                        assert_eq!(read.withheld, closed);
+                    }
+                    Err(refusal) => {
+                        let code = if rev {
+                            "view.reveal_required"
+                        } else {
+                            "view.withheld"
+                        };
+                        assert!(raw >= 2);
+                        assert_eq!((refusal.status, refusal.code.as_str()), (403, code));
+                    }
+                }
+                match open_view(&host, actor, None) {
                     Err(e) if !ok => {
                         assert_eq!((e.status, e.code.as_str()), (403, "view.withheld"));
                     }
-                    Err(e) => assert!(raw == 3 && e.code != "view.withheld", "{e:?}"),
-                    Ok(ans) => {
-                        assert!(ok, "{actor} read a withheld view");
-                        if raw == 3 {
-                            continue;
-                        }
-                        let want: Vec<_> = ppl
-                            .into_iter()
-                            .filter(|p| raw != 2 || p.2 >= 100_000)
-                            .collect();
-                        assert_eq!(ans.rows.len(), want.len(), "{actor}");
-                        for (row, (_, d, s)) in ans.rows.iter().zip(want) {
-                            let got = (
-                                row.get("dept").and_then(Value::as_str),
-                                row.get("high").and_then(Value::as_bool),
-                                row.get("salary").and_then(Value::as_i64),
-                            );
-                            assert_eq!(got, (Some(d), Some(s >= 100_000), (raw == 1).then_some(s)));
+                    Err(e) => assert!(raw == 3 && e.code == "view.refused", "{e:?}"),
+                    Ok(answer) => {
+                        assert!(ok, "{actor} opened a withheld view");
+                        openings = openings.saturating_add(1);
+                        if raw != 3 {
+                            let full = ppl
+                                .into_iter()
+                                .filter(|p| raw != 2 || p.2 >= 100_000)
+                                .map(|p| row(p, true, raw == 1));
+                            assert_eq!(answer.rows, full.collect::<Vec<_>>(), "{actor}");
                         }
                     }
                 }
             }
+            let after = host.verified_head().map_err(super::refused)?.commits;
+            assert_eq!(after.saturating_sub(before), openings);
             Ok(())
         };
         let outcome = check();
@@ -434,6 +505,9 @@ mod confidential_outcome {
         }
         fn reveals_marking(&self, actor: &str, marking_id: &str) -> bool {
             Authorizer::reveal(&TreasuryAuthz, actor, marking_id)
+        }
+        fn opens_outcome(&self) -> bool {
+            true
         }
         fn declassifies_marking(&self, actor: &str, marking_id: &str) -> bool {
             self.actor_release && actor == "cashier" && marking_id == "treasury.blind_count"
@@ -653,6 +727,30 @@ mod confidential_outcome {
             },
             output: RuntimeValue::Null,
         })
+    }
+
+    #[test]
+    fn an_installed_rule_that_reads_other_records_is_refused_alike() {
+        use super::super::outcome_choice::{COMPARED, comparing};
+        for place in COMPARED {
+            let changed: Vec<ArtifactEnvelope> =
+                serde_json::from_value(comparing(place).unwrap().into()).unwrap();
+            let mut f = fixture_with(500, false);
+            f.policy = V2Policy::from_artifacts(&changed).unwrap();
+            f.action = changed[3].payload.to_json_value().decode().unwrap();
+            let before = f.cell.owner().read().head_commit_seq().unwrap();
+            for actor in ["operator", "auditor"] {
+                for amount in [3, 900] {
+                    let key = format!("{actor}-{amount}");
+                    let now = LogicalTime::from_millis(10_000);
+                    let told = commit_vault(&mut f, actor, &key, disburse_input(amount), now);
+                    let code = told.unwrap_err().refusal().code;
+                    assert_eq!(code, "ifc.v2.flow", "{place} {key}");
+                    let after = f.cell.owner().read().head_commit_seq().unwrap();
+                    assert_eq!(after, before, "{place} {key}");
+                }
+            }
+        }
     }
 
     fn jstr(v: &impl serde::Serialize) -> String {
@@ -2654,6 +2752,30 @@ mod confidential_outcome {
         docs
     }
 
+    fn ledger_link(target: &str, present: bool) -> norn_cell::LinkChange {
+        let (object_type, link) = ("treasury.Vault".to_owned(), "ledger".to_owned());
+        let (source, target) = ("other".to_owned(), target.to_owned());
+        let target_type = Some("treasury.Ledger".to_owned());
+        if present {
+            norn_cell::LinkChange::Add {
+                object_type,
+                link,
+                source,
+                target,
+                values: BTreeMap::new(),
+                target_type,
+            }
+        } else {
+            norn_cell::LinkChange::Remove {
+                object_type,
+                link,
+                source,
+                target,
+                target_type,
+            }
+        }
+    }
+
     #[test]
     fn a_moved_link_hides_a_name_only_where_marked_links_are_held() {
         for case in 0_u8..32 {
@@ -2672,29 +2794,7 @@ mod confidential_outcome {
             &linked_documents(),
             &[(0, "till", 1, 70), (1, "till", 2, 70)],
         );
-        let link = |present: bool| {
-            let (object_type, link) = ("treasury.Vault".to_owned(), "ledger".to_owned());
-            let (source, target) = ("other".to_owned(), "l2".to_owned());
-            let target_type = Some("treasury.Ledger".to_owned());
-            if present {
-                norn_cell::LinkChange::Add {
-                    object_type,
-                    link,
-                    source,
-                    target,
-                    values: BTreeMap::new(),
-                    target_type,
-                }
-            } else {
-                norn_cell::LinkChange::Remove {
-                    object_type,
-                    link,
-                    source,
-                    target,
-                    target_type,
-                }
-            }
-        };
+        let link = |present: bool| ledger_link("l2", present);
         let rows = vec![
             labelled("treasury.Vault", "desk", 3),
             labelled("treasury.Safe", "spare", 8),
@@ -2740,6 +2840,122 @@ mod confidential_outcome {
                 expected,
                 "{actor} {removed} {again} {deleted} {held} {here}"
             );
+        }
+    }
+
+    #[test]
+    fn a_name_needs_the_markings_of_the_action_record() {
+        for links in [
+            [None; 3],
+            [None, Some(true), None],
+            [None, Some(true), Some(false)],
+            [Some(true), Some(false), None],
+        ] {
+            for marked in [false, true] {
+                named_by_its_record(links, marked);
+            }
+        }
+    }
+
+    fn mark_the_call(engine: &NativeEngine) {
+        use norn_cell::engine::SqlEngine as _;
+        let values = [
+            norn_kernel::ACTION_CALL_TYPE.into(),
+            "treasury.disburse/kim".into(),
+            json!(["treasury.balance"]).to_string().into(),
+        ];
+        for (sql, count) in [
+            (
+                "INSERT OR IGNORE INTO _norn_marking_subject (world, object_type, id) SELECT world, object_type, id FROM _norn_marking_snapshot WHERE object_type=?1 AND id=?2 AND is_current=1",
+                2,
+            ),
+            (
+                "INSERT INTO _norn_marking_current (world, object_type, subject, property, version, markings) SELECT s.world, s.object_type, m.subject, '', s.version, ?3 FROM _norn_marking_snapshot AS s JOIN _norn_marking_subject AS m ON m.world=s.world AND m.object_type=s.object_type AND m.id=s.id WHERE s.object_type=?1 AND s.id=?2 AND s.is_current=1",
+                3,
+            ),
+            (
+                "INSERT INTO _norn_marking_version (world, object_type, subject, property, version, markings) SELECT s.world, s.object_type, m.subject, '', s.version, ?3 FROM _norn_marking_snapshot AS s JOIN _norn_marking_subject AS m ON m.world=s.world AND m.object_type=s.object_type AND m.id=s.id WHERE s.object_type=?1 AND s.id=?2 AND s.is_current=0",
+                3,
+            ),
+            (
+                "UPDATE _norn_marking_snapshot SET nonempty_slots=nonempty_slots+1 WHERE object_type=?1 AND id=?2",
+                2,
+            ),
+        ] {
+            engine.execute(sql, &values[..count]).unwrap();
+        }
+    }
+
+    fn only_the_call_is_marked(store: &HostStore<NativeEngine>, marked: bool) {
+        let read = store.read();
+        let call = norn_kernel::ACTION_CALL_TYPE;
+        for (ty, key, expected) in [
+            (call, "treasury.disburse/kim", marked),
+            ("treasury.Ledger", "l1", false),
+        ] {
+            let version = Some(read.version(norn_cell::MAIN_WORLD, ty, key).unwrap());
+            let marks = read
+                .fact_occurrence_markings(norn_cell::MAIN_WORLD, ty, key, version)
+                .unwrap()
+                .unwrap();
+            assert_eq!(marks.contains("treasury.balance"), expected, "{ty}");
+            if ty != call {
+                let fields = read
+                    .effective_markings(norn_cell::MAIN_WORLD, ty, key, version)
+                    .unwrap()
+                    .unwrap();
+                let note = &fields["note"];
+                assert!(!note.iter().any(|mark| mark == "treasury.balance"));
+            }
+        }
+    }
+
+    fn named_by_its_record(links: [Option<bool>; 3], marked: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            NativeEngine::open(&dir.path().join("record.sqlite"), StoreOptions::default()).unwrap()
+        };
+        let mut store = revised_store_on(
+            open(),
+            &linked_documents(),
+            &[(0, "till", 1, 70), (1, "till", 2, 70)],
+        );
+        let counted = put_row("treasury.Ledger", "l1", [("note", "counted".into())]);
+        let taken = vec![counted, call_by_kim(&store, "treasury.Ledger", "l1")];
+        for (day, (rows, link)) in (2_u64..).zip([vec![], taken, vec![]].into_iter().zip(links)) {
+            if rows.is_empty() && link.is_none() {
+                continue;
+            }
+            let mut batch = writes("org_demo/dev".into(), day.saturating_mul(DAY_MS), rows);
+            batch.links = link
+                .map(|present| ledger_link("l1", present))
+                .into_iter()
+                .collect();
+            store.commit(&batch).unwrap();
+        }
+        if marked {
+            mark_the_call(&open());
+        }
+        only_the_call_is_marked(&store, marked);
+        let host = dev_host(store, demo_scope(), Shelved).unwrap();
+        let moved = links[1].is_some();
+        for (actor, expected) in [
+            ("kim", true),
+            ("auditor", true),
+            ("operator", !marked && !moved),
+            ("supervisor", !marked || !moved),
+        ] {
+            let asked = ActivityParams {
+                object_type: Some("treasury.Ledger".into()),
+                id: Some("l1".into()),
+                ..ActivityParams::default()
+            };
+            let page = activity(&host, actor, &asked).unwrap();
+            let change = &page["entries"][0]["change"];
+            let word = if expected { "recorded" } else { "unclear" };
+            assert_eq!(change["attribution"], word, "{actor} {links:?} {marked}");
+            let count = change["actions"].as_array().unwrap().len();
+            assert_eq!(count, usize::from(expected), "{actor} {links:?} {marked}");
         }
     }
 
