@@ -103,6 +103,10 @@ impl CheckedBatch {
         &self.ops
     }
 
+    pub(super) fn digest(&self) -> &str {
+        &self.digest
+    }
+
     pub(super) fn apply<E: SqlEngine>(
         self,
         store: &HostStore<E>,

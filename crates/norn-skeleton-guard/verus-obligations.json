@@ -194,7 +194,7 @@
     "writes_call": "result => ensures\n    result == call_written(puts@, call_type@, call@),"
   },
   "crates/norn-cell/src/store/decision.rs": {
-    "@specification": "813cff5acde8e8e0dec711cd6fe6c363b61da952058ed9cf0f043f22aa24e718",
+    "@specification": "144facfb0fc3545f0b741c0effefd1494ff1a953c09d09a1f1ce7470287b1e64",
     "fresh": "result => ensures\n    result == route::<u8, ()>(None, Seq::empty(), expected as nat, current as nat),",
     "replay": "result => ensures\n    forall |expected: nat, current: nat|\n        #[trigger] route(Some((recorded@, receipt)), incoming@, expected, current) == result,"
   },

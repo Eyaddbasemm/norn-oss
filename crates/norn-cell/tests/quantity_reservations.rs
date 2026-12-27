@@ -995,3 +995,158 @@ fn checked_batch_snapshot() -> Result {
         "intervening commit ignored",
     )
 }
+
+type TxHook = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+
+struct InterleavingEngine {
+    inner: NativeEngine,
+    before_tx: TxHook,
+}
+
+impl SqlEngine for InterleavingEngine {
+    fn execute(&self, sql: &str, params: &[crate::engine::SqlValue]) -> Result<(), CellError> {
+        self.inner.execute(sql, params)
+    }
+
+    fn query(
+        &self,
+        sql: &str,
+        params: &[crate::engine::SqlValue],
+    ) -> Result<Vec<Vec<crate::engine::SqlValue>>, CellError> {
+        self.inner.query(sql, params)
+    }
+
+    fn execute_batch(&self, sql: &str) -> Result<(), CellError> {
+        self.inner.execute_batch(sql)
+    }
+
+    fn transaction<T, X: From<CellError>>(&self, f: impl FnOnce() -> Result<T, X>) -> Result<T, X> {
+        if let Some(hook) = self.before_tx.borrow_mut().take() {
+            hook();
+        }
+        self.inner.transaction(f)
+    }
+
+    fn read_isolation(&self) -> crate::engine::ReadIsolation {
+        self.inner.read_isolation()
+    }
+
+    fn read_snapshot<T>(&self, f: impl FnOnce() -> Result<T, CellError>) -> Result<T, CellError> {
+        self.inner.read_snapshot(f)
+    }
+
+    fn read_cache_revision(&self) -> Result<Option<(u64, u64)>, CellError> {
+        self.inner.read_cache_revision()
+    }
+
+    fn external_data_version(&self) -> Result<Option<u64>, CellError> {
+        self.inner.external_data_version()
+    }
+
+    fn admitted(&self) -> Result<(), CellError> {
+        self.inner.admitted()
+    }
+
+    fn checkpoint_key(&self) -> Option<crate::open_checkpoint::CheckpointKey> {
+        self.inner.checkpoint_key()
+    }
+
+    fn definition_writes<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, CellError>,
+    ) -> Result<T, CellError> {
+        self.inner.definition_writes(f)
+    }
+}
+
+fn single_marker(key: &str, version: u64, label: &str) -> CellCommit<Value, String, String> {
+    let mut batch = CellCommit::empty();
+    batch.writes.push(FactWrite {
+        key: FactKey::new("fixture.Marker", key),
+        expected: FactVersion(version),
+        mutation: FactMutation::Put {
+            values: labelled(label),
+        },
+    });
+    batch
+}
+
+#[test]
+fn two_connections_commit_unrelated_and_conflicting_records() -> Result {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("two-connections.sqlite");
+    let before_tx: TxHook = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let engine = InterleavingEngine {
+        inner: NativeEngine::open(&path, StoreOptions::default())?,
+        before_tx: std::rc::Rc::clone(&before_tx),
+    };
+    let mut cell = SqliteCell::new(
+        HostStore::from_engine(engine, model())?,
+        SCOPE,
+        |cmd: &Command<String>| cmd.payload.clone(),
+    )?;
+
+    let before = cell.owner().read().head_commit_seq()?;
+    let peer_path = path.clone();
+    *before_tx.borrow_mut() = Some(Box::new(move || {
+        let mut peer = host(open(&peer_path).expect("open peer")).expect("peer host");
+        peer.commit(single_marker("peer", 0, "from-peer"))
+            .expect("unrelated peer commit");
+    }));
+    let receipt = cell.commit(single_marker("mine", 0, "from-a"))?;
+    assert_eq!(before.checked_add(2), Some(receipt.seq.0));
+
+    let reader = cell.owner().read();
+    let peer_row = reader
+        .object(WORLD, "fixture.Marker", "peer")?
+        .ok_or("missing peer marker")?;
+    let mine_row = reader
+        .object(WORLD, "fixture.Marker", "mine")?
+        .ok_or("missing mine marker")?;
+    assert_eq!(peer_row.version, 1);
+    assert_eq!(mine_row.version, 1);
+    assert_eq!(
+        peer_row
+            .values
+            .get("label")
+            .and_then(norn_ir::RuntimeValue::as_str),
+        Some("from-peer")
+    );
+    assert_eq!(
+        mine_row
+            .values
+            .get("label")
+            .and_then(norn_ir::RuntimeValue::as_str),
+        Some("from-a")
+    );
+
+    let peer_path = path;
+    *before_tx.borrow_mut() = Some(Box::new(move || {
+        let mut peer = host(open(&peer_path).expect("open peer")).expect("peer host");
+        peer.commit(single_marker("shared", 0, "peer-wins"))
+            .expect("competing peer commit");
+    }));
+    let conflict = cell.commit(single_marker("shared", 0, "a-loses"));
+    assert!(matches!(
+        conflict,
+        Err(CommitError::Conflict {
+            ref key,
+            expected: FactVersion(0),
+            current: FactVersion(1),
+        }) if key == &FactKey::new("fixture.Marker", "shared")
+    ));
+    let shared_row = cell
+        .owner()
+        .read()
+        .object(WORLD, "fixture.Marker", "shared")?
+        .ok_or("missing shared marker")?;
+    assert_eq!(shared_row.version, 1);
+    assert_eq!(
+        shared_row
+            .values
+            .get("label")
+            .and_then(norn_ir::RuntimeValue::as_str),
+        Some("peer-wins")
+    );
+    Ok(())
+}

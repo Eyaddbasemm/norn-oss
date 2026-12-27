@@ -1,4 +1,8 @@
 mod checked;
+#[allow(
+    unreachable_pub,
+    reason = "Verus needs a public type for the open specification; the module stays crate-private"
+)]
 pub(crate) mod decision;
 pub use checked::CheckedBatch;
 
@@ -2080,10 +2084,10 @@ impl<E: SqlEngine> HostStore<E> {
             )?;
             admitted_boundary.set(boundary.or(new_boundary));
             let effective_batch = &quantity_batch;
-            let request_hash = hash_json(effective_batch)?;
             if let Some(key) = &batch.idempotency_key
                 && let Some(receipt) = prior_receipt
             {
+                let request_hash = hash_json(effective_batch)?;
                 if let decision::Route::Reuse(receipt) = decision::replay(
                     &receipt.body.request_hash, &request_hash, &receipt,
                 ) {
@@ -2131,6 +2135,7 @@ impl<E: SqlEngine> HostStore<E> {
             let checked = CheckedBatch::verify(
                 origin, batch, quantity_batch, old_commits, evidence, traversed_link_markings,
             )?;
+            let request_hash = checked.digest().to_owned();
             let effective_batch = checked.operations();
             let counted = installation
                 .is_none()

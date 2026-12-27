@@ -41,7 +41,7 @@ use helpers::Publication;
 
 pub(crate) struct VerifiedSubmission {
     base: u64,
-    request: String,
+    submitted: Box<CommitBatch>,
     versions: CommitVersions,
 }
 
@@ -56,7 +56,7 @@ impl VerifiedSubmission {
         }
         Ok(Self {
             base,
-            request: crate::codec::hash_json(batch)?,
+            submitted: Box::new(batch.clone()),
             versions: checked.into_versions(),
         })
     }
@@ -81,9 +81,7 @@ impl VerifiedSubmission {
 
     pub(crate) fn validate(&self, batch: &CommitBatch, base: u64) -> Result<(), CellError> {
         let fresh = crate::store::decision::fresh(self.base, base);
-        if !matches!(fresh, crate::store::decision::Route::Stage)
-            || self.request != crate::codec::hash_json(batch)?
-        {
+        if !matches!(fresh, crate::store::decision::Route::Stage) || *self.submitted != *batch {
             return Err(CellError::DefinitionSnapshotConflict);
         }
         Ok(())
@@ -91,7 +89,7 @@ impl VerifiedSubmission {
 
     fn resolve_deletes<S: SqlEngine>(
         mut self,
-        reader: &HostReader<'_, S>,
+        view: &HostReader<'_, S>,
         batch: &CommitBatch,
     ) -> Result<Self, CellError> {
         if self.versions.written.len() != batch.writes.len() {
@@ -101,10 +99,10 @@ impl VerifiedSubmission {
             let FactWriteRow::Delete { object_type, key } = write else {
                 continue;
             };
-            let concrete = match reader.root_row(&batch.world, object_type, key)? {
-                Some((ty, _, _)) if reader.model().is_a(&ty, object_type) => ty,
+            let concrete = match view.root_row(&batch.world, object_type, key)? {
+                Some((ty, _, _)) if view.model().is_a(&ty, object_type) => ty,
                 Some(_) => return Err(CellError::DefinitionSnapshotConflict),
-                None => reader.deleted_type(
+                None => view.deleted_type(
                     &batch.world,
                     None,
                     object_type,
@@ -1111,11 +1109,6 @@ where
             Err(error) if quantity.is_some() => Some(error),
             Err(error) => return Err(error),
         };
-        let base = self
-            .store
-            .read()
-            .head_commit_seq()
-            .map_err(CommitError::Host)?;
         let mut batch = self.batch(&commit).map_err(CommitError::Host)?;
         if batch
             .events
@@ -1193,6 +1186,7 @@ where
                     )));
                 }
             }
+            let base = reader.head_commit_seq().map_err(CommitError::Host)?;
             VerifiedSubmission::bind(checked, &batch, base)
                 .and_then(|proof| proof.resolve_deletes(reader, &batch))
                 .map_err(CommitError::Host)

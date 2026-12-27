@@ -2,7 +2,7 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) enum Route<R> {
+pub enum Route<R> {
     Stage,
     Reuse(R),
     Conflict,
@@ -10,7 +10,7 @@ pub(crate) enum Route<R> {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    pub(crate) open spec fn route<A, R>(
+    pub open spec fn route<A, R>(
         prior: Option<(Seq<A>, R)>, incoming: Seq<A>, expected: nat, current: nat,
     ) -> Route<R> {
         match prior {
