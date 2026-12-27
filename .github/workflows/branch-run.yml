@@ -34,7 +34,7 @@ concurrency:
 jobs:
   run:
     name: one test
-    if: ${{ inputs.target != 'kernel_trace' }}
+    if: ${{ inputs.target != 'kernel_trace' && inputs.target != 'generated' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.cases != '' && 90 || 45 }}
     permissions:
@@ -171,3 +171,46 @@ jobs:
       - name: Replay kernel and host observations against Spock
         if: ${{ !cancelled() }}
         run: node verification/kernel-v2/conformance.mjs "$RUNNER_TEMP/spock/spock"
+  generated:
+    name: generated files
+    if: ${{ inputs.target == 'generated' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read # Check out the commit.
+    env:
+      SHA: ${{ inputs.sha }}
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check the request
+        run: '[[ $SHA =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Write the schemas and the CLI contract again
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          NORN_IR_UPDATE_PAYLOAD_SCHEMAS=1 cargo test --locked -p norn-ir --test suites -- schema_is_checked_in_and_current schemas_are_checked_in_and_current
+          cp crates/norn-ir/schema/artifact_envelope.schema.json sdks/openapi/norn-ir.schemas.json
+          NORN_BLESS=1 cargo test --locked -p norn-cli --bins -- the_cli_contract_matches_its_snapshot
+      - name: Compare the written files with their tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p norn-ir --test suites -- schema_is_checked_in_and_current schemas_are_checked_in_and_current 2>&1 | tee "$RUNNER_TEMP/log"
+          cargo test --locked -p norn-cli --bins -- the_cli_contract_matches_its_snapshot 2>&1 | tee -a "$RUNNER_TEMP/log"
+          [[ $(grep -cE '^test result: ok\. [1-9]' "$RUNNER_TEMP/log") == 2 ]]
+          git diff --stat
+          git diff --binary > "$RUNNER_TEMP/generated.patch"
+          sha256sum "$RUNNER_TEMP/generated.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: generated
+          path: ${{ runner.temp }}/generated.patch
+          retention-days: 7
+          if-no-files-found: error
