@@ -57,7 +57,10 @@ impl CheckPolicy {
     }
 
     pub(crate) fn with_manifest(mut self, manifest: ManifestPolicy) -> Self {
-        if manifest.anchoring == AnchoringPolicy::Strict {
+        if matches!(
+            manifest.anchoring,
+            AnchoringPolicy::DefaultStrict | AnchoringPolicy::Strict
+        ) {
             self.0.insert(CheckRule::StrictAnchoring);
         } else if manifest.anchoring == AnchoringPolicy::OptedOut
             && !self.0.contains(&CheckRule::StrictAnchoring)

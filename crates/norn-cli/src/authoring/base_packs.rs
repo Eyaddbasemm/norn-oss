@@ -273,6 +273,7 @@ pub(super) fn parse_manifest_base_packs(
 pub(crate) enum AnchoringPolicy {
     #[default]
     Unset,
+    DefaultStrict,
     Strict,
     OptedOut,
 }
@@ -287,13 +288,13 @@ pub(super) fn parse_manifest_policy(
     parsed: &Value,
     manifest_display: &Path,
 ) -> Result<ManifestPolicy, String> {
-    let strict = manifest_flag(parsed, manifest_display, "strictAnchoring")?.unwrap_or(true);
+    let anchoring = match manifest_flag(parsed, manifest_display, "strictAnchoring")? {
+        None => AnchoringPolicy::DefaultStrict,
+        Some(true) => AnchoringPolicy::Strict,
+        Some(false) => AnchoringPolicy::OptedOut,
+    };
     Ok(ManifestPolicy {
-        anchoring: if strict {
-            AnchoringPolicy::Strict
-        } else {
-            AnchoringPolicy::OptedOut
-        },
+        anchoring,
         renderer: manifest_flag(parsed, manifest_display, "renderer")?.unwrap_or(false),
     })
 }

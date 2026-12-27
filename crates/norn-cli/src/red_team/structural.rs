@@ -609,6 +609,11 @@ mod tests {
         assert!(strict.0.contains(&CheckRule::StrictAnchoring));
         assert!(strict.0.contains(&CheckRule::StructuralDuplicates));
 
+        let by_default =
+            CheckPolicy::default().with_manifest(manifest(AnchoringPolicy::DefaultStrict));
+        assert!(by_default.0.contains(&CheckRule::StrictAnchoring));
+        assert!(by_default.0.contains(&CheckRule::StructuralDuplicates));
+
         let by_manifest = CheckPolicy::default().with_manifest(manifest(AnchoringPolicy::Strict));
         assert!(by_manifest.0.contains(&CheckRule::StrictAnchoring));
         assert!(by_manifest.0.contains(&CheckRule::StructuralDuplicates));

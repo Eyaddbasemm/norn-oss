@@ -651,7 +651,7 @@ impl.Bind(ref.invariant("law_3_l0_no_duplicates")) {
         impl.symbol("anchor_collapse_needs_three_distinct_shapes_on_three_quarters_of_bare_process", file = "crates/norn-checker/src/admission_analysis.rs")
     ]
     unverified = [
-        impl.Gap { reason = "Explicit strictAnchoring false in norn.json still opts out with a warning rather than refusing, and standalone --source inputs outside any norn.json tree skip the default strict check unless flagged." }
+        impl.Gap { reason = "Explicit strictAnchoring false in norn.json still opts out with a warning rather than refusing; standalone --source inputs outside any norn.json tree and self-contained artifact bundles that carry their own base skip the default strict anchoring and structural-duplicate checks unless flagged or explicitly enabled." }
         impl.Gap { reason = "The checker warns when most of a domain collapses onto bare core.Process, but it cannot judge whether a specific chosen L0 anchor matches business meaning." }
     ]
 }

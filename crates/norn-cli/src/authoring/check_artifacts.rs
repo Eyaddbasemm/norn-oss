@@ -194,6 +194,9 @@ fn check_artifacts(
     let mut requested_base = req.base.to_vec();
     if candidates.holds_its_base() {
         project.foundation = FoundationPolicy::Disabled;
+        if project.manifest_policy.anchoring == base_packs::AnchoringPolicy::DefaultStrict {
+            project.manifest_policy.anchoring = base_packs::AnchoringPolicy::Unset;
+        }
         for packs in [&mut project.base_packs, &mut requested_base] {
             packs.retain(|path| !base_packs::is_foundation_alias(path));
         }
