@@ -824,10 +824,13 @@ fn returned_after(change: Option<&str>) -> Outcome<()> {
     let versions = store.read().installed_definition_versions()?;
     let damaged = versions.iter().rev().nth(1).ok_or("no earlier version")?;
     if let Some(change) = change {
-        let version = i64::try_from(damaged.version)?;
-        store.conn.execute(change, &[SqlValue::from(version)])?;
+        let raw = rusqlite::Connection::open(&path)?;
+        let changed = raw.execute(change, [i64::try_from(damaged.version)?])?;
+        assert_eq!(changed, 1, "{change}");
     }
     let candidate = marked.model()?;
+    let unread = store.unread_definitions(&candidate)?;
+    assert!(unread.contains(&damaged.version), "{unread:?}");
     let live = store.read().active_definitions_version()?;
     let found = store.marking_changes(&candidate);
     let planned = store.check_definitions(&candidate, &marked.input(7)?, live);
@@ -836,12 +839,13 @@ fn returned_after(change: Option<&str>) -> Outcome<()> {
         let _planned = planned?;
         return Ok(());
     }
-    assert!(
-        matches!(&found, Err(CellError::LedgerCorrupt { seq, reason })
-            if *seq == damaged.commit_seq && reason == "export journal record does not verify"),
-        "{found:?}"
-    );
-    assert!(planned.is_err(), "{planned:?}");
+    for refused in [found.err(), planned.err()] {
+        assert!(
+            matches!(&refused, Some(CellError::LedgerCorrupt { seq, reason })
+                if *seq == damaged.commit_seq && reason == "export journal record does not verify"),
+            "{refused:?}"
+        );
+    }
     Ok(())
 }
 
