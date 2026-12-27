@@ -1,8 +1,10 @@
+use norn_kernel::CellHost as _;
 use serde_json::{Value, json};
 
 use super::{
-    Asked, BAY, BTreeSet, CASE, CLASSIFIED, COLD, End, FORM, FROST, Failure, Held, MARKING, PIT,
-    PURSE, RuntimeValue, SLOT, UNCLEARED, UNPROVEN, Yard, base, found, unmarked,
+    Asked, BAY, BTreeMap, BTreeSet, CASE, CLASSIFIED, COLD, End, FORM, FROST, Failure, Held,
+    MAIN_WORLD, MARKING, PIT, PURSE, RuntimeValue, SLOT, UNCLEARED, UNPROVEN, Yard, base, found,
+    unmarked,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,11 +105,15 @@ fn asking(documents: &[Value], effect: Effect, hops: usize) -> Result<Asked, Fai
     asking_for(documents, effect, (hops, "code"))
 }
 
-fn asking_for(
+fn asking_for(documents: &[Value], effect: Effect, read: (usize, &str)) -> Result<Asked, Failure> {
+    Asked::of(&stated_for(documents, effect, read)?)
+}
+
+fn stated_for(
     documents: &[Value],
     effect: Effect,
     (hops, property): (usize, &str),
-) -> Result<Asked, Failure> {
+) -> Result<Vec<Value>, Failure> {
     let mut documents = quiet(documents)?;
     let links = ["bay", "slot"];
     let path = json!({"alias": "case", "hops": &links[..hops], "property": property});
@@ -221,7 +227,7 @@ fn asking_for(
     release["actions"] = json!(["norn.declassify"]);
     release["ruleId"] = json!("release");
     rules.push(release);
-    Asked::of(&documents)
+    Ok(documents)
 }
 
 fn kept(effect: Effect, filled: bool) -> String {
@@ -336,6 +342,66 @@ fn each_effect_is_answered_alike_for_a_filled_and_an_empty_link() -> Result<(), 
     }
     assert!(other.is_empty(), "{other:#?}");
     Ok(())
+}
+
+#[test]
+fn a_link_change_leaves_an_untouched_marked_value_as_it_was() -> Result<(), Failure> {
+    let plain = unmarked(base()?)?;
+    let documents = marked(plain.clone(), Place::Nowhere)?;
+    let place = format!("{FORM}/action/writes");
+    let seen = found(&mut quiet(&documents)?, LOOK, &place)?.clone();
+    let fill = asking(&documents, Effect::Partial, 1)?;
+    let ends = [End::Filled, End::EmptyAt(0)];
+    asked_with(&ends, (&plain, &documents), |yard| {
+        for (hops, property) in [(1, "code"), (2, "code"), (0, "copied")] {
+            let mut stated = stated_for(&documents, Effect::Linked, (hops, property))?;
+            *found(&mut stated, LOOK, &place)? = seen.clone();
+            let link = Asked::of(&stated)?;
+            for (end, (cleared, releases)) in ends
+                .into_iter()
+                .flat_map(|end| RIGHTS.map(|rights| (end, rights)))
+            {
+                let label = format!("{hops} {property} {end:?} {cleared} {releases}");
+                let filled = end == End::Filled;
+                let told = yard.told(&fill, (true, false), end)?;
+                assert_eq!(told, kept(Effect::Partial, filled), "{label}");
+                let case = yard.last[0].clone();
+                let before = yard.cell.load(&case)?;
+                let marks = |yard: &Yard, version| {
+                    yard.cell
+                        .fact_property_markings(&case, version, Some(&["copied"]))
+                };
+                let held = marks(yard, before.version)?;
+                assert_eq!(held, Some(BTreeSet::from([MARKING.to_owned()])), "{label}");
+                let ids = BTreeMap::from([("case", case.key.clone())]);
+                let told = yard.ask(&link, (cleared, releases), (&case, &ids))?;
+                let wanted = match (hops, cleared) {
+                    (0, true) => Some(CLASSIFIED),
+                    (0, false) => Some(UNCLEARED),
+                    _ => None,
+                };
+                assert_eq!(told.as_deref(), wanted, "{label}");
+                assert_eq!(yard.untouched, wanted.is_some(), "{label}");
+                let after = yard.cell.load(&case)?;
+                assert_eq!(marks(yard, after.version)?, held, "{label}");
+                let mut values = before.values.ok_or("the record is gone")?;
+                if wanted.is_none() {
+                    values.insert("seen".into(), true.into());
+                }
+                assert_eq!(after.values, Some(values), "{label}");
+                let read = yard.cell.owner().read();
+                let targets = read.link_targets(MAIN_WORLD, CASE, "moved", &case.key, 2, 1024)?;
+                let target = if filled { "slot0" } else { "last0" };
+                let target = wanted.is_none().then(|| target.to_owned());
+                assert_eq!(targets, Some(target.into_iter().collect()), "{label}");
+                assert!(
+                    !read.stores_link_markings(MAIN_WORLD, CASE, "moved")?,
+                    "{label}"
+                );
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn restated(stating: &str, required: bool) -> Result<Vec<Value>, Failure> {
