@@ -26,6 +26,7 @@ style.Rule("ui_request_totality") {
     description = """
     A resource is a read and a mutation is a write. A binding whose declared effect is local, and a name in a ScreenExemption, is not a request.
     A failed write runs no then action, so a none case inside that action does not show the failure. Use failed(name), a Failed case or on failed.
+    Loading words belong under pending(name). A blank or missing value is no proof that a request is running, and an answer that lacks the item would leave the words on screen for good.
     """
     scope = [ref.component("studio"), ref.component("downstream_app")]
 }
@@ -82,8 +83,9 @@ impl.Bind(ref.invariant("ui_request_totality")) {
     unverified = [
         impl.Gap { reason = "The violations in the budget are still on screens." }
         impl.Gap { reason = "The check reads structure. It cannot tell whether the words are clear, and it trusts a component that receives the state as an argument." }
+        impl.Gap { reason = "Nothing finds loading words that stand where no request is running, for example when the answer lacks the item. That needs the compiler's view of each branch." }
         impl.Gap { reason = "Empty, stale and late answers have no check. A wait shown only through a local flag counts as missing." }
-        impl.Gap { reason = "The contract reader is written for this check and follows Exact 2 and 3 syntax. It is not the Exact compiler's parser." }
+        impl.Gap { reason = "The contract reader is written for this check and follows Exact 2 and 3 syntax. It is not the Exact compiler's parser. A state or a list written in a form it does not know can be missed. A test of is Idle, and a chain of choices that names the resting state first, can be read wrongly in both directions, so write those as a match. It does not read sections such as @loading, @error and @footer, names set by let inside a view, Exact 3 fragment sections and members files, or scripts in subfolders." }
     ]
 }
 
@@ -95,7 +97,7 @@ impl.Bind(ref.invariant("ui_refusal_words")) {
     ]
     unverified = [
         impl.Gap { reason = "Unlabelled names and dropped codes remain in the budget. Studio still keeps some refusal words in TypeScript." }
-        impl.Gap { reason = "The check sees a dropped answer only behind a test of ok. It does not follow a code through a catch block or a second function." }
+        impl.Gap { reason = "The check sees a dropped answer only when an if tests a negated ok. A choice inside one line and an early return for the good answer are not found. It does not follow a code through a catch block or a second function, and it accepts any use of the answer as reading it." }
     ]
 }
 
@@ -105,16 +107,16 @@ impl.Bind(ref.invariant("ui_no_shadow_model")) {
         impl.symbol("contractFindings", file = "apps/studio/scripts/check-screen-states.ts", purpose = "Finds the same in screens.")
     ]
     unverified = [
-        impl.Gap { reason = "A person id is found by its user, person or agent prefix. A plain name, a role test and a limit held in a constant are not found." }
-        impl.Gap { reason = "A stage list is found when it repeats three or more values of one stage. Shorter lists and chains of comparisons in TypeScript are not found." }
-        impl.Gap { reason = "Nothing checks that a hidden or disabled action follows the model's grants." }
+        impl.Gap { reason = "A person id is found by its user, person or agent prefix. A plain name, a role test and a limit held in a constant are not found. The checks know a set of common forms in screens and feeds, so the same mistake written in another form can be missed." }
+        impl.Gap { reason = "A stage list is found when it repeats three or more values of one stage. In a screen the values may be spread over one match or one if chain. Shorter lists, comparisons spread over nested or separate conditions, and chains of comparisons in TypeScript are not found." }
+        impl.Gap { reason = "The engine decides every action. No check compares a hidden or disabled button with the model." }
     ]
 }
 
 impl.Bind(ref.invariant("ui_feed_state")) {
     verified_by = [
         impl.file("apps/studio/scripts/check-screen-states.ts", purpose = "A feed is a read, so its loading and failed states are checked.")
-        impl.file("apps/studio/test/studio-live-intent.test.ts", purpose = "The feed reports offline, behind and revoked, and drops answers after access is lost.")
+        impl.file("apps/studio/test/studio-live-intent.test.ts", purpose = "The feed reports offline, behind and revoked as separate states.")
     ]
     unverified = [impl.Gap { reason = "No check makes a screen draw behind or revoked." }]
 }

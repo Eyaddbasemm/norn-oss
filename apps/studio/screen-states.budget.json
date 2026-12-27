@@ -4,7 +4,7 @@
     "read_without_loading": {
       "registry.contract": 1,
       "studio-stream.contract": 1,
-      "work.contract": 4
+      "work.contract": 6
     },
     "read_without_failure": {
       "registry.contract": 1,
@@ -26,6 +26,7 @@
       "exact/app.ts": 3,
       "exact/connectors.ts": 1,
       "exact/dashboard.ts": 1,
+      "exact/lookup.ts": 1,
       "exact/objects.ts": 2,
       "exact/operations.ts": 1,
       "exact/studio-assembly.ts": 1,

@@ -18,7 +18,7 @@ The rules for requests, refusals, feeds and process drawings are in `.ael/ui.k`.
 bun <engine>/apps/studio/scripts/check-screen-states.ts --contracts exact --scripts scripts --model model.json --budget screen-states.budget.json --spec .ael/ui.k
 ```
 
-`--model` takes the output of `norn compile .` or a project folder. `--spec` adds the app's own `ScreenExemption` list and may be left out.
+`--model` takes the output of `norn compile .` or a project folder. `--spec` adds the app's own `ScreenExemption` list and may be left out. `--bindings` names the file that declares binding effects. The default is `binding-admission.ts` in the scripts folder, and without that file every binding counts as a request.
 
 ## Layout
 
