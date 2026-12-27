@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -11,11 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{RemoteLakeError, is_valid_sha256_hex, sha256_hex};
 
-pub const LAKE_MANIFEST_FORMAT: &str = "norn.lake.manifest/1";
+pub const LAKE_MANIFEST_FORMAT: &str = "norn.remote_lake.manifest/1";
 
 pub const DEFAULT_BLOCK_SIZE: u32 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteSnapshotPin {
     pub org_id: String,
     pub environment_id: String,
@@ -38,6 +39,11 @@ impl RemoteSnapshotPin {
                 "snapshot `environment_id` must be non-empty".to_owned(),
             ));
         }
+        if !is_valid_sha256_hex(&self.model_hash) || !is_valid_sha256_hex(&self.policy_hash) {
+            return Err(RemoteLakeError::InvalidInput(
+                "invalid model or policy digest".to_owned(),
+            ));
+        }
         if self.world.trim().is_empty() {
             return Err(RemoteLakeError::InvalidInput(
                 "snapshot `world` must be non-empty".to_owned(),
@@ -48,6 +54,42 @@ impl RemoteSnapshotPin {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedManifestPin {
+    pub manifest_sha256: String,
+    pub snapshot: RemoteSnapshotPin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteClearance {
+    pub marking_ids: BTreeSet<String>,
+}
+
+impl ExpectedManifestPin {
+    pub(super) fn authorize(
+        &self,
+        manifest: &RemoteLakeManifest,
+        clearance: &RemoteClearance,
+    ) -> Result<(), RemoteLakeError> {
+        manifest.validate()?;
+        if self.snapshot != manifest.snapshot || self.manifest_sha256 != manifest.sha256_hex()? {
+            return Err(RemoteLakeError::PinMismatch);
+        }
+        if manifest.segments.iter().any(|segment| {
+            !segment.marking_ids.is_subset(&clearance.marking_ids)
+                || segment
+                    .column_markings
+                    .values()
+                    .any(|ids| !ids.is_subset(&clearance.marking_ids))
+        }) {
+            return Err(RemoteLakeError::ClearanceDenied);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteBlockIndex {
     pub block_size: u32,
     pub total_bytes: u64,
@@ -174,6 +216,7 @@ impl RemoteBlockIndex {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteSegment {
     pub segment_id: String,
     pub object_path: String,
@@ -181,6 +224,8 @@ pub struct RemoteSegment {
     pub row_count: u64,
     pub min_commit_seq: u64,
     pub max_commit_seq: u64,
+    pub marking_ids: BTreeSet<String>,
+    pub column_markings: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl RemoteSegment {
@@ -204,16 +249,50 @@ impl RemoteSegment {
                 self.segment_id, self.min_commit_seq, self.max_commit_seq
             )));
         }
+        if self
+            .column_markings
+            .keys()
+            .any(|name| name.trim().is_empty())
+            || self
+                .marking_ids
+                .iter()
+                .chain(self.column_markings.values().flatten())
+                .any(|id| id.is_empty() || id.trim() != id)
+        {
+            return Err(RemoteLakeError::InvalidInput(
+                "invalid column or marking ID".to_owned(),
+            ));
+        }
         self.index.validate()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteVersionColumns {
+    pub object_id: String,
+    pub commit_seq: String,
+    pub tombstone: String,
+}
+
+impl Default for RemoteVersionColumns {
+    fn default() -> Self {
+        Self {
+            object_id: "object_id".to_owned(),
+            commit_seq: "commit_seq".to_owned(),
+            tombstone: "is_deleted".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteLakeManifest {
     pub format: String,
     pub generation: u64,
     pub parent_manifest_sha256: Option<String>,
     pub snapshot: RemoteSnapshotPin,
+    pub version_columns: RemoteVersionColumns,
     pub segments: Vec<RemoteSegment>,
 }
 
@@ -224,6 +303,7 @@ impl RemoteLakeManifest {
             format: LAKE_MANIFEST_FORMAT.to_owned(),
             generation: 1,
             parent_manifest_sha256: None,
+            version_columns: RemoteVersionColumns::default(),
             snapshot,
             segments,
         }
@@ -241,6 +321,7 @@ impl RemoteLakeManifest {
             format: LAKE_MANIFEST_FORMAT.to_owned(),
             generation,
             parent_manifest_sha256: Some(parent.manifest_sha256.clone()),
+            version_columns: parent.manifest.version_columns.clone(),
             snapshot,
             segments,
         })
@@ -363,23 +444,34 @@ fn parse_prefix(prefix: &str) -> Result<ObjectPath, RemoteLakeError> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentMetadata {
+    pub row_count: u64,
+    pub seq_range: (u64, u64),
+    pub marking_ids: BTreeSet<String>,
+    pub column_markings: BTreeMap<String, BTreeSet<String>>,
+}
+
 pub async fn publish_parquet_segment(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     segment_id: &str,
     parquet_bytes: Vec<u8>,
-    row_count: u64,
-    seq_range: (u64, u64),
+    metadata: SegmentMetadata,
     block_size: u32,
 ) -> Result<RemoteSegment, RemoteLakeError> {
-    if seq_range.0 > seq_range.1 {
-        return Err(RemoteLakeError::InvalidInput(format!(
-            "invalid commit sequence range ({}, {})",
-            seq_range.0, seq_range.1
-        )));
-    }
     let object_path = segment_object_path(prefix, segment_id)?;
-    let index = RemoteBlockIndex::compute(&parquet_bytes, block_size)?;
+    let segment = RemoteSegment {
+        segment_id: segment_id.to_owned(),
+        object_path: object_path.to_string(),
+        index: RemoteBlockIndex::compute(&parquet_bytes, block_size)?,
+        row_count: metadata.row_count,
+        min_commit_seq: metadata.seq_range.0,
+        max_commit_seq: metadata.seq_range.1,
+        marking_ids: metadata.marking_ids,
+        column_markings: metadata.column_markings,
+    };
+    segment.validate()?;
     let payload = PutPayload::from(parquet_bytes);
     let opts = PutOptions::from(PutMode::Create);
     let _put = store
@@ -392,14 +484,7 @@ pub async fn publish_parquet_segment(
             },
             other => RemoteLakeError::ObjectStore(other.to_string()),
         })?;
-    Ok(RemoteSegment {
-        segment_id: segment_id.to_owned(),
-        object_path: object_path.to_string(),
-        index,
-        row_count,
-        min_commit_seq: seq_range.0,
-        max_commit_seq: seq_range.1,
-    })
+    Ok(segment)
 }
 
 pub async fn load_manifest(
@@ -422,12 +507,12 @@ pub async fn load_manifest(
         .bytes()
         .await
         .map_err(|err| RemoteLakeError::ObjectStore(err.to_string()))?;
-    let manifest_sha256 = sha256_hex(bytes.as_ref());
     let text = std::str::from_utf8(bytes.as_ref())
         .map_err(|err| RemoteLakeError::Codec(format!("manifest is not valid UTF-8: {err}")))?;
     let manifest: RemoteLakeManifest =
         serde_json::from_str(text).map_err(|err| RemoteLakeError::Codec(err.to_string()))?;
     manifest.validate()?;
+    let manifest_sha256 = manifest.sha256_hex()?;
     Ok(LoadedManifest {
         manifest,
         version,

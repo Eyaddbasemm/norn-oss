@@ -2,9 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+};
 use datafusion::object_store::path::Path as ObjectPath;
 use datafusion::object_store::{
     Attributes, CopyOptions, Error as ObjectStoreError, GetOptions, GetRange, GetResult,
@@ -15,12 +19,13 @@ use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt as _};
 use serde::{Deserialize, Serialize};
 
-use super::manifest::{RemoteBlockIndex, RemoteLakeManifest, RemoteSegment};
-use super::{RemoteLakeError, sha256_hex};
+use super::manifest::{ExpectedManifestPin, RemoteBlockIndex, RemoteClearance, RemoteLakeManifest};
+use super::{RemoteLakeError, RemoteQueryBudget, sha256_hex};
 
 pub(crate) type StoreBytes = <PutPayload as IntoIterator>::Item;
 
-type CachedBlockScan = (BTreeMap<u64, Vec<u8>>, Vec<u64>);
+type Blocks = BTreeMap<u64, Arc<[u8]>>;
+type CachedBlockScan = (Blocks, Vec<u64>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteIoSnapshot {
@@ -144,14 +149,14 @@ impl RemoteIoTelemetry {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CacheKey {
-    path: String,
-    block_index: u64,
+    fingerprint: String,
+    length: u64,
     expected_sha256: String,
 }
 
 #[derive(Debug)]
 struct CacheEntry {
-    data: Option<Vec<u8>>,
+    data: Option<Arc<[u8]>>,
     size_bytes: u64,
     last_access: u64,
 }
@@ -175,6 +180,7 @@ pub struct VerifiedRangeCache {
     max_bytes: u64,
     backend: CacheBackend,
     state: Mutex<CacheState>,
+    disk_writer: Mutex<()>,
 }
 
 impl VerifiedRangeCache {
@@ -183,6 +189,7 @@ impl VerifiedRangeCache {
         Self {
             max_bytes,
             backend: CacheBackend::InMemory,
+            disk_writer: Mutex::new(()),
             state: Mutex::new(CacheState::default()),
         }
     }
@@ -193,6 +200,7 @@ impl VerifiedRangeCache {
         Ok(Self {
             max_bytes,
             backend: CacheBackend::LocalDir(dir),
+            disk_writer: Mutex::new(()),
             state: Mutex::new(CacheState::default()),
         })
     }
@@ -221,72 +229,59 @@ impl VerifiedRangeCache {
         u64::try_from(len).unwrap_or(u64::MAX)
     }
 
-    #[must_use]
-    pub fn get(&self, path: &str, block_index: u64, expected_sha256: &str) -> Option<Vec<u8>> {
-        let key = CacheKey {
-            path: path.to_owned(),
-            block_index,
-            expected_sha256: expected_sha256.to_owned(),
+    fn get(&self, key: &CacheKey) -> Option<Arc<[u8]>> {
+        let (data, access) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            touch_entry(&mut state, key);
+            let entry = state.entries.get(key)?;
+            (entry.data.as_ref().map(Arc::clone), entry.last_access)
         };
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = state.entries.get(&key)?;
         let loaded = match &self.backend {
-            CacheBackend::InMemory => entry.data.clone(),
-            CacheBackend::LocalDir(dir) => std::fs::read(block_file_path(dir, &key)).ok(),
+            CacheBackend::InMemory => data,
+            CacheBackend::LocalDir(dir) => {
+                let path = block_file_path(dir, key);
+                std::fs::metadata(&path)
+                    .ok()
+                    .filter(|meta| meta.is_file() && meta.len() == key.length)
+                    .and_then(|_| std::fs::read(&path).ok())
+                    .map(Arc::from)
+            }
         };
-        let Some(bytes) = loaded else {
-            remove_entry(&mut state, &key, &self.backend);
-            return None;
-        };
-        if sha256_hex(&bytes) != expected_sha256 {
-            remove_entry(&mut state, &key, &self.backend);
-            return None;
+        if let Some(bytes) = loaded
+            && u64::try_from(bytes.len()).ok() == Some(key.length)
+            && sha256_hex(&bytes) == key.expected_sha256
+        {
+            return Some(bytes);
         }
-        touch_entry(&mut state, &key);
-        Some(bytes)
+        let _writer = self.lock_disk();
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.entries.get(key)?.last_access != access {
+                return None;
+            }
+            remove_entry(&mut state, key)
+        };
+        if let Some(entry) = removed {
+            drop(entry);
+            remove_disk_file(&self.backend, key);
+        }
+        None
     }
 
-    pub fn insert(
-        &self,
-        path: &str,
-        block_index: u64,
-        expected_sha256: &str,
-        data: Vec<u8>,
-    ) -> Result<u64, RemoteLakeError> {
-        let actual = sha256_hex(&data);
-        if actual != expected_sha256 {
-            return Err(RemoteLakeError::DigestMismatch {
-                path: path.to_owned(),
-                block_index: Some(block_index),
-                expected: expected_sha256.to_owned(),
-                actual,
-            });
-        }
+    fn lock_disk(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        matches!(self.backend, CacheBackend::LocalDir(_)).then(|| {
+            self.disk_writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        })
+    }
+
+    fn insert(&self, key: CacheKey, data: Arc<[u8]>) -> Result<u64, RemoteLakeError> {
         let size_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
         if self.max_bytes == 0 || size_bytes > self.max_bytes {
             return Ok(0);
         }
-        let key = CacheKey {
-            path: path.to_owned(),
-            block_index,
-            expected_sha256: expected_sha256.to_owned(),
-        };
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.entries.contains_key(&key) {
-            touch_entry(&mut state, &key);
-            return Ok(0);
-        }
-        let mut evictions = 0_u64;
-        while state.total_bytes.saturating_add(size_bytes) > self.max_bytes {
-            let Some((_, oldest_key)) = state.lru_order.pop_first() else {
-                break;
-            };
-            if let Some(evicted) = state.entries.remove(&oldest_key) {
-                state.total_bytes = state.total_bytes.saturating_sub(evicted.size_bytes);
-                remove_disk_file(&self.backend, &oldest_key);
-                evictions = evictions.saturating_add(1);
-            }
-        }
+        let _writer = self.lock_disk();
         let stored_data = match &self.backend {
             CacheBackend::InMemory => Some(data),
             CacheBackend::LocalDir(dir) => {
@@ -294,6 +289,20 @@ impl VerifiedRangeCache {
                 None
             }
         };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.entries.contains_key(&key) {
+            touch_entry(&mut state, &key);
+            return Ok(0);
+        }
+        let mut evicted = Vec::new();
+        while state.total_bytes > self.max_bytes.saturating_sub(size_bytes) {
+            let Some((_, oldest_key)) = state.lru_order.pop_first() else {
+                break;
+            };
+            if let Some(entry) = remove_entry(&mut state, &oldest_key) {
+                evicted.push((oldest_key, entry));
+            }
+        }
         state.next_access = state.next_access.saturating_add(1);
         let access = state.next_access;
         state.lru_order.insert(access, key.clone());
@@ -306,14 +315,21 @@ impl VerifiedRangeCache {
             },
         );
         state.total_bytes = state.total_bytes.saturating_add(size_bytes);
-        Ok(evictions)
+        drop(state);
+        for (old, _) in &evicted {
+            remove_disk_file(&self.backend, old);
+        }
+        Ok(u64::try_from(evicted.len()).unwrap_or(u64::MAX))
     }
 
     pub fn wipe(&self) -> Result<(), RemoteLakeError> {
+        let _writer = self.lock_disk();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.entries.clear();
-        state.lru_order.clear();
+        let entries = std::mem::take(&mut state.entries);
+        let order = std::mem::take(&mut state.lru_order);
         state.total_bytes = 0;
+        drop(state);
+        drop((entries, order));
         if let CacheBackend::LocalDir(dir) = &self.backend {
             let entries = std::fs::read_dir(dir)
                 .map_err(|err| RemoteLakeError::CacheIo(format!("read cache dir: {err}")))?;
@@ -335,8 +351,7 @@ impl VerifiedRangeCache {
 }
 
 fn block_file_path(dir: &std::path::Path, key: &CacheKey) -> PathBuf {
-    let material = format!("{}|{}|{}", key.path, key.block_index, key.expected_sha256);
-    dir.join(format!("{}.blk", sha256_hex(material.as_bytes())))
+    dir.join(format!("{}.blk", key.fingerprint))
 }
 
 fn write_block_file(
@@ -358,12 +373,11 @@ fn remove_disk_file(backend: &CacheBackend, key: &CacheKey) {
     }
 }
 
-fn remove_entry(state: &mut CacheState, key: &CacheKey, backend: &CacheBackend) {
-    if let Some(removed) = state.entries.remove(key) {
-        state.lru_order.remove(&removed.last_access);
-        state.total_bytes = state.total_bytes.saturating_sub(removed.size_bytes);
-        remove_disk_file(backend, key);
-    }
+fn remove_entry(state: &mut CacheState, key: &CacheKey) -> Option<CacheEntry> {
+    let removed = state.entries.remove(key)?;
+    state.lru_order.remove(&removed.last_access);
+    state.total_bytes = state.total_bytes.saturating_sub(removed.size_bytes);
+    Some(removed)
 }
 
 fn touch_entry(state: &mut CacheState, key: &CacheKey) {
@@ -377,17 +391,21 @@ fn touch_entry(state: &mut CacheState, key: &CacheKey) {
 
 pub struct AuthenticatedLakeStore {
     inner: Arc<dyn ObjectStore>,
-    trusted_segments: Arc<BTreeMap<ObjectPath, RemoteBlockIndex>>,
+    trusted_segments: BTreeMap<ObjectPath, RemoteBlockIndex>,
+    scope: String,
     cache: Arc<VerifiedRangeCache>,
-    telemetry: Arc<RemoteIoTelemetry>,
-    max_bytes_fetched: u64,
+    telemetry: RemoteIoTelemetry,
+    budget: RemoteQueryBudget,
+    memory: Arc<dyn MemoryPool>,
+    cancelled: AtomicBool,
+    pub(super) started: Instant,
 }
 
 impl fmt::Debug for AuthenticatedLakeStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthenticatedLakeStore")
             .field("trusted_segment_count", &self.trusted_segments.len())
-            .field("max_bytes_fetched", &self.max_bytes_fetched)
+            .field("max_bytes_fetched", &self.budget.max_bytes_fetched)
             .finish_non_exhaustive()
     }
 }
@@ -398,7 +416,7 @@ impl fmt::Display for AuthenticatedLakeStore {
             f,
             "AuthenticatedLakeStore(segments={}, budget={})",
             self.trusted_segments.len(),
-            self.max_bytes_fetched
+            self.budget.max_bytes_fetched
         )
     }
 }
@@ -407,35 +425,17 @@ impl AuthenticatedLakeStore {
     pub fn from_manifest(
         inner: Arc<dyn ObjectStore>,
         manifest: &RemoteLakeManifest,
+        pin: &ExpectedManifestPin,
+        clearance: &RemoteClearance,
         cache: Arc<VerifiedRangeCache>,
-        telemetry: Arc<RemoteIoTelemetry>,
-        max_bytes_fetched: u64,
+        budget: RemoteQueryBudget,
     ) -> Result<Self, RemoteLakeError> {
-        manifest.validate()?;
-        Self::from_segments(
-            inner,
-            &manifest.segments,
-            cache,
-            telemetry,
-            max_bytes_fetched,
-        )
-    }
-
-    pub fn from_segments(
-        inner: Arc<dyn ObjectStore>,
-        segments: &[RemoteSegment],
-        cache: Arc<VerifiedRangeCache>,
-        telemetry: Arc<RemoteIoTelemetry>,
-        max_bytes_fetched: u64,
-    ) -> Result<Self, RemoteLakeError> {
-        if max_bytes_fetched == 0 {
-            return Err(RemoteLakeError::InvalidInput(
-                "`max_bytes_fetched` must be greater than zero".to_owned(),
-            ));
-        }
+        let started = Instant::now();
+        budget.validate()?;
+        pin.authorize(manifest, clearance)?;
+        let bytes = usize::try_from(budget.memory_pool_bytes).unwrap_or(usize::MAX);
         let mut trusted = BTreeMap::new();
-        for segment in segments {
-            segment.validate()?;
+        for segment in &manifest.segments {
             let path = ObjectPath::parse(&segment.object_path).map_err(|err| {
                 RemoteLakeError::InvalidInput(format!(
                     "invalid segment path `{}`: {err}",
@@ -451,21 +451,44 @@ impl AuthenticatedLakeStore {
         }
         Ok(Self {
             inner,
-            trusted_segments: Arc::new(trusted),
+            trusted_segments: trusted,
+            scope: pin.manifest_sha256.clone(),
             cache,
-            telemetry,
-            max_bytes_fetched,
+            telemetry: RemoteIoTelemetry::new(),
+            budget,
+            memory: Arc::new(GreedyMemoryPool::new(bytes)),
+            started,
+            cancelled: AtomicBool::new(false),
         })
     }
 
     #[must_use]
-    pub fn telemetry(&self) -> &Arc<RemoteIoTelemetry> {
+    pub fn telemetry(&self) -> &RemoteIoTelemetry {
         &self.telemetry
     }
 
     #[must_use]
     pub fn cache(&self) -> &Arc<VerifiedRangeCache> {
         &self.cache
+    }
+
+    pub(super) fn memory_pool(&self) -> &Arc<dyn MemoryPool> {
+        &self.memory
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(super) fn remaining(&self) -> Result<Duration, RemoteLakeError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(RemoteLakeError::Query("query cancelled".to_owned()));
+        }
+        Duration::from_millis(self.budget.max_elapsed_ms)
+            .checked_sub(self.started.elapsed())
+            .ok_or(RemoteLakeError::Timeout {
+                max_elapsed_ms: self.budget.max_elapsed_ms,
+            })
     }
 
     fn trusted_index(&self, location: &ObjectPath) -> ObjectStoreResult<&RemoteBlockIndex> {
@@ -479,18 +502,48 @@ impl AuthenticatedLakeStore {
             })
     }
 
-    #[allow(
-        clippy::default_trait_access,
-        reason = "chrono DateTime is not re-exported by datafusion::object_store"
-    )]
-    fn meta_for(location: &ObjectPath, index: &RemoteBlockIndex) -> ObjectMeta {
+    fn meta_for(&self, location: &ObjectPath, index: &RemoteBlockIndex) -> ObjectMeta {
+        let identity =
+            sha256_hex(format!("{}|{location}|{}", self.scope, index.whole_sha256).as_bytes());
+        let nanos = identity
+            .get(..16)
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .unwrap_or_default();
+        let epoch = std::time::UNIX_EPOCH;
         ObjectMeta {
             location: location.clone(),
-            last_modified: Default::default(),
+            last_modified: epoch
+                .checked_add(std::time::Duration::from_nanos(nanos))
+                .unwrap_or(epoch)
+                .into(),
             size: index.total_bytes,
-            e_tag: Some(index.whole_sha256.clone()),
-            version: None,
+            e_tag: Some(identity),
+            version: Some(self.scope.clone()),
         }
+    }
+
+    fn key(
+        &self,
+        location: &ObjectPath,
+        index: &RemoteBlockIndex,
+        block: u64,
+    ) -> ObjectStoreResult<CacheKey> {
+        let invalid = || {
+            object_store_generic(RemoteLakeError::InvalidInput(format!(
+                "unknown block {block} for `{location}`"
+            )))
+        };
+        let range = index.block_byte_range(block).ok_or_else(invalid)?;
+        let digest = index.expected_block_sha256(block).ok_or_else(invalid)?;
+        let material = format!(
+            "{}|{}|{}|{digest}|{location}",
+            self.scope, range.start, range.end
+        );
+        Ok(CacheKey {
+            fingerprint: sha256_hex(material.as_bytes()),
+            length: range.end.saturating_sub(range.start),
+            expected_sha256: digest.to_owned(),
+        })
     }
 
     async fn get_opts_impl(
@@ -499,7 +552,7 @@ impl AuthenticatedLakeStore {
         options: GetOptions,
     ) -> ObjectStoreResult<GetResult> {
         let index = self.trusted_index(location)?;
-        let meta = Self::meta_for(location, index);
+        let meta = self.meta_for(location, index);
         options.check_preconditions(&meta)?;
         if options.head {
             return Ok(GetResult {
@@ -563,14 +616,23 @@ impl AuthenticatedLakeStore {
         index: &RemoteBlockIndex,
         ranges: &[Range<u64>],
     ) -> ObjectStoreResult<Vec<StoreBytes>> {
+        self.remaining().map_err(object_store_generic)?;
         let needed_blocks = collect_covering_blocks(index, ranges)?;
+        let held = MemoryConsumer::new("remote verified blocks").register(&self.memory);
+        for &idx in &needed_blocks {
+            let range = index.block_byte_range(idx).ok_or_else(|| {
+                object_store_generic(RemoteLakeError::InvalidInput("unknown block".to_owned()))
+            })?;
+            reserve_bytes(&held, range.end.saturating_sub(range.start))?;
+        }
         let (mut blocks, missing) = self.load_cached_blocks(location, index, &needed_blocks)?;
         let runs = coalesce_block_runs(&missing);
         for (first_block, last_block) in runs {
             self.fetch_and_verify_run(location, index, first_block, last_block, &mut blocks)
                 .await?;
         }
-        assemble_ranges(index, ranges, &blocks)
+        self.remaining().map_err(object_store_generic)?;
+        assemble_ranges(index, ranges, &blocks, &held)
     }
 
     fn load_cached_blocks(
@@ -582,12 +644,8 @@ impl AuthenticatedLakeStore {
         let mut blocks = BTreeMap::new();
         let mut missing = Vec::new();
         for &block_idx in needed_blocks {
-            let expected = index.expected_block_sha256(block_idx).ok_or_else(|| {
-                object_store_generic(RemoteLakeError::InvalidInput(format!(
-                    "missing block digest {block_idx} for `{location}`"
-                )))
-            })?;
-            if let Some(data) = self.cache.get(location.as_ref(), block_idx, expected) {
+            let key = self.key(location, index, block_idx)?;
+            if let Some(data) = self.cache.get(&key) {
                 self.telemetry
                     .record_cache_hit(u64::try_from(data.len()).unwrap_or(u64::MAX));
                 blocks.insert(block_idx, data);
@@ -605,7 +663,7 @@ impl AuthenticatedLakeStore {
         index: &RemoteBlockIndex,
         first_block: u64,
         last_block: u64,
-        blocks: &mut BTreeMap<u64, Vec<u8>>,
+        blocks: &mut Blocks,
     ) -> ObjectStoreResult<()> {
         let first_range = index.block_byte_range(first_block).ok_or_else(|| {
             object_store_generic(RemoteLakeError::InvalidInput(format!(
@@ -620,35 +678,68 @@ impl AuthenticatedLakeStore {
         let byte_start = first_range.start;
         let byte_end = last_range.end;
         let run_len = byte_end.saturating_sub(byte_start);
+        self.remaining().map_err(object_store_generic)?;
+        let fetching = MemoryConsumer::new("remote fetch").register(&self.memory);
+        reserve_bytes(&fetching, run_len)?;
         self.telemetry
-            .try_reserve_fetch_bytes(run_len, self.max_bytes_fetched)
+            .try_reserve_fetch_bytes(run_len, self.budget.max_bytes_fetched)
             .map_err(object_store_generic)?;
         self.telemetry.record_get_request();
-        let fetched = self
+        let expected = byte_start..byte_end;
+        let result = self
             .inner
             .get_opts(
                 location,
-                GetOptions::new().with_range(Some(byte_start..byte_end)),
+                GetOptions::new().with_range(Some(expected.clone())),
             )
-            .await?
-            .bytes()
             .await?;
-        let fetched_len = u64::try_from(fetched.len()).unwrap_or(u64::MAX);
-        if fetched_len != run_len {
-            self.telemetry.record_corrupt_rejection();
-            return Err(object_store_generic(RemoteLakeError::DigestMismatch {
-                path: location.to_string(),
-                block_index: Some(first_block),
-                expected: format!("bytes:{run_len}"),
-                actual: format!("bytes:{fetched_len}"),
-            }));
-        }
+        let fetched = self
+            .read_response(location, first_block, &expected, result)
+            .await?;
         let run = BlockRun {
             byte_start,
             first_block,
             last_block,
         };
-        self.verify_and_cache_run(location, index, run, fetched.as_ref(), blocks)
+        self.verify_and_cache_run(location, index, run, &fetched, blocks)
+    }
+
+    pub(super) async fn read_response(
+        &self,
+        location: &ObjectPath,
+        first_block: u64,
+        expected: &Range<u64>,
+        result: GetResult,
+    ) -> ObjectStoreResult<Vec<u8>> {
+        let mismatch = |actual| {
+            self.telemetry.record_corrupt_rejection();
+            object_store_generic(RemoteLakeError::DigestMismatch {
+                path: location.to_string(),
+                block_index: Some(first_block),
+                expected: format!("range:{expected:?}"),
+                actual,
+            })
+        };
+        if &result.range != expected {
+            return Err(mismatch(format!("range:{:?}", result.range)));
+        }
+        let length = usize::try_from(expected.end.saturating_sub(expected.start))
+            .map_err(|_err| mismatch("range length overflow".to_owned()))?;
+        let mut stream = result.into_stream();
+        let mut bytes = Vec::with_capacity(length);
+        while let Some(chunk) = stream.next().await {
+            self.remaining().map_err(object_store_generic)?;
+            let chunk = chunk?;
+            if chunk.len() > length.saturating_sub(bytes.len()) {
+                return Err(mismatch("response exceeds requested range".to_owned()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() != length {
+            return Err(mismatch(format!("bytes:{}", bytes.len())));
+        }
+        self.remaining().map_err(object_store_generic)?;
+        Ok(bytes)
     }
 
     fn verify_and_cache_run(
@@ -657,7 +748,7 @@ impl AuthenticatedLakeStore {
         index: &RemoteBlockIndex,
         run: BlockRun,
         raw: &[u8],
-        blocks: &mut BTreeMap<u64, Vec<u8>>,
+        blocks: &mut Blocks,
     ) -> ObjectStoreResult<()> {
         for block_idx in run.first_block..=run.last_block {
             let br = index.block_byte_range(block_idx).ok_or_else(|| {
@@ -690,11 +781,13 @@ impl AuthenticatedLakeStore {
                 self.telemetry.record_corrupt_rejection();
                 return Err(object_store_generic(err));
             }
-            let expected = index.expected_block_sha256(block_idx).unwrap_or_default();
-            let block_vec = slice.to_vec();
+            let block_vec = Arc::<[u8]>::from(slice);
             let evictions = self
                 .cache
-                .insert(location.as_ref(), block_idx, expected, block_vec.clone())
+                .insert(
+                    self.key(location, index, block_idx)?,
+                    Arc::clone(&block_vec),
+                )
                 .map_err(object_store_generic)?;
             self.telemetry.record_cache_evictions(evictions);
             blocks.insert(block_idx, block_vec);
@@ -707,7 +800,7 @@ impl AuthenticatedLakeStore {
         let prefix = prefix.unwrap_or(&root);
         let mut common_prefixes = BTreeSet::new();
         let mut objects = Vec::new();
-        for (path, index) in self.trusted_segments.as_ref() {
+        for (path, index) in &self.trusted_segments {
             let Some(mut parts) = path.prefix_match(prefix) else {
                 continue;
             };
@@ -717,7 +810,7 @@ impl AuthenticatedLakeStore {
             if parts.next().is_some() {
                 common_prefixes.insert(prefix.clone().join(first));
             } else {
-                objects.push(Self::meta_for(path, index));
+                objects.push(self.meta_for(path, index));
             }
         }
         ListResult {
@@ -775,10 +868,32 @@ fn coalesce_block_runs(sorted_blocks: &[u64]) -> Vec<(u64, u64)> {
     runs
 }
 
+fn reserve_bytes(held: &MemoryReservation, bytes: u64) -> ObjectStoreResult<()> {
+    let count = usize::try_from(bytes).map_err(|_err| {
+        object_store_generic(RemoteLakeError::InvalidInput(
+            "range length overflow".to_owned(),
+        ))
+    })?;
+    held.try_grow(count)
+        .map_err(|err| object_store_generic(RemoteLakeError::Query(err.to_string())))
+}
+
+struct ReservedRange {
+    bytes: Vec<u8>,
+    _held: MemoryReservation,
+}
+
+impl AsRef<[u8]> for ReservedRange {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 fn assemble_ranges(
     index: &RemoteBlockIndex,
     ranges: &[Range<u64>],
-    blocks: &BTreeMap<u64, Vec<u8>>,
+    blocks: &Blocks,
+    reservation: &MemoryReservation,
 ) -> ObjectStoreResult<Vec<StoreBytes>> {
     let block_size = u64::from(index.block_size);
     let mut out = Vec::with_capacity(ranges.len());
@@ -787,8 +902,9 @@ fn assemble_ranges(
             out.push(StoreBytes::from(Vec::new()));
             continue;
         }
-        let cap = usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(0);
-        let mut buf = Vec::with_capacity(cap);
+        let held = reservation.new_empty();
+        reserve_bytes(&held, range.end.saturating_sub(range.start))?;
+        let mut buf = Vec::with_capacity(held.size());
         let first = range.start.checked_div(block_size).unwrap_or(0);
         let last = range
             .end
@@ -814,7 +930,15 @@ fn assemble_ranges(
                 buf.extend_from_slice(slice);
             }
         }
-        out.push(StoreBytes::from(buf));
+        if buf.len() != held.size() {
+            return Err(object_store_generic(RemoteLakeError::Query(
+                "incomplete verified range".to_owned(),
+            )));
+        }
+        out.push(StoreBytes::from_owner(ReservedRange {
+            bytes: buf,
+            _held: held,
+        }));
     }
     Ok(out)
 }
@@ -915,7 +1039,7 @@ impl ObjectStore for AuthenticatedLakeStore {
                         .prefix_match(prefix)
                         .is_some_and(|mut parts| parts.next().is_some())
             })
-            .map(|(path, index)| Ok(Self::meta_for(path, index)))
+            .map(|(path, index)| Ok(self.meta_for(path, index)))
             .collect();
         futures::stream::iter(metas).boxed()
     }

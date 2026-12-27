@@ -1,20 +1,23 @@
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, DecimalType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::object_store::ObjectStore;
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
 
 use crate::arrow_conv::TypedArray;
 
 use super::RemoteLakeError;
 use super::executor::{
-    FormatAdapter, ParquetFormatAdapter, RemoteLakeExecutor, RemoteQueryBudget,
-    validate_single_table_query_ast, validate_sql_ident, validate_sql_predicate_clause,
+    AsOfQuerySpec, FormatAdapter, RemoteLakeExecutor, RemoteQueryBudget, SharedBudget, ranked_sql,
+    validate_sql_ident, validate_sql_predicate_clause,
 };
-use super::manifest::{RemoteLakeManifest, RemoteSegment};
+use super::manifest::{
+    ExpectedManifestPin, RemoteClearance, RemoteLakeManifest, RemoteSegment, RemoteVersionColumns,
+};
 use super::verified_store::{RemoteIoSnapshot, VerifiedRangeCache};
 
 const PARTITION_TABLE_NAME: &str = "__norn_part";
@@ -26,24 +29,21 @@ pub enum DecomposableAgg {
     SumInt64 { column: String },
     MinInt64 { column: String },
     MaxInt64 { column: String },
+    SumDecimal128 { column: String, scale: i8 },
+    MinDecimal128 { column: String, scale: i8 },
+    MaxDecimal128 { column: String, scale: i8 },
 }
 
 impl DecomposableAgg {
-    fn validate(&self) -> Result<(), RemoteLakeError> {
+    fn target(&self) -> Option<(&str, Option<i8>)> {
         match self {
-            Self::Count => Ok(()),
+            Self::Count => None,
             Self::SumInt64 { column } | Self::MinInt64 { column } | Self::MaxInt64 { column } => {
-                validate_sql_ident("column", column)
+                Some((column, None))
             }
-        }
-    }
-
-    fn sql_expr(&self) -> String {
-        match self {
-            Self::Count => "COUNT(*)".to_owned(),
-            Self::SumInt64 { column } => format!("SUM(\"{column}\")"),
-            Self::MinInt64 { column } => format!("MIN(\"{column}\")"),
-            Self::MaxInt64 { column } => format!("MAX(\"{column}\")"),
+            Self::SumDecimal128 { column, scale }
+            | Self::MinDecimal128 { column, scale }
+            | Self::MaxDecimal128 { column, scale } => Some((column, Some(*scale))),
         }
     }
 
@@ -53,34 +53,60 @@ impl DecomposableAgg {
             Self::SumInt64 { .. } => AggValue::SumInt64 { value: None },
             Self::MinInt64 { .. } => AggValue::MinInt64 { value: None },
             Self::MaxInt64 { .. } => AggValue::MaxInt64 { value: None },
+            Self::SumDecimal128 { scale, .. } => AggValue::SumDecimal128 {
+                value: None,
+                scale: *scale,
+            },
+            Self::MinDecimal128 { scale, .. } => AggValue::MinDecimal128 {
+                value: None,
+                scale: *scale,
+            },
+            Self::MaxDecimal128 { scale, .. } => AggValue::MaxDecimal128 {
+                value: None,
+                scale: *scale,
+            },
         }
     }
 
-    fn value_from_i64(&self, raw: Option<i64>) -> Result<AggValue, RemoteLakeError> {
-        match self {
-            Self::Count => {
-                let count = match raw {
-                    Some(v) => u64::try_from(v).map_err(|_err| {
-                        RemoteLakeError::FanOut(format!("negative COUNT partial value: {v}"))
-                    })?,
-                    None => 0,
-                };
-                Ok(AggValue::Count { value: count })
+    fn row_value(&self, array: TypedArray<'_>, row: usize) -> Result<AggValue, RemoteLakeError> {
+        let invalid = || RemoteLakeError::FanOut("aggregate column type mismatch".to_owned());
+        let integer = || {
+            let TypedArray::Int64(_) = array else {
+                return Err(invalid());
+            };
+            Ok(array.i64_value(row))
+        };
+        let decimal = |scale| {
+            let TypedArray::Decimal128(values) = array else {
+                return Err(invalid());
+            };
+            if values.scale() != scale {
+                return Err(invalid());
             }
-            Self::SumInt64 { .. } => Ok(AggValue::SumInt64 { value: raw }),
-            Self::MinInt64 { .. } => Ok(AggValue::MinInt64 { value: raw }),
-            Self::MaxInt64 { .. } => Ok(AggValue::MaxInt64 { value: raw }),
-        }
+            Ok((!array.is_null(row)).then(|| values.value(row)))
+        };
+        Ok(match self {
+            Self::Count => AggValue::Count { value: 1 },
+            Self::SumInt64 { .. } => AggValue::SumInt64 { value: integer()? },
+            Self::MinInt64 { .. } => AggValue::MinInt64 { value: integer()? },
+            Self::MaxInt64 { .. } => AggValue::MaxInt64 { value: integer()? },
+            Self::SumDecimal128 { scale, .. } => AggValue::SumDecimal128 {
+                value: decimal(*scale)?,
+                scale: *scale,
+            },
+            Self::MinDecimal128 { scale, .. } => AggValue::MinDecimal128 {
+                value: decimal(*scale)?,
+                scale: *scale,
+            },
+            Self::MaxDecimal128 { scale, .. } => AggValue::MaxDecimal128 {
+                value: decimal(*scale)?,
+                scale: *scale,
+            },
+        })
     }
 
-    const fn matches_value(&self, value: AggValue) -> bool {
-        matches!(
-            (self, value),
-            (Self::Count, AggValue::Count { .. })
-                | (Self::SumInt64 { .. }, AggValue::SumInt64 { .. })
-                | (Self::MinInt64 { .. }, AggValue::MinInt64 { .. })
-                | (Self::MaxInt64 { .. }, AggValue::MaxInt64 { .. })
-        )
+    fn matches_value(&self, value: AggValue) -> bool {
+        self.identity_value().combine(value).is_ok()
     }
 }
 
@@ -113,50 +139,141 @@ impl FanOutAggQuery {
         self
     }
 
-    fn validate(&self) -> Result<(), RemoteLakeError> {
-        self.agg.validate()?;
-        if let Some(col) = &self.group_by {
-            validate_sql_ident("group_by", col)?;
-        }
-        if let Some(pred) = &self.filter_sql
-            && !pred.trim().is_empty()
+    fn validate_schema(
+        &self,
+        schema: &Schema,
+        version: &RemoteVersionColumns,
+    ) -> Result<(), RemoteLakeError> {
+        let field = |name: &str| {
+            schema
+                .field_with_name(name)
+                .map_err(|err| RemoteLakeError::FanOut(err.to_string()))
+        };
+        let id = field(&version.object_id)?;
+        let seq = field(&version.commit_seq)?;
+        if !matches!(
+            id.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) || seq.data_type() != &DataType::UInt64
+            || seq.is_nullable()
+            || field(&version.tombstone)?.data_type() != &DataType::Boolean
         {
-            validate_sql_predicate_clause("filter_sql", pred)?;
+            return Err(RemoteLakeError::FanOut(
+                "invalid version columns".to_owned(),
+            ));
+        }
+        if let Some((name, scale)) = self.agg.target() {
+            let ty = field(name)?.data_type();
+            let valid = match scale {
+                None => ty == &DataType::Int64,
+                Some(expected) => {
+                    matches!(ty, DataType::Decimal128(_, actual) if *actual == expected)
+                }
+            };
+            if !valid {
+                return Err(RemoteLakeError::FanOut(format!(
+                    "incompatible aggregate column `{name}`: {ty}"
+                )));
+            }
         }
         Ok(())
     }
 
-    fn build_sql(&self) -> Result<String, RemoteLakeError> {
-        self.validate()?;
-        let where_clause = match &self.filter_sql {
-            Some(pred) if !pred.trim().is_empty() => format!(" WHERE ({pred})"),
-            Some(_) | None => String::new(),
+    fn build_sql(&self, manifest: &RemoteLakeManifest) -> Result<String, RemoteLakeError> {
+        let version = &manifest.version_columns;
+        validate_sql_ident("tombstone_column", &version.tombstone)?;
+        let value = match self.agg.target() {
+            Some((name, _)) => {
+                validate_sql_ident("column", name)?;
+                format!("\"{name}\"")
+            }
+            None => "1".to_owned(),
         };
-        let agg_expr = self.agg.sql_expr();
-        let sql = match &self.group_by {
-            Some(group_col) => format!(
-                "SELECT CAST(\"{group_col}\" AS VARCHAR) AS __grp, \
-                 CAST({agg_expr} AS BIGINT) AS __agg \
-                 FROM \"{PARTITION_TABLE_NAME}\"{where_clause} \
-                 GROUP BY \"{group_col}\""
-            ),
-            None => format!(
-                "SELECT CAST({agg_expr} AS BIGINT) AS __agg \
-                 FROM \"{PARTITION_TABLE_NAME}\"{where_clause}"
-            ),
+        let group = match &self.group_by {
+            Some(name) => {
+                validate_sql_ident("group_by", name)?;
+                format!(", CAST(\"{name}\" AS VARCHAR) AS __grp")
+            }
+            None => String::new(),
         };
-        validate_single_table_query_ast("fanout_sql", &sql, PARTITION_TABLE_NAME)?;
-        Ok(sql)
+        let predicate = self
+            .filter_sql
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or("true");
+        validate_sql_predicate_clause("filter_sql", predicate)?;
+        let projection = format!(
+            "\"{}\" AS __id, __norn_tie, CASE WHEN COALESCE(\"{}\", false) THEN false ELSE ({predicate}) END AS __live, {value} AS __agg{group}",
+            version.object_id, version.tombstone
+        );
+        let spec = AsOfQuerySpec {
+            table_name: PARTITION_TABLE_NAME.to_owned(),
+            object_id_column: version.object_id.clone(),
+            commit_seq_column: version.commit_seq.clone(),
+            tombstone_column: None,
+            tie_breaker_column: None,
+            select_sql: projection,
+            where_sql: None,
+            group_by_sql: None,
+            order_by_sql: None,
+        };
+        ranked_sql(&spec, manifest.snapshot.frontier_commit_seq, true)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AggValue {
-    Count { value: u64 },
-    SumInt64 { value: Option<i64> },
-    MinInt64 { value: Option<i64> },
-    MaxInt64 { value: Option<i64> },
+    Count {
+        value: u64,
+    },
+    SumInt64 {
+        value: Option<i64>,
+    },
+    MinInt64 {
+        value: Option<i64>,
+    },
+    MaxInt64 {
+        value: Option<i64>,
+    },
+    SumDecimal128 {
+        #[serde(with = "decimal_wire")]
+        value: Option<i128>,
+        scale: i8,
+    },
+    MinDecimal128 {
+        #[serde(with = "decimal_wire")]
+        value: Option<i128>,
+        scale: i8,
+    },
+    MaxDecimal128 {
+        #[serde(with = "decimal_wire")]
+        value: Option<i128>,
+        scale: i8,
+    },
+}
+
+mod decimal_wire {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: impl std::borrow::Borrow<Option<i128>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .borrow()
+            .as_ref()
+            .map(ToString::to_string)
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<i128>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|value| value.parse::<i128>().map_err(serde::de::Error::custom))
+            .transpose()
+    }
 }
 
 impl AggValue {
@@ -168,45 +285,85 @@ impl AggValue {
                 })?;
                 Ok(Self::Count { value: sum })
             }
-            (Self::SumInt64 { value: a }, Self::SumInt64 { value: b }) => {
-                let merged = match (a, b) {
-                    (Some(x), Some(y)) => Some(x.checked_add(y).ok_or_else(|| {
-                        RemoteLakeError::FanOut(
-                            "`SUM(i64)` overflow while merging partials".to_owned(),
-                        )
-                    })?),
-                    (Some(x), None) | (None, Some(x)) => Some(x),
-                    (None, None) => None,
-                };
-                Ok(Self::SumInt64 { value: merged })
-            }
-            (Self::MinInt64 { value: a }, Self::MinInt64 { value: b }) => {
-                let merged = match (a, b) {
-                    (Some(x), Some(y)) => Some(x.min(y)),
-                    (Some(x), None) | (None, Some(x)) => Some(x),
-                    (None, None) => None,
-                };
-                Ok(Self::MinInt64 { value: merged })
-            }
+            (Self::SumInt64 { value: a }, Self::SumInt64 { value: b }) => Ok(Self::SumInt64 {
+                value: combine_values(a, b, i64::checked_add)?,
+            }),
+            (Self::MinInt64 { value: a }, Self::MinInt64 { value: b }) => Ok(Self::MinInt64 {
+                value: combine_values(a, b, |x, y| Some(x.min(y)))?,
+            }),
             (Self::MaxInt64 { value: a }, Self::MaxInt64 { value: b }) => {
-                let merged = match (a, b) {
-                    (Some(x), Some(y)) => Some(x.max(y)),
-                    (Some(x), None) | (None, Some(x)) => Some(x),
-                    (None, None) => None,
-                };
-                Ok(Self::MaxInt64 { value: merged })
+                Ok(Self::MaxInt64 { value: a.max(b) })
             }
-            (left, right) => Err(RemoteLakeError::FanOut(format!(
-                "incompatible partial aggregate kinds: {left:?} vs {right:?}"
-            ))),
+            (
+                Self::SumDecimal128 { value: a, scale },
+                Self::SumDecimal128 {
+                    value: b,
+                    scale: other_scale,
+                },
+            ) if scale == other_scale => {
+                let value = combine_values(a, b, i128::checked_add)?;
+                if value.is_some_and(|sum| {
+                    !Decimal128Type::is_valid_decimal_precision(sum, Decimal128Type::MAX_PRECISION)
+                }) {
+                    return Err(RemoteLakeError::FanOut(
+                        "Decimal128 precision overflow".to_owned(),
+                    ));
+                }
+                Ok(Self::SumDecimal128 { value, scale })
+            }
+            (
+                Self::MinDecimal128 { value: a, scale },
+                Self::MinDecimal128 {
+                    value: b,
+                    scale: other_scale,
+                },
+            ) if scale == other_scale => Ok(Self::MinDecimal128 {
+                value: combine_values(a, b, |x, y| Some(x.min(y)))?,
+                scale,
+            }),
+            (
+                Self::MaxDecimal128 { value: a, scale },
+                Self::MaxDecimal128 {
+                    value: b,
+                    scale: other_scale,
+                },
+            ) if scale == other_scale => Ok(Self::MaxDecimal128 {
+                value: a.max(b),
+                scale,
+            }),
+            (
+                Self::Count { .. }
+                | Self::SumInt64 { .. }
+                | Self::MinInt64 { .. }
+                | Self::MaxInt64 { .. }
+                | Self::SumDecimal128 { .. }
+                | Self::MinDecimal128 { .. }
+                | Self::MaxDecimal128 { .. },
+                _,
+            ) => Err(RemoteLakeError::FanOut(
+                "incompatible aggregate kinds or scales".to_owned(),
+            )),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PartitionTask {
+fn combine_values<T>(
+    a: Option<T>,
+    b: Option<T>,
+    combine: impl FnOnce(T, T) -> Option<T>,
+) -> Result<Option<T>, RemoteLakeError> {
+    match (a, b) {
+        (Some(x), Some(y)) => combine(x, y)
+            .map(Some)
+            .ok_or_else(|| RemoteLakeError::FanOut("aggregate overflow".to_owned())),
+        (x, y) => Ok(x.or(y)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartitionTask<'a> {
     pub partition_id: u32,
-    pub segments: Vec<RemoteSegment>,
+    pub segments: &'a [RemoteSegment],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,7 +386,10 @@ pub struct MergedAggregate {
 }
 
 #[must_use]
-pub fn partition_segments(segments: &[RemoteSegment], max_partitions: u32) -> Vec<PartitionTask> {
+pub fn partition_segments(
+    segments: &[RemoteSegment],
+    max_partitions: u32,
+) -> Vec<PartitionTask<'_>> {
     if segments.is_empty() {
         return Vec::new();
     }
@@ -247,14 +407,16 @@ pub fn partition_segments(segments: &[RemoteSegment], max_partitions: u32) -> Ve
         let slice = segments.get(offset..end).unwrap_or_default();
         tasks.push(PartitionTask {
             partition_id: u32::try_from(idx).unwrap_or(u32::MAX),
-            segments: slice.to_vec(),
+            segments: slice,
         });
         offset = end;
     }
     tasks
 }
 
-pub fn merge_partials(partials: &[PartialAggregate]) -> Result<MergedAggregate, RemoteLakeError> {
+pub(super) fn merge_partials(
+    partials: &[PartialAggregate],
+) -> Result<MergedAggregate, RemoteLakeError> {
     let Some(first) = partials.first() else {
         return Err(RemoteLakeError::FanOut(
             "cannot merge empty partial aggregates".to_owned(),
@@ -323,20 +485,9 @@ pub fn merge_partials(partials: &[PartialAggregate]) -> Result<MergedAggregate, 
     })
 }
 
+#[derive(Debug)]
 pub struct FanOutCoordinator {
-    inner_store: Arc<dyn ObjectStore>,
-    cache: Arc<VerifiedRangeCache>,
-    budget: RemoteQueryBudget,
-    format_adapter: Arc<dyn FormatAdapter>,
-}
-
-impl fmt::Debug for FanOutCoordinator {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FanOutCoordinator")
-            .field("budget", &self.budget)
-            .field("format", &self.format_adapter.format_name())
-            .finish_non_exhaustive()
-    }
+    executor: RemoteLakeExecutor,
 }
 
 impl FanOutCoordinator {
@@ -345,12 +496,9 @@ impl FanOutCoordinator {
         cache: Arc<VerifiedRangeCache>,
         budget: RemoteQueryBudget,
     ) -> Result<Self, RemoteLakeError> {
-        Self::with_format_adapter(
-            inner_store,
-            cache,
-            budget,
-            Arc::new(ParquetFormatAdapter::default()),
-        )
+        Ok(Self {
+            executor: RemoteLakeExecutor::new(inner_store, cache, budget)?,
+        })
     }
 
     pub fn with_format_adapter(
@@ -359,169 +507,175 @@ impl FanOutCoordinator {
         budget: RemoteQueryBudget,
         format_adapter: Arc<dyn FormatAdapter>,
     ) -> Result<Self, RemoteLakeError> {
-        budget.validate()?;
         Ok(Self {
-            inner_store,
-            cache,
-            budget,
-            format_adapter,
+            executor: RemoteLakeExecutor::with_format_adapter(
+                inner_store,
+                cache,
+                budget,
+                format_adapter,
+            )?,
         })
     }
 
     pub async fn execute(
         &self,
         manifest: &RemoteLakeManifest,
+        pin: &ExpectedManifestPin,
+        clearance: &RemoteClearance,
         query: &FanOutAggQuery,
     ) -> Result<MergedAggregate, RemoteLakeError> {
-        manifest.validate()?;
-        query.validate()?;
-        let tasks = partition_segments(&manifest.segments, self.budget.max_concurrency);
-        if tasks.is_empty() {
-            return Err(RemoteLakeError::InvalidInput(
-                "manifest contains no segments for fan-out execution".to_owned(),
-            ));
-        }
-
-        let concurrency = usize::try_from(self.budget.max_concurrency.max(1)).unwrap_or(1);
-        let semaphore = Arc::new(Semaphore::new(concurrency));
-        let sql: Arc<str> = Arc::from(query.build_sql()?);
-        let mut handles = Vec::with_capacity(tasks.len());
-
-        for task in tasks {
-            let partition_id = task.partition_id;
-            let part_manifest = RemoteLakeManifest {
-                segments: task.segments,
-                ..manifest.clone()
-            };
-            let permit_pool = Arc::clone(&semaphore);
-            let input = WorkerInput {
-                partition_id,
-                store: Arc::clone(&self.inner_store),
-                cache: Arc::clone(&self.cache),
-                adapter: Arc::clone(&self.format_adapter),
-                budget: self.budget,
-                part_manifest,
-                query: query.clone(),
-                sql: Arc::clone(&sql),
-            };
-            let handle = tokio::spawn(Box::pin(async move {
-                let _permit = permit_pool.acquire_owned().await.map_err(|err| {
-                    RemoteLakeError::FanOut(format!(
-                        "partition {partition_id} semaphore closed: {err}"
-                    ))
-                })?;
-                run_partition_worker(input).await
-            }));
-            handles.push((partition_id, handle));
-        }
-
-        let partials = collect_all_or_fail_closed(handles).await?;
-        merge_partials(&partials)
+        let shared = self.executor.open(manifest, pin, clearance)?;
+        shared
+            .run(Box::pin(async {
+                let sql = query.build_sql(manifest)?;
+                let tasks =
+                    partition_segments(&manifest.segments, self.executor.budget().max_concurrency);
+                let concurrency = tasks.len();
+                let reservation = shared.reserve_groups();
+                let mut workers = stream::iter(tasks)
+                    .map(|task| {
+                        Box::pin(run_partition(
+                            &shared,
+                            task,
+                            query,
+                            &manifest.version_columns,
+                            &sql,
+                            &reservation,
+                        ))
+                    })
+                    .buffer_unordered(concurrency);
+                let mut partials = Vec::with_capacity(concurrency);
+                let mut ranges = Vec::with_capacity(concurrency);
+                while let Some(output) = workers.try_next().await? {
+                    if let Some(bounds) = output.bounds {
+                        ranges.push(bounds);
+                    }
+                    partials.push(output.partial);
+                }
+                ranges.sort_unstable();
+                if ranges
+                    .windows(2)
+                    .any(|pair| matches!(pair, [left, right] if left.1 >= right.0))
+                {
+                    return Err(RemoteLakeError::FanOut(
+                        "overlapping object ID ranges".to_owned(),
+                    ));
+                }
+                let mut merged = merge_partials(&partials)?;
+                merged.telemetry = shared.telemetry();
+                Ok(merged)
+            }))
+            .await
     }
 }
 
-struct WorkerInput {
-    partition_id: u32,
-    store: Arc<dyn ObjectStore>,
-    cache: Arc<VerifiedRangeCache>,
-    adapter: Arc<dyn FormatAdapter>,
-    budget: RemoteQueryBudget,
-    part_manifest: RemoteLakeManifest,
-    query: FanOutAggQuery,
-    sql: Arc<str>,
+struct PartitionOutput {
+    partial: PartialAggregate,
+    bounds: Option<(String, String)>,
 }
 
-async fn run_partition_worker(input: WorkerInput) -> Result<PartialAggregate, RemoteLakeError> {
-    let worker_budget = RemoteQueryBudget {
-        max_concurrency: 1,
-        ..input.budget
+async fn run_partition(
+    shared: &SharedBudget<'_>,
+    task: PartitionTask<'_>,
+    query: &FanOutAggQuery,
+    version: &RemoteVersionColumns,
+    sql: &str,
+    reservation: &MemoryReservation,
+) -> Result<PartitionOutput, RemoteLakeError> {
+    let (ctx, schema) = shared.table(task.segments, PARTITION_TABLE_NAME, 1).await?;
+    query.validate_schema(&schema, version)?;
+    let frame = ctx.sql(sql).await.map_err(|err| shared.error(&err))?;
+    let mut batches = frame
+        .execute_stream()
+        .await
+        .map_err(|err| shared.error(&err))?;
+    let mut output = PartitionOutput {
+        partial: PartialAggregate {
+            partition_id: task.partition_id,
+            agg: query.agg.clone(),
+            group_by: query.group_by.clone(),
+            groups: BTreeMap::new(),
+            telemetry: RemoteIoSnapshot::default(),
+        },
+        bounds: None,
     };
-    let executor = RemoteLakeExecutor::with_format_adapter(
-        input.store,
-        input.cache,
-        worker_budget,
-        input.adapter,
-    )?;
-    let result = executor
-        .execute_sql(&input.part_manifest, PARTITION_TABLE_NAME, &input.sql)
-        .await?;
-    let groups = decode_partial_batches(
-        &input.query.agg,
-        input.query.group_by.is_some(),
-        &result.batches,
-    )?;
-    Ok(PartialAggregate {
-        partition_id: input.partition_id,
-        agg: input.query.agg,
-        group_by: input.query.group_by,
-        groups,
-        telemetry: result.telemetry,
-    })
+    while let Some(batch) = batches.try_next().await.map_err(|err| shared.error(&err))? {
+        output.accumulate(&batch, reservation)?;
+    }
+    Ok(output)
 }
 
-async fn collect_all_or_fail_closed(
-    handles: Vec<(
-        u32,
-        tokio::task::JoinHandle<Result<PartialAggregate, RemoteLakeError>>,
-    )>,
-) -> Result<Vec<PartialAggregate>, RemoteLakeError> {
-    let mut partials = Vec::with_capacity(handles.len());
-    let mut iter = handles.into_iter();
-    while let Some((partition_id, handle)) = iter.next() {
-        match handle.await {
-            Ok(Ok(partial)) => partials.push(partial),
-            Ok(Err(err)) => {
-                for (_, remaining) in iter {
-                    remaining.abort();
+impl PartitionOutput {
+    fn include_id(&mut self, id: &str) {
+        match &mut self.bounds {
+            None => self.bounds = Some((id.to_owned(), id.to_owned())),
+            Some((low, high)) => {
+                if id < low.as_str() {
+                    id.clone_into(low);
                 }
-                return Err(err);
-            }
-            Err(join_err) => {
-                for (_, remaining) in iter {
-                    remaining.abort();
+                if id > high.as_str() {
+                    id.clone_into(high);
                 }
-                return Err(RemoteLakeError::FanOut(format!(
-                    "partition {partition_id} worker failed: {join_err}"
-                )));
             }
         }
     }
-    Ok(partials)
-}
 
-fn decode_partial_batches(
-    agg: &DecomposableAgg,
-    grouped: bool,
-    batches: &[RecordBatch],
-) -> Result<BTreeMap<Option<String>, AggValue>, RemoteLakeError> {
-    let mut groups: BTreeMap<Option<String>, AggValue> = BTreeMap::new();
-    for batch in batches {
-        if batch.num_rows() == 0 {
-            continue;
-        }
+    fn accumulate(
+        &mut self,
+        batch: &RecordBatch,
+        reservation: &MemoryReservation,
+    ) -> Result<(), RemoteLakeError> {
         let column = |name: &str| {
             batch
                 .column_by_name(name)
-                .map(|array| TypedArray::from_array(array.as_ref()))
+                .and_then(|array| TypedArray::from_array(array.as_ref()))
                 .ok_or_else(|| {
-                    RemoteLakeError::FanOut(format!("missing `{name}` column in partial batch"))
+                    RemoteLakeError::FanOut(format!("missing or unsupported `{name}` column"))
                 })
         };
-        let keys = if grouped { column("__grp")? } else { None };
+        let ids = column("__id")?;
+        let ties = column("__norn_tie")?;
+        let live = column("__live")?;
+        if !matches!((ties, live), (TypedArray::Bool(_), TypedArray::Bool(_))) {
+            return Err(RemoteLakeError::FanOut(
+                "expected boolean visibility columns".to_owned(),
+            ));
+        }
         let values = column("__agg")?;
+        let keys = self
+            .partial
+            .group_by
+            .as_ref()
+            .map(|_| column("__grp"))
+            .transpose()?;
         for row in 0..batch.num_rows() {
-            let group_key = keys.and_then(|col| col.str_value(row)).map(str::to_owned);
-            let raw_agg = values.and_then(|col| col.i64_value(row));
-            let val = agg.value_from_i64(raw_agg)?;
-            if let Some(acc) = groups.get_mut(&group_key) {
-                *acc = acc.combine(val)?;
+            let id = ids
+                .str_value(row)
+                .ok_or_else(|| RemoteLakeError::FanOut("missing object ID".to_owned()))?;
+            self.include_id(id);
+            if ties.bool_value(row) != Some(false) {
+                return Err(RemoteLakeError::FanOut(
+                    "ambiguous latest version".to_owned(),
+                ));
+            }
+            if live.bool_value(row) != Some(true) {
+                continue;
+            }
+            let key = keys.and_then(|col| col.str_value(row)).map(str::to_owned);
+            let value = self.partial.agg.row_value(values, row)?;
+            if let Some(acc) = self.partial.groups.get_mut(&key) {
+                *acc = acc.combine(value)?;
             } else {
-                groups.insert(group_key, val);
+                let bytes = size_of::<(Option<String>, AggValue)>()
+                    .saturating_add(key.as_ref().map_or(0, String::len));
+                reservation
+                    .try_grow(bytes.saturating_mul(2))
+                    .map_err(|err| RemoteLakeError::Query(err.to_string()))?;
+                self.partial
+                    .groups
+                    .insert(key, self.partial.agg.identity_value().combine(value)?);
             }
         }
+        Ok(())
     }
-    if !grouped && groups.is_empty() {
-        groups.insert(None, agg.identity_value());
-    }
-    Ok(groups)
 }

@@ -1,8 +1,8 @@
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::TableParquetOptions;
 use datafusion::datasource::file_format::FileFormat;
@@ -11,25 +11,28 @@ use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
 use datafusion::error::DataFusionError;
-use datafusion::execution::memory_pool::GreedyMemoryPool;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::object_store::ObjectStore;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, Query, SetExpr, Statement, TableFactor, Visit as _, Visitor,
+    visit_expressions,
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
+use futures::TryStreamExt as _;
 use serde::{Deserialize, Serialize};
 
 use crate::sql_guard::check_read_only_statements;
 
-use super::manifest::{RemoteLakeManifest, RemoteSnapshotPin};
+use super::RemoteLakeError;
+use super::manifest::{ExpectedManifestPin, RemoteClearance, RemoteLakeManifest, RemoteSegment};
 use super::verified_store::{
     AuthenticatedLakeStore, RemoteIoSnapshot, RemoteIoTelemetry, VerifiedRangeCache,
 };
-use super::{RemoteLakeError, sha256_hex};
 
 pub const DEFAULT_MEMORY_POOL_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_BYTES_FETCHED: u64 = 64 * 1024 * 1024;
@@ -157,6 +160,14 @@ pub fn build_as_of_sql(
     spec: &AsOfQuerySpec,
     frontier_commit_seq: u64,
 ) -> Result<String, RemoteLakeError> {
+    ranked_sql(spec, frontier_commit_seq, false)
+}
+
+pub(super) fn ranked_sql(
+    spec: &AsOfQuerySpec,
+    frontier_commit_seq: u64,
+    detect_ties: bool,
+) -> Result<String, RemoteLakeError> {
     validate_sql_ident("table_name", &spec.table_name)?;
     if spec.table_name.eq_ignore_ascii_case("__norn_ranked")
         || spec.table_name.eq_ignore_ascii_case("__norn_as_of")
@@ -166,7 +177,9 @@ pub fn build_as_of_sql(
             spec.table_name
         )));
     }
-    validate_sql_ident("object_id_column", &spec.object_id_column)?;
+    if spec.object_id_column != ":id" {
+        validate_sql_ident("object_id_column", &spec.object_id_column)?;
+    }
     validate_sql_ident("commit_seq_column", &spec.commit_seq_column)?;
     if let Some(tomb) = &spec.tombstone_column {
         validate_sql_ident("tombstone_column", tomb)?;
@@ -204,11 +217,20 @@ pub fn build_as_of_sql(
         }
         Some(_) | None => String::new(),
     };
+    let tie_check = if detect_ties {
+        format!(
+            ", COUNT(*) OVER (PARTITION BY \"{obj}\", \"{seq}\") > 1 AS __norn_tie",
+            seq = spec.commit_seq_column,
+            obj = spec.object_id_column
+        )
+    } else {
+        String::new()
+    };
     let sql = format!(
         "WITH __norn_ranked AS (\n\
             SELECT *, ROW_NUMBER() OVER (\n\
                 PARTITION BY \"{obj}\" ORDER BY \"{seq}\" DESC{tie_order}\n\
-            ) AS __norn_rn\n\
+            ) AS __norn_rn{tie_check}\n\
             FROM \"{table}\"\n\
             WHERE \"{seq}\" <= {frontier_commit_seq}\n\
         ),\n\
@@ -293,122 +315,217 @@ impl RemoteLakeExecutor {
         self.cumulative_telemetry.snapshot()
     }
 
-    pub async fn execute_sql(
+    pub(super) async fn execute_sql(
         &self,
         manifest: &RemoteLakeManifest,
+        pin: &ExpectedManifestPin,
+        clearance: &RemoteClearance,
         table_name: &str,
         sql: &str,
     ) -> Result<RemoteQueryResult, RemoteLakeError> {
-        manifest.validate()?;
-        validate_sql_ident("table_name", table_name)?;
-        enforce_read_only_sql(sql)?;
-        if manifest.segments.is_empty() {
-            return Err(RemoteLakeError::InvalidInput(
-                "manifest contains no segments to query".to_owned(),
-            ));
-        }
-
-        let query_telemetry = Arc::new(RemoteIoTelemetry::new());
-        let auth_store = Arc::new(AuthenticatedLakeStore::from_manifest(
-            Arc::clone(&self.inner_store),
-            manifest,
-            Arc::clone(&self.cache),
-            Arc::clone(&query_telemetry),
-            self.budget.max_bytes_fetched,
-        )?);
-        let started = Instant::now();
-        let deadline = Duration::from_millis(self.budget.max_elapsed_ms);
-        let run_future =
-            Box::pin(self.run_query_inner(manifest, table_name, sql, auth_store, &query_telemetry));
-        let outcome = tokio::time::timeout(deadline, run_future).await;
-        let query_snapshot = query_telemetry.snapshot();
-        self.cumulative_telemetry.merge_snapshot(query_snapshot);
-
-        match outcome {
-            Err(_elapsed) => Err(RemoteLakeError::Timeout {
-                max_elapsed_ms: self.budget.max_elapsed_ms,
-            }),
-            Ok(Err(err)) => Err(err),
-            Ok(Ok(batches)) => {
-                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                Ok(RemoteQueryResult {
-                    batches,
-                    telemetry: query_snapshot,
-                    elapsed_ms,
-                })
-            }
-        }
+        let query = self.open(manifest, pin, clearance)?;
+        let outcome = query
+            .run(Box::pin(async {
+                validate_sql_ident("table_name", table_name)?;
+                enforce_read_only_sql(sql)?;
+                let partitions = usize::try_from(self.budget.max_concurrency).unwrap_or(1);
+                let (ctx, _) = query
+                    .table(&manifest.segments, table_name, partitions)
+                    .await?;
+                let frame = ctx.sql(sql).await.map_err(|err| query.error(&err))?;
+                let mut stream = frame
+                    .execute_stream()
+                    .await
+                    .map_err(|err| query.error(&err))?;
+                let reservation = MemoryConsumer::new("remote query results")
+                    .register(&query.runtime.memory_pool);
+                let mut batches = Vec::new();
+                while let Some(batch) = stream.try_next().await.map_err(|err| query.error(&err))? {
+                    reservation
+                        .try_grow(batch.get_array_memory_size())
+                        .map_err(|err| {
+                            RemoteLakeError::Query(format!("result memory limit: {err}"))
+                        })?;
+                    batches.push(batch);
+                }
+                Ok(batches)
+            }))
+            .await;
+        let telemetry = query.telemetry();
+        self.cumulative_telemetry.merge_snapshot(telemetry);
+        Ok(RemoteQueryResult {
+            batches: outcome?,
+            telemetry,
+            elapsed_ms: u64::try_from(query.store.started.elapsed().as_millis())
+                .unwrap_or(u64::MAX),
+        })
     }
 
     pub async fn query_as_of_telemetry(
         &self,
         manifest: &RemoteLakeManifest,
+        pin: &ExpectedManifestPin,
+        clearance: &RemoteClearance,
         spec: &AsOfQuerySpec,
     ) -> Result<RemoteQueryResult, RemoteLakeError> {
+        let columns = &manifest.version_columns;
+        if spec.object_id_column != columns.object_id
+            || spec.commit_seq_column != columns.commit_seq
+            || spec.tombstone_column.as_deref() != Some(columns.tombstone.as_str())
+        {
+            return Err(RemoteLakeError::InvalidInput(
+                "as-of columns do not match the manifest".to_owned(),
+            ));
+        }
         let sql = build_as_of_sql(spec, manifest.snapshot.frontier_commit_seq)?;
-        self.execute_sql(manifest, &spec.table_name, &sql).await
+        self.execute_sql(manifest, pin, clearance, &spec.table_name, &sql)
+            .await
     }
 
-    async fn run_query_inner(
+    pub(super) fn open(
         &self,
         manifest: &RemoteLakeManifest,
-        table_name: &str,
-        sql: &str,
-        auth_store: Arc<AuthenticatedLakeStore>,
-        query_telemetry: &RemoteIoTelemetry,
-    ) -> Result<Vec<RecordBatch>, RemoteLakeError> {
-        let ctx = self.build_session_context(&manifest.snapshot, auth_store)?;
-        let store_url = scoped_store_url(&manifest.snapshot);
-        let table_paths = manifest_listing_urls(&store_url, manifest)?;
-        let file_format = self.format_adapter.build_file_format(&ctx.copied_config());
-        let listing_options = ListingOptions::new(file_format)
-            .with_file_extension(self.format_adapter.file_extension());
-        let state = ctx.state();
-        let config = ListingTableConfig::new_with_multi_paths(table_paths)
-            .with_listing_options(listing_options)
-            .infer_schema(&state)
-            .await
-            .map_err(|err| classify_datafusion_error(&err, query_telemetry.snapshot()))?;
-        let table = ListingTable::try_new(config)
-            .map_err(|err| classify_datafusion_error(&err, query_telemetry.snapshot()))?;
-        let _prev = ctx
-            .register_table(table_name, Arc::new(table))
-            .map_err(|err| classify_datafusion_error(&err, query_telemetry.snapshot()))?;
-        let frame = ctx
-            .sql(sql)
-            .await
-            .map_err(|err| classify_datafusion_error(&err, query_telemetry.snapshot()))?;
-        frame
-            .collect()
-            .await
-            .map_err(|err| classify_datafusion_error(&err, query_telemetry.snapshot()))
+        pin: &ExpectedManifestPin,
+        clearance: &RemoteClearance,
+    ) -> Result<SharedBudget<'_>, RemoteLakeError> {
+        let store = AuthenticatedLakeStore::from_manifest(
+            Arc::clone(&self.inner_store),
+            manifest,
+            pin,
+            clearance,
+            Arc::clone(&self.cache),
+            self.budget,
+        )?;
+        if manifest.segments.is_empty() {
+            return Err(RemoteLakeError::InvalidInput(
+                "manifest contains no segments to query".to_owned(),
+            ));
+        }
+        let store_url = format!("norn-lake://lake-{}/", pin.manifest_sha256);
+        let url = ObjectStoreUrl::parse(&store_url)
+            .map_err(|err| RemoteLakeError::Query(err.to_string()))?;
+        let runtime = query_runtime(store.memory_pool())?;
+        let store = Arc::new(store);
+        let registered: Arc<dyn ObjectStore> = Arc::<AuthenticatedLakeStore>::clone(&store);
+        let _prev = runtime.register_object_store(url.as_ref(), registered);
+        Ok(SharedBudget {
+            store,
+            runtime,
+            store_url,
+            max_elapsed_ms: self.budget.max_elapsed_ms,
+            adapter: self.format_adapter.as_ref(),
+        })
+    }
+}
+
+pub(super) fn query_runtime(
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<Arc<RuntimeEnv>, RemoteLakeError> {
+    RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(pool))
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .with_metadata_cache_limit(0)
+        .build_arc()
+        .map_err(|err| RemoteLakeError::Query(err.to_string()))
+}
+
+pub(super) struct SharedBudget<'a> {
+    store: Arc<AuthenticatedLakeStore>,
+    max_elapsed_ms: u64,
+    runtime: Arc<RuntimeEnv>,
+    store_url: String,
+    adapter: &'a dyn FormatAdapter,
+}
+
+impl Drop for SharedBudget<'_> {
+    fn drop(&mut self) {
+        self.store.cancel();
+    }
+}
+
+impl SharedBudget<'_> {
+    pub(super) fn telemetry(&self) -> RemoteIoSnapshot {
+        self.store.telemetry().snapshot()
     }
 
-    fn build_session_context(
+    pub(super) fn error(&self, err: &DataFusionError) -> RemoteLakeError {
+        classify_datafusion_error(err, self.telemetry())
+    }
+
+    pub(super) fn reserve_groups(&self) -> MemoryReservation {
+        MemoryConsumer::new("remote aggregate groups").register(&self.runtime.memory_pool)
+    }
+
+    pub(super) async fn run<T>(
         &self,
-        snapshot: &RemoteSnapshotPin,
-        auth_store: Arc<AuthenticatedLakeStore>,
-    ) -> Result<SessionContext, RemoteLakeError> {
-        let pool_bytes = usize::try_from(self.budget.memory_pool_bytes).unwrap_or(usize::MAX);
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_bytes)))
-            .build_arc()
-            .map_err(|err| RemoteLakeError::Query(err.to_string()))?;
-        let target_partitions = usize::try_from(self.budget.max_concurrency.max(1)).unwrap_or(1);
+        work: impl Future<Output = Result<T, RemoteLakeError>>,
+    ) -> Result<T, RemoteLakeError> {
+        let result = tokio::time::timeout(self.store.remaining()?, work)
+            .await
+            .map_err(|_elapsed| RemoteLakeError::Timeout {
+                max_elapsed_ms: self.max_elapsed_ms,
+            })?;
+        self.store.remaining()?;
+        result
+    }
+
+    pub(super) async fn table(
+        &self,
+        segments: &[RemoteSegment],
+        table_name: &str,
+        target_partitions: usize,
+    ) -> Result<(SessionContext, SchemaRef), RemoteLakeError> {
         let mut cfg = SessionConfig::new()
             .with_target_partitions(target_partitions)
             .with_batch_size(1024)
             .with_information_schema(false);
-        cfg.options_mut().execution.parquet.schema_force_view_types = false;
-        cfg.options_mut().execution.parquet.pushdown_filters = true;
-        cfg.options_mut().execution.parquet.reorder_filters = true;
-        cfg.options_mut().execution.parquet.metadata_size_hint =
-            usize::try_from(DEFAULT_PARQUET_METADATA_HINT_BYTES).ok();
-        let ctx = SessionContext::new_with_config_rt(cfg, runtime);
-        let store_url = ObjectStoreUrl::parse(scoped_store_url(snapshot))
-            .map_err(|err| RemoteLakeError::Query(err.to_string()))?;
-        let _prev = ctx.register_object_store(store_url.as_ref(), auth_store);
-        Ok(ctx)
+        let parquet = &mut cfg.options_mut().execution.parquet;
+        parquet.schema_force_view_types = false;
+        parquet.pushdown_filters = true;
+        parquet.reorder_filters = true;
+        parquet.metadata_size_hint = usize::try_from(DEFAULT_PARQUET_METADATA_HINT_BYTES).ok();
+        let format = self.adapter.build_file_format(&cfg);
+        let options =
+            ListingOptions::new(format).with_file_extension(self.adapter.file_extension());
+        let ctx = SessionContext::new_with_config_rt(cfg, Arc::clone(&self.runtime));
+        let state = ctx.state();
+        let mut paths = Vec::with_capacity(segments.len());
+        let mut schema: Option<SchemaRef> = None;
+        for segment in segments {
+            let path = ListingTableUrl::parse(format!("{}{}", self.store_url, segment.object_path))
+                .map_err(|err| RemoteLakeError::Query(err.to_string()))?;
+            if path.prefix().as_ref() != segment.object_path {
+                return Err(RemoteLakeError::InvalidInput(
+                    "ambiguous segment URL".to_owned(),
+                ));
+            }
+            let inferred = options
+                .infer_schema(&state, &path)
+                .await
+                .map_err(|err| self.error(&err))?;
+            if schema
+                .as_ref()
+                .is_some_and(|first| first.fields() != inferred.fields())
+            {
+                return Err(RemoteLakeError::InvalidInput(
+                    "incompatible segment schemas".to_owned(),
+                ));
+            }
+            schema = Some(inferred);
+            paths.push(path);
+        }
+        let schema =
+            schema.ok_or_else(|| RemoteLakeError::InvalidInput("empty partition".to_owned()))?;
+        let config = ListingTableConfig::new_with_multi_paths(paths)
+            .with_listing_options(options)
+            .with_schema(Arc::clone(&schema));
+        let table = ListingTable::try_new(config).map_err(|err| self.error(&err))?;
+        let _prev = ctx
+            .register_table(table_name, Arc::new(table))
+            .map_err(|err| self.error(&err))?;
+        Ok((ctx, schema))
     }
 }
 
@@ -563,6 +680,19 @@ pub(crate) fn validate_sql_predicate_clause(
             "`{label}` must not alter FROM targets"
         )));
     };
+    if !select.named_window.is_empty()
+        || visit_expressions(&select.selection, |expr| {
+            if matches!(expr, Expr::Function(function) if function.over.is_some()) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })
+        .is_break()
+    {
+        return Err(RemoteLakeError::ReadOnlyViolation(format!(
+            "`{label}` must not contain window functions"
+        )));
+    }
     let valid_sentinel = matches!(
         select.selection.as_ref(),
         Some(Expr::BinaryOp {
@@ -743,65 +873,6 @@ fn validate_as_of_query_ast(sql: &str) -> Result<(), RemoteLakeError> {
         ));
     }
     ensure_single_table_no_subqueries("as_of_sql", &query, "__norn_as_of")
-}
-
-pub(crate) fn validate_single_table_query_ast(
-    label: &str,
-    sql: &str,
-    allowed_table: &str,
-) -> Result<(), RemoteLakeError> {
-    enforce_read_only_sql(sql)?;
-    let query = parse_single_query(label, sql)?;
-    if query.with.is_some()
-        || query.order_by.is_some()
-        || query.limit_clause.is_some()
-        || query.fetch.is_some()
-        || !query.locks.is_empty()
-    {
-        return Err(RemoteLakeError::ReadOnlyViolation(format!(
-            "`{label}` must be a single unnested SELECT query"
-        )));
-    }
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return Err(RemoteLakeError::ReadOnlyViolation(format!(
-            "`{label}` must not contain set operations"
-        )));
-    };
-    let [from] = select.from.as_slice() else {
-        return Err(RemoteLakeError::ReadOnlyViolation(format!(
-            "`{label}` must read exclusively from `{allowed_table}`"
-        )));
-    };
-    if !from.joins.is_empty() || select.having.is_some() || select.qualify.is_some() {
-        return Err(RemoteLakeError::ReadOnlyViolation(format!(
-            "`{label}` must not add joins, HAVING, or QUALIFY clauses"
-        )));
-    }
-    ensure_single_table_no_subqueries(label, &query, allowed_table)
-}
-
-fn scoped_store_url(snapshot: &RemoteSnapshotPin) -> String {
-    let material = format!(
-        "{}\0{}\0{}",
-        snapshot.org_id, snapshot.environment_id, snapshot.world
-    );
-    let digest = sha256_hex(material.as_bytes());
-    let short = digest.get(..16).unwrap_or(digest.as_str());
-    format!("norn-lake://lake-{short}/")
-}
-
-fn manifest_listing_urls(
-    store_url: &str,
-    manifest: &RemoteLakeManifest,
-) -> Result<Vec<ListingTableUrl>, RemoteLakeError> {
-    manifest
-        .segments
-        .iter()
-        .map(|segment| {
-            let full = format!("{store_url}{}", segment.object_path);
-            ListingTableUrl::parse(full).map_err(|err| RemoteLakeError::Query(err.to_string()))
-        })
-        .collect()
 }
 
 fn classify_datafusion_error(

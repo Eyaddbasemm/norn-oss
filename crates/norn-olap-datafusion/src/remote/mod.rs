@@ -18,11 +18,12 @@ pub use executor::{
 };
 pub use fanout::{
     AggValue, DecomposableAgg, FanOutAggQuery, FanOutCoordinator, MergedAggregate,
-    PartialAggregate, PartitionTask, merge_partials, partition_segments,
+    PartialAggregate, PartitionTask, partition_segments,
 };
 pub use manifest::{
-    DEFAULT_BLOCK_SIZE, LAKE_MANIFEST_FORMAT, LoadedManifest, RemoteBlockIndex, RemoteLakeManifest,
-    RemoteSegment, RemoteSnapshotPin, advance_manifest, load_manifest, manifest_object_path,
+    DEFAULT_BLOCK_SIZE, ExpectedManifestPin, LAKE_MANIFEST_FORMAT, LoadedManifest,
+    RemoteBlockIndex, RemoteClearance, RemoteLakeManifest, RemoteSegment, RemoteSnapshotPin,
+    RemoteVersionColumns, SegmentMetadata, advance_manifest, load_manifest, manifest_object_path,
     publish_parquet_segment, segment_object_path,
 };
 pub use verified_store::{
@@ -34,6 +35,8 @@ const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteLakeError {
     InvalidInput(String),
+    PinMismatch,
+    ClearanceDenied,
     ManifestNotFound(String),
     ManifestConflict {
         path: String,
@@ -64,6 +67,8 @@ impl fmt::Display for RemoteLakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(msg) => write!(f, "invalid remote lake input: {msg}"),
+            Self::PinMismatch => write!(f, "remote snapshot does not match the expected pin"),
+            Self::ClearanceDenied => write!(f, "insufficient remote lake clearance"),
             Self::ManifestNotFound(path) => write!(f, "remote lake manifest not found: {path}"),
             Self::ManifestConflict { path, detail } => {
                 write!(f, "remote lake manifest CAS conflict at `{path}`: {detail}")
