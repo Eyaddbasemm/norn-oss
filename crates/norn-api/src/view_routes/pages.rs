@@ -4,10 +4,10 @@ use norn_cell::disclosure::ReadMarkings;
 use norn_checker::ifc::v2::lattice::LabelCatalog;
 use norn_ir::entity_v2::object::PropertyId;
 use norn_ir::v2::{label::LabelSet, ty::CoreType, view::ViewIrV2};
-use norn_olap_datafusion::snapshot_bus::{
-    ArrowSnapshotBus, SnapshotTable, label_flows_to, label_flows_to_with_catalog, label_join,
+use norn_olap_datafusion::snapshot_bus::{label_flows_to_with_catalog, label_join};
+use norn_olap_datafusion::v2_view::{
+    ClosedParts, PagedView, RuntimePage, charge_projection, closed_parts,
 };
-use norn_olap_datafusion::v2_view::{ClosedParts, PagedView, closed_parts, view_table_labelled};
 use serde_json::Value;
 
 use super::{DynamicMarkings, ViewObjectDescriptor, referenced_properties, view_refusal};
@@ -44,18 +44,24 @@ impl<'a> PageScan<'a> {
         Ok(Self { view, query })
     }
 
-    pub(super) fn consume(mut self, page: &ArrowSnapshotBus) -> Result<Self, Refusal> {
+    pub(super) fn consume(
+        mut self,
+        scope: &str,
+        version: u64,
+        labels: &Labels,
+        page: &RuntimePage<'_>,
+    ) -> Result<Self, Refusal> {
         self.query = self
             .query
-            .consume(page)
+            .consume_runtime(scope, version, page, Some(&labels.catalog))
             .map_err(|err| view_refusal(&self.view.view_id, err))?;
         Ok(self)
     }
 
     pub(super) fn finish(self) -> Result<Rows, Refusal> {
         self.query
-            .finish()
-            .and_then(|answer| answer.json_rows())
+            .finish_json()
+            .map(|answer| answer.rows)
             .map_err(|err| view_refusal(&self.view.view_id, err))
     }
 }
@@ -96,33 +102,12 @@ impl Budget {
     fn charge_projection(
         &mut self,
         columns: &[(String, CoreType, LabelSet)],
-        rows: &[norn_ir::RuntimeObject],
+        rows: &[(&norn_ir::RuntimeObject, LabelSet)],
         clearance: &LabelSet,
         catalog: Option<&LabelCatalog>,
     ) -> Result<(), Refusal> {
-        let readable = columns
-            .iter()
-            .filter(|(_, _, label)| match catalog {
-                Some(catalog) => label_flows_to_with_catalog(label, clearance, catalog),
-                None => label_flows_to(label, clearance),
-            })
-            .map(|(name, _, _)| name)
-            .collect::<Vec<_>>();
-        for row in rows {
-            let visible: BTreeMap<_, _> = readable
-                .iter()
-                .filter_map(|&name| row.get(name).map(|value| (name, value)))
-                .collect();
-            let encoded = norn_ir::canonical::canonical_json_of(&visible)
-                .map_err(|_invalid| aggregate_bound_exceeded())?;
-            let size =
-                u64::try_from(encoded.len()).map_err(|_overflow| aggregate_bound_exceeded())?;
-            self.bytes = self
-                .bytes
-                .checked_sub(size)
-                .ok_or_else(aggregate_bound_exceeded)?;
-        }
-        Ok(())
+        charge_projection(&mut self.bytes, columns, rows, clearance, catalog)
+            .ok_or_else(aggregate_bound_exceeded)
     }
 }
 
@@ -347,12 +332,12 @@ impl Labels {
             .map(|closed| closed == ClosedParts::default())
     }
 
-    pub(super) fn table(
+    pub(super) fn table<'a>(
         &self,
         view: &ViewIrV2,
-        scanned: &[SourceRow],
+        scanned: &'a [SourceRow],
         budget: &mut Budget,
-    ) -> Result<SnapshotTable, Refusal> {
+    ) -> Result<RuntimePage<'a>, Refusal> {
         let needed = referenced_properties(view);
         let columns: Vec<(String, CoreType, LabelSet)> = self
             .types
@@ -367,36 +352,29 @@ impl Labels {
                 ))
             })
             .collect();
-        let mut row_labels = Vec::with_capacity(scanned.len());
-        let mut raw_rows = Vec::with_capacity(scanned.len());
+        let mut rows = Vec::with_capacity(scanned.len());
         for (values, markings) in scanned {
             let label = self.row_label(markings.as_ref());
             if self.shows(&label) {
-                row_labels.push(label);
-                raw_rows.push(
-                    columns
-                        .iter()
-                        .filter_map(|(name, _, _)| {
-                            values.get(name).map(|value| (name.clone(), value.clone()))
-                        })
-                        .collect(),
-                );
+                rows.push((values, label));
             }
         }
-        budget.charge_projection(&columns, &raw_rows, &self.reading, Some(&self.catalog))?;
-        view_table_labelled(&view.from.0, row_labels, &columns, &raw_rows)
+        budget.charge_projection(&columns, &rows, &self.reading, Some(&self.catalog))?;
+        RuntimePage::new(&view.from.0, columns, rows)
             .map_err(|error| view_refusal(&view.view_id, error))
     }
 
     pub(super) fn read(
         &self,
         view: &ViewIrV2,
-        page: &ArrowSnapshotBus,
+        scope: &str,
+        version: u64,
+        page: &RuntimePage<'_>,
         limit: Option<u32>,
     ) -> Result<Rows, Refusal> {
-        page.query_view_with_declassify(view, &self.reading, &self.declassify, limit)
-            .and_then(|answered| answered.json_rows())
-            .map_err(|error| view_refusal(&view.view_id, error))
+        PageScan::new(view, self, limit)?
+            .consume(scope, version, self, page)?
+            .finish()
     }
 }
 
@@ -441,9 +419,8 @@ mod tests {
             ("a".to_owned(), text.clone(), clear.clone()),
             ("b".to_owned(), text, marked),
         ];
-        let rows = [serde_json::from_value(
-            json!({"a":"é","b":"protected","c":"unselected"}),
-        )?];
+        let row = serde_json::from_value(json!({"a":"é","b":"protected","c":"unselected"}))?;
+        let rows = [(&row, LabelSet::default())];
         budget.bytes = u64::try_from(r#"{"a":"é"}"#.len())?;
         budget
             .charge_projection(&fields, &rows, &clear, None)

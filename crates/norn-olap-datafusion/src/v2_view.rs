@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use datafusion::arrow::array::{ArrayRef, BooleanArray, Decimal128Array, Int64Array, StringArray};
@@ -26,9 +27,17 @@ use crate::snapshot_bus::{
     ArrowSnapshotBus, BusError, ColumnValues, SnapshotColumn, SnapshotTable,
 };
 
+mod budget;
+mod direct;
 mod grouped;
 #[path = "v2_view_ifc.rs"]
 mod ifc;
+#[cfg(test)]
+mod parity;
+mod top;
+
+pub use budget::charge_projection;
+pub use direct::{JsonViewRows, RuntimePage};
 pub use grouped::PagedView;
 pub use ifc::{ClosedParts, closed_parts};
 
@@ -59,20 +68,7 @@ impl ViewRows {
             .map(|index| {
                 cols.iter()
                     .map(|&(name, typed)| {
-                        let json = match cell_typed(name, typed, index, None)? {
-                            Cell::Null => serde_json::Value::Null,
-                            Cell::Bool(flag) => flag.into(),
-                            Cell::Int(number) => number.into(),
-                            Cell::Text(text) => text.into(),
-                            Cell::Date(date) => date.to_string().into(),
-                            Cell::Instant(nanos) => canonical_instant_nanos(nanos)
-                                .ok_or_else(|| mismatch(name, "instant"))?
-                                .into(),
-                            Cell::Dec(mantissa, scale) => Dec::new(mantissa, scale)
-                                .ok_or_else(|| mismatch(name, "decimal"))?
-                                .to_string()
-                                .into(),
-                        };
+                        let json = cell_typed(name, typed, index, None)?.into_json(name)?;
                         Ok((name.clone(), json))
                     })
                     .collect()
@@ -135,10 +131,7 @@ pub fn view_table_labelled(
                 ColumnValues::Decimal {
                     precision: DECIMAL_PRECISION,
                     scale: i8::try_from(scale).map_err(|_big| mismatch(property, "scale"))?,
-                    values: pack_column(rows, property, |value| {
-                        let dec = Dec::parse(&value.as_decimal()?.to_string())?;
-                        rescale(dec.mantissa(), dec.scale(), scale)
-                    })?,
+                    values: pack_column(rows, property, |value| stored_decimal(value, scale))?,
                 }
             }
             CoreType::Text { .. } | CoreType::Enum { .. } | CoreType::Currency => {
@@ -269,12 +262,12 @@ impl ArrowSnapshotBus {
         let (version, label, kept) = plan.rows(self, scope_key, clearance, declassify_rules)?;
         let rows = if grouped(view) {
             let mut groups = grouped::Groups::new(view, kept.len().max(1))?;
-            groups.extend(view, kept)?;
-            groups.project(&plan)?
+            groups.extend(view, &kept)?;
+            groups.project(&plan).collect::<Result<_, _>>()?
         } else {
             let mut scratch = EvalScratch::new();
             kept.iter()
-                .map(|row| output(view, &plan.computed, row, None, &mut scratch))
+                .map(|row| output(&plan, row, None, &mut scratch))
                 .collect::<Result<_, _>>()?
         };
         let result = finish(view, rows, limit, version, label)?;
@@ -329,6 +322,7 @@ struct Prepared<'a> {
     view: &'a ViewIrV2,
     filter: Option<Arc<Program>>,
     computed: BTreeMap<usize, Arc<Program>>,
+    decimal_bounds: Vec<Option<RangeInclusive<i128>>>,
     properties: BTreeSet<PropertyId>,
 }
 impl<'a> Prepared<'a> {
@@ -374,9 +368,25 @@ impl<'a> Prepared<'a> {
             view,
             filter,
             computed,
+            decimal_bounds: view
+                .select
+                .iter()
+                .map(|column| decimal_bounds(&column.ty))
+                .collect(),
             properties,
         })
     }
+
+    fn keep(&self, row: &Row, scratch: &mut EvalScratch) -> Result<bool, ViewError> {
+        let Some(filter) = &self.filter else {
+            return Ok(true);
+        };
+        let Value::Bool(flag) = run(filter, row, scratch)? else {
+            return Err(mismatch("filter", "a boolean"));
+        };
+        Ok(flag)
+    }
+
     fn rows(
         &self,
         bus: &ArrowSnapshotBus,
@@ -384,27 +394,12 @@ impl<'a> Prepared<'a> {
         clearance: &LabelSet,
         declassify_rules: &BTreeMap<String, LabelSet>,
     ) -> Result<(u64, LabelSet, Vec<Row>), ViewError> {
-        let Self {
-            view,
-            filter,
-            computed,
-            properties,
-        } = self;
-        let table = view.from.0.as_str();
+        let properties = &self.properties;
+        let table = self.view.from.0.as_str();
         let mut scratch = EvalScratch::new();
         Ok(if properties.is_empty() {
             let (version, row_count, label) = bus.table_row_count(scope_key, table, clearance)?;
-            let keep = match filter {
-                Some(filter) => {
-                    if let Value::Bool(flag) = run(filter, &Row::new(), &mut scratch)? {
-                        flag
-                    } else {
-                        return Err(mismatch("filter", "a boolean"));
-                    }
-                }
-                None => true,
-            };
-            let kept = if keep {
+            let kept = if self.keep(&Row::new(), &mut scratch)? {
                 vec![Row::new(); row_count]
             } else {
                 Vec::new()
@@ -429,9 +424,8 @@ impl<'a> Prepared<'a> {
             } else {
                 ifc::resolve_declassified_slice(
                     bus,
-                    (scope_key, table, view, &footprint),
+                    (scope_key, table, self, &footprint),
                     (&slice, clearance, declassify_rules),
-                    (filter.as_deref(), computed),
                 )?
             };
             let cols = properties
@@ -465,17 +459,7 @@ impl<'a> Prepared<'a> {
                         cell_typed(property.as_str(), typed, index, temporal)?,
                     );
                 }
-                let keep = match filter {
-                    Some(filter) => {
-                        if let Value::Bool(flag) = run(filter, &row, &mut scratch)? {
-                            flag
-                        } else {
-                            return Err(mismatch("filter", "a boolean"));
-                        }
-                    }
-                    None => true,
-                };
-                if keep {
+                if self.keep(&row, &mut scratch)? {
                     kept.push(row);
                 }
             }
@@ -676,16 +660,8 @@ fn value(cell: &Cell) -> Option<Value> {
     }
 }
 
-fn cell_typed(
-    column: &str,
-    typed: TypedArray<'_>,
-    index: usize,
-    temporal: Option<&str>,
-) -> Result<Cell, ViewError> {
-    if typed.is_null(index) {
-        return Ok(Cell::Null);
-    }
-    let text = |raw: &str| match temporal {
+fn text_cell(column: &str, raw: &str, temporal: Option<&str>) -> Result<Cell, ViewError> {
+    match temporal {
         None => Ok(Cell::Text(raw.to_owned())),
         Some("date") => Date::parse(raw)
             .map(Cell::Date)
@@ -697,7 +673,19 @@ fn cell_typed(
             .map(Cell::Instant)
             .ok_or_else(|| mismatch(column, "invalid instant")),
         Some(_) => Err(mismatch(column, "unsupported temporal type")),
-    };
+    }
+}
+
+fn cell_typed(
+    column: &str,
+    typed: TypedArray<'_>,
+    index: usize,
+    temporal: Option<&str>,
+) -> Result<Cell, ViewError> {
+    if typed.is_null(index) {
+        return Ok(Cell::Null);
+    }
+    let text = |raw: &str| text_cell(column, raw, temporal);
     match typed {
         TypedArray::Int64(values) => Ok(Cell::Int(values.value(index))),
         TypedArray::Decimal128(values) => {
@@ -730,18 +718,19 @@ fn mismatch(column: &str, detail: &str) -> ViewError {
 }
 
 fn output(
-    view: &ViewIrV2,
-    computed: &BTreeMap<usize, Arc<Program>>,
+    plan: &Prepared<'_>,
     row: &Row,
     group: Option<&grouped::Group>,
     scratch: &mut EvalScratch,
 ) -> Result<Vec<Cell>, ViewError> {
+    let view = plan.view;
     let mut out = Vec::with_capacity(view.select.len());
     for (index, column) in view.select.iter().enumerate() {
         let raw = match &column.value {
             ViewValue::Field { path } => row.get(&path.property).cloned().unwrap_or(Cell::Null),
             ViewValue::Computed { .. } => {
-                let program = computed
+                let program = plan
+                    .computed
                     .get(&index)
                     .ok_or_else(|| mismatch(&column.name, "an unadmitted program"))?;
                 from_value(run(program, row, scratch)?)
@@ -757,7 +746,14 @@ fn output(
                 ..
             }
         );
-        out.push(conform(&column.name, &column.ty, raw, allow_zero_int)?);
+        let bounds = plan.decimal_bounds.get(index).and_then(Option::as_ref);
+        out.push(conform(
+            &column.name,
+            &column.ty,
+            raw,
+            allow_zero_int,
+            bounds,
+        )?);
     }
     Ok(out)
 }
@@ -777,11 +773,24 @@ fn from_value(value: Value) -> Cell {
     }
 }
 
+fn decimal_bounds(mut ty: &CoreType) -> Option<RangeInclusive<i128>> {
+    while let CoreType::Option { inner } = ty {
+        ty = inner;
+    }
+    let decimal = decimal_of(ty)?;
+    let bound = |literal: &norn_ir::DecimalLiteral| {
+        let dec = Dec::parse(literal.as_str())?;
+        rescale(dec.mantissa(), dec.scale(), decimal.scale)
+    };
+    Some(bound(&decimal.lo)?..=bound(&decimal.hi)?)
+}
+
 fn conform(
     column: &str,
     ty: &CoreType,
     cell: Cell,
     allow_zero_int: bool,
+    bounds: Option<&RangeInclusive<i128>>,
 ) -> Result<Cell, ViewError> {
     let refuse =
         |cell: &Cell| mismatch(column, &format!("{cell:?} does not fit its declared type"));
@@ -789,7 +798,7 @@ fn conform(
         return if cell == Cell::Null {
             Ok(cell)
         } else {
-            conform(column, inner, cell, allow_zero_int)
+            conform(column, inner, cell, allow_zero_int, bounds)
         };
     }
     if let Some(decimal) = decimal_of(ty) {
@@ -805,17 +814,10 @@ fn conform(
                 return Err(refuse(&cell));
             }
         };
-        let bound = |literal: &norn_ir::DecimalLiteral| {
-            Dec::parse(literal.as_str())
-                .and_then(|dec| rescale(dec.mantissa(), dec.scale(), decimal.scale))
-        };
-        let value = rescale(mantissa, scale, decimal.scale);
-        return match (value, bound(&decimal.lo), bound(&decimal.hi)) {
-            (Some(value), Some(lo), Some(hi)) if (lo..=hi).contains(&value) => {
-                Ok(Cell::Dec(value, decimal.scale))
-            }
-            (_, _, _) => Err(refuse(&cell)),
-        };
+        return rescale(mantissa, scale, decimal.scale)
+            .filter(|value| bounds.is_some_and(|range| range.contains(value)))
+            .map(|value| Cell::Dec(value, decimal.scale))
+            .ok_or_else(|| refuse(&cell));
     }
     let fits = match (&cell, ty) {
         (Cell::Int(number), CoreType::Int(range)) => (range.lo..=range.hi).contains(number),
@@ -842,6 +844,15 @@ fn decimal_of(ty: &CoreType) -> Option<&norn_ir::v2::ty::DecimalTy> {
     None
 }
 
+fn stored_decimal(value: &RuntimeValue, scale: u8) -> Option<i128> {
+    let decimal = value.as_decimal()?;
+    rescale(
+        decimal.mantissa(),
+        u8::try_from(decimal.scale()).ok()?,
+        scale,
+    )
+}
+
 fn rescale(mantissa: i128, from: u8, to: u8) -> Option<i128> {
     match from.cmp(&to) {
         Ordering::Equal => Some(mantissa),
@@ -858,30 +869,35 @@ fn rescale(mantissa: i128, from: u8, to: u8) -> Option<i128> {
     }
 }
 
-fn retain_page(view: &ViewIrV2, rows: &mut Vec<Vec<Cell>>, limit: u32) {
+fn sort_keys(view: &ViewIrV2) -> Vec<(usize, SortDirection)> {
     let columns: BTreeMap<&str, usize> = view
         .select
         .iter()
         .enumerate()
         .map(|(index, column)| (column.name.as_str(), index))
         .collect();
-    let keys: Vec<(usize, SortDirection)> = view
-        .order_by
+    view.order_by
         .iter()
         .filter_map(|spec| Some((*columns.get(spec.column.as_str())?, spec.direction)))
-        .collect();
-    rows.sort_by(|left, right| {
-        keys.iter()
-            .map(|(index, direction)| {
-                let ordering = left.get(*index).cmp(&right.get(*index));
-                match direction {
-                    SortDirection::Asc => ordering,
-                    SortDirection::Desc => ordering.reverse(),
-                }
-            })
-            .find(|ordering| *ordering != Ordering::Equal)
-            .unwrap_or(Ordering::Equal)
-    });
+        .collect()
+}
+
+fn compare(keys: &[(usize, SortDirection)], left: &[Cell], right: &[Cell]) -> Ordering {
+    keys.iter()
+        .map(|(index, direction)| {
+            let ordering = left.get(*index).cmp(&right.get(*index));
+            match direction {
+                SortDirection::Asc => ordering,
+                SortDirection::Desc => ordering.reverse(),
+            }
+        })
+        .find(|ordering| *ordering != Ordering::Equal)
+        .unwrap_or(Ordering::Equal)
+}
+
+fn retain_page(view: &ViewIrV2, rows: &mut Vec<Vec<Cell>>, limit: u32) {
+    let keys = sort_keys(view);
+    rows.sort_by(|left, right| compare(&keys, left, right));
     rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
 }
 
@@ -938,6 +954,23 @@ fn arrow(view: &ViewIrV2, rows: &[Vec<Cell>]) -> Result<RecordBatch, ViewError> 
 }
 
 impl Cell {
+    fn into_json(self, name: &str) -> Result<serde_json::Value, ViewError> {
+        Ok(match self {
+            Self::Null => serde_json::Value::Null,
+            Self::Bool(flag) => flag.into(),
+            Self::Int(number) => number.into(),
+            Self::Text(text) => text.into(),
+            Self::Date(date) => date.to_string().into(),
+            Self::Instant(nanos) => canonical_instant_nanos(nanos)
+                .ok_or_else(|| mismatch(name, "instant"))?
+                .into(),
+            Self::Dec(mantissa, scale) => Dec::new(mantissa, scale)
+                .ok_or_else(|| mismatch(name, "decimal"))?
+                .to_string()
+                .into(),
+        })
+    }
+
     fn flag(&self) -> Option<bool> {
         if let Self::Bool(flag) = self {
             Some(*flag)

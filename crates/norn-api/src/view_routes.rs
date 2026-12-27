@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(all(feature = "datafusion", not(target_arch = "wasm32")))]
-use std::sync::Arc;
 
 use http::StatusCode;
 mod authority;
@@ -36,8 +34,6 @@ use norn_ir::v2::goal::GoalIr;
 use norn_ir::v2::view::ViewIrV2;
 #[cfg(all(feature = "datafusion", not(target_arch = "wasm32")))]
 use norn_ir::v2::view::ViewValue;
-#[cfg(all(feature = "datafusion", not(target_arch = "wasm32")))]
-use norn_olap_datafusion::snapshot_bus::{ArrowSnapshotBus, SnapshotTable};
 
 use crate::host::DevHost;
 use crate::object_routes::ObjectAccess;
@@ -813,13 +809,7 @@ fn run_datafusion_view<E: SqlEngine>(
     } = reading;
     let ceiling = selected.map(|policy| &policy.reveal);
     let source = view.from.0.as_str();
-    let catalog = Arc::new(norn_checker::ifc::v2::lattice::LabelCatalog::new(
-        reading.definitions.2.markings(),
-    ));
     let scope = host.scope().key();
-    let snapshot = |view: &ViewIrV2, version, table| {
-        execute(view, &scope, Arc::clone(&catalog), version, table)
-    };
     let closed = labels.closed(view)?;
     let mut only_labels = reading.refuses(&closed);
     if only_labels && (lookup.is_some() || !labels.may_open(view)?) {
@@ -849,7 +839,7 @@ fn run_datafusion_view<E: SqlEngine>(
             None => pages::PageScan::new(&open, labels, limit)?,
         };
         let table = labels.table(&open, rows, &mut budget)?;
-        paged = Some(state.consume(&snapshot(&open, version, table)?)?);
+        paged = Some(state.consume(&scope, version, labels, &table)?);
         Ok(true)
     };
     let scan = scan_view_rows(host, access, actor, ceiling, source, lookup, &mut reduce)?;
@@ -857,7 +847,7 @@ fn run_datafusion_view<E: SqlEngine>(
         return Err(crate::object_routes::scan_bound_exceeded());
     }
     if lookup.is_some() {
-        return reading.find(&scan, labels, closed, snapshot).map(Some);
+        return reading.find(&scan, labels, closed, &scope).map(Some);
     }
     let now = labels.closed(view)?;
     if reading.refuses(&now) {
@@ -868,7 +858,7 @@ fn run_datafusion_view<E: SqlEngine>(
     }
     let rows = match paged {
         Some(state) => state.finish()?,
-        None => reading.small(&open, labels, &scan, snapshot)?,
+        None => reading.small(&open, labels, &scan, &scope)?,
     };
     reading
         .answer(labels.clone(), now, rows, scan.version, None)
@@ -943,7 +933,7 @@ impl<E: SqlEngine> Reading<'_, E> {
         scan: &ViewScan,
         labels: &pages::Labels,
         closed: norn_olap_datafusion::v2_view::ClosedParts,
-        snapshot: impl FnOnce(&ViewIrV2, u64, SnapshotTable) -> Result<ArrowSnapshotBus, Refusal>,
+        scope: &str,
     ) -> Result<Read, Refusal> {
         let mut seen = labels.clone();
         seen.absorb(&scan.rows);
@@ -951,8 +941,7 @@ impl<E: SqlEngine> Reading<'_, E> {
         if !self.refuses(&now) {
             let open = open_columns(self.view, &now);
             let table = seen.table(&open, &scan.rows, &mut pages::Budget::new())?;
-            let page = snapshot(&open, scan.version, table)?;
-            let rows = seen.read(&open, &page, self.limit)?;
+            let rows = seen.read(&open, scope, scan.version, &table, self.limit)?;
             if !rows.is_empty() {
                 let found = scan.row_keys.first().map(|(id, _)| id.clone());
                 return self.answer(seen, now, rows, scan.version, found);
@@ -966,7 +955,7 @@ impl<E: SqlEngine> Reading<'_, E> {
         open: &ViewIrV2,
         labels: &pages::Labels,
         scan: &ViewScan,
-        snapshot: impl FnOnce(&ViewIrV2, u64, SnapshotTable) -> Result<ArrowSnapshotBus, Refusal>,
+        scope: &str,
     ) -> Result<Vec<serde_json::Map<String, Value>>, Refusal> {
         let (version, index_foreign, index) = self.definitions;
         let key = scan
@@ -988,7 +977,7 @@ impl<E: SqlEngine> Reading<'_, E> {
             return Ok(cached.to_vec());
         }
         let table = labels.table(open, &scan.rows, &mut pages::Budget::new())?;
-        let rows = labels.read(open, &snapshot(open, scan.version, table)?, self.limit)?;
+        let rows = labels.read(open, scope, scan.version, &table, self.limit)?;
         if let Some(key) = key {
             self.host.cache_view_rows(key, &rows)?;
         }
@@ -1177,21 +1166,6 @@ fn view_grants<'a, E: SqlEngine>(
         })
         .collect();
     (clearance, declassify_rules)
-}
-
-#[cfg(all(feature = "datafusion", not(target_arch = "wasm32")))]
-fn execute(
-    view: &ViewIrV2,
-    scope: &str,
-    catalog: Arc<norn_checker::ifc::v2::lattice::LabelCatalog>,
-    version: u64,
-    table: SnapshotTable,
-) -> Result<ArrowSnapshotBus, Refusal> {
-    let bus = norn_olap_datafusion::snapshot_bus::ArrowSnapshotBus::scoped(scope, 0)
-        .with_catalog(catalog);
-    bus.publish(version, &[table])
-        .map_err(|error| view_refusal(&view.view_id, error.into()))?;
-    Ok(bus)
 }
 
 #[cfg(all(feature = "datafusion", not(target_arch = "wasm32")))]

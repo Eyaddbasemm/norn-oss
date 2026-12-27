@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use datafusion::arrow::record_batch::RecordBatch;
 use norn_checker::ifc::v2::lattice::LabelCatalog;
@@ -16,7 +15,7 @@ use crate::snapshot_bus::{
     label_flows_to_in_catalog, label_join,
 };
 
-use super::{Program, ViewError, cached_program};
+use super::{Prepared, Program, ViewError, cached_program};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClosedParts {
@@ -26,13 +25,12 @@ pub struct ClosedParts {
 
 pub(super) fn resolve_declassified_slice(
     bus: &ArrowSnapshotBus,
-    (scope_key, table, view, footprint): (&str, &str, &ViewIrV2, &Footprint),
+    (scope_key, table, plan, footprint): (&str, &str, &Prepared<'_>, &Footprint),
     (raw_slice, clearance, declassify_rules): (
         &GovernedSlice,
         &LabelSet,
         &BTreeMap<String, LabelSet>,
     ),
-    (filter, computed): (Option<&Program>, &BTreeMap<usize, Arc<Program>>),
 ) -> Result<(u64, LabelSet, RecordBatch), ViewError> {
     let first_withheld = raw_slice
         .withheld_columns
@@ -40,12 +38,12 @@ pub(super) fn resolve_declassified_slice(
         .ok_or(ViewError::NoColumns)?
         .property
         .clone();
-    if declassify_rules.is_empty() {
-        return Err(ViewError::Withheld(first_withheld));
-    }
-    let combined = declassify_rules
-        .values()
-        .fold(clearance.clone(), |acc, label| label_join(&acc, label));
+    let access = Access {
+        clearance,
+        catalog: bus.catalog(),
+        declassify_rules,
+    };
+    let combined = access.combined(&first_withheld)?;
     let declass = bus.read_scoped(scope_key, &combined, footprint)?;
     if let Some(path) = declass.withheld_columns.first() {
         return Err(ViewError::Withheld(path.property.clone()));
@@ -73,28 +71,56 @@ pub(super) fn resolve_declassified_slice(
             .ok_or_else(|| ViewError::Withheld(PropertyId(field.name().clone())))?;
         col_labels.insert(PropertyId(field.name().clone()), label);
     }
-    let mut out_label = rows_label;
-    for (_, path) in view.paths() {
-        let label = col_labels
-            .get(&path.property)
-            .ok_or_else(|| ViewError::Withheld(path.property.clone()))?;
-        if !bus.flows_to(label, clearance) {
-            return Err(ViewError::Withheld(path.property));
+    let label = access.declassified_label(plan, &col_labels, rows_label, &first_withheld)?;
+    Ok((declass.version, label, batch.clone()))
+}
+
+pub(super) struct Access<'a> {
+    pub(super) clearance: &'a LabelSet,
+    pub(super) catalog: Option<&'a LabelCatalog>,
+    pub(super) declassify_rules: &'a BTreeMap<String, LabelSet>,
+}
+
+impl Access<'_> {
+    pub(super) fn combined(&self, first: &PropertyId) -> Result<LabelSet, ViewError> {
+        if self.declassify_rules.is_empty() {
+            return Err(ViewError::Withheld(first.clone()));
         }
-        out_label = label_join(&out_label, label);
+        Ok(self
+            .declassify_rules
+            .values()
+            .fold(self.clearance.clone(), |acc, label| label_join(&acc, label)))
     }
-    for program in filter.into_iter().chain(computed.values().map(Arc::as_ref)) {
-        let prog_label = check_program_ifc(
-            program,
-            &col_labels,
-            clearance,
-            bus.catalog(),
-            declassify_rules,
-            &first_withheld,
-        )?;
-        out_label = label_join(&out_label, &prog_label);
+
+    pub(super) fn declassified_label(
+        &self,
+        plan: &Prepared<'_>,
+        col_labels: &BTreeMap<PropertyId, LabelSet>,
+        mut out_label: LabelSet,
+        first: &PropertyId,
+    ) -> Result<LabelSet, ViewError> {
+        for (_, path) in plan.view.paths() {
+            let label = col_labels
+                .get(&path.property)
+                .ok_or_else(|| ViewError::Withheld(path.property.clone()))?;
+            if !label_flows_to_in_catalog(self.catalog, label, self.clearance) {
+                return Err(ViewError::Withheld(path.property));
+            }
+            out_label = label_join(&out_label, label);
+        }
+        for program in plan.filter.iter().chain(plan.computed.values()) {
+            let prog_label = check_program_ifc(
+                program,
+                col_labels,
+                self.clearance,
+                self.catalog,
+                self.declassify_rules,
+                first,
+            )?;
+            out_label = label_join(&out_label, &prog_label);
+        }
+        Ok(out_label)
     }
-    Ok((declass.version, out_label, batch.clone()))
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]

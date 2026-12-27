@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
+use norn_checker::ifc::v2::lattice::LabelCatalog;
 use norn_core::scaled_quotient::{Rounding, rounded_quotient};
-use norn_core::{Dec, MAX_SCALE};
+use norn_core::{Dec, EvalScratch, MAX_SCALE};
 use norn_ir::v2::label::LabelSet;
 use norn_ir::v2::ty::CoreType;
 use norn_ir::v2::view::{AVG_MIN_SCALE, AggFn, ViewColumn, ViewIrV2, ViewValue};
 
 use super::{
-    Cell, Prepared, Row, ViewError, ViewRows, decimal_of, finish, mismatch, output, unwrap_option,
-    validate_limit,
+    Cell, JsonViewRows, Prepared, Row, RuntimePage, ViewError, ViewRows, arrow, decimal_of,
+    ifc::Access, mismatch, output, top::Best, unwrap_option, validate_limit,
 };
 use crate::snapshot_bus::{ArrowSnapshotBus, label_join};
 
@@ -192,7 +193,7 @@ impl Group {
         })
     }
 
-    fn push(&mut self, view: &ViewIrV2, row: Row) -> Result<(), ViewError> {
+    fn push(&mut self, view: &ViewIrV2, row: &Row) -> Result<(), ViewError> {
         for (index, reduction) in &mut self.reductions {
             let Some(column) = view.select.get(*index) else {
                 return Err(mismatch("aggregate", "a missing output column"));
@@ -203,7 +204,9 @@ impl Group {
             let value = path.as_ref().and_then(|path| row.get(&path.property));
             reduction.observe(value, &column.name)?;
         }
-        self.first.get_or_insert(row);
+        if self.first.is_none() && self.reductions.len() != view.select.len() {
+            self.first = Some(row.clone());
+        }
         Ok(())
     }
 
@@ -232,41 +235,70 @@ impl Groups {
         Ok(Self { groups, limit })
     }
 
-    pub(super) fn extend(&mut self, view: &ViewIrV2, rows: Vec<Row>) -> Result<(), ViewError> {
-        for row in rows {
-            let key = view
-                .group_by
-                .iter()
-                .map(|property| row.get(property).cloned().unwrap_or(Cell::Null))
-                .collect::<Vec<_>>();
-            if self.groups.len() >= self.limit && !self.groups.contains_key(&key) {
-                return Err(ViewError::GroupLimit);
-            }
-            let group = match self.groups.entry(key) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(Group::new(view)?),
-            };
-            group.push(view, row)?;
-        }
-        Ok(())
+    pub(super) fn extend(&mut self, view: &ViewIrV2, rows: &[Row]) -> Result<(), ViewError> {
+        rows.iter().try_for_each(|row| self.push(view, row))
     }
 
-    pub(super) fn project(self, plan: &Prepared<'_>) -> Result<Vec<Vec<Cell>>, ViewError> {
+    fn push(&mut self, view: &ViewIrV2, row: &Row) -> Result<(), ViewError> {
+        let key = view
+            .group_by
+            .iter()
+            .map(|property| row.get(property).cloned().unwrap_or(Cell::Null))
+            .collect::<Vec<_>>();
+        if self.groups.len() >= self.limit && !self.groups.contains_key(&key) {
+            return Err(ViewError::GroupLimit);
+        }
+        let group = match self.groups.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Group::new(view)?),
+        };
+        group.push(view, row)
+    }
+
+    pub(super) fn project(
+        self,
+        plan: &Prepared<'_>,
+    ) -> impl Iterator<Item = Result<Vec<Cell>, ViewError>> {
         let empty = Row::new();
         let mut scratch = norn_core::EvalScratch::new();
-        self.groups
-            .into_values()
-            .map(|group| {
-                let first = group.first.as_ref().unwrap_or(&empty);
-                output(plan.view, &plan.computed, first, Some(&group), &mut scratch)
-            })
-            .collect()
+        self.groups.into_values().map(move |group| {
+            let first = group.first.as_ref().unwrap_or(&empty);
+            output(plan, first, Some(&group), &mut scratch)
+        })
     }
 }
 
+type ProjectedPage = (u64, LabelSet, Vec<Vec<Cell>>);
+
 enum Accumulator {
     Grouped(Groups),
-    Rows { best: Vec<Vec<Cell>>, bound: usize },
+    Rows { best: Best, bound: usize },
+}
+
+impl Accumulator {
+    fn push(
+        &mut self,
+        plan: &Prepared<'_>,
+        row: &Row,
+        scratch: &mut EvalScratch,
+    ) -> Result<(), ViewError> {
+        match self {
+            Self::Grouped(groups) => groups.push(plan.view, row),
+            Self::Rows { best, .. } => {
+                best.push(output(plan, row, None, scratch)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn check_bound(&self) -> Result<(), ViewError> {
+        if let Self::Rows { best, bound } = self
+            && best.exceeds(*bound)
+        {
+            return Err(ViewError::GroupLimit);
+        }
+        Ok(())
+    }
 }
 
 pub struct PagedView<'a> {
@@ -291,7 +323,7 @@ impl<'a> PagedView<'a> {
             Accumulator::Grouped(Groups::new(view, retention_limit)?)
         } else {
             Accumulator::Rows {
-                best: Vec::new(),
+                best: Best::new(view, limit),
                 bound: retention_limit,
             }
         };
@@ -305,8 +337,7 @@ impl<'a> PagedView<'a> {
         })
     }
 
-    pub fn consume(mut self, bus: &ArrowSnapshotBus) -> Result<Self, ViewError> {
-        let scope = bus.scope_key();
+    fn check_scope(&self, scope: &str) -> Result<(), ViewError> {
         if self
             .snapshot
             .as_ref()
@@ -314,9 +345,10 @@ impl<'a> PagedView<'a> {
         {
             return Err(ViewError::Contract("view scope changed".into()));
         }
-        let (version, label, rows) =
-            self.plan
-                .rows(bus, scope, &self.clearance, &self.declassify)?;
+        Ok(())
+    }
+
+    fn pin(&mut self, scope: &str, version: u64, label: LabelSet) -> Result<(), ViewError> {
         if let Some((_, pinned, prior)) = &mut self.snapshot {
             if *pinned != version {
                 return Err(ViewError::Contract("view snapshot changed".into()));
@@ -325,32 +357,81 @@ impl<'a> PagedView<'a> {
         } else {
             self.snapshot = Some((scope.to_owned(), version, label));
         }
-        let view = self.plan.view;
-        match &mut self.accumulator {
-            Accumulator::Grouped(groups) => groups.extend(view, rows)?,
-            Accumulator::Rows { best, bound } => {
-                let mut scratch = norn_core::EvalScratch::new();
-                for row in &rows {
-                    best.push(output(view, &self.plan.computed, row, None, &mut scratch)?);
-                }
-                super::retain_page(view, best, self.limit);
-                if best.len() > *bound {
-                    return Err(ViewError::GroupLimit);
-                }
-            }
+        Ok(())
+    }
+
+    pub fn consume(mut self, bus: &ArrowSnapshotBus) -> Result<Self, ViewError> {
+        let scope = bus.scope_key();
+        self.check_scope(scope)?;
+        let (version, label, rows) =
+            self.plan
+                .rows(bus, scope, &self.clearance, &self.declassify)?;
+        self.pin(scope, version, label)?;
+        let mut scratch = EvalScratch::new();
+        for row in &rows {
+            self.accumulator.push(&self.plan, row, &mut scratch)?;
         }
+        self.accumulator.check_bound()?;
         Ok(self)
     }
 
-    pub fn finish(self) -> Result<ViewRows, ViewError> {
+    pub fn consume_runtime(
+        mut self,
+        scope: &str,
+        version: u64,
+        page: &RuntimePage<'_>,
+        catalog: Option<&LabelCatalog>,
+    ) -> Result<Self, ViewError> {
+        self.check_scope(scope)?;
+        let access = Access {
+            clearance: &self.clearance,
+            catalog,
+            declassify_rules: &self.declassify,
+        };
+        let mut scratch = EvalScratch::new();
+        let mut projection = Ok(());
+        let label = page.visit(&self.plan, &access, |row| {
+            if projection.is_ok() {
+                projection = self.accumulator.push(&self.plan, row, &mut scratch);
+            }
+        })?;
+        self.pin(scope, version, label)?;
+        projection?;
+        self.accumulator.check_bound()?;
+        Ok(self)
+    }
+
+    fn into_page(self) -> Result<ProjectedPage, ViewError> {
         let (_, version, label) = self
             .snapshot
             .ok_or_else(|| ViewError::Contract("missing source snapshot".into()))?;
-        let rows = match self.accumulator {
-            Accumulator::Grouped(groups) => groups.project(&self.plan)?,
+        let best = match self.accumulator {
+            Accumulator::Grouped(groups) => {
+                let mut best = Best::new(self.plan.view, self.limit);
+                for cells in groups.project(&self.plan) {
+                    best.push(cells?);
+                }
+                best
+            }
             Accumulator::Rows { best, .. } => best,
         };
-        finish(self.plan.view, rows, self.limit, version, label)
+        Ok((version, label, best.sorted()))
+    }
+
+    pub fn finish(self) -> Result<ViewRows, ViewError> {
+        let view = self.plan.view;
+        let (version, label, rows) = self.into_page()?;
+        Ok(ViewRows {
+            version,
+            label,
+            batch: arrow(view, &rows)?,
+        })
+    }
+
+    pub fn finish_json(self) -> Result<JsonViewRows, ViewError> {
+        let view = self.plan.view;
+        let (version, label, rows) = self.into_page()?;
+        JsonViewRows::new(view, version, label, rows)
     }
 }
 
