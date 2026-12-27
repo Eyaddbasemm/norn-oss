@@ -6,8 +6,6 @@ use crate::error::CellError;
 use crate::model::{Model, ModelDefinitionSnapshot};
 use crate::read::{HostReader, to_i64, to_u64};
 use crate::system::{FACT_VALUES, LINK_VERSIONS, MARKING_OCCURRENCE, VERSIONS};
-use norn_checker::v2_ext::value_flows::{CopiedMarking, MarkedPlace, ValueFlows};
-use norn_ir::{ArtifactEnvelope, MarkingId};
 use norn_projections::sqlite_ddl::{
     ID_COLUMN, SOURCE_COLUMN, TARGET_COLUMN, TYPE_COLUMN, WORLD_COLUMN, quote_identifier,
 };
@@ -175,16 +173,18 @@ fn lost_markings<E: SqlEngine>(
     without: Option<&str>,
 ) -> Result<Lost, CellError> {
     let mut lost = Lost::default();
-    if names.is_empty() {
+    let mut now = BTreeMap::new();
+    for &name in names {
+        if ever_saved(engine, candidate, name)? {
+            now.insert(name, candidate.definition_markings(name)?);
+        }
+    }
+    if now.is_empty() {
         return Ok(lost);
     }
-    let now = names
-        .iter()
-        .map(|&name| Ok((name, candidate.definition_markings(name)?)))
-        .collect::<Result<BTreeMap<_, _>, CellError>>()?;
     let holds = |snapshot: &ModelDefinitionSnapshot| {
         let mut types = snapshot.object_types.iter();
-        types.any(|object| names.contains(object.name.as_str()))
+        types.any(|object| now.contains_key(object.name.as_str()))
     };
     let mut without: BTreeSet<String> = without.map(str::to_owned).into_iter().collect();
     let mut until = u64::MAX;
@@ -447,72 +447,6 @@ pub struct MarkingChanges {
     pub dropped: BTreeSet<DroppedMarking>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CopiedMarkings {
-    pub copies: BTreeSet<CopiedMarking>,
-    pub unread: BTreeSet<String>,
-    pub unread_versions: BTreeSet<u64>,
-    pub unread_origin: bool,
-}
-
-type Marked = BTreeMap<MarkedPlace, BTreeSet<MarkingId>>;
-
-fn marked_places(model: &Model, object_type: &str) -> Result<Marked, CellError> {
-    let stated = model.definition_markings(object_type)?.into_iter();
-    Ok(stated
-        .map(|(place, markings)| marked_place(object_type, &place, markings))
-        .collect())
-}
-
-fn applied_places(model: &Model, object_type: &str) -> Result<Marked, CellError> {
-    let stated = model.definition_markings(object_type)?.into_iter();
-    let mut applied = stated
-        .map(|(place, markings)| (place, markings.into_iter().collect()))
-        .collect::<BTreeMap<String, BTreeSet<String>>>();
-    model.close_computed_markings(object_type, &mut applied)?;
-    Ok(applied
-        .into_iter()
-        .map(|(place, markings)| marked_place(object_type, &place, markings))
-        .collect())
-}
-
-fn marked_place(
-    object_type: &str,
-    place: &str,
-    markings: impl IntoIterator<Item = String>,
-) -> (MarkedPlace, BTreeSet<MarkingId>) {
-    let place = if place == MARKING_OCCURRENCE {
-        MarkedPlace::whole(object_type)
-    } else {
-        MarkedPlace::field(object_type, place)
-    };
-    (place, markings.into_iter().map(MarkingId).collect())
-}
-
-fn newly_marked_places(
-    previous: &Model,
-    candidate: &Model,
-    object_type: &str,
-) -> Result<Marked, CellError> {
-    let mut added = marked_places(candidate, object_type)?;
-    if previous.has_type(object_type) {
-        for (place, held) in marked_places(previous, object_type)? {
-            if let Some(markings) = added.get_mut(&place) {
-                markings.retain(|marking| !held.contains(marking));
-            }
-        }
-    }
-    let whole = MarkedPlace::whole(object_type);
-    let on_the_type = added.get(&whole).cloned().unwrap_or_default();
-    for (place, markings) in &mut added {
-        if *place != whole {
-            markings.retain(|marking| !on_the_type.contains(marking));
-        }
-    }
-    added.retain(|_, markings| !markings.is_empty());
-    Ok(added)
-}
-
 fn dropped_markings(
     previous: &Model,
     candidate: &Model,
@@ -542,45 +476,6 @@ fn dropped_markings(
 }
 
 impl<E: SqlEngine> HostStore<E> {
-    pub fn copied_markings(
-        &self,
-        candidate: &Model,
-        marked: &BTreeSet<String>,
-    ) -> Result<CopiedMarkings, CellError> {
-        let mut added = Marked::new();
-        for object_type in marked {
-            added.extend(newly_marked_places(&self.model, candidate, object_type)?);
-        }
-        if added.is_empty() {
-            return Ok(CopiedMarkings::default());
-        }
-        let mut now = Marked::new();
-        for object in candidate.object_types() {
-            now.extend(applied_places(candidate, object.name.as_str())?);
-        }
-        let mut flows = ValueFlows::default();
-        let versions = self.read().installed_definition_versions()?;
-        let mut told = CopiedMarkings {
-            unread_origin: versions.first().is_none_or(|first| first.commit_seq > 1),
-            ..CopiedMarkings::default()
-        };
-        let mut read = BTreeSet::new();
-        for installed in &versions {
-            if !read.insert(installed.canonical_set.as_str()) {
-                continue;
-            }
-            match serde_json::from_str::<Vec<ArtifactEnvelope>>(&installed.canonical_set) {
-                Ok(artifacts) => flows.add(&artifacts),
-                Err(_unread) => {
-                    told.unread_versions.insert(installed.version);
-                }
-            }
-        }
-        told.copies = flows.reached(&added, &now);
-        told.unread.clone_from(flows.unread());
-        Ok(told)
-    }
-
     pub fn marking_changes(&self, candidate: &Model) -> Result<MarkingChanges, CellError> {
         self.read().check_live()?;
         let mut dropped = dropped_markings(&self.model, candidate)?;

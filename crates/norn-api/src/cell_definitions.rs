@@ -40,7 +40,6 @@ pub mod codes {
     pub const MARKING_ON_SAVED_RECORDS: &str = "defs.marking_on_saved_records";
     pub const MARKING_DROPPED: &str = "defs.marking_dropped";
     pub const MARKING_ON_LINKED_RECORDS: &str = "defs.marking_on_linked_records";
-    pub const MARKING_ON_COPIED_VALUES: &str = "defs.marking_on_copied_values";
 }
 
 fn submitted_artifacts_schema() -> utoipa::openapi::schema::Array {
@@ -386,59 +385,12 @@ fn admission_diagnostics(accepted: &Accepted<'_>) -> Result<Vec<RefusalDiagnosti
     Ok(diagnostics)
 }
 
-fn warning(code: &str, message: String) -> RefusalDiagnostic {
-    RefusalDiagnostic {
+fn marking_advice(changes: &norn_cell::MarkingChanges) -> Vec<RefusalDiagnostic> {
+    let warning = |code: &str, message: String| RefusalDiagnostic {
         severity: "warning".to_owned(),
         span: None,
         ..RefusalDiagnostic::error(code, message, "")
-    }
-}
-
-fn copy_advice(copied: &norn_cell::CopiedMarkings) -> Vec<RefusalDiagnostic> {
-    let mut found = Vec::new();
-    if !copied.copies.is_empty() {
-        let mut sources: BTreeMap<_, Vec<String>> = BTreeMap::new();
-        for copy in &copied.copies {
-            let from = format!("{} ({})", copy.from, copy.marking.as_str());
-            sources.entry(&copy.to).or_default().push(from);
-        }
-        let copies: Vec<String> = sources
-            .into_iter()
-            .map(|(to, from)| format!("{to} may hold values taken from {}", from.join(", ")))
-            .collect();
-        found.push(warning(
-            codes::MARKING_ON_COPIED_VALUES,
-            format!(
-                "this marks values that actions may have copied to other fields: {}. If those copies need the marking too, state it on the fields that hold them. This list comes from the actions installed now and earlier. It names fields only. It leaves out conditions that only decided whether an action could run, and copies that a person typed, that a connector made or that were written without an action",
-                copies.join("; ")
-            ),
-        ));
-    }
-    let versions = copied.unread_versions.iter();
-    let versions = versions.map(|version| format!("definitions version {version}"));
-    let origin = copied
-        .unread_origin
-        .then(|| "the definitions the cell was created with".to_owned());
-    let unread: Vec<String> = copied
-        .unread
-        .iter()
-        .cloned()
-        .chain(versions)
-        .chain(origin)
-        .collect();
-    if !unread.is_empty() {
-        found.push(warning(
-            codes::MARKING_ON_COPIED_VALUES,
-            format!(
-                "these could not be checked for copies of the values this marks: {}",
-                unread.join(", ")
-            ),
-        ));
-    }
-    found
-}
-
-fn marking_advice(changes: &norn_cell::MarkingChanges) -> Vec<RefusalDiagnostic> {
+    };
     let mut found = Vec::new();
     if !changes.marked_after_saving.is_empty() {
         let types: Vec<&str> = changes
@@ -622,10 +574,6 @@ fn prepare_change<E: SqlEngine>(
         if !unchanged {
             let changes = store.marking_changes(&model).map_err(preflight_refusal)?;
             diagnostics.extend(marking_advice(&changes));
-            let copied = store
-                .copied_markings(&model, &changes.marked_after_saving)
-                .map_err(preflight_refusal)?;
-            diagnostics.extend(copy_advice(&copied));
         }
         let new_object_types = unserved_object_types(store.model(), &model);
         (

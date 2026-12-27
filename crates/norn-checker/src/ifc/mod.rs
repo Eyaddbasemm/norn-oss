@@ -1,4 +1,4 @@
-pub(crate) mod flow_core;
+mod flow_core;
 pub mod v2;
 
 use std::collections::BTreeSet;

@@ -95,7 +95,6 @@ impl<E: SqlEngine> CellRuntime<E> {
         let changed = [
             codes::MARKING_ON_SAVED_RECORDS,
             codes::MARKING_ON_LINKED_RECORDS,
-            codes::MARKING_ON_COPIED_VALUES,
             codes::MARKING_DROPPED,
         ];
         let findings = diagnostics
