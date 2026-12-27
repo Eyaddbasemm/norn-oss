@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,7 +25,7 @@ use super::catalog::{self, Catalog, CatalogState, Edge, Segment};
 use super::values::{Cell, Dec, STORAGE_DIGITS};
 use super::{EXHAUSTED, Engine, Outcome, STALE, UNSUPPORTED, df, engine_error, refusal};
 use crate::arrow_conv::TypedArray;
-use crate::shared_runtime::{self, MemoryAdmission};
+use crate::shared_runtime::{self, MemoryAdmission, MemoryLease};
 use norn_cell::analytics::{
     Column, ColumnKind, EngineRefusal, FrontierRequest, FrontierResponse, MirrorRow, SyncRequest,
     TableSchema,
@@ -38,11 +38,33 @@ const SCAN_DEADLINE: Duration = Duration::from_secs(300);
 const COMPACT_AFTER: usize = 8;
 const MAX_VERIFIED_ENTRIES: usize = 4_096;
 
+#[derive(Default)]
+pub(super) struct Verified {
+    keys: BTreeSet<Arc<(PathBuf, String)>>,
+    order: VecDeque<Arc<(PathBuf, String)>>,
+}
+
+impl Verified {
+    fn insert(&mut self, key: (PathBuf, String)) {
+        if self.keys.contains(&key) {
+            return;
+        }
+        if self.keys.len() >= MAX_VERIFIED_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.keys.remove(&oldest);
+        }
+        let key = Arc::new(key);
+        self.keys.insert(Arc::clone(&key));
+        self.order.push_back(key);
+    }
+}
+
 pub(super) struct Tenant {
     pub dir: PathBuf,
     pub catalog: Catalog,
     pub runtime: Arc<RuntimeEnv>,
-    pub verified: Mutex<BTreeSet<(PathBuf, String)>>,
+    pub verified: Mutex<Verified>,
 }
 
 impl Tenant {
@@ -55,21 +77,19 @@ impl Tenant {
     pub(super) fn verify(&self, path: &Path, sha256: &str) -> Outcome<()> {
         let key = (path.to_path_buf(), sha256.to_owned());
         let verified = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
-        if verified.contains(&key) {
+        if verified.keys.contains(&key) {
             return Ok(());
         }
         drop(verified);
         catalog::verify_object(path, sha256)?;
         let mut verified = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
-        if verified.len() >= MAX_VERIFIED_ENTRIES {
-            verified.clear();
-        }
         verified.insert(key);
         Ok(())
     }
     pub(super) fn forget_verified(&self, path: &Path) {
         let mut verified = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
-        verified.retain(|(p, _)| p != path);
+        verified.keys.retain(|key| key.0 != path);
+        verified.order.retain(|key| key.0 != path);
     }
 }
 
@@ -101,20 +121,6 @@ pub(super) async fn read_parquet(ctx: &SessionContext, files: &[PathBuf]) -> Out
 
 pub(super) fn run<F, T>(work: F) -> Outcome<T>
 where
-    F: std::future::Future<Output = Outcome<T>> + Send,
-    T: Send,
-{
-    let started = std::time::Instant::now();
-    let res = shared_runtime::block_on_borrowed(super::cancellation::interruptible(work))
-        .map_err(engine_error)?;
-    if started.elapsed() >= SCAN_DEADLINE {
-        return Err(refusal(EXHAUSTED, "a scan ran past its deadline"));
-    }
-    res
-}
-
-pub(super) fn run_static<F, T>(work: F) -> Outcome<T>
-where
     F: std::future::Future<Output = Outcome<T>> + Send + 'static,
     T: Send + 'static,
 {
@@ -127,52 +133,105 @@ where
     res
 }
 
-pub(super) fn scan_parquet(
-    tenant: &Tenant,
-    threads: usize,
-    admission: &Arc<MemoryAdmission>,
-    memory: usize,
-    files: &[PathBuf],
-    filter: Option<Expr>,
-    columns: Option<Vec<String>>,
-) -> Outcome<Vec<RecordBatch>> {
-    if files.is_empty() {
-        return Ok(Vec::new());
+struct LeasedBatches {
+    batches: Vec<RecordBatch>,
+    _lease: MemoryLease,
+}
+
+async fn visit_batches(
+    frame: DataFrame,
+    mut visit: impl FnMut(RecordBatch) -> Outcome<()>,
+) -> Outcome<()> {
+    let started = std::time::Instant::now();
+    let mut stream = df(frame.execute_stream().await)?;
+    while let Some(rec) = stream.next().await {
+        if started.elapsed() >= SCAN_DEADLINE {
+            return Err(refusal(EXHAUSTED, "a scan ran past its deadline"));
+        }
+        visit(df(rec)?)?;
     }
-    let confined: Vec<PathBuf> = files
-        .iter()
-        .map(|f| catalog::confined(f, &tenant.dir))
-        .collect::<Outcome<_>>()?;
-    let (ctx, started) = (context(tenant, threads), std::time::Instant::now());
-    let admission = Arc::clone(admission);
-    run_static(async move {
-        let mut frame = read_parquet(&ctx, &confined).await?;
+    Ok(())
+}
+
+async fn scan_parquet(frame: DataFrame, admission: &MemoryAdmission) -> Outcome<LeasedBatches> {
+    let lease = admission.lease("materialized parquet");
+    let mut batches = Vec::new();
+    visit_batches(frame, |rec| {
+        df(lease.try_grow(rec.get_array_memory_size()))?;
+        batches.push(rec);
+        Ok(())
+    })
+    .await?;
+    Ok(LeasedBatches {
+        batches,
+        _lease: lease,
+    })
+}
+
+pub(super) async fn scan_parquet_fold(
+    frame: DataFrame,
+    admission: &MemoryAdmission,
+    mut visit: impl FnMut(&RecordBatch) -> Outcome<()>,
+) -> Outcome<()> {
+    let lease = admission.lease("streaming parquet");
+    visit_batches(frame, |rec| {
+        df(lease.try_grow(rec.get_array_memory_size()))?;
+        visit(&rec)?;
+        drop(rec);
+        lease.free();
+        Ok(())
+    })
+    .await
+}
+
+struct ParquetScan {
+    ctx: SessionContext,
+    files: Vec<PathBuf>,
+}
+
+impl ParquetScan {
+    fn new(engine: &Engine, tenant: &Tenant, files: &[PathBuf]) -> Outcome<Self> {
+        let files = files
+            .iter()
+            .map(|f| catalog::confined(f, &tenant.dir))
+            .collect::<Outcome<_>>()?;
+        let ctx = context(
+            tenant,
+            usize::try_from(engine.settings.threads).unwrap_or(1),
+        );
+        Ok(Self { ctx, files })
+    }
+
+    async fn frame(self, filter: Option<Expr>, columns: Option<Vec<String>>) -> Outcome<DataFrame> {
+        let mut frame = read_parquet(&self.ctx, &self.files).await?;
         if let Some(pred) = filter {
             frame = df(frame.filter(pred))?;
         }
         if let Some(cols) = columns {
             frame = df(frame.select(cols.iter().map(|c| col(c)).collect::<Vec<Expr>>()))?;
         }
-        let mut stream = df(frame.execute_stream().await)?;
-        let mut out = Vec::new();
-        let mut lease = admission
-            .try_reserve(0, Some(memory))
-            .map_err(|()| refusal(EXHAUSTED, "a scan decodes more than the memory bound"))?;
-        while let Some(rec) = stream.next().await {
-            let rec = df(rec)?;
-            let batch_bytes = rec.get_array_memory_size();
-            if lease.grow(batch_bytes, Some(memory)).is_err() {
-                return Err(refusal(
-                    EXHAUSTED,
-                    "a scan decodes more than the memory bound",
-                ));
-            }
-            if started.elapsed() >= SCAN_DEADLINE {
-                return Err(refusal(EXHAUSTED, "a scan ran past its deadline"));
-            }
-            out.push(rec);
-        }
-        Ok(out)
+        Ok(frame)
+    }
+}
+
+pub(super) fn scan_files<T: Send + 'static>(
+    engine: &Engine,
+    tenant: &Tenant,
+    files: &[PathBuf],
+    filter: Option<Expr>,
+    columns: Option<Vec<String>>,
+    mut state: T,
+    mut visit: impl FnMut(&mut T, &RecordBatch) -> Outcome<()> + Send + 'static,
+) -> Outcome<T> {
+    if files.is_empty() {
+        return Ok(state);
+    }
+    let scan = ParquetScan::new(engine, tenant, files)?;
+    let admission = engine.admission.clone();
+    run(async move {
+        let frame = scan.frame(filter, columns).await?;
+        scan_parquet_fold(frame, &admission, |rec| visit(&mut state, rec)).await?;
+        Ok(state)
     })
 }
 
@@ -544,6 +603,23 @@ pub(super) struct Version {
 }
 
 impl Version {
+    pub(super) fn retained_bytes<'a>(rows: impl IntoIterator<Item = &'a Self>) -> usize {
+        rows.into_iter()
+            .map(Self::heap_bytes)
+            .fold(0, usize::saturating_add)
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        let bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.id.capacity())
+            .saturating_add(self.kind.capacity())
+            .saturating_add(self.model.capacity())
+            .saturating_add(self.scope.capacity());
+        self.cells.iter().fold(bytes, |n, cell| {
+            n.saturating_add(super::ingest::cell_heap_bytes(cell))
+        })
+    }
+
     pub(super) fn current_at(&self, frontier: u64) -> bool {
         self.from <= frontier && self.to.is_none_or(|to| to > frontier)
     }
@@ -597,11 +673,10 @@ pub(super) fn frontier(tenant: &mut Tenant, req: &FrontierRequest) -> Outcome<Fr
         })?;
         let objects = tenant.objects();
         tenant.catalog.read(|s| catalog::sweep(s, &objects))?;
-        tenant
+        *tenant
             .verified
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            .unwrap_or_else(PoisonError::into_inner) = Verified::default();
     }
     Ok(FrontierResponse {
         frontier: tenant
@@ -881,8 +956,16 @@ fn compact_rows(
     }
     let files: Vec<PathBuf> = segs.iter().map(|s| s.path.clone()).collect();
     let mut staged = Vec::new();
-    for rec in engine.scan(tenant, &files, None)? {
-        staged.extend(read_rows(&rec, table)?);
+    if !files.is_empty() {
+        let scan = ParquetScan::new(engine, tenant, &files)?;
+        let admission = engine.admission.clone();
+        let input = run(async move {
+            let frame = scan.frame(None, None).await?;
+            scan_parquet(frame, &admission).await
+        })?;
+        for rec in &input.batches {
+            staged.extend(read_rows(rec, table)?);
+        }
     }
     staged.sort_by(|(as_, a), (bs, b)| {
         (as_, a.version.id.as_bytes(), a.version.v, a.ord).cmp(&(
@@ -1007,7 +1090,7 @@ pub(super) fn versions(
     table: &TableSchema,
     segs: &[Segment],
     need: Need,
-) -> Outcome<Vec<Version>> {
+) -> Outcome<(Vec<Version>, MemoryLease)> {
     for s in segs {
         tenant.verify(&s.path, &s.sha256)?;
     }
@@ -1019,10 +1102,22 @@ pub(super) fn versions(
             .lt_eq(lit(f))
             .and(col(":to").is_null().or(col(":to").gt(lit(f))))),
     };
-    let mut staged = Vec::new();
-    for rec in engine.scan(tenant, &files, Some(pred))? {
-        staged.extend(read_rows(&rec, table)?);
-    }
+    let table = table.clone();
+    let (mut staged, retained) = scan_files(
+        engine,
+        tenant,
+        &files,
+        Some(pred),
+        None,
+        (Vec::new(), engine.admission.lease("mirror rows")),
+        move |(staged, retained), rec| {
+            let rows = read_rows(rec, &table)?;
+            let bytes = Version::retained_bytes(rows.iter().map(|(_, row)| &row.version));
+            df(retained.try_grow(bytes))?;
+            staged.extend(rows);
+            Ok(())
+        },
+    )?;
     staged.sort_by(|(as_, a), (bs, b)| {
         (as_, a.version.id.as_bytes(), a.version.v, a.ord).cmp(&(
             bs,
@@ -1031,46 +1126,43 @@ pub(super) fn versions(
             b.ord,
         ))
     });
-    let (mut kept, mut open, mut start) = (
-        Vec::<Version>::new(),
-        BTreeMap::<String, usize>::new(),
-        0_usize,
-    );
-    while let Some((first_seg, first)) = staged.get(start) {
-        let end = staged
-            .iter()
-            .skip(start)
-            .position(|(s, r)| s != first_seg || r.version.id != first.version.id)
-            .map_or(staged.len(), |o| start.saturating_add(o));
-        let group = staged.get(start..end).unwrap_or_default();
-        if let (Some(idx), Some(from)) = (
-            open.remove(&first.version.id),
-            group.iter().map(|(_, r)| r.version.from).min(),
-        ) && let Some(ver) = kept.get_mut(idx)
-        {
+    let mut kept = Vec::<Version>::new();
+    let mut open = BTreeMap::<String, usize>::new();
+    let mut rows = staged.into_iter().peekable();
+    while let Some((_, first)) = rows.peek() {
+        let previous = open.remove(&first.version.id);
+        let mut from = first.version.from;
+        while let Some((segment, row)) = rows.next() {
+            let mut ver = row.version;
+            from = from.min(ver.from);
+            let next = rows
+                .peek()
+                .filter(|(s, r)| *s == segment && r.version.id == ver.id)
+                .map(|(_, r)| r.version.from);
+            if row.kind != SegKind::Tombstone {
+                if row.kind == SegKind::Staged {
+                    ver.to = next;
+                }
+                if ver.to.is_none() {
+                    open.insert(ver.id.clone(), kept.len());
+                }
+                kept.push(ver);
+            }
+            if next.is_none() {
+                break;
+            }
+        }
+        if let Some(ver) = previous.and_then(|idx| kept.get_mut(idx)) {
             ver.to = Some(from);
         }
-        for (off, (_, row)) in group.iter().enumerate() {
-            if row.kind == SegKind::Tombstone {
-                continue;
-            }
-            let mut ver = row.version.clone();
-            if row.kind == SegKind::Staged {
-                ver.to = group
-                    .get(off.saturating_add(1))
-                    .map(|(_, n)| n.version.from);
-            }
-            if ver.to.is_none() {
-                open.insert(ver.id.clone(), kept.len());
-            }
-            kept.push(ver);
-        }
-        start = end;
     }
-    Ok(match need {
-        Need::History(f) => kept.into_iter().filter(|v| v.from <= f).collect(),
-        Need::Current(f) => kept.into_iter().filter(|v| v.current_at(f)).collect(),
-    })
+    kept.retain(|v| match need {
+        Need::History(f) => v.from <= f,
+        Need::Current(f) => v.current_at(f),
+    });
+    kept.shrink_to_fit();
+    df(retained.try_resize(Version::retained_bytes(&kept)))?;
+    Ok((kept, retained))
 }
 
 fn read_rows(rec: &RecordBatch, table: &TableSchema) -> Outcome<Vec<(u64, SegRow)>> {
@@ -1158,4 +1250,173 @@ fn remove_unnamed(tenant: &Tenant, path: &Path) {
 
 pub(super) fn edges(tenant: &Tenant, link: &str, world: &str) -> Vec<Edge> {
     tenant.catalog.edges(link, world)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_VERIFIED_ENTRIES, PathBuf, Verified};
+
+    #[test]
+    fn verification_cache_evicts_only_the_oldest_unique_entry() {
+        let mut verified = Verified::default();
+        let key = |n: usize| (PathBuf::from(n.to_string()), "digest".to_owned());
+        for n in 0..MAX_VERIFIED_ENTRIES {
+            verified.insert(key(n));
+        }
+        verified.insert(key(1));
+        verified.insert(key(MAX_VERIFIED_ENTRIES));
+        assert_eq!(verified.keys.len(), MAX_VERIFIED_ENTRIES);
+        assert_eq!(verified.order.len(), MAX_VERIFIED_ENTRIES);
+        assert!(!verified.keys.contains(&key(0)));
+        assert!(verified.keys.contains(&key(1)));
+        assert!(verified.keys.contains(&key(MAX_VERIFIED_ENTRIES)));
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod scan_tests {
+    use super::{
+        Arc, DataFrame, EXHAUSTED, Engine, ParquetScan, RecordBatch, Sink, UInt64Array, col,
+        engine_error, lit, run, scan_parquet, scan_parquet_fold,
+    };
+    use crate::datafusion::{Cancellation, Settings, TenantId};
+    use datafusion::arrow::array::ArrayRef;
+
+    fn fixture() -> (tempfile::TempDir, Engine, DataFrame) {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(Settings {
+            root: root.path().to_owned(),
+            memory_limit: "1MiB".to_owned(),
+            threads: 1,
+        })
+        .unwrap();
+        let tenant = TenantId::try_from("a".repeat(64)).unwrap();
+        let frame = engine
+            .with(&tenant, |t| {
+                assert!(Arc::ptr_eq(
+                    &t.runtime.memory_pool,
+                    &engine.admission.pool()
+                ));
+                let file = t.objects().join("rows.parquet");
+                let values: ArrayRef = Arc::new(UInt64Array::from_iter_values(0..4096));
+                let batch = RecordBatch::try_from_iter([("id", values)]).unwrap();
+                let mut sink = Sink::create(&file, &batch.schema())?;
+                sink.write(&batch)?;
+                assert_eq!(sink.finish()?, 4096);
+                let scan = ParquetScan::new(&engine, t, &[file])?;
+                run(scan.frame(
+                    Some(col("id").gt_eq(lit(7_u64))),
+                    Some(vec!["id".to_owned()]),
+                ))
+            })
+            .unwrap();
+        (root, engine, frame)
+    }
+
+    fn ids(batch: &RecordBatch) -> &[u64] {
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values()
+    }
+
+    #[tokio::test]
+    async fn nested_runtime_scans_reuse_the_worker_pool() {
+        let (_root, engine, _frame) = fixture();
+        let tenant = TenantId::try_from("a".repeat(64)).unwrap();
+        let rows = engine
+            .with(&tenant, |t| {
+                super::scan_files(
+                    &engine,
+                    t,
+                    &[t.objects().join("rows.parquet")],
+                    None,
+                    None,
+                    0_usize,
+                    |count, rec| {
+                        assert!(
+                            std::thread::current()
+                                .name()
+                                .is_some_and(|name| name.starts_with("norn-olap-rt-"))
+                        );
+                        *count = count.saturating_add(rec.num_rows());
+                        Ok(())
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(rows, 4096);
+        assert_eq!(engine.admission.pool().reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn parquet_fold_matches_materialized_rows_with_one_batch_of_headroom() {
+        let (_root, engine, frame) = fixture();
+        let admission = &engine.admission;
+        let pool = admission.pool();
+        let materialized = scan_parquet(frame.clone(), admission).await.unwrap();
+        assert!(materialized.batches.len() > 1);
+        let sizes = materialized
+            .batches
+            .iter()
+            .map(RecordBatch::get_array_memory_size);
+        let peak = sizes.clone().max().unwrap();
+        let total: usize = sizes.sum();
+        assert_eq!(pool.reserved(), total);
+        let expected: Vec<u64> = materialized.batches.iter().flat_map(ids).copied().collect();
+        assert_eq!(expected, (7..4096).collect::<Vec<u64>>());
+        drop(materialized);
+        assert_eq!(pool.reserved(), 0);
+
+        let pad = admission.lease("other work");
+        pad.try_grow(engine.memory.saturating_sub(peak)).unwrap();
+        assert!(
+            matches!(scan_parquet(frame.clone(), admission).await, Err(err) if err.code == EXHAUSTED)
+        );
+        assert_eq!(pool.reserved(), pad.size());
+        let mut actual = Vec::new();
+        scan_parquet_fold(frame, admission, |rec| {
+            assert_eq!(
+                pool.reserved().saturating_sub(pad.size()),
+                rec.get_array_memory_size()
+            );
+            actual.extend_from_slice(ids(rec));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(actual, expected);
+        drop(pad);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn visitor_error_and_cancellation_release_charged_batches() {
+        let (_root, engine, frame) = fixture();
+        let admission = &engine.admission;
+        let pool = admission.pool();
+        let failed = scan_parquet_fold(frame.clone(), admission, |_rec| {
+            assert!(pool.reserved() > 0);
+            Err(engine_error("visitor stopped"))
+        })
+        .await;
+        assert!(matches!(failed, Err(err) if err.detail == "visitor stopped"));
+        assert_eq!(pool.reserved(), 0);
+
+        let signal = Cancellation::default();
+        let trigger = signal.clone();
+        let cancelled = signal.run(|| {
+            run(async move {
+                let batches = scan_parquet(frame, &engine.admission).await?;
+                assert!(engine.admission.pool().reserved() > 0);
+                trigger.cancel();
+                std::future::pending::<()>().await;
+                Ok(batches)
+            })
+        });
+        assert!(matches!(cancelled, Err(err) if err.code == "analytics.busy"));
+        assert_eq!(pool.reserved(), 0);
+    }
 }

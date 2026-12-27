@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -8,16 +7,13 @@ use datafusion::functions_aggregate::expr_fn::sum;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::{Cast, Expr, ExprFunctionExt as _, Like, SortExpr, lit, when};
 use datafusion::prelude::{DataFrame, SessionContext};
-use futures::StreamExt as _;
 
 use super::catalog;
 use super::ingest;
 use super::query::mirror_snapshot;
 use super::storage::{self, Tenant, col};
 use super::values::{Cell, Dec};
-use super::{
-    EXHAUSTED, Engine, MAX_PAGE_ROWS, Outcome, STALE, UNSUPPORTED, df, engine_error, refusal,
-};
+use super::{Engine, MAX_PAGE_ROWS, Outcome, STALE, UNSUPPORTED, df, engine_error, refusal};
 use crate::arrow_conv::TypedArray;
 use norn_cell::analytics::{
     Column, ColumnKind, PageClause, PageOp, PageOperand, PageRequest, PageResponse, PageRow,
@@ -371,7 +367,6 @@ pub(super) fn page(
         tenant,
         usize::try_from(engine.settings.threads).unwrap_or(1),
     );
-    let columns = &input.table.columns;
     let clauses = req
         .filters
         .iter()
@@ -390,9 +385,13 @@ pub(super) fn page(
         );
     }
     ordering.push(col(":id").sort(true, false));
-    let admission = Arc::clone(&engine.admission);
-    let memory = engine.memory;
-    storage::run(async {
+    let admission = engine.admission.clone();
+    let ids = (!req.ids.is_empty())
+        .then(|| col(":id").in_list(req.ids.iter().map(|id| lit(id.as_str())).collect(), false));
+    let limit = u64::from(req.limit.min(MAX_PAGE_ROWS));
+    let lo = req.offset;
+    storage::run(async move {
+        let columns = &input.table.columns;
         let (pop, empty) = input.population(&ctx).await?;
         if empty {
             return Ok(PageResponse {
@@ -431,10 +430,8 @@ pub(super) fn page(
         if let Some(excl) = excluded_pred {
             match_preds.push(excl);
         }
-        if !req.ids.is_empty() {
-            match_preds.push(
-                col(":id").in_list(req.ids.iter().map(|id| lit(id.as_str())).collect(), false),
-            );
+        if let Some(ids) = ids {
+            match_preds.push(ids);
         }
         match_preds.extend(clauses);
         let match_expr = match match_preds.into_iter().reduce(Expr::and) {
@@ -482,8 +479,6 @@ pub(super) fn page(
         select_exprs.push(rn);
         let windowed = df(survivors.select(select_exprs))?;
 
-        let limit = u64::from(req.limit.min(MAX_PAGE_ROWS));
-        let lo = req.offset;
         let hi = lo.saturating_add(limit);
         let page_filter = if limit > 0 {
             col(":rn")
@@ -495,29 +490,18 @@ pub(super) fn page(
         let planned =
             df(df(windowed.filter(page_filter))?.sort(vec![col(":rn").sort(true, false)]))?;
 
-        let mut stream = df(planned.execute_stream().await)?;
-        let mut lease = admission
-            .try_reserve(0, Some(memory))
-            .map_err(|()| refusal(EXHAUSTED, "a page exceeds the memory bound"))?;
         let mut total = 0_u64;
         let mut rows = Vec::new();
-        while let Some(rec) = stream.next().await {
-            let rec = df(rec)?;
+        storage::scan_parquet_fold(planned, &admission, |rec| {
             if rec.num_rows() == 0 {
-                continue;
-            }
-            if lease
-                .grow(rec.get_array_memory_size(), Some(memory))
-                .is_err()
-            {
-                return Err(refusal(EXHAUSTED, "a page exceeds the memory bound"));
+                return Ok(());
             }
             let bad_scope_col =
-                TypedArray::from_array(storage::named(&rec, ":bad_scope_cnt")?.as_ref());
+                TypedArray::from_array(storage::named(rec, ":bad_scope_cnt")?.as_ref());
             let bad_model_col =
-                TypedArray::from_array(storage::named(&rec, ":bad_model_cnt")?.as_ref());
-            let total_col = TypedArray::from_array(storage::named(&rec, ":total_cnt")?.as_ref());
-            let rn_col = TypedArray::from_array(storage::named(&rec, ":rn")?.as_ref());
+                TypedArray::from_array(storage::named(rec, ":bad_model_cnt")?.as_ref());
+            let total_col = TypedArray::from_array(storage::named(rec, ":total_cnt")?.as_ref());
+            let rn_col = TypedArray::from_array(storage::named(rec, ":rn")?.as_ref());
             if bad_scope_col.and_then(|c| c.i64_value(0)).unwrap_or(0) > 0 {
                 return Err(refusal(STALE, "a row of another scope"));
             }
@@ -529,9 +513,9 @@ pub(super) fn page(
                 .and_then(|v| u64::try_from(v).ok())
                 .unwrap_or(0);
             if limit == 0 || total <= lo {
-                continue;
+                return Ok(());
             }
-            let decoded = decode(&rec, columns)?;
+            let decoded = decode(rec, columns)?;
             for (idx, (id, version, values)) in decoded.into_iter().enumerate() {
                 let row_num = rn_col.and_then(|c| c.u64_value(idx)).unwrap_or(0);
                 if row_num <= lo || row_num > hi {
@@ -548,7 +532,9 @@ pub(super) fn page(
                     values,
                 });
             }
-        }
+            Ok(())
+        })
+        .await?;
         Ok(PageResponse { total, rows })
     })
 }

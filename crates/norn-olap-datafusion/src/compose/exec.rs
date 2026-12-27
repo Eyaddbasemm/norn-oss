@@ -20,6 +20,7 @@ use serde_json::{Number, Value};
 
 use super::plan_check::check_compose_plan;
 use crate::arrow_conv::TypedArray;
+use crate::shared_runtime::{MemoryAdmission, MemoryLease};
 use norn_cell::compose::{
     COMPOSE_INVALID_INPUT, COMPOSE_LIMITS_EXCEEDED, COMPOSE_SNAPSHOT_SKEW,
     COMPOSE_SQL_NOT_READ_ONLY, ComposeColumnMeta, ComposeInputView, ComposeLimits, ComposeReceipt,
@@ -202,16 +203,21 @@ pub async fn compose_views_async(
     sql: &str,
     limits: ComposeLimits,
 ) -> Result<ComposeReceipt, ComposeRefusal> {
+    let admission = MemoryAdmission::new(limits.max_memory_bytes);
+    let limits = ComposeLimits {
+        max_memory_bytes: admission.limit(),
+        ..limits
+    };
+    let lease = admission.lease("compose");
     let ValidatedInputs {
         snapshot_seq,
         digests,
         catalog,
         tables,
         table_sigs,
-        mut lease,
-    } = validate_and_load_inputs(inputs, limits)?;
+    } = validate_and_load_inputs(inputs, limits, &lease)?;
 
-    let ctx = build_sandboxed_context(tables, limits)?;
+    let ctx = build_sandboxed_context(tables, &admission)?;
     let (plan, plan_sha256) = build_and_check_plan(&ctx, sql, &catalog, table_sigs).await?;
 
     let frame = ctx
@@ -229,13 +235,6 @@ pub async fn compose_views_async(
 
     while let Some(next_batch) = stream.next().await {
         let batch = next_batch.map_err(|err| map_df_error(&err))?;
-        let batch_bytes = batch.get_array_memory_size();
-        if lease.grow(batch_bytes, None).is_err() {
-            return Err(limits_exceeded(format!(
-                "compose output exceeds global memory admission ({} bytes)",
-                crate::shared_runtime::DEFAULT_GLOBAL_MEMORY_BYTES
-            )));
-        }
         if columns.is_empty() {
             columns = batch
                 .schema()
@@ -254,10 +253,8 @@ pub async fn compose_views_async(
                 limits.max_output_rows
             )));
         }
-        append_batch_rows(&batch, &mut rows)?;
+        append_batch_rows(&batch, &mut rows, &lease)?;
     }
-
-    drop(lease);
 
     Ok(ComposeReceipt {
         snapshot_seq,
@@ -276,12 +273,12 @@ struct ValidatedInputs {
     catalog: BTreeMap<String, Vec<ComposeColumnMeta>>,
     tables: Vec<(String, MemTable)>,
     table_sigs: Vec<TableSig>,
-    lease: crate::shared_runtime::MemoryLease,
 }
 
 fn validate_and_load_inputs(
     inputs: &[ComposeInputView],
     limits: ComposeLimits,
+    lease: &MemoryLease,
 ) -> Result<ValidatedInputs, ComposeRefusal> {
     if limits.max_input_rows == 0 || limits.max_output_rows == 0 || limits.max_memory_bytes == 0 {
         return Err(limits_exceeded(
@@ -362,19 +359,10 @@ fn validate_and_load_inputs(
     let mut tables = Vec::with_capacity(inputs.len());
     let mut table_sigs = Vec::with_capacity(inputs.len());
     for view in inputs {
-        let (table, sig) = build_mem_table_and_account(view, &mut remaining_bytes)?;
+        let (table, sig) = build_mem_table_and_account(view, &mut remaining_bytes, lease)?;
         tables.push((view.view_name.trim().to_owned(), table));
         table_sigs.push(sig);
     }
-    let used_input_bytes = limits.max_memory_bytes.saturating_sub(remaining_bytes);
-    let lease = crate::shared_runtime::MemoryAdmission::global()
-        .try_reserve(used_input_bytes, None)
-        .map_err(|()| {
-            limits_exceeded(format!(
-                "compose input exceeds global memory admission ({} bytes)",
-                crate::shared_runtime::DEFAULT_GLOBAL_MEMORY_BYTES
-            ))
-        })?;
 
     Ok(ValidatedInputs {
         snapshot_seq: pinned_seq,
@@ -382,7 +370,6 @@ fn validate_and_load_inputs(
         catalog,
         tables,
         table_sigs,
-        lease,
     })
 }
 
@@ -463,13 +450,11 @@ fn parse_read_only_statement(sql: &str) -> Result<DfStatement, ComposeRefusal> {
 
 fn build_sandboxed_context(
     tables: Vec<(String, MemTable)>,
-    limits: ComposeLimits,
+    admission: &MemoryAdmission,
 ) -> Result<SessionContext, ComposeRefusal> {
     let disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(crate::shared_runtime::new_bounded_pool(
-            limits.max_memory_bytes,
-        ))
+        .with_memory_pool(admission.pool())
         .with_disk_manager_builder(disk)
         .build_arc()
         .map_err(|err| map_df_error(&err))?;
@@ -689,6 +674,7 @@ fn column_sig(col: &ComposeColumnMeta, kind: InferredType) -> ColumnSig {
 fn build_mem_table_and_account(
     view: &ComposeInputView,
     remaining: &mut usize,
+    lease: &MemoryLease,
 ) -> Result<(MemTable, TableSig), ComposeRefusal> {
     let exceeded = || limits_exceeded("input Arrow tables exceed max_memory_bytes");
     let overhead = view
@@ -762,6 +748,9 @@ fn build_mem_table_and_account(
             "Verify that all column values match consistent types across rows.",
         )
     })?;
+    lease
+        .try_grow(batch.get_array_memory_size())
+        .map_err(|err| map_df_error(&err))?;
     let table = MemTable::try_new(schema, vec![vec![batch]]).map_err(|err| map_df_error(&err))?;
     Ok((
         table,
@@ -775,6 +764,7 @@ fn build_mem_table_and_account(
 fn append_batch_rows(
     batch: &RecordBatch,
     out: &mut Vec<BTreeMap<String, Value>>,
+    lease: &MemoryLease,
 ) -> Result<(), ComposeRefusal> {
     let num_rows = batch.num_rows();
     if num_rows == 0 {
@@ -802,7 +792,29 @@ fn append_batch_rows(
         };
         readers.push((field.name(), reader));
     }
+    let row_bytes = readers.iter().fold(
+        std::mem::size_of::<BTreeMap<String, Value>>(),
+        |n, (name, _)| {
+            n.saturating_add(std::mem::size_of::<(String, Value)>())
+                .saturating_add(name.len())
+        },
+    );
+    let mut output_bytes = row_bytes.saturating_mul(num_rows);
+    for (_, reader) in &readers {
+        if let Some(
+            text @ (TypedArray::Utf8(_) | TypedArray::Utf8View(_) | TypedArray::LargeUtf8(_)),
+        ) = reader
+        {
+            for row in 0..num_rows {
+                output_bytes = output_bytes.saturating_add(text.str_value(row).map_or(0, str::len));
+            }
+        }
+    }
+    lease
+        .try_grow(output_bytes)
+        .map_err(|err| map_df_error(&err))?;
     out.reserve(num_rows);
+    let mut decimal_bytes = 0_usize;
     for row_idx in 0..num_rows {
         let mut row_map = BTreeMap::new();
         for (name, reader) in &readers {
@@ -824,11 +836,16 @@ fn append_batch_rows(
                 })?,
                 None => Value::Null,
             };
+            if let (Some(TypedArray::Decimal128(_)), Value::String(text)) = (reader, &value) {
+                decimal_bytes = decimal_bytes.saturating_add(text.capacity());
+            }
             row_map.insert((*name).clone(), value);
         }
         out.push(row_map);
     }
-    Ok(())
+    lease
+        .try_grow(decimal_bytes)
+        .map_err(|err| map_df_error(&err))
 }
 
 fn limits_exceeded(message: impl Into<String>) -> ComposeRefusal {
@@ -840,12 +857,50 @@ fn limits_exceeded(message: impl Into<String>) -> ComposeRefusal {
 }
 
 fn map_df_error(err: &DataFusionError) -> ComposeRefusal {
-    if matches!(err, DataFusionError::ResourcesExhausted(_)) {
-        return limits_exceeded(format!("compose memory budget exceeded: {err}"));
+    if matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)) {
+        return limits_exceeded("compose memory budget exceeded");
     }
     ComposeRefusal::new(
         COMPOSE_INVALID_INPUT,
         format!("compose SQL planning or execution failed: {err}"),
         "Check column names, types, and SQL syntax against the declared input views.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Arc, ArrayRef, BTreeMap, COMPOSE_LIMITS_EXCEEDED, MemoryAdmission, RecordBatch, Value,
+        append_batch_rows, build_sandboxed_context,
+    };
+    use datafusion::arrow::array::StringArray;
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    #[test]
+    fn compose_projection_charges_owned_output_once() {
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["value"]));
+        let batch = RecordBatch::try_from_iter([("id", values)]).unwrap();
+        let input = batch.get_array_memory_size();
+        let output = std::mem::size_of::<BTreeMap<String, Value>>()
+            .saturating_add(std::mem::size_of::<(String, Value)>())
+            .saturating_add("id".len())
+            .saturating_add("value".len());
+        let admission = MemoryAdmission::new(input.saturating_add(output).saturating_add(1));
+        let ctx = build_sandboxed_context(Vec::new(), &admission).unwrap();
+        let runtime = ctx.runtime_env();
+        let pool = &runtime.memory_pool;
+        let operator = MemoryConsumer::new("operator").register(pool);
+        operator.try_grow(1).unwrap();
+        let lease = admission.lease("compose");
+        lease.try_grow(input).unwrap();
+        let mut rows = Vec::new();
+        append_batch_rows(&batch, &mut rows, &lease).unwrap();
+        assert_eq!(lease.size(), input.saturating_add(output));
+        let err = append_batch_rows(&batch, &mut rows, &lease).unwrap_err();
+        assert_eq!(err.code, COMPOSE_LIMITS_EXCEEDED);
+        assert_eq!(err.message, "compose memory budget exceeded");
+        assert_eq!(rows.len(), 1);
+        drop((operator, lease));
+        assert_eq!(pool.reserved(), 0);
+    }
 }

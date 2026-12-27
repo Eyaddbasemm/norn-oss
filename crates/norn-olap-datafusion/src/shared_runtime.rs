@@ -1,14 +1,16 @@
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use datafusion::catalog::{
     CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
     MemorySchemaProvider,
 };
+use datafusion::error::DataFusionError;
 use datafusion::execution::SessionState;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool, TrackConsumersPool};
+use datafusion::execution::memory_pool::{
+    FairSpillPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation, TrackConsumersPool,
+};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -17,18 +19,150 @@ pub(crate) const DEFAULT_GLOBAL_MEMORY_BYTES: usize = 256_usize * 1024 * 1024;
 
 const TOP_CONSUMERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(15);
 
-#[must_use]
-pub(crate) fn new_bounded_pool(memory_bytes: usize) -> Arc<dyn MemoryPool> {
-    Arc::new(TrackConsumersPool::new(
-        FairSpillPool::new(memory_bytes.max(1)),
-        TOP_CONSUMERS,
-    ))
+#[derive(Debug)]
+struct ProcessBudget {
+    limit: usize,
+    used: Mutex<usize>,
 }
 
-#[must_use]
-pub(crate) fn global_memory_pool() -> Arc<dyn MemoryPool> {
-    static POOL: OnceLock<Arc<dyn MemoryPool>> = OnceLock::new();
-    Arc::clone(POOL.get_or_init(|| new_bounded_pool(DEFAULT_GLOBAL_MEMORY_BYTES)))
+static PROCESS: OnceLock<Arc<ProcessBudget>> = OnceLock::new();
+
+impl ProcessBudget {
+    fn initialize(slot: &OnceLock<Arc<Self>>, limit: usize) -> &Arc<Self> {
+        slot.get_or_init(|| {
+            Arc::new(Self {
+                limit,
+                used: Mutex::new(0),
+            })
+        })
+    }
+
+    fn global() -> &'static Arc<Self> {
+        Self::initialize(&PROCESS, DEFAULT_GLOBAL_MEMORY_BYTES)
+    }
+
+    fn configure(slot: &OnceLock<Arc<Self>>, limit: NonZeroUsize) -> std::io::Result<()> {
+        if Self::initialize(slot, limit.get()).limit == limit.get() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "the analytical process memory limit is already set",
+            ))
+        }
+    }
+
+    fn used(&self) -> MutexGuard<'_, usize> {
+        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn scope(self: &Arc<Self>, limit: usize) -> MemoryAdmission {
+        let limit = limit.min(self.limit);
+        let pool = ScopedPool {
+            process: Arc::clone(self),
+            limit,
+            local: FairSpillPool::new(limit),
+        };
+        MemoryAdmission {
+            limit,
+            pool: Arc::new(TrackConsumersPool::new(pool, TOP_CONSUMERS)),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScopedPool {
+    process: Arc<ProcessBudget>,
+    limit: usize,
+    local: FairSpillPool,
+}
+
+impl std::fmt::Display for ScopedPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.local, f)
+    }
+}
+
+impl MemoryPool for ScopedPool {
+    fn name(&self) -> &'static str {
+        "scoped_fair"
+    }
+
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.local.register(consumer);
+    }
+
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.local.unregister(consumer);
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        let mut used = self.process.used();
+        self.local.grow(reservation, additional);
+        *used = used.saturating_add(additional);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, bytes: usize) {
+        let mut used = self.process.used();
+        self.local.shrink(reservation, bytes);
+        *used = used.saturating_sub(bytes);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        let mut used = self.process.used();
+        if additional > self.process.limit.saturating_sub(*used)
+            || additional > self.limit.saturating_sub(self.local.reserved())
+        {
+            return Err(DataFusionError::ResourcesExhausted(
+                "the analytical memory budget is exhausted".to_owned(),
+            ));
+        }
+        self.local.try_grow(reservation, additional)?;
+        *used = used.saturating_add(additional);
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.local.reserved()
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        MemoryLimit::Finite(self.limit)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct MemoryAdmission {
+    limit: usize,
+    pool: Arc<dyn MemoryPool>,
+}
+
+pub(crate) type MemoryLease = MemoryReservation;
+
+impl MemoryAdmission {
+    pub(crate) fn new(limit: usize) -> Self {
+        ProcessBudget::global().scope(limit)
+    }
+
+    pub(crate) fn configure_process_limit(limit: NonZeroUsize) -> std::io::Result<()> {
+        ProcessBudget::configure(&PROCESS, limit)
+    }
+
+    pub(crate) const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub(crate) fn pool(&self) -> Arc<dyn MemoryPool> {
+        Arc::clone(&self.pool)
+    }
+
+    pub(crate) fn lease(&self, name: &'static str) -> MemoryLease {
+        MemoryConsumer::new(name).register(&self.pool)
+    }
 }
 
 #[must_use]
@@ -36,97 +170,13 @@ pub(crate) fn global_runtime_env() -> Arc<RuntimeEnv> {
     static ENV: OnceLock<Arc<RuntimeEnv>> = OnceLock::new();
     Arc::clone(ENV.get_or_init(|| {
         let disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+        let process = ProcessBudget::global();
         RuntimeEnvBuilder::new()
-            .with_memory_pool(global_memory_pool())
+            .with_memory_pool(process.scope(process.limit).pool())
             .with_disk_manager_builder(disk)
             .build_arc()
-            .unwrap_or_else(|_| Arc::new(RuntimeEnv::default()))
+            .unwrap_or_else(|err| unreachable!("bounded runtime with disabled disk failed: {err}"))
     }))
-}
-
-#[derive(Debug)]
-pub(crate) struct MemoryAdmission {
-    limit: usize,
-    used: AtomicUsize,
-}
-
-impl MemoryAdmission {
-    #[must_use]
-    pub(crate) fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit: limit.max(1),
-            used: AtomicUsize::new(0),
-        })
-    }
-
-    #[must_use]
-    pub(crate) fn global() -> Arc<Self> {
-        static GLOBAL: OnceLock<Arc<MemoryAdmission>> = OnceLock::new();
-        Arc::clone(GLOBAL.get_or_init(|| Self::new(DEFAULT_GLOBAL_MEMORY_BYTES)))
-    }
-
-    pub(crate) fn try_reserve(
-        self: &Arc<Self>,
-        bytes: usize,
-        cap: Option<usize>,
-    ) -> Result<MemoryLease, ()> {
-        let mut lease = MemoryLease {
-            admission: Arc::clone(self),
-            bytes: 0,
-        };
-        lease.grow(bytes, cap)?;
-        Ok(lease)
-    }
-
-    fn try_add(&self, additional: usize, cap: Option<usize>) -> bool {
-        if additional == 0 {
-            return true;
-        }
-        let ceiling = cap.map_or(self.limit, |c| self.limit.min(c));
-        let mut current = self.used.load(Ordering::Acquire);
-        loop {
-            let Some(next) = current.checked_add(additional) else {
-                return false;
-            };
-            if next > ceiling {
-                return false;
-            }
-            match self.used.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => current = observed,
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct MemoryLease {
-    admission: Arc<MemoryAdmission>,
-    bytes: usize,
-}
-
-impl MemoryLease {
-    pub(crate) fn grow(&mut self, additional: usize, cap: Option<usize>) -> Result<(), ()> {
-        if self.admission.try_add(additional, cap) {
-            self.bytes = self.bytes.saturating_add(additional);
-            Ok(())
-        } else {
-            Err(())
-        }
-    }
-}
-
-impl Drop for MemoryLease {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.admission.used.fetch_sub(self.bytes, Ordering::AcqRel);
-        }
-    }
 }
 
 #[must_use]
@@ -136,7 +186,7 @@ pub(crate) fn session_state_template() -> &'static SessionState {
         let config = SessionConfig::new()
             .with_target_partitions(1)
             .with_information_schema(false);
-        SessionContext::new_with_config(config).state()
+        SessionContext::new_with_config_rt(config, global_runtime_env()).state()
     })
 }
 
@@ -169,18 +219,18 @@ mod native_rt {
     type Job = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send + 'static>;
 
     struct WorkerPool {
-        tx: Mutex<mpsc::Sender<Job>>,
+        tx: mpsc::SyncSender<Job>,
     }
 
     impl WorkerPool {
         fn global() -> &'static Self {
             static POOL: OnceLock<WorkerPool> = OnceLock::new();
             POOL.get_or_init(|| {
-                let (tx, rx) = mpsc::channel::<Job>();
-                let shared_rx = std::sync::Arc::new(Mutex::new(rx));
                 let workers = std::thread::available_parallelism()
                     .map_or(2, std::num::NonZeroUsize::get)
                     .clamp(2, 4);
+                let (tx, rx) = mpsc::sync_channel::<Job>(workers);
+                let shared_rx = std::sync::Arc::new(Mutex::new(rx));
                 for idx in 0..workers {
                     let rx_clone = std::sync::Arc::clone(&shared_rx);
                     let _spawned = std::thread::Builder::new()
@@ -200,13 +250,17 @@ mod native_rt {
                                     guard.recv()
                                 };
                                 match job {
-                                    Ok(run) => run(&rt),
+                                    Ok(run) => {
+                                        let _result = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| run(&rt)),
+                                        );
+                                    }
                                     Err(_) => break,
                                 }
                             }
                         });
                 }
-                Self { tx: Mutex::new(tx) }
+                Self { tx }
             })
         }
 
@@ -219,15 +273,9 @@ mod native_rt {
                 let res = f(rt);
                 let _sent = reply_tx.send(res);
             });
-            {
-                let guard = self
-                    .tx
-                    .lock()
-                    .map_err(|_p| "OLAP runtime worker pool poisoned".to_owned())?;
-                guard
-                    .send(job)
-                    .map_err(|_e| "OLAP runtime worker pool closed".to_owned())?;
-            }
+            self.tx
+                .send(job)
+                .map_err(|_e| "OLAP runtime worker pool closed".to_owned())?;
             reply_rx
                 .recv()
                 .map_err(|_e| "OLAP runtime worker panicked".to_owned())
@@ -266,29 +314,10 @@ mod native_rt {
             with_local_runtime(|rt| rt.block_on(future))
         }
     }
-
-    pub(crate) fn block_on_borrowed<F>(future: F) -> Result<F::Output, String>
-    where
-        F: std::future::Future + Send,
-        F::Output: Send,
-    {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::scope(|s| {
-                std::thread::Builder::new()
-                    .name("norn-datafusion".to_owned())
-                    .spawn_scoped(s, || with_local_runtime(|rt| rt.block_on(future)))
-                    .map_err(|e| e.to_string())?
-                    .join()
-                    .map_err(|_p| "OLAP worker panicked".to_owned())?
-            })
-        } else {
-            with_local_runtime(|rt| rt.block_on(future))
-        }
-    }
 }
 
 #[cfg(feature = "native")]
-pub(crate) use native_rt::{block_on_borrowed, block_on_static};
+pub(crate) use native_rt::block_on_static;
 
 #[cfg(not(feature = "native"))]
 #[allow(
@@ -303,15 +332,107 @@ where
     Ok(futures::executor::block_on(future))
 }
 
-#[cfg(not(feature = "native"))]
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "matches the native fallible runtime bridge signature"
-)]
-pub(crate) fn block_on_borrowed<F>(future: F) -> Result<F::Output, String>
-where
-    F: std::future::Future + Send,
-    F::Output: Send,
-{
-    Ok(futures::executor::block_on(future))
+#[cfg(test)]
+mod tests {
+    use super::{
+        Arc, DEFAULT_GLOBAL_MEMORY_BYTES, MemoryConsumer, MemoryLimit, Mutex, NonZeroUsize,
+        OnceLock, ProcessBudget, global_runtime_env, session_state_template,
+    };
+
+    #[test]
+    fn process_limit_can_be_set_once_before_first_use() {
+        let slot = OnceLock::new();
+        let limit = NonZeroUsize::new(512 << 20).unwrap();
+        ProcessBudget::configure(&slot, limit).unwrap();
+        let process = ProcessBudget::initialize(&slot, DEFAULT_GLOBAL_MEMORY_BYTES);
+        let scope = process.scope(1024 << 20);
+        assert_eq!(scope.limit(), limit.get());
+        assert!(matches!(scope.pool().memory_limit(), MemoryLimit::Finite(n) if n == limit.get()));
+        ProcessBudget::configure(&slot, limit).unwrap();
+        assert_eq!(
+            ProcessBudget::configure(&slot, NonZeroUsize::MIN)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(scope.limit(), limit.get());
+    }
+
+    #[test]
+    fn operators_and_decoded_leases_share_local_and_process_limits() {
+        let process = Arc::new(ProcessBudget {
+            limit: 100,
+            used: Mutex::new(0),
+        });
+        let first = process.scope(80);
+        let second = process.scope(200);
+        assert!(matches!(
+            second.pool().memory_limit(),
+            MemoryLimit::Finite(100)
+        ));
+        let op = MemoryConsumer::new("sort")
+            .with_can_spill(true)
+            .register(&first.pool());
+        let decoded = first.lease("decoded");
+        op.try_grow(50).unwrap();
+        decoded.try_grow(22).unwrap();
+        assert_eq!(first.pool().reserved(), 72);
+        assert_eq!(*process.used(), 72);
+        decoded.try_grow(8).unwrap();
+        assert!(decoded.try_grow(1).is_err());
+        assert!(op.try_grow(1).is_err());
+        let other = second.lease("other");
+        other.try_grow(20).unwrap();
+        assert!(other.try_grow(1).is_err());
+        assert_eq!(*process.used(), 100);
+        drop(op);
+        other.try_grow(50).unwrap();
+        assert_eq!(*process.used(), 100);
+        drop(decoded);
+        other.try_grow(30).unwrap();
+        assert!(other.try_grow(usize::MAX).is_err());
+        drop(other);
+        assert_eq!(*process.used(), 0);
+    }
+
+    #[test]
+    fn spill_refusal_and_infallible_growth_preserve_accounting() {
+        let process = Arc::new(ProcessBudget {
+            limit: 100,
+            used: Mutex::new(0),
+        });
+        let admission = process.scope(100);
+        let spill = || {
+            MemoryConsumer::new("sort")
+                .with_can_spill(true)
+                .register(&admission.pool())
+        };
+        let first = spill();
+        let second = spill();
+        assert!(first.try_grow(51).is_err());
+        assert_eq!(*process.used(), 0);
+        first.try_grow(50).unwrap();
+        second.grow(50);
+        assert!(admission.lease("batch").try_grow(1).is_err());
+        second.shrink(40);
+        let lease = admission.lease("batch");
+        lease.try_grow(40).unwrap();
+        assert_eq!(*process.used(), 100);
+        drop((first, second, lease));
+        assert_eq!(*process.used(), 0);
+    }
+
+    #[test]
+    fn template_and_global_runtime_share_a_finite_pool() {
+        let env = global_runtime_env();
+        assert!(matches!(
+            env.memory_pool.memory_limit(),
+            MemoryLimit::Finite(DEFAULT_GLOBAL_MEMORY_BYTES)
+        ));
+        assert!(Arc::ptr_eq(
+            &env.memory_pool,
+            &session_state_template().runtime_env().memory_pool
+        ));
+        assert!(!env.disk_manager.tmp_files_enabled());
+    }
 }

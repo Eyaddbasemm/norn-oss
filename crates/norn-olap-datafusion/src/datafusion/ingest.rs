@@ -25,6 +25,7 @@ use super::storage::{self, MAX_BATCH_BYTES, Sink, Tenant, col};
 use super::values::{self, Cell, format_day, format_second};
 use super::{DATASET_COLD, EXHAUSTED, Engine, Outcome, STALE, engine_error, refusal};
 use crate::arrow_conv::TypedArray;
+use crate::shared_runtime::MemoryLease;
 use norn_cell::analytics::backend::StoreBody;
 use norn_cell::analytics::store_body::{legacy_land_response, legacy_store_request};
 use norn_cell::analytics::{
@@ -79,7 +80,7 @@ struct Staged {
     heap_bytes: usize,
 }
 
-fn cell_heap_bytes(cell: &Cell) -> usize {
+pub(super) fn cell_heap_bytes(cell: &Cell) -> usize {
     std::mem::size_of::<Cell>().saturating_add(match cell {
         Cell::Text(s) | Cell::Instant { text: s, .. } => s.len(),
         Cell::Null | Cell::Bool(_) | Cell::Dec(_) => 0,
@@ -116,6 +117,7 @@ pub(super) struct Dataset {
     pub table: TableSchema,
     pub rows: Vec<TypedRow>,
     pub held: BTreeSet<u64>,
+    pub retained: MemoryLease,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -364,6 +366,7 @@ impl Caps {
 }
 
 struct Meter {
+    lease: MemoryLease,
     caps: Caps,
     total: u64,
 }
@@ -526,9 +529,11 @@ fn decode_source_batch(
     row_num: &mut u64,
     each: &mut dyn FnMut(u64, Vec<Option<String>>) -> Outcome<()>,
 ) -> Outcome<()> {
-    if rec.get_array_memory_size() > meter.caps.chunk {
+    let bytes = rec.get_array_memory_size();
+    if bytes > meter.caps.chunk {
         return Err(refusal(EXHAUSTED, "the load decodes more than its bound"));
     }
+    super::df(meter.lease.try_grow(bytes))?;
     let mut cols: Vec<(&dyn Array, Option<TypedArray<'_>>, ColumnKind)> =
         Vec::with_capacity(plan.len());
     for (idx, kind) in plan {
@@ -553,6 +558,7 @@ fn decode_source_batch(
         }
         each(*row_num, texts)?;
     }
+    meter.lease.free();
     Ok(())
 }
 
@@ -811,8 +817,9 @@ fn stage(
     checks: &[RuleCheck],
     file: &Path,
     bytes: u64,
-    memory: usize,
+    engine: &Engine,
 ) -> Outcome<Staged> {
+    let memory = engine.memory;
     let started = Instant::now();
     for c in &req.table.columns {
         values::check_laws(c)?;
@@ -837,6 +844,7 @@ fn stage(
     };
     let (mut meter, mut chunk) = (
         Meter {
+            lease: engine.admission.lease("source batch"),
             caps: Caps::of(memory),
             total: 0,
         },
@@ -1135,7 +1143,7 @@ pub(super) fn load(
         ));
     }
     let dir = catalog::ScopedDir(catalog::create_private_temp_dir(&tenant.staging(), "load")?);
-    let staged = stage(req, &[], file, bytes, engine.memory)?;
+    let staged = stage(req, &[], file, bytes, engine)?;
     let (data, held) = (dir.0.join("data.parquet"), dir.0.join("held.parquet"));
     let _w = write_outputs(&staged, &data, &held)?;
     let objects = tenant.objects();
@@ -1186,7 +1194,7 @@ pub(super) fn land(
             "the file is not the recorded upload",
         ));
     }
-    let staged_res = stage(&req.load, &req.checks, &file, bytes, engine.memory);
+    let staged_res = stage(&req.load, &req.checks, &file, bytes, engine);
     let _rm = std::fs::remove_file(&file);
     let staged = staged_res?;
     let mut after = 0_u64;
@@ -1456,46 +1464,69 @@ pub(super) fn dataset(
     table: &str,
     load: &str,
 ) -> Outcome<Dataset> {
-    let (schema, files) = open_files(tenant, table, load)?;
-    let mut rows = Vec::new();
-    for rec in engine.scan(tenant, &[files.data], None)? {
-        let nums = TypedArray::from_array(storage::named(&rec, ":row")?.as_ref())
-            .ok_or_else(|| engine_error("a data row without its number"))?;
-        let cols = schema
-            .columns
-            .iter()
-            .map(|c| storage::column_cells(&rec, c))
-            .collect::<Outcome<Vec<_>>>()?;
-        for at in 0..rec.num_rows() {
-            rows.push(TypedRow {
-                row: nums
-                    .u64_value(at)
-                    .ok_or_else(|| engine_error("a data row without its number"))?,
-                cells: cols
-                    .iter()
-                    .map(|c| c.get(at).cloned().unwrap_or(Cell::Null))
-                    .collect(),
-            });
-        }
-    }
-    rows.sort_by_key(|r| r.row);
-    let mut held = BTreeSet::new();
+    let (table, files) = open_files(tenant, table, load)?;
+    let dataset = Dataset {
+        table,
+        rows: Vec::new(),
+        held: BTreeSet::new(),
+        retained: engine.admission.lease("dataset rows"),
+    };
+    let mut dataset = storage::scan_files(
+        engine,
+        tenant,
+        &[files.data],
+        None,
+        None,
+        dataset,
+        |data, rec| {
+            let nums = TypedArray::from_array(storage::named(rec, ":row")?.as_ref())
+                .ok_or_else(|| engine_error("a data row without its number"))?;
+            let cols = data
+                .table
+                .columns
+                .iter()
+                .map(|c| storage::column_cells(rec, c))
+                .collect::<Outcome<Vec<_>>>()?;
+            let mut bytes = 0_usize;
+            for at in 0..rec.num_rows() {
+                let row = TypedRow {
+                    row: nums
+                        .u64_value(at)
+                        .ok_or_else(|| engine_error("a data row without its number"))?,
+                    cells: cols
+                        .iter()
+                        .map(|c| c.get(at).cloned().unwrap_or(Cell::Null))
+                        .collect(),
+                };
+                bytes = bytes.saturating_add(typed_row_heap_bytes(&row));
+                data.rows.push(row);
+            }
+            super::df(data.retained.try_grow(bytes))
+        },
+    )?;
+    dataset.rows.sort_by_key(|r| r.row);
     let pred = col(":holds").eq(lit(true)).and(col(":rule").is_not_null());
-    for rec in engine.scan_cols(
+    storage::scan_files(
+        engine,
         tenant,
         &[files.held],
         Some(pred),
         Some(vec![":row".to_owned()]),
-    )? {
-        if let Some(nums) = TypedArray::from_array(storage::named(&rec, ":row")?.as_ref()) {
-            held.extend((0..rec.num_rows()).filter_map(|at| nums.u64_value(at)));
-        }
-    }
-    Ok(Dataset {
-        table: schema,
-        rows,
-        held,
-    })
+        dataset,
+        |data, rec| {
+            if let Some(nums) = TypedArray::from_array(storage::named(rec, ":row")?.as_ref()) {
+                let before = data.held.len();
+                data.held
+                    .extend((0..rec.num_rows()).filter_map(|at| nums.u64_value(at)));
+                let added = data.held.len().saturating_sub(before);
+                super::df(
+                    data.retained
+                        .try_grow(added.saturating_mul(std::mem::size_of::<u64>())),
+                )?;
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn lineage(
@@ -1504,41 +1535,46 @@ pub(super) fn lineage(
     req: &LineageRequest,
 ) -> Outcome<LineageResponse> {
     let (_schema, files) = open_files(tenant, &req.table, &req.load)?;
-    let matched: usize = engine
-        .scan_cols(
-            tenant,
-            &[files.data],
-            Some(col(":row").eq(lit(req.row))),
-            Some(vec![":row".to_owned()]),
-        )?
-        .iter()
-        .map(RecordBatch::num_rows)
-        .fold(0_usize, usize::saturating_add);
-    let mut held = Vec::new();
+    let matched = storage::scan_files(
+        engine,
+        tenant,
+        &[files.data],
+        Some(col(":row").eq(lit(req.row))),
+        Some(vec![":row".to_owned()]),
+        0_usize,
+        |matched, rec| {
+            *matched = matched.saturating_add(rec.num_rows());
+            Ok(())
+        },
+    )?;
     let cols = vec![
         ":reason".to_owned(),
         ":rule".to_owned(),
         ":holds".to_owned(),
     ];
-    for rec in engine.scan_cols(
+    let mut held = storage::scan_files(
+        engine,
         tenant,
         &[files.held],
         Some(col(":row").eq(lit(req.row))),
         Some(cols),
-    )? {
-        let reasons = TypedArray::from_array(storage::named(&rec, ":reason")?.as_ref());
-        let rules = TypedArray::from_array(storage::named(&rec, ":rule")?.as_ref());
-        let holds = TypedArray::from_array(storage::named(&rec, ":holds")?.as_ref());
-        for at in 0..rec.num_rows() {
-            held.push((
-                rules.and_then(|a| a.str_value(at)).map(str::to_owned),
-                reasons
-                    .and_then(|a| a.str_value(at))
-                    .map_or_default(str::to_owned),
-                holds.and_then(|a| a.bool_value(at)).unwrap_or(false),
-            ));
-        }
-    }
+        Vec::new(),
+        |held, rec| {
+            let reasons = TypedArray::from_array(storage::named(rec, ":reason")?.as_ref());
+            let rules = TypedArray::from_array(storage::named(rec, ":rule")?.as_ref());
+            let holds = TypedArray::from_array(storage::named(rec, ":holds")?.as_ref());
+            for at in 0..rec.num_rows() {
+                held.push((
+                    rules.and_then(|a| a.str_value(at)).map(str::to_owned),
+                    reasons
+                        .and_then(|a| a.str_value(at))
+                        .map_or_default(str::to_owned),
+                    holds.and_then(|a| a.bool_value(at)).unwrap_or(false),
+                ));
+            }
+            Ok(())
+        },
+    )?;
     held.sort_by(|a, b| {
         (a.0.as_ref().map(String::as_bytes), a.1.as_bytes())
             .cmp(&(b.0.as_ref().map(String::as_bytes), b.1.as_bytes()))

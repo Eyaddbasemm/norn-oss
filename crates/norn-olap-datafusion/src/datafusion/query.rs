@@ -8,6 +8,7 @@ use super::ingest;
 use super::storage::{self, Need, Tenant, Version};
 use super::values::{Cell, Dec, period_start};
 use super::{Engine, Outcome, STALE, UNSUPPORTED, engine_error, refusal};
+use crate::shared_runtime::MemoryLease;
 use norn_cell::analytics::backend::{ReadSnapshot, SnapshotProvenance};
 use norn_cell::analytics::{
     AsOf, BucketTotals, Column, ColumnKind, ColumnProfile, Dimension, EvaluateRequest,
@@ -65,6 +66,7 @@ struct Scope {
     at: Option<(String, u64)>,
     model: Option<String>,
     snapshot: ReadSnapshot,
+    _retained: MemoryLease,
 }
 
 impl Scope {
@@ -90,20 +92,25 @@ impl Scope {
                 } else {
                     Need::Current(*frontier)
                 };
-                let versions =
+                let (versions, retained) =
                     storage::versions(engine, tenant, &snap.schema, &snap.segments, need)?;
-                let all: Vec<Version> = versions
-                    .iter()
-                    .filter(|v| v.current_at(*frontier))
-                    .cloned()
-                    .collect();
+                let (all, versions) = if history {
+                    let current = versions.iter().filter(|v| v.current_at(*frontier));
+                    let bytes = Version::retained_bytes(current.clone());
+                    super::df(retained.try_grow(bytes))?;
+                    let current = current.cloned().collect();
+                    (current, Some(versions))
+                } else {
+                    (versions, None)
+                };
                 let excl: BTreeSet<&str> = excluded.iter().map(String::as_str).collect();
                 let read = all.iter().map(|r| !excl.contains(r.id.as_str())).collect();
                 Ok(Self {
+                    _retained: retained,
                     columns: snap.schema.columns,
                     all,
                     read,
-                    versions: history.then_some(versions),
+                    versions,
                     excluded: excluded.clone(),
                     at: Some((world.clone(), *frontier)),
                     model: model.clone(),
@@ -119,8 +126,9 @@ impl Scope {
             }
             Source::Dataset { table, load } => {
                 let ds = ingest::dataset(engine, tenant, table, load)?;
+                let retained = ds.retained;
                 let read = ds.rows.iter().map(|r| !ds.held.contains(&r.row)).collect();
-                let all = ds
+                let all: Vec<Version> = ds
                     .rows
                     .into_iter()
                     .map(|r| Version {
@@ -135,7 +143,10 @@ impl Scope {
                         cells: r.cells,
                     })
                     .collect();
+                drop(ds.held);
+                super::df(retained.try_resize(Version::retained_bytes(&all)))?;
                 Ok(Self {
+                    _retained: retained,
                     columns: ds.table.columns,
                     all,
                     read,
@@ -337,12 +348,13 @@ fn linked_times(
         return Err(refusal(STALE, "a link changed after the answer's frontier"));
     }
     let segs = tenant.catalog.segments(&link.target, world);
-    let targets: BTreeMap<String, Cell> =
-        storage::versions(engine, tenant, &target, &segs, Need::Current(*frontier))?
-            .into_iter()
-            .filter(|v| v.current_at(*frontier))
-            .map(|v| (v.id, v.cells.get(idx).cloned().unwrap_or(Cell::Null)))
-            .collect();
+    let (versions, _retained) =
+        storage::versions(engine, tenant, &target, &segs, Need::Current(*frontier))?;
+    let targets: BTreeMap<String, Cell> = versions
+        .into_iter()
+        .filter(|v| v.current_at(*frontier))
+        .map(|v| (v.id, v.cells.get(idx).cloned().unwrap_or(Cell::Null)))
+        .collect();
     let mut edges: BTreeMap<String, (u64, String)> = BTreeMap::new();
     for edge in raw.into_iter().filter(|e| e.live) {
         let e = edges
@@ -1051,4 +1063,95 @@ fn profile_outliers(
         count: total,
         examples,
     })
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::{BTreeMap, Engine, Scope, Source, TableSchema, TenantId, Version};
+    use crate::datafusion::Settings;
+    use norn_cell::analytics::{FrontierRequest, MirrorRow, SyncRequest};
+
+    #[test]
+    fn retained_rows_follow_current_and_history_scopes() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(Settings {
+            root: root.path().to_owned(),
+            memory_limit: "1MiB".to_owned(),
+            threads: 1,
+        })
+        .unwrap();
+        let tenant = TenantId::try_from("b".repeat(64)).unwrap();
+        let table = TableSchema {
+            name: "items".to_owned(),
+            pin: "p".to_owned(),
+            columns: Vec::new(),
+        };
+        engine
+            .frontier(&FrontierRequest {
+                tenant: tenant.clone(),
+                world: "w".to_owned(),
+                model_pin: "m".to_owned(),
+                tables: vec![table],
+                links: Vec::new(),
+            })
+            .unwrap();
+        for (after, through) in [(0, 1), (1, 2)] {
+            let row = |id: &str, values| MirrorRow {
+                table: "items".to_owned(),
+                object_type: "item".to_owned(),
+                id: id.to_owned(),
+                version: through,
+                commit_seq: through,
+                scope: "s".to_owned(),
+                model: "m".to_owned(),
+                bad: false,
+                values,
+            };
+            engine
+                .sync(&SyncRequest {
+                    tenant: tenant.clone(),
+                    world: "w".to_owned(),
+                    after,
+                    through,
+                    rows: vec![
+                        row("a", Some(Vec::new())),
+                        row("b", (through == 1).then(Vec::new)),
+                    ],
+                    model_pin: "m".to_owned(),
+                    schema_pins: BTreeMap::from([("items".to_owned(), "p".to_owned())]),
+                    links: Vec::new(),
+                })
+                .unwrap();
+        }
+        let source = Source::Mirror {
+            world: "w".to_owned(),
+            table: "items".to_owned(),
+            frontier: 2,
+            scope: "s".to_owned(),
+            excluded: Vec::new(),
+            model: None,
+        };
+        let pool = engine.admission.pool();
+        for history in [false, true] {
+            let scope = engine
+                .with(&tenant, |t| {
+                    Scope::open(&engine, t, &source, Some("m"), history)
+                })
+                .unwrap();
+            assert_eq!(scope.all.len(), 1);
+            assert_eq!(scope.all[0].id, "a");
+            assert_eq!(scope.all[0].v, 2);
+            let versions = scope.versions.as_deref().unwrap_or_default();
+            assert_eq!(versions.len(), if history { 3 } else { 0 });
+            let expected: usize = scope
+                .all
+                .iter()
+                .chain(versions)
+                .map(Version::heap_bytes)
+                .sum();
+            assert_eq!(pool.reserved(), expected);
+            drop(scope);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
 }

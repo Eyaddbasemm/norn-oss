@@ -7,17 +7,15 @@ mod query;
 mod storage;
 mod values;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
-use datafusion::logical_expr::Expr;
 use serde_json::value::RawValue;
 
-use crate::shared_runtime::{self, MemoryAdmission};
+use crate::shared_runtime::MemoryAdmission;
 use catalog::Catalog;
 use norn_cell::analytics::backend::{AnalyticalEngineId, EngineCapabilities, StoreBody};
 use norn_cell::analytics::{
@@ -55,10 +53,10 @@ fn engine_error(detail: impl Into<String>) -> EngineRefusal {
 fn df<T>(value: datafusion::error::Result<T>) -> Outcome<T> {
     value.map_err(|error| {
         if matches!(
-            error,
+            error.find_root(),
             datafusion::error::DataFusionError::ResourcesExhausted(_)
         ) {
-            refusal(EXHAUSTED, error.to_string())
+            refusal(EXHAUSTED, "the analytical memory budget is exhausted")
         } else {
             engine_error(error.to_string())
         }
@@ -101,42 +99,55 @@ struct TenantCache {
     entries: BTreeMap<TenantId, (u64, Arc<TenantSlot>)>,
 }
 
+fn try_lock_idle<T>(lock: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 impl TenantCache {
-    fn get_or_insert(&mut self, tenant: &TenantId) -> Arc<TenantSlot> {
+    fn get_or_insert(&mut self, tenant: &TenantId) -> Outcome<Arc<TenantSlot>> {
         self.clock = self.clock.saturating_add(1);
         let now = self.clock;
         if let Some((touched, slot)) = self.entries.get_mut(tenant) {
             *touched = now;
-            return Arc::clone(slot);
+            return Ok(Arc::clone(slot));
         }
         if self.entries.len() >= MAX_OPEN_TENANTS {
-            self.evict_idle(tenant);
+            self.evict_idle()?;
         }
         let slot = Arc::new(TenantSlot::default());
         self.entries
             .insert(tenant.clone(), (now, Arc::clone(&slot)));
-        slot
+        Ok(slot)
     }
 
-    fn evict_idle(&mut self, protect: &TenantId) {
+    fn evict_idle(&mut self) -> Outcome<()> {
         let mut oldest: Option<(u64, TenantId)> = None;
         for (id, (touched, slot)) in &self.entries {
-            if id == protect || Arc::strong_count(slot) > 1 {
+            if Arc::strong_count(slot) > 1 {
                 continue;
             }
-            let Ok(guard) = slot.0.try_lock() else {
+            let Some(guard) = try_lock_idle(&slot.0) else {
                 continue;
             };
             let idle = guard
                 .as_ref()
-                .is_none_or(|open| Arc::strong_count(open) == 1 && open.try_lock().is_ok());
+                .is_none_or(|open| Arc::strong_count(open) == 1 && try_lock_idle(open).is_some());
             if idle && oldest.as_ref().is_none_or(|(t, _)| *touched < *t) {
                 oldest = Some((*touched, id.clone()));
             }
         }
-        if let Some((_, id)) = oldest {
-            self.entries.remove(&id);
-        }
+        let (_, id) = oldest.ok_or_else(|| {
+            refusal(
+                EXHAUSTED,
+                "all tenant slots are busy, retry when a tenant is idle",
+            )
+        })?;
+        self.entries.remove(&id);
+        Ok(())
     }
 }
 
@@ -144,7 +155,7 @@ pub struct Engine {
     settings: Settings,
     memory: usize,
     runtime: Arc<RuntimeEnv>,
-    admission: Arc<MemoryAdmission>,
+    admission: MemoryAdmission,
     tenants: Mutex<TenantCache>,
     attempts: Mutex<ingest::Attempts>,
     attempt_ttl: std::time::Duration,
@@ -154,23 +165,27 @@ pub struct Engine {
 struct TenantSlot(Mutex<Option<Arc<Mutex<Tenant>>>>);
 
 impl Engine {
+    pub fn configure_process_memory_limit(bytes: std::num::NonZeroUsize) -> std::io::Result<()> {
+        MemoryAdmission::configure_process_limit(bytes)
+    }
+
     pub fn new(settings: Settings) -> std::io::Result<Self> {
         std::fs::create_dir_all(settings.root.join("tmp"))?;
         let spill_dir = settings.root.join("spill");
         std::fs::create_dir_all(&spill_dir)?;
-        let memory = parse_memory(&settings.memory_limit)?;
-        let pool = shared_runtime::new_bounded_pool(memory);
+        let admission = MemoryAdmission::new(parse_memory(&settings.memory_limit)?);
+        let memory = admission.limit();
         let disk = DiskManagerBuilder::default()
             .with_mode(DiskManagerMode::Directories(vec![spill_dir]))
             .with_max_temp_directory_size(u64::try_from(memory).unwrap_or(u64::MAX));
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(pool)
+            .with_memory_pool(admission.pool())
             .with_disk_manager_builder(disk)
             .build_arc()
             .map_err(|err| std::io::Error::other(err.to_string()))?;
         Ok(Self {
             runtime,
-            admission: MemoryAdmission::new(memory),
+            admission,
             memory,
             settings,
             tenants: Mutex::new(TenantCache::default()),
@@ -191,7 +206,7 @@ impl Engine {
     fn tenant(&self, tenant: &TenantId) -> Outcome<Arc<Mutex<Tenant>>> {
         let slot = {
             let mut tenants = self.tenants.lock().unwrap_or_else(PoisonError::into_inner);
-            tenants.get_or_insert(tenant)
+            tenants.get_or_insert(tenant)?
         };
         let mut guard = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(open) = guard.as_ref() {
@@ -203,7 +218,7 @@ impl Engine {
             dir,
             catalog,
             runtime: Arc::clone(&self.runtime),
-            verified: Mutex::new(BTreeSet::new()),
+            verified: Mutex::default(),
         }));
         *guard = Some(Arc::clone(&open));
         Ok(open)
@@ -219,34 +234,6 @@ impl Engine {
 
     fn attempts(&self) -> MutexGuard<'_, ingest::Attempts> {
         self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn scan(
-        &self,
-        tenant: &Tenant,
-        files: &[PathBuf],
-        filter: Option<Expr>,
-    ) -> Outcome<Vec<RecordBatch>> {
-        self.scan_cols(tenant, files, filter, None)
-    }
-
-    fn scan_cols(
-        &self,
-        tenant: &Tenant,
-        files: &[PathBuf],
-        filter: Option<Expr>,
-        columns: Option<Vec<String>>,
-    ) -> Outcome<Vec<RecordBatch>> {
-        let threads = usize::try_from(self.settings.threads.max(1)).unwrap_or(1);
-        storage::scan_parquet(
-            tenant,
-            threads,
-            &self.admission,
-            self.memory,
-            files,
-            filter,
-            columns,
-        )
     }
 
     pub fn frontier(&self, request: &FrontierRequest) -> Outcome<FrontierResponse> {
@@ -345,7 +332,99 @@ impl norn_cell::analytics::AnalyticalEngine for Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_memory;
+    use super::{
+        Arc, EXHAUSTED, Engine, MAX_OPEN_TENANTS, Settings, TenantCache, TenantId, df, parse_memory,
+    };
+    use crate::shared_runtime::DEFAULT_GLOBAL_MEMORY_BYTES;
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit};
+
+    #[test]
+    fn engine_uses_the_effective_limit_for_compaction_and_spill() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(Settings {
+            root: root.path().to_owned(),
+            memory_limit: "2GB".to_owned(),
+            threads: 1,
+        })
+        .unwrap();
+        assert_eq!(engine.memory, DEFAULT_GLOBAL_MEMORY_BYTES);
+        assert!(
+            matches!(engine.runtime.memory_pool.memory_limit(), MemoryLimit::Finite(n) if n == engine.memory)
+        );
+        assert_eq!(
+            engine.runtime.disk_manager.max_temp_directory_size(),
+            u64::try_from(engine.memory).unwrap()
+        );
+    }
+
+    #[test]
+    fn memory_refusal_hides_other_consumers() {
+        let admission = super::MemoryAdmission::new(10);
+        let other = MemoryConsumer::new("other tenant").register(&admission.pool());
+        other.try_grow(10).unwrap();
+        let err = admission.lease("scan").try_grow(1).unwrap_err();
+        assert!(err.to_string().contains("other tenant"));
+        let refusal = df::<()>(Err(err.context("private operator"))).unwrap_err();
+        assert_eq!(refusal.code, EXHAUSTED);
+        assert_eq!(refusal.detail, "the analytical memory budget is exhausted");
+    }
+
+    #[test]
+    fn poisoned_slots_and_tenants_are_evictable_only_after_unpinning() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::new(Settings {
+            root: root.path().to_owned(),
+            memory_limit: "1MiB".to_owned(),
+            threads: 1,
+        })
+        .unwrap();
+        let id = |n: usize| TenantId::try_from(format!("{n:064x}")).unwrap();
+        let open = engine.tenant(&id(0)).unwrap();
+        let mut cache = engine.tenants.lock().unwrap();
+        let slot = cache.get_or_insert(&id(0)).unwrap();
+        let pins: Vec<_> = (1..MAX_OPEN_TENANTS)
+            .map(|n| cache.get_or_insert(&id(n)).unwrap())
+            .collect();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _slot = slot.0.lock().unwrap();
+                let _tenant = open.lock().unwrap();
+                panic!("poison both locks");
+            }))
+            .is_err()
+        );
+        assert!(slot.0.is_poisoned() && open.is_poisoned());
+        drop(slot);
+        let next = id(MAX_OPEN_TENANTS);
+        assert!(matches!(cache.get_or_insert(&next), Err(err) if err.code == EXHAUSTED));
+        drop(open);
+        assert!(cache.get_or_insert(&next).is_ok());
+        assert!(!cache.entries.contains_key(&id(0)));
+        assert_eq!(cache.entries.len(), MAX_OPEN_TENANTS);
+        drop(pins);
+    }
+
+    #[test]
+    fn pinned_tenants_refuse_new_ids_until_one_unpins() {
+        let tenant = |n: usize| TenantId::try_from(format!("{n:064x}")).unwrap();
+        let mut cache = TenantCache::default();
+        let mut pins: Vec<_> = (0..MAX_OPEN_TENANTS)
+            .map(|n| cache.get_or_insert(&tenant(n)).unwrap())
+            .collect();
+        let next = tenant(MAX_OPEN_TENANTS);
+        assert_eq!(pins.len(), 128);
+        assert!(matches!(cache.get_or_insert(&next), Err(err) if err.code == EXHAUSTED));
+        assert_eq!(cache.entries.len(), MAX_OPEN_TENANTS);
+        assert!(Arc::ptr_eq(
+            &pins[0],
+            &cache.get_or_insert(&tenant(0)).unwrap()
+        ));
+        drop(pins.pop());
+        let admitted = cache.get_or_insert(&next).unwrap();
+        assert_eq!(cache.entries.len(), MAX_OPEN_TENANTS);
+        assert!(Arc::ptr_eq(&admitted, &cache.get_or_insert(&next).unwrap()));
+        assert!(!cache.entries.contains_key(&tenant(pins.len())));
+    }
 
     #[test]
     fn parses_memory_limits() {
