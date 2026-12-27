@@ -924,8 +924,15 @@ def check_batch_runtime(work):
         if sha((work / path).read_bytes()) != digest:
             raise ValueError(f"batch input drift: {path}")
     target = work / "target"
-    env = {**os.environ, "CARGO_PROFILE_TEST_DEBUG": "0", "CARGO_PROFILE_DEV_DEBUG": "0"}
-    command = ["cargo", "test", "--locked", "-p", "norn-cell", "--target-dir", str(target)]
+    env = {
+        **os.environ,
+        "CARGO_INCREMENTAL": "1",
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+    }
+    command = [
+        "cargo", "test", "--profile", "dev", "--locked", "-p", "norn-cell",
+        "--target-dir", str(target),
+    ]
     for mode, pattern, count in [("--lib", TEST, 11), ("--doc", "CheckedBatch", 2)]:
         run = subprocess.run([*command, mode, pattern], cwd=work, env=env, text=True, stdout=subprocess.PIPE, timeout=1800)
         print(run.stdout, file=sys.stderr)
