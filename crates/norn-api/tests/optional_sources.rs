@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::effects::{NEVER, OTHER, asked_with, restated, sealed_on};
 use super::{
     ACTION_CALL_TYPE, Asked, BAY, BTreeMap, BTreeSet, CASE, COLD, End, FORM, FROST, FactKey,
-    Failure, LogicalTime, MARKING, NativeEngine, PIT, PURSE, Path, RuntimeValue, SLOT,
+    Failure, Held, LogicalTime, MARKING, NativeEngine, PIT, PURSE, Path, RuntimeValue, SLOT,
     StoreOptions, Yard, base, found, put_row, unmarked,
 };
 use crate::query_support::governed::fact_writes;
@@ -168,7 +168,7 @@ fn named(documents: &mut [Value]) -> Result<(), Failure> {
     Ok(())
 }
 
-fn shaped(mut asked: Vec<Value>, course: &Course) -> Result<Asked, Failure> {
+fn shaped(mut asked: Vec<Value>, course: &Course) -> Result<Vec<Value>, Failure> {
     if course.has(Step::Released) {
         let rules = found(&mut asked, "yard.desk.policy", "/payload/rules")?;
         let rules = rules.as_array_mut().ok_or("no rules")?;
@@ -191,7 +191,10 @@ fn shaped(mut asked: Vec<Value>, course: &Course) -> Result<Asked, Failure> {
     if course.has(Step::Found) {
         named(&mut asked)?;
     }
-    Asked::of(&asked)
+    for at in ["/payload/objectType".to_owned(), format!("{FORM}/object")] {
+        found(&mut asked, "yard.Purse.entity", &at)?["markings"] = json!([OTHER]);
+    }
+    Ok(asked)
 }
 
 fn tried(
@@ -403,52 +406,86 @@ fn check(course: &Course) -> Result<(), Failure> {
     let plain = definitions(course)?;
     let marks: [&[&str]; 2] = [&[MARKING], &[]];
     let (_, refuses) = sealed_on(&plain, marks, true)?;
-    let (mut documents, accepts) = sealed_on(&plain, marks, false)?;
-    let [refuses, accepts] = [shaped(refuses, course)?, shaped(accepts, course)?];
-    for at in ["/payload/objectType".to_owned(), format!("{FORM}/object")] {
-        found(&mut documents, "yard.Purse.entity", &at)?["markings"] = json!([OTHER]);
-    }
-    if course.has(Step::Found) {
-        named(&mut documents)?;
-    }
+    let (_, accepts) = sealed_on(&plain, marks, false)?;
+    let [refuses, installed] = [shaped(refuses, course)?, shaped(accepts, course)?];
+    let [refuses, accepts] = [Asked::of(&refuses)?, Asked::of(&installed)?];
     let ends = [End::Filled, End::Filled];
-    asked_with(&ends, (&plain, &documents), |yard| {
-        let about = if course.has(Step::Narrower) {
-            let crated = FactKey::new(CRATE, "crate0");
-            let row = put_row(
-                CRATE,
-                "crate0",
-                [
-                    ("label", "held".into()),
-                    ("seen", false.into()),
-                    ("tag", "blue".into()),
-                ],
-            );
-            later(yard, false, &[row], None)?;
-            let link = LinkKey::new(crated.clone(), "bay", FactKey::new(BAY, "bay0"));
-            later(yard, false, &[], Some((link, added())))?;
-            crated
-        } else {
-            FactKey::new(CASE, "case0-0")
-        };
-        let listed = asked_twice(
-            yard,
-            [&refuses, &accepts],
-            (&about, course.has(Step::Found)),
-        )?;
-        let first = BTreeSet::from([MARKING.to_owned()]);
-        assert_eq!(now(yard, &accepts, &listed)?, first);
-        let shown = yard.shown()?;
-        let kept: Vec<_> = shown.iter().skip(2).collect();
-        let wanted = Some(first);
-        assert_eq!(kept, [&wanted, &wanted], "{:?}", course.0);
-        changed(yard, course, &about)?;
-        let found = now(yard, &accepts, &listed)?;
-        assert_eq!(found.contains(OTHER), course.closes(), "{found:?}");
-        assert_eq!(found.contains(UNKNOWN), course.unknown(), "{found:?}");
-        assert!(found.contains(MARKING), "{found:?}");
-        Ok(())
-    })
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("yard.sqlite");
+    let documents = (plain.as_slice(), Some(installed.as_slice()));
+    let yard = &mut Yard::with(&stored, &ends, Held::Nothing, documents)?;
+    let about = if course.has(Step::Narrower) {
+        let crated = FactKey::new(CRATE, "crate0");
+        let row = put_row(
+            CRATE,
+            "crate0",
+            [
+                ("label", "held".into()),
+                ("seen", false.into()),
+                ("tag", "blue".into()),
+            ],
+        );
+        later(yard, false, &[row], None)?;
+        let link = LinkKey::new(crated.clone(), "bay", FactKey::new(BAY, "bay0"));
+        later(yard, false, &[], Some((link, added())))?;
+        crated
+    } else {
+        FactKey::new(CASE, "case0-0")
+    };
+    let listed = asked_twice(
+        yard,
+        [&refuses, &accepts],
+        (&about, course.has(Step::Found)),
+    )?;
+    let first = BTreeSet::from([MARKING.to_owned()]);
+    assert_eq!(now(yard, &accepts, &listed)?, first);
+    let shown = yard.shown()?;
+    let kept: Vec<_> = shown.iter().skip(2).collect();
+    let wanted = Some(first);
+    assert_eq!(kept, [&wanted, &wanted], "{:?}", course.0);
+    changed(yard, course, &about)?;
+    let found = now(yard, &accepts, &listed)?;
+    assert_eq!(found.contains(OTHER), course.closes(), "{found:?}");
+    assert_eq!(found.contains(UNKNOWN), course.unknown(), "{found:?}");
+    assert!(found.contains(MARKING), "{found:?}");
+    Ok(())
+}
+
+fn told(course: &Course) -> Option<String> {
+    let checked = std::panic::catch_unwind(|| check(course).map_err(|error| error.to_string()));
+    let reason = match checked {
+        Ok(Ok(())) => return None,
+        Ok(Err(reason)) => reason,
+        Err(stopped) => match stopped.downcast::<String>() {
+            Ok(reason) => *reason,
+            Err(other) => other
+                .downcast_ref::<&str>()
+                .map_or_else(|| "stopped".to_owned(), |reason| (*reason).to_owned()),
+        },
+    };
+    Some(format!("{:?}: {reason}", course.0))
+}
+
+#[test]
+fn each_step_and_each_pair_of_steps_is_judged_as_marked_now() {
+    let mut drawn = BTreeSet::from([BTreeSet::new()]);
+    for (at, first) in STEPS.into_iter().enumerate() {
+        for second in STEPS.into_iter().skip(at) {
+            drawn.insert(Course::of(BTreeSet::from([first, second])).0);
+        }
+    }
+    let courses: Vec<Course> = drawn.into_iter().map(Course).collect();
+    let failed: Vec<String> = std::thread::scope(|scope| {
+        let mut lanes = Vec::new();
+        for some in courses.chunks(courses.len().div_ceil(4)) {
+            lanes.push(scope.spawn(move || some.iter().filter_map(told).collect::<Vec<_>>()));
+        }
+        lanes
+            .into_iter()
+            .flat_map(|lane| lane.join().unwrap_or_else(|_| vec!["stopped".to_owned()]))
+            .collect()
+    });
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 #[hegel::test(crate::hegel_cases(48))]
