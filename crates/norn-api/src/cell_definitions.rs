@@ -628,9 +628,9 @@ fn read_earlier_definitions<E: SqlEngine>(
             .and_then(|model| store.unread_definitions(&model).ok())
             .unwrap_or_default()
     };
-    for stored in unread {
+    for version in unread {
         host.let_waiting_requests_in();
-        let read = host.cell()?.owner().read_definitions_ahead(&stored);
+        let read = host.cell()?.owner().read_definitions_ahead(version);
         if !read.is_ok_and(|more| more) {
             break;
         }

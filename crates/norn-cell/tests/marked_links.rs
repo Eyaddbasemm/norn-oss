@@ -364,8 +364,8 @@ impl Ahead {
         }
         if self != Self::Nothing {
             let mut more = true;
-            for stored in &unread {
-                more = store.read_definitions_ahead(stored)?;
+            for version in &unread {
+                more = store.read_definitions_ahead(*version)?;
             }
             assert_eq!(more, unread.is_empty() || self == Self::Everything);
             let left = store.unread_definitions(candidate)?;

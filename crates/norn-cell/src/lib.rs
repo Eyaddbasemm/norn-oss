@@ -145,7 +145,7 @@ pub use store::{
     LinkChange, LinkedRow, MAIN_WORLD, MOST_LINKS_COUNTED, MarkingChanges, MarkingDeclassification,
     MarkingReveal, OpenedReport, OpenedReports, OutboxCommand, QuantityIntentPin, Receipt,
     ReceiptBody, ReceiptQuantityRequests, ReceiptQuantityResults, RefusedAcceptance, StoreOptions,
-    StoredDefinitions, TimerEntry, WrittenRow,
+    TimerEntry, WrittenRow,
 };
 
 #[cfg(feature = "native")]

@@ -6,7 +6,7 @@ mod system_write;
 
 pub use install::DefinitionSnapshot;
 pub(crate) use install::preflight_definition_install;
-pub use marking_changes::{DroppedMarking, MOST_LINKS_COUNTED, MarkingChanges, StoredDefinitions};
+pub use marking_changes::{DroppedMarking, MOST_LINKS_COUNTED, MarkingChanges};
 use marking_changes::{EarlierMarkings, check_returning_types, marked_after_saving};
 pub(crate) use marking_changes::{
     active_model, links_marked_by_this_release, markings_to_state_again,

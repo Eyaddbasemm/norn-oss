@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -15,11 +15,14 @@ use crate::carried_markings::{Failure, filled, kept, opened};
 use crate::cell_fixture::{demo_scope, put_row, retained, writes};
 
 const RECORD: &str = r#"SELECT "hash", "record" FROM "_norn_export_journal""#;
+const SET: &str = r#"SELECT "version","receipt_sha256","canonical_set""#;
+const ONE: &str = r#"WHERE "version"=?1"#;
 const SAVED: &str = "GROUP BY fv.object_type";
 
 #[derive(Debug, Default)]
 struct Reads {
     records: BTreeMap<i64, usize>,
+    sets: BTreeSet<i64>,
     saved: usize,
 }
 
@@ -40,6 +43,12 @@ impl SqlEngine for Counting {
         {
             let count = reads.records.entry(*commit).or_default();
             *count = count.saturating_add(1);
+        }
+        if sql.starts_with(SET)
+            && sql.contains(ONE)
+            && let Some(SqlValue::Integer(version)) = params.first()
+        {
+            reads.sets.insert(*version);
         }
         if sql.contains(SAVED) {
             reads.saved = reads.saved.saturating_add(1);
@@ -186,16 +195,24 @@ fn returning(versions: usize) -> Result<(), Failure> {
         .filter(|document| !gone.contains(document))
         .cloned()
         .collect();
+    let last = i64::try_from(active.ok_or("no active version")?)?;
+    let before: BTreeSet<i64> = (2..last).collect();
+    let layouts: BTreeSet<&str> = earlier.iter().map(|set| set.ddl_hash.as_str()).collect();
+    assert_eq!(layouts.len(), 1, "{versions}");
     let mut read = BTreeMap::new();
+    let mut sets = Vec::new();
     for (verb, version) in [("plan", None), ("plan", None), ("apply", active)] {
         let found = asked(&cell, verb, &back, version)?;
         assert!(found.saved <= 1, "{versions} {verb}: {found:?}");
+        sets.push(&found.sets & &before);
         for (commit, count) in found.records {
             let total: &mut usize = read.entry(commit).or_default();
             *total = total.saturating_add(count);
         }
     }
-    for version in earlier.iter().filter(|version| version.commit_seq > 1) {
+    let none = BTreeSet::new();
+    assert_eq!(sets, [before, none.clone(), none], "{versions}");
+    for version in earlier.iter().filter(|version| version.version > 1) {
         let commit = i64::try_from(version.commit_seq)?;
         assert_eq!(read.get(&commit), Some(&1), "{versions} {commit}: {read:?}");
     }

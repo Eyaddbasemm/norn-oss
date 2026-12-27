@@ -6,7 +6,7 @@ use super::{HostStore, InstalledDefinitionSet};
 use crate::engine::{SqlEngine, SqlRow, SqlValue, params};
 use crate::error::CellError;
 use crate::model::Model;
-use crate::read::{HostReader, to_i64, to_u64};
+use crate::read::{HostReader, definition_by_version, to_i64, to_u64};
 use crate::system::{FACT_VALUES, LINK_VERSIONS, MARKING_OCCURRENCE, VERSIONS};
 use norn_projections::sqlite_ddl::{
     ID_COLUMN, SOURCE_COLUMN, TARGET_COLUMN, TYPE_COLUMN, WORLD_COLUMN, quote_identifier,
@@ -19,33 +19,11 @@ type MarkedPlaces = BTreeMap<String, Vec<(String, bool)>>;
 type MarkedTypes = BTreeMap<String, Arc<MarkedPlaces>>;
 type FirstSaved = BTreeMap<String, u64>;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct StoredDefinitions {
+#[derive(Debug)]
+struct EarlierVersion {
     commit_seq: u64,
-    version: u64,
-    checksum: String,
-}
-
-impl StoredDefinitions {
-    fn of(installed: &InstalledDefinitionSet) -> Result<Self, CellError> {
-        let definitions = (&installed.model_hash, &installed.canonical_set);
-        Ok(Self {
-            commit_seq: installed.commit_seq,
-            version: installed.version,
-            checksum: crate::codec::hash_json(&definitions)?,
-        })
-    }
-}
-
-fn stored_definitions<E: SqlEngine>(
-    engine: &E,
-    model: &Model,
-) -> Result<Vec<StoredDefinitions>, CellError> {
-    HostReader::new(engine, model)
-        .installed_definition_versions()?
-        .iter()
-        .map(StoredDefinitions::of)
-        .collect()
+    receipt_sha256: String,
+    marked: MarkedTypes,
 }
 
 #[derive(Debug)]
@@ -53,7 +31,7 @@ pub(crate) struct EarlierMarkings {
     pub(crate) most: usize,
     held: usize,
     full: bool,
-    versions: BTreeMap<StoredDefinitions, Arc<MarkedTypes>>,
+    versions: BTreeMap<u64, Arc<EarlierVersion>>,
     known: BTreeSet<Arc<MarkedPlaces>>,
     saved_at: Option<(u64, String)>,
     saved: BTreeMap<String, Arc<FirstSaved>>,
@@ -74,11 +52,11 @@ impl Default for EarlierMarkings {
 }
 
 impl EarlierMarkings {
-    fn keep(&mut self, stored: &StoredDefinitions, found: MarkedTypes) -> Arc<MarkedTypes> {
-        let mut size = found.len().saturating_add(1);
+    fn keep(&mut self, version: u64, mut found: EarlierVersion) -> Arc<EarlierVersion> {
+        let mut size = found.marked.len().saturating_add(1);
         let mut unknown = Vec::new();
         let mut shared = MarkedTypes::new();
-        for (name, places) in found {
+        for (name, places) in found.marked {
             let places = if let Some(known) = self.known.get(&places) {
                 Arc::clone(known)
             } else {
@@ -91,16 +69,17 @@ impl EarlierMarkings {
             };
             shared.insert(name, places);
         }
-        let shared = Arc::new(shared);
+        found.marked = shared;
+        let found = Arc::new(found);
         let held = self.held.saturating_add(size);
         if held > self.most {
             self.full = true;
         } else {
             self.held = held;
             self.known.extend(unknown);
-            self.versions.insert(stored.clone(), Arc::clone(&shared));
+            self.versions.insert(version, Arc::clone(&found));
         }
-        shared
+        found
     }
 }
 
@@ -130,26 +109,56 @@ fn marked_types(model: &Model) -> Result<MarkedTypes, CellError> {
 
 fn stated_in<E: SqlEngine>(
     engine: &E,
-    stored: &StoredDefinitions,
+    version: u64,
     earlier: &RefCell<EarlierMarkings>,
-) -> Result<Arc<MarkedTypes>, CellError> {
-    if let Some(found) = earlier.borrow().versions.get(stored) {
+) -> Result<Arc<EarlierVersion>, CellError> {
+    if let Some(found) = earlier.borrow().versions.get(&version) {
         return Ok(Arc::clone(found));
     }
-    let corrupt = |reason: &str| CellError::LedgerCorrupt {
-        seq: stored.commit_seq,
+    let corrupt = |seq: u64, reason: &str| CellError::LedgerCorrupt {
+        seq,
         reason: reason.to_owned(),
     };
-    let install = crate::export_journal::read_record(engine, stored.commit_seq)?
+    let commit_seq = definition_by_version(engine, version)?
+        .ok_or_else(|| corrupt(version, "installed definitions version is missing"))?
+        .commit_seq;
+    let install = crate::export_journal::read_record(engine, commit_seq)?
         .and_then(|record| record.definition_install)
-        .ok_or_else(|| corrupt("installed definitions version has no typed export record"))?;
-    if StoredDefinitions::of(&install.installed)? != *stored {
-        return Err(corrupt(
-            "installed definitions version differs from its export record",
-        ));
+        .filter(|install| install.installed.version == version)
+        .ok_or_else(|| {
+            corrupt(
+                commit_seq,
+                "installed definitions version has no typed export record",
+            )
+        })?;
+    let marked = marked_types(&Model::from_retained_install(&install)?)?;
+    let found = EarlierVersion {
+        commit_seq,
+        receipt_sha256: install.installed.receipt_sha256,
+        marked,
+    };
+    Ok(earlier.borrow_mut().keep(version, found))
+}
+
+fn last_version<E: SqlEngine>(
+    engine: &E,
+    model: &Model,
+    earlier: &RefCell<EarlierMarkings>,
+) -> Result<u64, CellError> {
+    let Some((active, receipt)) = HostReader::new(engine, model).active_definitions_identity()?
+    else {
+        return Ok(0);
+    };
+    let mut earlier = earlier.borrow_mut();
+    let kept = earlier.versions.get(&active);
+    let newer = earlier.versions.keys().next_back() > Some(&active);
+    if newer || kept.is_some_and(|kept| kept.receipt_sha256 != receipt) {
+        *earlier = EarlierMarkings {
+            most: earlier.most,
+            ..EarlierMarkings::default()
+        };
     }
-    let found = marked_types(&Model::from_retained_install(&install)?)?;
-    Ok(earlier.borrow_mut().keep(stored, found))
+    Ok(active)
 }
 
 pub(super) fn marked_after_saving<E: SqlEngine>(
@@ -338,11 +347,10 @@ fn lost_markings<E: SqlEngine>(
         .map(|&name| Ok((name, candidate.definition_markings(name)?)))
         .collect::<Result<BTreeMap<_, _>, CellError>>()?;
     let mut until = u64::MAX;
-    let versions = stored_definitions(engine, candidate)?;
-    for stored in versions.iter().rev() {
-        let before = stated_in(engine, stored, earlier)?;
-        lost.note(&before, (candidate, &now), until);
-        until = stored.commit_seq;
+    for version in (1..=last_version(engine, candidate, earlier)?).rev() {
+        let before = stated_in(engine, version, earlier)?;
+        lost.note(&before.marked, (candidate, &now), until);
+        until = before.commit_seq;
     }
     if until > 1
         && let Some(record) = crate::export_journal::read_record(engine, 1)?
@@ -608,25 +616,26 @@ fn dropped_markings(
 }
 
 impl<E: SqlEngine> HostStore<E> {
-    pub fn unread_definitions(
-        &self,
-        candidate: &Model,
-    ) -> Result<Vec<StoredDefinitions>, CellError> {
+    pub fn unread_definitions(&self, candidate: &Model) -> Result<Vec<u64>, CellError> {
         self.read().check_live()?;
         let added = added_types(&self.model, candidate);
         let earlier = &self.earlier_markings;
-        let full = earlier.borrow().full;
-        if full || first_saved(&self.conn, candidate, &added, earlier)?.is_empty() {
+        if first_saved(&self.conn, candidate, &added, earlier)?.is_empty() {
             return Ok(Vec::new());
         }
-        let mut versions = stored_definitions(&self.conn, &self.model)?;
-        versions.retain(|stored| !earlier.borrow().versions.contains_key(stored));
-        Ok(versions)
+        let last = last_version(&self.conn, &self.model, earlier)?;
+        let earlier = earlier.borrow();
+        if earlier.full {
+            return Ok(Vec::new());
+        }
+        Ok((1..=last)
+            .filter(|version| !earlier.versions.contains_key(version))
+            .collect())
     }
 
-    pub fn read_definitions_ahead(&self, stored: &StoredDefinitions) -> Result<bool, CellError> {
+    pub fn read_definitions_ahead(&self, version: u64) -> Result<bool, CellError> {
         self.read().check_live()?;
-        let _found = stated_in(&self.conn, stored, &self.earlier_markings)?;
+        let _found = stated_in(&self.conn, version, &self.earlier_markings)?;
         Ok(!self.earlier_markings.borrow().full)
     }
 
