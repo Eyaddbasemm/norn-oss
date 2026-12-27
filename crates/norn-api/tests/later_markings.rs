@@ -665,7 +665,9 @@ fn reads_a_marking(stored: &Path, batch: &CommitBatch) -> Result<bool, Failure> 
             let (fields, own) = reader
                 .field_and_occurrence_markings(MAIN_WORLD, object_type, id, version)?
                 .ok_or("no saved version")?;
-            if !own.is_empty() || whole && fields.values().any(|labels| !labels.is_empty()) {
+            if !own.is_empty()
+                || whole && version.is_none() && fields.values().any(|labels| !labels.is_empty())
+            {
                 return Ok(true);
             }
         }
