@@ -104,9 +104,7 @@ pub trait LiveCell {
     fn written_after(&self, seq: u64) -> Vec<(u64, Written)>;
     fn ask(&self, question: &Question) -> Reply;
 
-    fn admits(&self, _actor: Option<&LocalActor>) -> Result<(), Refusal> {
-        Ok(())
-    }
+    fn admits(&self, actor: Option<&LocalActor>) -> Result<(), Refusal>;
 
     fn position(&self) -> Position {
         Position {

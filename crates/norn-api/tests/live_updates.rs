@@ -87,6 +87,10 @@ fn person(question: &Question) -> usize {
 }
 
 impl LiveCell for Cell {
+    fn admits(&self, _: Option<&LocalActor>) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     fn now_ms(&self) -> u64 {
         self.0.borrow().seq
     }
@@ -445,6 +449,10 @@ struct Busy {
 }
 
 impl LiveCell for Busy {
+    fn admits(&self, _: Option<&LocalActor>) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     fn now_ms(&self) -> u64 {
         self.cell.now_ms() + *self.waited.borrow()
     }
@@ -733,6 +741,10 @@ struct Refuses {
 }
 
 impl LiveCell for Refuses {
+    fn admits(&self, _: Option<&LocalActor>) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     fn now_ms(&self) -> u64 {
         self.cell.now_ms()
     }
