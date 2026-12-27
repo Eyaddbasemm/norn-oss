@@ -160,15 +160,15 @@ impl EarlierMarkings {
         if self.versions.get(&version)?.commit_seq != commit_seq {
             return None;
         }
-        let chain_of = |name: &str| Some((name.to_owned(), self.chain_in(version, name)?));
+        let chain_of = |name: &str| Some((name.to_owned(), self.chain_in(version, name)?.clone()));
         Some(names.into_iter().filter_map(chain_of).collect())
     }
 
-    pub(crate) fn chain_in(&self, version: u64, name: &str) -> Option<Option<Vec<String>>> {
+    pub(crate) fn chain_in(&self, version: u64, name: &str) -> Option<&Option<Vec<String>>> {
         let held = self.chains.get(name)?;
         held.iter()
             .find(|held| (held.first..=held.last).contains(&version))
-            .map(|held| held.chain.clone())
+            .map(|held| &held.chain)
     }
 }
 

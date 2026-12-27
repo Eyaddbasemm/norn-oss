@@ -668,7 +668,7 @@ fn held_storage_chains_are_the_ones_of_each_version() {
                 continue;
             }
             let chain = usize::from(draw(&tc, 0..4_u8));
-            let chain = chains.iter().nth(chain).cloned().flatten();
+            let chain = chains.get(chain).cloned().flatten();
             if let Some(chain) = &chain {
                 held.hold_chain(version, BOX.to_owned(), chain.clone());
             }
@@ -676,7 +676,11 @@ fn held_storage_chains_are_the_ones_of_each_version() {
         }
         for version in 0..10 {
             let expected = given.get(&version).cloned().flatten();
-            assert_eq!(held.chain_in(version, BOX), expected, "{version} {given:?}");
+            assert_eq!(
+                held.chain_in(version, BOX),
+                expected.as_ref(),
+                "{version} {given:?}"
+            );
         }
     });
 }
