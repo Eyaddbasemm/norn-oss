@@ -282,6 +282,35 @@ fn card_replaced(documents: &[Value]) -> Result<Vec<Value>, Failure> {
     Ok(serde_json::from_str(&replaced)?)
 }
 
+fn card_unmarked(marked: &[Value]) -> Result<Vec<Value>, Failure> {
+    let mut returned = marked.to_vec();
+    for plain in documents(None)? {
+        let id = plain["artifactId"].as_str().unwrap_or_default();
+        if ["sample.Card.entity", "sample.Carded.entity"].contains(&id) {
+            let held = returned
+                .iter_mut()
+                .find(|document| document["artifactId"] == plain["artifactId"])
+                .ok_or("no card")?;
+            *held = plain;
+        }
+    }
+    assert_ne!(returned, marked);
+    Ok(returned)
+}
+
+fn holds_second(stored: &Path, object: &str) -> Result<bool, Failure> {
+    let markings = kept(stored)?.model().definition_markings(object)?;
+    Ok(markings.values().flatten().any(|label| label == SECOND))
+}
+
+fn answered_for_the_card(place: Place, refused: &str, named: &str) {
+    let rule = "install brings back object types with saved versions";
+    let own = refused.contains(rule) && refused.contains(named);
+    let other = ["removes effective marking", "sample.Scan"];
+    let other = other.iter().any(|text| refused.contains(text));
+    assert!(own && !other, "{place:?}: {rule} {named}: {refused}");
+}
+
 fn without_cost(documents: &[Value]) -> Result<Vec<Value>, Failure> {
     let mut left = documents.to_vec();
     let card = left
@@ -322,9 +351,13 @@ fn returned(place: Place, cost: i64, used: bool) -> Result<(), Failure> {
         )?;
     }
     drop(opened(&stored, &card_replaced(&marked)?)?);
-    let plain = opened(&stored, &documents(None)?).map(drop);
+    let plain = opened(&stored, &card_unmarked(&marked)?).map(drop);
     if !used {
-        return plain;
+        plain?;
+        let scan = holds_second(&stored, "sample.Scan")?;
+        let card = holds_second(&stored, "sample.Card")?;
+        assert_eq!((scan, card), (true, false), "{place:?}");
+        return Ok(());
     }
     let refused = plain
         .err()
@@ -336,17 +369,17 @@ fn returned(place: Place, cost: i64, used: bool) -> Result<(), Failure> {
     } else {
         "sample.Card.cost"
     };
-    let named = format!("`{SECOND}` on `{at}`");
-    assert!(refused.contains(&named), "{refused}");
+    answered_for_the_card(place, &refused, &format!("`{SECOND}` on `{at}`"));
     if place != Place::InterfaceField {
         let refused = opened(&stored, &without_cost(&marked)?)
             .err()
             .ok_or("came back without its marked field")?
             .to_string();
         let named = format!("`sample.Card.cost` with `{FIRST}`");
-        assert!(refused.contains(&named), "{refused}");
+        answered_for_the_card(place, &refused, &named);
     }
     drop(opened(&stored, &marked)?);
+    assert!(holds_second(&stored, "sample.Card")?, "{place:?}");
     let held = kept(&stored)?
         .read()
         .field_and_occurrence_markings(MAIN_WORLD, "sample.Card", "c1", Some(1))?
