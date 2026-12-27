@@ -529,7 +529,7 @@
     "reserve_expansion": "result => ensures\n    result.is_some() == (used < limit),\n    result matches Some(next) ==> next as int == used as int + 1 && next <= limit,\n    forall|events: Events, slots: nat, nodes: Seq<Node>|\n        used <= limit && events(0) == Event::Expand ==>\n        #[trigger] run(events, 0, (limit - used) as nat, slots, nodes) == match result {\n            Some(next) => run(events, 1, (limit - next) as nat, slots, nodes),\n            None => Err(()),\n        },"
   },
   "crates/norn-mc/src/compact_core.rs": {
-    "@specification": "cd38f237f46aa2188d12a87f7282f1c7539235b944e437d49436091e622437db",
+    "@specification": "aeef3665afd7bf303b3bf0a577db86d577c0e27b14ae3a9f8373a637e5b5b4a7",
     "all_distinct": "result => ensures\n    result == forall |i: int, j: int| 0 <= i && i < j && j < values@.len()\n        ==> #[trigger] values@[i]@ != #[trigger] values@[j]@,",
     "bits_for_span": "result => ensures\n    result <= 64,\n    (span as nat) < pow2(result as nat),",
     "decode_value": "result => ensures\n    match result {\n        Some(raw) => value_at(*domain, code as nat) == Some(raw_value(raw)),\n        None => value_at(*domain, code as nat).is_none(),\n    },",
@@ -546,7 +546,7 @@
     "proof:unknown_value_is_refused": "proof fn unknown_value_is_refused(frames: Seq<FrameView>, words: Seq<u64>, s: State)\n        requires layout_ok(frames, words.len()),\n        ensures\n            !typed(frames, s) ==> !represents(frames, words, s),\n            decode(frames, words).is_none() ==> forall |t: State| !#[trigger] represents(frames, words, t),\n            forall |t: State| decode(frames, words) == Some(t) ==> #[trigger] typed(frames, t),",
     "proof:wide_field_witness": "proof fn wide_field_witness()\n        ensures\n            layout_ok(wide_frames(), 3),\n            typed(wide_frames(), pair(i64::MIN as int, i64::MAX as int)),\n            exists |words: Seq<u64>| words.len() == 3\n                && #[trigger] represents(wide_frames(), words, pair(i64::MIN as int, i64::MAX as int))\n                && decode(wide_frames(), words) == Some(pair(i64::MIN as int, i64::MAX as int)),",
     "read_bits": "result =>\n    requires within(span, words@.len()),\n    ensures result as nat == field(words@, span),",
-    "reserve_state": "result => ensures\n    result matches Some(slot) ==> slot == held,\n    forall |seen: Seq<Seq<u64>>, found: Seq<Seq<u64>>|\n        seen.len() == held && found.len() > 0 && !seen.contains(found[0]) ==>\n        #[trigger] absorb(seen, found, limit as nat) == match result {\n            Some(_) => absorb(seen.push(found[0]), found.drop_first(), limit as nat),\n            None => None,\n        },",
+    "reserve_state": "result => ensures\n    result.is_some() == (held < limit),\n    result matches Some(slot) ==> slot == held,\n    forall |seen: Seq<Seq<u64>>, found: Seq<Seq<u64>>|\n        seen.len() == held && found.len() > 0 && !seen.contains(found[0]) ==>\n        #[trigger] absorb(seen, found, limit as nat) == match result {\n            Some(_) => absorb(seen.push(found[0]), found.drop_first(), limit as nat),\n            None => None,\n        },",
     "reversed": "result => ensures result@ == items@.reverse()",
     "same_state": "result =>\n    requires stored@ == words@ ==> stored_hash == hash,\n    ensures result == (stored@ == words@),",
     "same_words": "result => ensures result == (left@ == right@)",

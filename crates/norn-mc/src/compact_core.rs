@@ -2400,6 +2400,7 @@ pub(crate) fn same_state(stored_hash: u64, hash: u64, stored: &[u64], words: &[u
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() == (held < limit),
     result matches Some(slot) ==> slot == held,
     forall |seen: Seq<Seq<u64>>, found: Seq<Seq<u64>>|
         seen.len() == held && found.len() > 0 && !seen.contains(found[0]) ==>
@@ -2409,17 +2410,5 @@ pub(crate) fn same_state(stored_hash: u64, hash: u64, stored: &[u64], words: &[u
         },
 ))]
 pub(crate) const fn reserve_state(held: usize, limit: usize) -> Option<usize> {
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert forall |seen: Seq<Seq<u64>>, found: Seq<Seq<u64>>|
-            seen.len() == held && found.len() > 0 && !seen.contains(found[0]) implies
-            #[trigger] absorb(seen, found, limit as nat) == if seen.len() >= limit {
-                None
-            } else {
-                absorb(seen.push(found[0]), found.drop_first(), limit as nat)
-            } by {
-            reveal(absorb);
-        }
-    }
     if held >= limit { None } else { Some(held) }
 }
