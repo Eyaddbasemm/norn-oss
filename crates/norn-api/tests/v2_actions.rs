@@ -2752,6 +2752,30 @@ mod confidential_outcome {
         docs
     }
 
+    fn ledger_link(target: &str, present: bool) -> norn_cell::LinkChange {
+        let (object_type, link) = ("treasury.Vault".to_owned(), "ledger".to_owned());
+        let (source, target) = ("other".to_owned(), target.to_owned());
+        let target_type = Some("treasury.Ledger".to_owned());
+        if present {
+            norn_cell::LinkChange::Add {
+                object_type,
+                link,
+                source,
+                target,
+                values: BTreeMap::new(),
+                target_type,
+            }
+        } else {
+            norn_cell::LinkChange::Remove {
+                object_type,
+                link,
+                source,
+                target,
+                target_type,
+            }
+        }
+    }
+
     #[test]
     fn a_moved_link_hides_a_name_only_where_marked_links_are_held() {
         for case in 0_u8..32 {
@@ -2770,29 +2794,7 @@ mod confidential_outcome {
             &linked_documents(),
             &[(0, "till", 1, 70), (1, "till", 2, 70)],
         );
-        let link = |present: bool| {
-            let (object_type, link) = ("treasury.Vault".to_owned(), "ledger".to_owned());
-            let (source, target) = ("other".to_owned(), "l2".to_owned());
-            let target_type = Some("treasury.Ledger".to_owned());
-            if present {
-                norn_cell::LinkChange::Add {
-                    object_type,
-                    link,
-                    source,
-                    target,
-                    values: BTreeMap::new(),
-                    target_type,
-                }
-            } else {
-                norn_cell::LinkChange::Remove {
-                    object_type,
-                    link,
-                    source,
-                    target,
-                    target_type,
-                }
-            }
-        };
+        let link = |present: bool| ledger_link("l2", present);
         let rows = vec![
             labelled("treasury.Vault", "desk", 3),
             labelled("treasury.Safe", "spare", 8),
@@ -2838,6 +2840,66 @@ mod confidential_outcome {
                 expected,
                 "{actor} {removed} {again} {deleted} {held} {here}"
             );
+        }
+    }
+
+    #[test]
+    fn a_name_needs_the_markings_of_the_action_record() {
+        for links in [
+            [None; 3],
+            [None, Some(true), None],
+            [None, Some(true), Some(false)],
+            [Some(true), Some(false), None],
+        ] {
+            for marked in [false, true] {
+                named_by_its_record(links, marked);
+            }
+        }
+    }
+
+    fn named_by_its_record(links: [Option<bool>; 3], marked: bool) {
+        let mut store = revised_store_on(
+            memory(),
+            &linked_documents(),
+            &[(0, "till", 1, 70), (1, "till", 2, 70)],
+        );
+        let counted = put_row("treasury.Ledger", "l1", [("note", "counted".into())]);
+        let taken = vec![counted, call_by_kim(&store, "treasury.Ledger", "l1")];
+        for (day, (rows, link)) in (2_u64..).zip([vec![], taken, vec![]].into_iter().zip(links)) {
+            if rows.is_empty() && link.is_none() {
+                continue;
+            }
+            let mut batch = writes("org_demo/dev".into(), day.saturating_mul(DAY_MS), rows);
+            batch.links = link
+                .map(|present| ledger_link("l1", present))
+                .into_iter()
+                .collect();
+            if marked && !batch.writes.is_empty() {
+                batch
+                    .marking_action_call_labels
+                    .insert("treasury.balance".to_owned());
+            }
+            store.commit(&batch).unwrap();
+        }
+        let host = dev_host(store, demo_scope(), Shelved).unwrap();
+        let moved = links[1].is_some();
+        for (actor, expected) in [
+            ("kim", true),
+            ("auditor", true),
+            ("operator", !marked && !moved),
+            ("supervisor", !marked || !moved),
+        ] {
+            let asked = ActivityParams {
+                object_type: Some("treasury.Ledger".into()),
+                id: Some("l1".into()),
+                ..ActivityParams::default()
+            };
+            let page = activity(&host, actor, &asked).unwrap();
+            let change = &page["entries"][0]["change"];
+            let word = if expected { "recorded" } else { "unclear" };
+            assert_eq!(change["attribution"], word, "{actor} {links:?} {marked}");
+            let count = change["actions"].as_array().unwrap().len();
+            assert_eq!(count, usize::from(expected), "{actor} {links:?} {marked}");
         }
     }
 

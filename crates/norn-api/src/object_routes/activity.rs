@@ -551,9 +551,16 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
         Ok(true)
     }
 
-    fn names(&mut self, call: &ActionCallRecord, commit: &Commit<'_>) -> Result<bool, Refusal> {
+    fn names(
+        &mut self,
+        (call, open): &(ActionCallRecord, bool),
+        commit: &Commit<'_>,
+    ) -> Result<bool, Refusal> {
         if call.actor == self.actor {
             return Ok(true);
+        }
+        if !open && !(self.audits && commit.body.linked.is_empty()) {
+            return Ok(false);
         }
         let named = (call.object.object_type.as_str(), call.object.key.as_str());
         Ok(match self.left(commit, named)? {
@@ -660,6 +667,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
         self.spend(1)?;
         let (current, key) = (&known.current, &known.current.id);
         let object_type = current.object_type.as_str();
+        let revealed = Rc::clone(&self.revealed);
         let (written, calls, body, row) = self.read(|reader| {
             let (row, receipt) = reader
                 .object_and_receipt_at_version(MAIN_WORLD, object_type, key, seen.version)
@@ -667,8 +675,12 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
             let receipt = receipt.ok_or_else(not_found)?;
             let calls = recorded_calls(reader, current, &receipt)?
                 .iter()
-                .filter_map(|call| ActionCallRecord::from_values(&call.values))
-                .collect::<Vec<_>>();
+                .filter_map(|row| Some((row, ActionCallRecord::from_values(&row.values)?)))
+                .map(|(row, call)| {
+                    let open = absent(withheld_fields(reader, row, Some(row.version), &revealed))?;
+                    Ok((call, open.is_some()))
+                })
+                .collect::<Result<Vec<_>, Refusal>>()?;
             Ok((written_calls(&receipt), calls, receipt.body.clone(), row))
         })?;
         self.spend(written.saturating_sub(1))?;
@@ -679,6 +691,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
         let mut actions = Vec::new();
         for call in calls {
             if self.names(&call, &commit)? {
+                let (call, _open) = call;
                 actions.push(ChangeAction {
                     action_id: call.action_id,
                     actor: call.actor,
@@ -1171,7 +1184,7 @@ fn number<T: std::str::FromStr>(name: &str, text: Option<&str>) -> Result<Option
 #[utoipa::path(get, path = "/v1/activity", operation_id = "get_activity",
     params(ScopeQuery, ActivityParams),
     responses(
-        (status = 200, description = "Recorded changes to objects the caller can read, with their sources, latest day first. An entry for a fully readable object carries `change`: who made it, the action, the time, and each current property before and after. A property that is marked now, or was at either of the two versions compared, is named with `masked` true and without values, even when the caller may reveal it; its value is read through the reveal endpoint, which records the disclosure. A value is compared with the last earlier value the caller may see. A version that the caller may not see, or that changed only withheld values, is left out without notice. An entry is named by its `objectType`, `id` and `commit`; when one commit changed an object more than once, its entries follow each other, latest first. `actions` names each action recorded with the change and who took it, in the order they were written. `attribution` is `recorded` when at least one is named, `none` when no action was recorded with the change, and `unclear` when none of those recorded can be named. On an entry with `change`, the caller's own action is always named. Another one is named only if the caller can fully read the object it was about, every object written in the same commit and both ends of every link changed in it, each as it is now and as that commit left it; a deleted object counts as it was last, and where the workspace holds a marked link of the same kind, a link that was removed, also by that commit, or written again since counts as one the caller cannot read. With the audit permission, protected values do not stand in the way of a name, but the objects themselves must still be open to the caller at both times. An action that is not named is left out without notice, also when it is the only one, and never matches `actor` or `actionId`. `kind` is `created` for the first version. When a current property is protected from the caller, the object is reduced: `partial` is true, `change` is absent, and there is one entry per UTC day on which a visible property changed. Reduced entries follow the others of their day, are left out when `actor` or `actionId` is given, and appear only for whole days inside `from` and `to`. A caller with the audit permission also gets `change` on reduced objects and on versions they could not otherwise see, without the protected values; `fields` may then be empty. Deleted objects are not listed. A value is compared only with the 256 versions before it, whatever they hold; when the caller may see no earlier value there, the change is listed without that property, or left out like one that changed only withheld values. With `id`, only the latest 4,096 versions are looked at, and `truncated` is true when the object has older ones. A list without `id` checks whole UTC days, so whether it is refused as too wide depends on the days asked for and not on the times within them; the count is of commits in the workspace, including those the caller may not see, so a refusal shows that these days were busy but nothing about an object; of the versions of the objects the caller can read: those written on these days and at most 256 more each; and of every object and link written in each commit looked at that has a recorded action, counted in full whatever the caller can read of them. A single commit that wrote more than about 50,000 objects, or fewer when it also changed links, can be refused whatever the filters and `limit`.", body = ActivityPage),
+        (status = 200, description = "Recorded changes to objects the caller can read, with their sources, latest day first. An entry for a fully readable object carries `change`: who made it, the action, the time, and each current property before and after. A property that is marked now, or was at either of the two versions compared, is named with `masked` true and without values, even when the caller may reveal it; its value is read through the reveal endpoint, which records the disclosure. A value is compared with the last earlier value the caller may see. A version that the caller may not see, or that changed only withheld values, is left out without notice. An entry is named by its `objectType`, `id` and `commit`; when one commit changed an object more than once, its entries follow each other, latest first. `actions` names each action recorded with the change and who took it, in the order they were written. `attribution` is `recorded` when at least one is named, `none` when no action was recorded with the change, and `unclear` when none of those recorded can be named. On an entry with `change`, the caller's own action is always named. Another one is named only if the caller may see everything its own record is marked with, and can fully read the object it was about, every object written in the same commit and both ends of every link changed in it, each as it is now and as that commit left it; a deleted object counts as it was last, and where the workspace holds a marked link of the same kind, a link that was removed, also by that commit, or written again since counts as one the caller cannot read. With the audit permission, protected values do not stand in the way of a name, nor do the markings of the action's record unless the commit changed a link, but the objects themselves must still be open to the caller at both times. An action that is not named is left out without notice, also when it is the only one, and never matches `actor` or `actionId`. `kind` is `created` for the first version. When a current property is protected from the caller, the object is reduced: `partial` is true, `change` is absent, and there is one entry per UTC day on which a visible property changed. Reduced entries follow the others of their day, are left out when `actor` or `actionId` is given, and appear only for whole days inside `from` and `to`. A caller with the audit permission also gets `change` on reduced objects and on versions they could not otherwise see, without the protected values; `fields` may then be empty. Deleted objects are not listed. A value is compared only with the 256 versions before it, whatever they hold; when the caller may see no earlier value there, the change is listed without that property, or left out like one that changed only withheld values. With `id`, only the latest 4,096 versions are looked at, and `truncated` is true when the object has older ones. A list without `id` checks whole UTC days, so whether it is refused as too wide depends on the days asked for and not on the times within them; the count is of commits in the workspace, including those the caller may not see, so a refusal shows that these days were busy but nothing about an object; of the versions of the objects the caller can read: those written on these days and at most 256 more each; and of every object and link written in each commit looked at that has a recorded action, counted in full whatever the caller can read of them. A single commit that wrote more than about 50,000 objects, or fewer when it also changed links, can be refused whatever the filters and `limit`.", body = ActivityPage),
         (status = 400, description = "Invalid filter or cursor", body = Refusal),
         (status = 403, description = "Scope or authority denied", body = Refusal),
         (status = 404, description = "The requested object is unavailable", body = Refusal),
