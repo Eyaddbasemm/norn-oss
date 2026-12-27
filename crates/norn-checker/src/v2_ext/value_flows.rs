@@ -309,7 +309,8 @@ fn derived_fields(artifacts: &[ArtifactEnvelope], unread: &mut BTreeSet<String>)
 
 fn earlier_form(artifact: &ArtifactEnvelope) -> Option<String> {
     let payload = super::payload_json(artifact);
-    if artifact.kind() != norn_ir::ArtifactKind::Action || payload.pointer(EXT).is_some() {
+    let current = at(&payload, EXT).get("action").is_some();
+    if artifact.kind() != norn_ir::ArtifactKind::Action || current {
         return None;
     }
     let writes = [

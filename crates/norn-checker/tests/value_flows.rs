@@ -333,7 +333,11 @@ fn derived_fields_carry_on(tc: &TestCase) {
     if earlier {
         let action = &mut given[4]["payload"];
         let form = action.as_object_mut().expect("an action");
-        form.remove("extensions");
+        if tc.draw(gs::booleans()) {
+            form.insert("extensions".to_owned(), json!({(EXTENSION_KEY): {}}));
+        } else {
+            form.remove("extensions");
+        }
         form.insert(
             "writes".to_owned(),
             json!([{"change": "modified", "entityKind": TAG}]),
