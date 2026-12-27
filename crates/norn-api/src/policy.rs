@@ -188,6 +188,41 @@ struct ActiveCaller {
 thread_local! {
     static STARTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ACTIVE_ACTOR: RefCell<Option<ActiveCaller>> = const { RefCell::new(None) };
+    static ADMITTED: RefCell<Option<Admitted>> = const { RefCell::new(None) };
+}
+
+type Admitted = (LocalActor, crate::host::Admission);
+
+pub(crate) struct AdmittedRequest(Option<Admitted>);
+
+impl Drop for AdmittedRequest {
+    fn drop(&mut self) {
+        ADMITTED.set(self.0.take());
+    }
+}
+
+pub(crate) fn admitted_request<E>(
+    actor: Option<&LocalActor>,
+    check: impl FnOnce() -> Result<(), E>,
+) -> Result<AdmittedRequest, E> {
+    let admitted = with_actor(actor, || {
+        check()?;
+        Ok(ACTIVE_ACTOR.with(|slot| {
+            let caller = slot.borrow();
+            let caller = caller.as_ref()?;
+            Some((caller.actor.clone(), caller.admission.clone()?))
+        }))
+    })?;
+    Ok(AdmittedRequest(ADMITTED.replace(admitted)))
+}
+
+fn admission_of(actor: &LocalActor) -> Option<crate::host::Admission> {
+    ADMITTED.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(admitted, _)| admitted == actor)
+            .map(|(_, admission)| admission.clone())
+    })
 }
 
 struct ActorGuard(Option<ActiveCaller>);
@@ -241,7 +276,7 @@ pub fn with_actor<T>(actor: Option<&LocalActor>, run: impl FnOnce() -> T) -> T {
     let next = actor.map(|caller| ActiveCaller {
         actor: caller.clone(),
         internal_timer: false,
-        admission: None,
+        admission: admission_of(caller),
     });
     let previous = ACTIVE_ACTOR.with(|slot| slot.borrow_mut().replace_if(next));
     let _guard = ActorGuard(previous);

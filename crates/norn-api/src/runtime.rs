@@ -35,7 +35,7 @@ use crate::label_routes::{
 use crate::object_query::ObjectQueryParams;
 use crate::object_routes::{get_object_query, get_queried_object};
 use crate::pack_registry::{CompiledPack, global_pack_registry};
-use crate::policy::{LocalActor, PolicyEngine, PolicyObjectAccess, with_actor};
+use crate::policy::{LocalActor, PolicyEngine, PolicyObjectAccess, admitted_request, with_actor};
 use crate::privacy::{
     DisclosedDocument, DisclosedObjectQueryPage, DisclosedQueriedObject, NornRevealRequest,
     NornRevealed, reveal, serialize_disclosed,
@@ -1031,9 +1031,10 @@ impl<E: SqlEngine> CellRuntime<E> {
                 HttpResponse::method_not_allowed("GET")
             };
         }
-        if let Err(refusal) = with_actor(actor, || self.host.admit_request()) {
-            return HttpResponse::refusal(&refusal);
-        }
+        let _admitted = match admitted_request(actor, || self.host.admit_request()) {
+            Ok(admitted) => admitted,
+            Err(refusal) => return HttpResponse::refusal(&refusal),
+        };
         let params = parse_query(&req.query);
         let scope = ScopeQuery {
             org_id: params.get("orgId").cloned(),
