@@ -697,6 +697,8 @@ verus! {
                     assert forall |f: int| 0 <= f < obj.fields.len() implies
                         value_at(frames[o].slots[f].domain, field(w, frames[o].slots[f].span))
                             == Some(#[trigger] obj.fields[f]) by {
+                        assert(is_cell(frames, o, f));
+                        assert(field(w, span_at(frames, o, f)) == code(frames, s, o, f));
                         cell(frames, s, len, o, f);
                     }
                 }
@@ -749,6 +751,9 @@ verus! {
                         let sp = span_at(frames, o, f);
                         cell(frames, s, len, o, f);
                         assert(object_stored(frames, v, s, o));
+                        assert(object_stored(frames, w, s, o));
+                        assert(field(v, sp) == code(frames, s, o, f));
+                        assert(field(w, sp) == code(frames, s, o, f));
                         assert(field(v, sp) == field(w, sp));
                         extract(v, sp.offset as int, sp.width as nat);
                         extract(w, sp.offset as int, sp.width as nat);
