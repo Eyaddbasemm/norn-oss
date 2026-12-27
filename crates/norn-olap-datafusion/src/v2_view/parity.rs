@@ -181,7 +181,8 @@ impl Case {
         assert_eq!(actual, expected);
         if let (Ok(left), Ok(right)) = (&actual, &expected) {
             let bytes = |answer: &JsonViewRows| {
-                serde_json::to_vec(&answer.rows)
+                serde_json::to_string(&answer.rows)
+                    .map(String::into_bytes)
                     .map_err(|error| ViewError::Contract(error.to_string()))
             };
             assert_eq!(bytes(left)?, bytes(right)?);

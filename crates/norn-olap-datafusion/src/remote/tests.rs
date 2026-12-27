@@ -1339,7 +1339,7 @@ fn decimal_wire_preserves_full_width_and_rejects_mixed_scale_partials() -> TestR
         value: Some(i128::MAX),
         scale: 2,
     };
-    let bytes = serde_json::to_vec(&value)?;
+    let bytes = serde_json::to_string(&value)?.into_bytes();
     assert_eq!(serde_json::from_slice::<AggValue>(&bytes)?, value);
     let partial = PartialAggregate {
         partition_id: 0,
