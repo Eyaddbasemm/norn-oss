@@ -145,7 +145,7 @@ model_dto! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub binding_indexes: Vec<BindingIndexSpec>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub law_artifacts: Vec<ArtifactEnvelope>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub setting_artifacts: Vec<ArtifactEnvelope>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pub membership: Option<MembershipRoot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub membership: Option<Box<MembershipRoot>>,
     }
 }
 
@@ -1042,7 +1042,7 @@ impl Model {
             binding_indexes: self.inner.binding_indexes.clone(),
             law_artifacts: self.law_artifacts().to_vec(),
             setting_artifacts: self.setting_artifacts().to_vec(),
-            membership: self.membership().cloned(),
+            membership: self.membership().cloned().map(Box::new),
         }
     }
 
@@ -1061,7 +1061,7 @@ impl Model {
             (
                 &s.law_artifacts,
                 &s.setting_artifacts,
-                s.membership.as_ref(),
+                s.membership.as_deref(),
             ),
             stated_markings,
             validate_identity,

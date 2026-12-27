@@ -600,7 +600,7 @@ fn kernel_snapshot(
             .filter(|artifact| artifact.kind() == ArtifactKind::Setting)
             .cloned()
             .collect(),
-        membership: declared_membership(artifacts)?,
+        membership: declared_membership(artifacts)?.map(Box::new),
     })
 }
 
