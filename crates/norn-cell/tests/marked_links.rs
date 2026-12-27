@@ -6,8 +6,8 @@ use norn_cell::model::{ModelDefinitionSnapshot, StatedMarkings};
 use norn_cell::system::MARKING_OCCURRENCE;
 use norn_cell::test_door::TestCommit as _;
 use norn_cell::{
-    CommitOutcome, DroppedMarking, HostStore, InstalledDefinitionInput, LinkChange, MAIN_WORLD,
-    Model, StoreOptions,
+    CellError, CommitOutcome, DroppedMarking, HostStore, InstalledDefinitionInput, LinkChange,
+    MAIN_WORLD, Model, StoreOptions,
 };
 use norn_ir::v2::ingress::V2_EXTENSION_SLOT;
 use norn_ir::{ArtifactEnvelope, InterfaceDef, ObjectTypeDef, RuntimeValue};
@@ -573,6 +573,74 @@ fn a_returning_type_is_refused_exactly_when_it_lacks_a_marking_its_records_had()
             Ok(())
         );
     });
+}
+
+fn returned_after(change: Option<&str>) -> Outcome<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let marked = Edition {
+        marks: [true, false, false, false],
+        in_form: [true; 4],
+        ..unmarked
+    };
+    let gone = Edition {
+        boxes: Boxes::Gone,
+        ..marked
+    };
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    unmarked.install(&mut store, 2)?;
+    marked.install(&mut store, 3)?;
+    let label = BTreeMap::from([("label".to_owned(), RuntimeValue::from("one"))]);
+    for (row, time) in [put_row(BOX, BOX, label), delete_row(BOX, BOX)]
+        .into_iter()
+        .zip(4..)
+    {
+        let written = store.commit(&writes_batch(SCOPE, time, vec![row]))?;
+        assert!(matches!(written, CommitOutcome::Committed(_)));
+    }
+    gone.install(&mut store, 6)?;
+    let versions = store.read().installed_definition_versions()?;
+    let damaged = versions.iter().rev().nth(1).ok_or("no earlier version")?;
+    if let Some(change) = change {
+        let version = i64::try_from(damaged.version)?;
+        store.conn.execute(change, &[SqlValue::from(version)])?;
+    }
+    let candidate = marked.model()?;
+    let live = store.read().active_definitions_version()?;
+    let found = store.marking_changes(&candidate);
+    let planned = store.check_definitions(&candidate, &marked.input(7)?, live);
+    if change.is_none() {
+        let _found = found?;
+        let _planned = planned?;
+        return Ok(());
+    }
+    assert!(
+        matches!(&found, Err(CellError::LedgerCorrupt { seq, reason })
+            if *seq == damaged.commit_seq && reason == "export journal record does not verify"),
+        "{found:?}"
+    );
+    assert!(planned.is_err(), "{planned:?}");
+    Ok(())
+}
+
+#[test]
+fn a_type_returns_only_when_every_earlier_version_verifies() {
+    for change in [
+        None,
+        Some(
+            r#"UPDATE "_norn_definition_version" SET "canonical_set" =
+                (SELECT "canonical_set" FROM "_norn_definition_version" WHERE "version" = ?1 - 1)
+                WHERE "version" = ?1"#,
+        ),
+        Some(
+            r#"UPDATE "_norn_export_journal" SET "hash" = 'other' WHERE "commit_seq" =
+                (SELECT "commit_seq" FROM "_norn_definition_version" WHERE "version" = ?1)"#,
+        ),
+    ] {
+        let returned = returned_after(change).map_err(|error| error.to_string());
+        assert_eq!(returned, Ok(()), "{change:?}");
+    }
 }
 
 type FirstCommits = BTreeMap<String, u64>;
