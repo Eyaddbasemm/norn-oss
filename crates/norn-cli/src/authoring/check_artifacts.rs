@@ -144,7 +144,7 @@ pub(crate) fn execute_check_artifacts(
     }
 }
 
-fn format_run(run: CheckRun, format: Option<CheckFormat>) -> CheckRun {
+pub(super) fn format_run(run: CheckRun, format: Option<CheckFormat>) -> CheckRun {
     match format {
         Some(format) => render_run(run, format).into(),
         None => run,

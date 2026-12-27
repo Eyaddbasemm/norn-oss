@@ -769,6 +769,11 @@ async fn axum_dispatch<H: WireHost>(State(state): State<Arc<H>>, request: Reques
     if let Err(refusal) = validate_reveal_headers(&method, &path, request.headers()) {
         return into_axum_response(HttpResponse::refusal(&refusal));
     }
+    let encoding = if method == "HEAD" {
+        None
+    } else {
+        accepted_encoding(request.headers())
+    };
     let max_body = route_table::http_body_bytes(&method, &path).min(H::MAX_BODY_BYTES);
     let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, value) in request.headers() {
@@ -805,13 +810,138 @@ async fn axum_dispatch<H: WireHost>(State(state): State<Arc<H>>, request: Reques
         headers,
         body,
     };
-    let resp = tokio::task::spawn_blocking(move || state.respond(&http_req))
+    tokio::task::spawn_blocking(move || negotiated_response(state.respond(&http_req), encoding))
         .await
-        .unwrap_or_else(|_| HttpResponse::refusal(&Refusal::host("handler panicked")));
-    into_axum_response(resp)
+        .unwrap_or_else(|_| {
+            into_axum_response(HttpResponse::refusal(&Refusal::host("handler panicked")))
+        })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Encoding {
+    Zstd,
+    Gzip,
+}
+
+impl Encoding {
+    fn compress(self, body: &[u8]) -> std::io::Result<(&'static str, Vec<u8>)> {
+        use std::io::Write as _;
+        match self {
+            Self::Zstd => Ok(("zstd", zstd::bulk::compress(body, 1)?)),
+            Self::Gzip => {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(body)?;
+                Ok(("gzip", encoder.finish()?))
+            }
+        }
+    }
+}
+
+fn quality(weight: &str) -> Option<u16> {
+    let (param, number) = weight.trim().split_once('=')?;
+    if !param.eq_ignore_ascii_case("q") {
+        return None;
+    }
+    let (whole, digits) = number.split_once('.').unwrap_or((number, ""));
+    if digits.len() > 3 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    match whole {
+        "1" if digits.bytes().all(|byte| byte == b'0') => Some(1000),
+        "0" => Some(
+            digits
+                .bytes()
+                .zip([100_u16, 10, 1])
+                .map(|(byte, scale)| u16::from(byte.saturating_sub(b'0')).saturating_mul(scale))
+                .sum(),
+        ),
+        _ => None,
+    }
+}
+
+fn accepted_encoding(headers: &HeaderMap) -> Option<Encoding> {
+    let (mut zstd, mut gzip, mut wildcard, mut identity) = (None, None, None, None);
+    for value in headers.get_all(http::header::ACCEPT_ENCODING) {
+        for item in value.to_str().ok()?.split(',') {
+            let (name, q) = match item.split_once(';') {
+                Some((name, weight)) => (name.trim(), quality(weight)?),
+                None => (item.trim(), 1000),
+            };
+            let slot = if name.eq_ignore_ascii_case("zstd") {
+                &mut zstd
+            } else if name.eq_ignore_ascii_case("gzip") {
+                &mut gzip
+            } else if name == "*" {
+                &mut wildcard
+            } else if name.eq_ignore_ascii_case("identity") {
+                &mut identity
+            } else if HeaderName::from_bytes(name.as_bytes()).is_ok() {
+                continue;
+            } else {
+                return None;
+            };
+            if slot.replace(q).is_some() {
+                return None;
+            }
+        }
+    }
+    let zstd = zstd.or(wildcard).unwrap_or_default();
+    let gzip = gzip.or(wildcard).unwrap_or_default();
+    if zstd.max(gzip) == 0 || identity.unwrap_or_default() > zstd.max(gzip) {
+        None
+    } else if zstd >= gzip {
+        Some(Encoding::Zstd)
+    } else {
+        Some(Encoding::Gzip)
+    }
+}
+
+fn compressible(status: StatusCode, headers: &HeaderMap, size: usize) -> bool {
+    use http::header;
+    if size < 512
+        || status.is_informational()
+        || matches!(
+            status,
+            StatusCode::NO_CONTENT
+                | StatusCode::RESET_CONTENT
+                | StatusCode::NOT_MODIFIED
+                | StatusCode::PARTIAL_CONTENT
+        )
+        || headers.contains_key(header::CONTENT_ENCODING)
+        || headers.contains_key(header::CONTENT_RANGE)
+        || headers.contains_key(header::TRANSFER_ENCODING)
+        || headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
+            value.to_str().is_ok_and(|text| {
+                text.split(',')
+                    .any(|directive| directive.trim().eq_ignore_ascii_case("no-transform"))
+            })
+        })
+    {
+        return false;
+    }
+    let Some(mime) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.split(';').next())
+    else {
+        return false;
+    };
+    let mime = mime.trim();
+    mime.eq_ignore_ascii_case("application/json")
+        || mime.split_once('/').is_some_and(|(kind, subtype)| {
+            kind.eq_ignore_ascii_case("text")
+                && !subtype.is_empty()
+                && !subtype.eq_ignore_ascii_case("event-stream")
+        })
 }
 
 fn into_axum_response(resp: HttpResponse) -> Response {
+    negotiated_response(resp, None)
+}
+
+fn negotiated_response(resp: HttpResponse, encoding: Option<Encoding>) -> Response {
+    use http::header;
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut header_map = HeaderMap::new();
     for (k, v) in resp.headers {
@@ -820,6 +950,36 @@ fn into_axum_response(resp: HttpResponse) -> Response {
             HeaderValue::from_str(&v),
         ) {
             header_map.append(name, val);
+        }
+    }
+    if compressible(status, &header_map, resp.body.len()) {
+        let varies = header_map.get_all(header::VARY).iter().any(|v| {
+            v.to_str().is_ok_and(|text| {
+                text.split(',').any(|key| {
+                    key.trim() == "*" || key.trim().eq_ignore_ascii_case("accept-encoding")
+                })
+            })
+        });
+        if !varies {
+            header_map.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        if let Some(encoding) = encoding
+            && let Ok((name, bytes)) = encoding.compress(resp.body.as_bytes())
+            && bytes.len() < resp.body.len()
+        {
+            if let Some(tag) = header_map.get_mut(header::ETAG)
+                && tag.as_bytes().starts_with(b"\"")
+            {
+                let mut weak = b"W/".to_vec();
+                weak.extend_from_slice(tag.as_bytes());
+                let Ok(weak) = HeaderValue::from_bytes(&weak) else {
+                    return (status, header_map, resp.body).into_response();
+                };
+                *tag = weak;
+            }
+            header_map.remove(header::CONTENT_LENGTH);
+            header_map.insert(header::CONTENT_ENCODING, HeaderValue::from_static(name));
+            return (status, header_map, bytes).into_response();
         }
     }
     (status, header_map, resp.body).into_response()
@@ -841,6 +1001,276 @@ mod tests {
     use super::*;
     use crate::authz::{AccessRequest, Authorizer as _, Operation};
     use crate::policy::{PolicyEngine, with_actor};
+
+    #[test]
+    fn encoding_weights_and_invalid_offers() -> Result<(), http::header::InvalidHeaderValue> {
+        use http::header::ACCEPT_ENCODING;
+        let mut headers = HeaderMap::new();
+        assert_eq!(accepted_encoding(&headers), None);
+        for (value, expected) in [
+            ("gzip;q=0.5, ZSTD;q=0.75", Some(Encoding::Zstd)),
+            ("gzip, zstd;q=0.9", Some(Encoding::Gzip)),
+            ("*;q=1, zstd;q=0", Some(Encoding::Gzip)),
+            ("gzip;q=0.20, identity;q=0.3", None),
+            ("gzip;q=0, zstd;q=0.000", None),
+            ("gzip;q=1.1", None),
+            ("gzip;q=0.0011", None),
+            ("gzip;foo=1", None),
+            ("gzip;q=NaN, zstd", None),
+            ("gzip;q=0, gzip", None),
+            ("gzipx", None),
+            ("identity", None),
+        ] {
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_str(value)?);
+            assert_eq!(accepted_encoding(&headers), expected, "{value}");
+        }
+        headers.append(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(accepted_encoding(&headers), Some(Encoding::Gzip));
+        headers.append(ACCEPT_ENCODING, HeaderValue::from_bytes(b"\xff")?);
+        assert_eq!(accepted_encoding(&headers), None);
+        Ok(())
+    }
+
+    async fn dispatch_response(
+        method: &str,
+        offer: &str,
+        response: HttpResponse,
+    ) -> Result<Response, http::Error> {
+        struct Host(HttpResponse);
+        impl WireHost for Host {
+            const STRICT_TEXT_HEADERS: bool = true;
+
+            fn respond(&self, _: &HttpRequest) -> HttpResponse {
+                self.0.clone()
+            }
+        }
+        let request = http::Request::builder()
+            .method(method)
+            .uri("/v1/health")
+            .header(http::header::ACCEPT_ENCODING, offer)
+            .body(axum::body::Body::empty())?;
+        Ok(axum_dispatch(State(Arc::new(Host(response))), request).await)
+    }
+
+    #[tokio::test]
+    async fn wildcard_dispatch_skips_head_and_bodyless_statuses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use http::header;
+        for (method, status, expected) in [
+            ("GET", 200, Some("zstd")),
+            ("HEAD", 200, None),
+            ("GET", 204, None),
+            ("GET", 304, None),
+        ] {
+            let mut response = HttpResponse::json(status, " ".repeat(512));
+            response
+                .headers
+                .push(("etag".into(), "W/\"version\"".into()));
+            let result = dispatch_response(method, "*", response).await?;
+            assert_eq!(result.status().as_u16(), status);
+            assert_eq!(
+                result
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .map(HeaderValue::to_str)
+                    .transpose()?,
+                expected
+            );
+            assert_eq!(
+                result.headers().get(header::ETAG).ok_or("etag")?,
+                "W/\"version\""
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn larger_encodings_preserve_identity_length_and_strong_etag()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use http::header;
+        use sha2::{Digest as _, Sha256};
+        let body: String = (0_u32..14)
+            .flat_map(|seed| Sha256::digest(seed.to_le_bytes()))
+            .enumerate()
+            .map(|(index, byte)| {
+                if index.is_multiple_of(4) {
+                    char::from_u32(u32::from(byte).saturating_mul(7).saturating_add(128))
+                        .unwrap_or_default()
+                } else {
+                    char::from(byte & 0x7f)
+                }
+            })
+            .collect();
+        let length = body.len().to_string();
+        assert!(body.len() >= 512);
+        for (offer, encoding) in [("gzip", Encoding::Gzip), ("zstd", Encoding::Zstd)] {
+            assert!(encoding.compress(body.as_bytes())?.1.len() >= body.len());
+            let response = HttpResponse {
+                status: 200,
+                body: body.clone(),
+                headers: vec![
+                    ("content-type".into(), "text/plain".into()),
+                    ("content-length".into(), length.clone()),
+                    ("etag".into(), "\"version\"".into()),
+                ],
+            };
+            let result = dispatch_response("GET", offer, response).await?;
+            assert!(!result.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(
+                result.headers().get(header::VARY).ok_or("vary")?,
+                "Accept-Encoding"
+            );
+            assert_eq!(
+                result.headers().get(header::ETAG).ok_or("etag")?,
+                "\"version\""
+            );
+            assert_eq!(
+                result
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .ok_or("length")?,
+                length.as_str()
+            );
+            assert_eq!(
+                axum::body::to_bytes(result.into_body(), body.len())
+                    .await?
+                    .as_ref(),
+                body.as_bytes()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn encoded_responses_round_trip_with_vary_and_security_headers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use http::header;
+        use std::io::Read as _;
+        let body = format!("\"{}\"", "é".repeat(255));
+        assert_eq!(body.len(), 512);
+        for (offer, mime) in [
+            ("gzip", "text/plain; charset=utf-8"),
+            ("zstd", "application/json"),
+        ] {
+            let mut resp = HttpResponse::json(200, body.clone());
+            resp.headers = vec![
+                ("content-type".into(), mime.into()),
+                ("content-length".into(), "512".into()),
+                ("vary".into(), "Origin".into()),
+                ("x-content-type-options".into(), "nosniff".into()),
+            ];
+            resp.headers.push(("etag".into(), "\"version\"".into()));
+            let result = dispatch_response("GET", offer, resp).await?;
+            assert_eq!(
+                result.headers().get(header::ETAG).ok_or("etag")?,
+                "W/\"version\""
+            );
+            assert_eq!(result.status(), StatusCode::OK);
+            assert_eq!(
+                result
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .ok_or("encoding")?,
+                offer
+            );
+            assert_eq!(
+                result
+                    .headers()
+                    .get("x-content-type-options")
+                    .ok_or("security")?,
+                "nosniff"
+            );
+            assert_eq!(
+                result.headers().get(header::CONTENT_TYPE).ok_or("mime")?,
+                mime
+            );
+            assert!(!result.headers().contains_key(header::CONTENT_LENGTH));
+            assert_eq!(
+                result
+                    .headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .map(HeaderValue::to_str)
+                    .collect::<Result<Vec<_>, _>>()?,
+                ["Origin", "Accept-Encoding"]
+            );
+            let bytes = axum::body::to_bytes(result.into_body(), 512).await?;
+            let mut decoded = Vec::new();
+            if offer == "gzip" {
+                flate2::read::GzDecoder::new(bytes.as_ref()).read_to_end(&mut decoded)?;
+            } else {
+                decoded = zstd::stream::decode_all(bytes.as_ref())?;
+            }
+            assert_eq!(decoded, body.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identity_tiny_encoded_binary_and_streaming_bodies_stay_intact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use http::header;
+        for (size, key, value, encoding) in [
+            (
+                511,
+                "content-type",
+                "application/json",
+                Some(Encoding::Gzip),
+            ),
+            (512, "content-type", "application/json", None),
+            (
+                512,
+                "content-type",
+                "text/event-stream; charset=utf-8",
+                Some(Encoding::Zstd),
+            ),
+            (
+                512,
+                "content-type",
+                "application/octet-stream",
+                Some(Encoding::Gzip),
+            ),
+            (512, "content-encoding", "br", Some(Encoding::Gzip)),
+            (
+                512,
+                "cache-control",
+                "private, no-transform",
+                Some(Encoding::Zstd),
+            ),
+            (
+                512,
+                "content-range",
+                "bytes 0-511/1024",
+                Some(Encoding::Zstd),
+            ),
+        ] {
+            let body = "a".repeat(size);
+            let mut resp = HttpResponse::json(200, body.clone());
+            if key == "content-type" {
+                resp.headers.clear();
+            }
+            resp.headers.push((key.into(), value.into()));
+            let response = negotiated_response(resp, encoding);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|header| header.to_str().ok()),
+                (key == "content-encoding").then_some("br")
+            );
+            assert_eq!(
+                response.headers().contains_key(header::VARY),
+                encoding.is_none()
+            );
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), size)
+                    .await?
+                    .as_ref(),
+                body.as_bytes()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn reveal_never_drops_duplicate_or_non_ascii_version_headers()
