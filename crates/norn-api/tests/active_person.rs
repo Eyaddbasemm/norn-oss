@@ -833,7 +833,12 @@ fn declared(
         .collect();
     let version = match status {
         200 => plan["baseVersion"].clone(),
-        _ => json!(runtime.installed_app_definitions_version()?.unwrap_or(1)),
+        _ => json!(
+            runtime
+                .installed_app_definitions_version()
+                .map_err(|refusal| refusal.message)?
+                .unwrap_or(1)
+        ),
     };
     body["expectedVersion"] = version;
     let (applied, told) = posted(runtime, &caller, "/v1/cell/definitions:apply", &body)?;

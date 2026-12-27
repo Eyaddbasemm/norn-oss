@@ -87,26 +87,35 @@ struct ServeRunArgs {
 struct EmergencyArgs {
     #[doc = " Let this person in (`user:ada`) for eight hours or until the next stop, although the membership declaration finds no record of them in force. The start writes an audit entry first."]
     #[arg(
-        long,
+        id = "emergency_access",
+        long = "emergency-access",
         value_name = "PERSON",
         requires_all = ["emergency_operator", "emergency_reason"]
     )]
-    emergency_access: Option<String>,
+    access: Option<String>,
     #[doc = " Who starts the server this way; kept in the audit entry."]
-    #[arg(long, value_name = "NAME", requires = "emergency_access")]
-    emergency_operator: Option<String>,
+    #[arg(
+        id = "emergency_operator",
+        long = "emergency-operator",
+        value_name = "NAME",
+        requires = "emergency_access"
+    )]
+    operator: Option<String>,
     #[doc = " Why it is needed; kept in the audit entry."]
-    #[arg(long, value_name = "TEXT", requires = "emergency_access")]
-    emergency_reason: Option<String>,
+    #[arg(
+        id = "emergency_reason",
+        long = "emergency-reason",
+        value_name = "TEXT",
+        requires = "emergency_access"
+    )]
+    reason: Option<String>,
 }
 
 impl EmergencyArgs {
     fn open(&self, cell: &LocalCell) -> Result<Option<String>, String> {
-        let (Some(person), Some(operator), Some(reason)) = (
-            &self.emergency_access,
-            &self.emergency_operator,
-            &self.emergency_reason,
-        ) else {
+        let (Some(person), Some(operator), Some(reason)) =
+            (&self.access, &self.operator, &self.reason)
+        else {
             return Ok(None);
         };
         let now = norn_api::http_server::wall_clock_ms()
