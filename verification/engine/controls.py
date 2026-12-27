@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -899,16 +900,17 @@ def check_batch_runtime(work):
         if sha((work / path).read_bytes()) != digest:
             raise ValueError(f"batch input drift: {path}")
     target = work / "target"
+    env = {**os.environ, "CARGO_PROFILE_TEST_DEBUG": "0", "CARGO_PROFILE_DEV_DEBUG": "0"}
     command = ["cargo", "test", "--locked", "-p", "norn-cell", "--target-dir", str(target)]
     for mode, pattern, count in [("--lib", TEST, 11), ("--doc", "CheckedBatch", 2)]:
-        run = subprocess.run([*command, mode, pattern], cwd=work, text=True, stdout=subprocess.PIPE, timeout=1800)
+        run = subprocess.run([*command, mode, pattern], cwd=work, env=env, text=True, stdout=subprocess.PIPE, timeout=1800)
         print(run.stdout, file=sys.stderr)
         if run.returncode or f"test result: ok. {count} passed;" not in run.stdout:
             raise ValueError(f"expected {count} passing tests for {pattern}")
     build = subprocess.run(
         ["cargo", "build", "--lib", "--locked", "-p", "norn-cell", "--target-dir", str(target),
          "--message-format=json-render-diagnostics"],
-        cwd=work, check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
+        cwd=work, env=env, check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
     )
     library = None
     directories = set()
@@ -942,7 +944,7 @@ def check_batch_runtime(work):
             for path, data in edits.items():
                 (work / path).write_text(data)
             run = subprocess.run([*command, "--lib", TEST + name, "--", "--exact"],
-                                 cwd=work, text=True, capture_output=True, timeout=900)
+                                 cwd=work, env=env, text=True, capture_output=True, timeout=900)
             if (run.returncode != 101 or message not in run.stdout
                     or f"test {TEST}{name} ... FAILED" not in run.stdout
                     or "0 passed; 1 failed;" not in run.stdout):

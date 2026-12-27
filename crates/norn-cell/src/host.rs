@@ -1094,16 +1094,6 @@ where
             admission,
         } = options;
         check_commit_identifiers(&commit)?;
-        if matches!(&admission, Publication::Standard)
-            && commit.writes.iter().any(|write| {
-                write.key.object_type.as_str() == norn_kernel::ACTION_CALL_TYPE
-                    && matches!(&write.mutation, FactMutation::Put { values }
-                        if matches!(values.get("effectKind").and_then(Value::as_str),
-                            Some("v2" | norn_kernel::CONFIDENTIAL_REFUSED_EFFECT)))
-            })
-        {
-            return Err(CommitError::ObservationAuthorization);
-        }
         let submitted = quantity
             .map(|(req, key)| {
                 to_runtime(&(
