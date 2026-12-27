@@ -199,6 +199,7 @@ impl Answer {
             keep,
             at,
             body,
+            ..
         } = self;
         let id = quoted(id);
         let body = body.as_deref().unwrap_or("null");
