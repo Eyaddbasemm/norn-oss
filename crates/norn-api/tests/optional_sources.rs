@@ -110,6 +110,13 @@ fn definitions(course: &Course) -> Result<Vec<Value>, Failure> {
     form["name"] = json!(CRATE);
     form["extends"] = json!(CASE);
     form["properties"] = json!({"tag": {"type": {"kind": "text", "maxBytes": 32}}});
+    if course.has(Step::Narrower) {
+        let case = "yard.Case.entity";
+        let bay = found(&mut documents, case, &format!("{FORM}/object/links/bay"))?.clone();
+        form["links"] = json!({"bay": bay});
+        let bay = found(&mut documents, case, "/payload/objectType/links/0")?.clone();
+        narrower["payload"]["objectType"]["links"] = json!([bay]);
+    }
     documents.push(narrower);
     let rules = found(&mut documents, "yard.desk.policy", "/payload/rules")?;
     let rules = rules.as_array_mut().ok_or("no rules")?;
@@ -168,6 +175,15 @@ fn named(documents: &mut [Value]) -> Result<(), Failure> {
     Ok(())
 }
 
+fn narrowed(stated: &mut Value) {
+    match stated {
+        Value::String(kind) if kind == CASE => CRATE.clone_into(kind),
+        Value::Array(items) => items.iter_mut().for_each(narrowed),
+        Value::Object(fields) => fields.values_mut().for_each(narrowed),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
 fn shaped(mut asked: Vec<Value>, course: &Course) -> Result<Vec<Value>, Failure> {
     if course.has(Step::Released) {
         let rules = found(&mut asked, "yard.desk.policy", "/payload/rules")?;
@@ -190,6 +206,14 @@ fn shaped(mut asked: Vec<Value>, course: &Course) -> Result<Vec<Value>, Failure>
     }
     if course.has(Step::Found) {
         named(&mut asked)?;
+    }
+    if course.has(Step::Narrower) {
+        narrowed(found(&mut asked, LOOK, "/payload")?);
+        let rules = found(&mut asked, "yard.desk.policy", "/payload/rules")?;
+        let rules = rules.as_array_mut().ok_or("no rules")?;
+        let mut rules = rules.iter_mut();
+        let rule = rules.find(|rule| rule["ruleId"] == json!("look"));
+        rule.ok_or("no action rule")?["resourceType"] = json!(CRATE);
     }
     for at in ["/payload/objectType".to_owned(), format!("{FORM}/object")] {
         found(&mut asked, "yard.Purse.entity", &at)?["markings"] = json!([OTHER]);
@@ -303,8 +327,10 @@ fn asked_twice(
     if found {
         ids.extend([("bay", "bay0".to_owned()), ("slot", "slot0".to_owned())]);
     }
+    let version = yard.cell.load(about)?.version;
+    let held = yard.cell.fact_property_markings(about, version, None)?;
     let refused = yard.ask(refuses, (true, true), (about, &ids))?;
-    assert_eq!(refused.as_deref(), Some(NEVER));
+    assert_eq!(refused.as_deref(), Some(NEVER), "{held:?}");
     let after_refusal = listed(yard)?;
     assert_eq!(yard.ask(accepts, (true, true), (about, &ids))?, None);
     let after_save = listed(yard)?;
@@ -369,7 +395,14 @@ fn changed(yard: &mut Yard, course: &Course, about: &FactKey) -> Result<(), Fail
     }
     for (wanted, source) in [
         (course.has(Step::Link), about.key.as_str()),
-        (course.has(Step::OtherLink), "case1-0"),
+        (
+            course.has(Step::OtherLink),
+            if course.has(Step::Narrower) {
+                "crate1"
+            } else {
+                "case1-0"
+            },
+        ),
     ] {
         if wanted {
             link_marked(&yard.stored, source)?;
@@ -415,20 +448,24 @@ fn check(course: &Course) -> Result<(), Failure> {
     let documents = (plain.as_slice(), Some(installed.as_slice()));
     let yard = &mut Yard::with(&stored, &ends, Held::Nothing, documents)?;
     let about = if course.has(Step::Narrower) {
-        let crated = FactKey::new(CRATE, "crate0");
-        let row = put_row(
-            CRATE,
-            "crate0",
-            [
-                ("label", "held".into()),
-                ("seen", false.into()),
-                ("tag", "blue".into()),
-            ],
-        );
-        later(yard, false, &[row], None)?;
-        let link = LinkKey::new(crated.clone(), "bay", FactKey::new(BAY, "bay0"));
-        later(yard, false, &[], Some((link, added())))?;
-        crated
+        let ids = ["crate0", "crate1"];
+        let rows = ids.map(|id| {
+            put_row(
+                CRATE,
+                id,
+                [
+                    ("label", "held".into()),
+                    ("seen", false.into()),
+                    ("tag", "blue".into()),
+                ],
+            )
+        });
+        later(yard, false, &rows, None)?;
+        for id in ids {
+            let link = LinkKey::new(FactKey::new(CRATE, id), "bay", FactKey::new(BAY, "bay0"));
+            later(yard, false, &[], Some((link, added())))?;
+        }
+        FactKey::new(CRATE, "crate0")
     } else {
         FactKey::new(CASE, "case0-0")
     };
