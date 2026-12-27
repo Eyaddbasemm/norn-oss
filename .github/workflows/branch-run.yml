@@ -199,6 +199,32 @@ jobs:
           NORN_IR_UPDATE_PAYLOAD_SCHEMAS=1 cargo test --locked -p norn-ir --test suites -- schema_is_checked_in_and_current schemas_are_checked_in_and_current
           cp crates/norn-ir/schema/artifact_envelope.schema.json sdks/openapi/norn-ir.schemas.json
           NORN_BLESS=1 cargo test --locked -p norn-cli --bins -- the_cli_contract_matches_its_snapshot
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - name: Write the API description and its client types again
+        run: |
+          set -euo pipefail
+          cargo run --locked -p norn-cli --bin norn -- openapi > "$RUNNER_TEMP/openapi.json"
+          cp "$RUNNER_TEMP/openapi.json" sdks/openapi/norn-api.openapi.json
+          cd packages/norn-sdk
+          bun install --frozen-lockfile --ignore-scripts --backend copyfile
+          bun run generate
+      - name: Print the envelope schema as the types describe it
+        run: |
+          set -euo pipefail
+          mkdir -p crates/norn-ir/examples "$RUNNER_TEMP/out"
+          cat > crates/norn-ir/examples/print_envelope.rs <<'RUST'
+          fn main() {
+              let schema = schemars::schema_for!(norn_ir::ArtifactEnvelope);
+              print!("{}", norn_canonical::canonical_json_pretty_of(&schema).expect("canonical"));
+          }
+          RUST
+          cargo run --locked -p norn-ir --example print_envelope > "$RUNNER_TEMP/out/artifact_envelope.printed.json"
+          rm crates/norn-ir/examples/print_envelope.rs
+          diff -u crates/norn-ir/schema/artifact_envelope.schema.json "$RUNNER_TEMP/out/artifact_envelope.printed.json" > "$RUNNER_TEMP/out/artifact_envelope.diff" || true
+          wc -l "$RUNNER_TEMP/out/artifact_envelope.diff"
       - name: Compare the written files with their tests
         run: |
           set -euo pipefail
@@ -206,11 +232,11 @@ jobs:
           cargo test --locked -p norn-cli --bins -- the_cli_contract_matches_its_snapshot 2>&1 | tee -a "$RUNNER_TEMP/log"
           [[ $(grep -cE '^test result: ok\. [1-9]' "$RUNNER_TEMP/log") == 2 ]]
           git diff --stat
-          git diff --binary > "$RUNNER_TEMP/generated.patch"
-          sha256sum "$RUNNER_TEMP/generated.patch"
+          git diff --binary > "$RUNNER_TEMP/out/generated.patch"
+          sha256sum "$RUNNER_TEMP/out/generated.patch"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: generated
-          path: ${{ runner.temp }}/generated.patch
+          path: ${{ runner.temp }}/out
           retention-days: 7
           if-no-files-found: error
