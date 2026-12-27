@@ -769,11 +769,13 @@ async fn axum_dispatch<H: WireHost>(State(state): State<Arc<H>>, request: Reques
     if let Err(refusal) = validate_reveal_headers(&method, &path, request.headers()) {
         return into_axum_response(HttpResponse::refusal(&refusal));
     }
-    let encoding = if method == "HEAD" {
-        None
-    } else {
-        accepted_encoding(request.headers())
-    };
+    let protected = is_protected_response_route(&method, &path);
+    let encoding =
+        if method == "HEAD" || protected || request.headers().contains_key(http::header::COOKIE) {
+            None
+        } else {
+            accepted_encoding(request.headers())
+        };
     let max_body = route_table::http_body_bytes(&method, &path).min(H::MAX_BODY_BYTES);
     let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, value) in request.headers() {
@@ -810,11 +812,13 @@ async fn axum_dispatch<H: WireHost>(State(state): State<Arc<H>>, request: Reques
         headers,
         body,
     };
-    tokio::task::spawn_blocking(move || negotiated_response(state.respond(&http_req), encoding))
-        .await
-        .unwrap_or_else(|_| {
-            into_axum_response(HttpResponse::refusal(&Refusal::host("handler panicked")))
-        })
+    tokio::task::spawn_blocking(move || {
+        negotiated_response_for_route(state.respond(&http_req), encoding, protected)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        into_axum_response(HttpResponse::refusal(&Refusal::host("handler panicked")))
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -825,14 +829,14 @@ enum Encoding {
 
 impl Encoding {
     fn compress(self, body: &[u8]) -> std::io::Result<(&'static str, Vec<u8>)> {
-        use std::io::Write as _;
+        use std::io::Read as _;
         match self {
             Self::Zstd => Ok(("zstd", zstd::bulk::compress(body, 1)?)),
             Self::Gzip => {
-                let mut encoder =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-                encoder.write_all(body)?;
-                Ok(("gzip", encoder.finish()?))
+                let mut encoder = flate2::read::GzEncoder::new(body, flate2::Compression::fast());
+                let mut out = Vec::new();
+                encoder.read_to_end(&mut out)?;
+                Ok(("gzip", out))
             }
         }
     }
@@ -860,10 +864,38 @@ fn quality(weight: &str) -> Option<u16> {
     }
 }
 
+const MAX_ACCEPT_ENCODING_BYTES: usize = 512;
+const MAX_ACCEPT_ENCODING_ITEMS: usize = 32;
+
+fn is_protected_response_route(method: &str, path: &str) -> bool {
+    if path == "/v1/views/reveal"
+        || (path.starts_with("/v1/objects/")
+            && (path.ends_with(":reveal") || path.ends_with("/reveal")))
+    {
+        return true;
+    }
+    method == "POST"
+        && path.starts_with("/v2/actions/")
+        && !path.ends_with("/definitions")
+        && !path.ends_with("/snapshot")
+}
+
 fn accepted_encoding(headers: &HeaderMap) -> Option<Encoding> {
+    if headers.contains_key(http::header::COOKIE) {
+        return None;
+    }
     let (mut zstd, mut gzip, mut wildcard, mut identity) = (None, None, None, None);
+    let (mut total_bytes, mut total_items) = (0_usize, 0_usize);
     for value in headers.get_all(http::header::ACCEPT_ENCODING) {
+        total_bytes = total_bytes.saturating_add(value.as_bytes().len());
+        if total_bytes > MAX_ACCEPT_ENCODING_BYTES {
+            return None;
+        }
         for item in value.to_str().ok()?.split(',') {
+            total_items = total_items.saturating_add(1);
+            if total_items > MAX_ACCEPT_ENCODING_ITEMS {
+                return None;
+            }
             let (name, q) = match item.split_once(';') {
                 Some((name, weight)) => (name.trim(), quality(weight)?),
                 None => (item.trim(), 1000),
@@ -913,8 +945,11 @@ fn compressible(status: StatusCode, headers: &HeaderMap, size: usize) -> bool {
         || headers.contains_key(header::TRANSFER_ENCODING)
         || headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
             value.to_str().is_ok_and(|text| {
-                text.split(',')
-                    .any(|directive| directive.trim().eq_ignore_ascii_case("no-transform"))
+                text.split(',').any(|directive| {
+                    let directive = directive.trim();
+                    directive.eq_ignore_ascii_case("no-transform")
+                        || directive.eq_ignore_ascii_case("no-store")
+                })
             })
         })
     {
@@ -941,6 +976,14 @@ fn into_axum_response(resp: HttpResponse) -> Response {
 }
 
 fn negotiated_response(resp: HttpResponse, encoding: Option<Encoding>) -> Response {
+    negotiated_response_for_route(resp, encoding, false)
+}
+
+fn negotiated_response_for_route(
+    resp: HttpResponse,
+    encoding: Option<Encoding>,
+    protected: bool,
+) -> Response {
     use http::header;
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut header_map = HeaderMap::new();
@@ -951,6 +994,13 @@ fn negotiated_response(resp: HttpResponse, encoding: Option<Encoding>) -> Respon
         ) {
             header_map.append(name, val);
         }
+    }
+    if protected {
+        header_map.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-transform"),
+        );
+        return (status, header_map, resp.body).into_response();
     }
     if compressible(status, &header_map, resp.body.len()) {
         let varies = header_map.get_all(header::VARY).iter().any(|v| {
@@ -1266,6 +1316,65 @@ mod tests {
                 axum::body::to_bytes(response.into_body(), size)
                     .await?
                     .as_ref(),
+                body.as_bytes()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compression_skips_no_store_cookie_protected_routes_and_oversized_accept_encoding()
+    -> anyhow::Result<()> {
+        use http::header;
+
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("zstd"));
+        cookie_headers.insert(header::COOKIE, HeaderValue::from_static("sid=abc"));
+        assert_eq!(accepted_encoding(&cookie_headers), None);
+
+        let mut long_headers = HeaderMap::new();
+        let huge = format!("zstd, {}", "x,".repeat(260));
+        long_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(&huge)?);
+        assert_eq!(accepted_encoding(&long_headers), None);
+
+        let mut many_headers = HeaderMap::new();
+        let many = (0..33)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        many_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(&many)?);
+        assert_eq!(accepted_encoding(&many_headers), None);
+
+        let body = "a".repeat(1024);
+        let mut no_store_resp = HttpResponse::json(200, body.clone());
+        no_store_resp
+            .headers
+            .push(("cache-control".into(), "private, no-store".into()));
+        let out = negotiated_response(no_store_resp, Some(Encoding::Zstd));
+        assert!(out.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            axum::body::to_bytes(out.into_body(), 2048).await?.as_ref(),
+            body.as_bytes()
+        );
+
+        for (method, path) in [
+            ("POST", "/v1/objects/T/one:reveal"),
+            ("POST", "/v1/objects/T/one/reveal"),
+            ("POST", "/v1/views/reveal"),
+            ("POST", "/v2/actions/submit"),
+        ] {
+            assert!(is_protected_response_route(method, path));
+            let resp = HttpResponse::json(200, body.clone());
+            let out = negotiated_response_for_route(resp, Some(Encoding::Zstd), true);
+            assert!(out.headers().get(header::CONTENT_ENCODING).is_none());
+            assert_eq!(
+                out.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store, no-transform")
+            );
+            assert_eq!(
+                axum::body::to_bytes(out.into_body(), 2048).await?.as_ref(),
                 body.as_bytes()
             );
         }
