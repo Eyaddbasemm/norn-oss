@@ -24,6 +24,7 @@ restore_types! {
         #[error("restore consumed input mismatch at commit {0}")] InputMismatch(u64),
         #[error("restore recomputed receipt mismatch at commit {0}")] ReceiptMismatch(u64),
         #[error("restore recomputed export journal mismatch at commit {0}")] JournalMismatch(u64),
+        #[error("commit {0} changes a link and used marked data. A link can't carry a marking, so this history can't be restored; nothing was restored")] MarkedLink(u64),
         #[error("restore rebuilt head mismatch")] HeadMismatch,
         #[error("restore would keep commits 1..={proven_through} of {head_commit}; pass the cut ({proven_through}) to accept it")]
         PrefixNotAcknowledged { proven_through: u64, head_commit: u64 },
@@ -217,7 +218,12 @@ impl HostStore<NativeEngine> {
                         RestoreError::Cell(e)
                     }
                 })?;
-                let outcome = store.commit_retained_batch(record)?;
+                let outcome = store
+                    .commit_retained_batch(record)
+                    .map_err(|error| match error {
+                        CellError::ClassifiedLinkMutation => RestoreError::MarkedLink(seq),
+                        other => RestoreError::Cell(other),
+                    })?;
                 if !matches!(outcome, CommitOutcome::Committed(_))
                     || outcome.receipt() != &record.receipt
                 {
