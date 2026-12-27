@@ -71,7 +71,7 @@ jobs:
           export NORN_CI_BASE="$base_sha"
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           studio_paths=(
-            apps/studio packs packages/norn-sdk tools/norn-ts registry sdks/openapi
+            apps/studio .ael/ui.k packs packages/norn-sdk tools/norn-ts registry sdks/openapi
             crates/norn-ir/schema crates/norn-cli/tests/fixtures/v2/weighted_goal.ts
             fixtures/demo/explorer fixtures/examples
             scripts/tools/install-exact.py .github/workflows/ci.yml
