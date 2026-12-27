@@ -2857,9 +2857,66 @@ mod confidential_outcome {
         }
     }
 
+    fn mark_the_call(engine: &NativeEngine) {
+        use norn_cell::engine::SqlEngine as _;
+        let values = [
+            norn_kernel::ACTION_CALL_TYPE.into(),
+            "treasury.disburse/kim".into(),
+            json!(["treasury.balance"]).to_string().into(),
+        ];
+        for (sql, count) in [
+            (
+                "INSERT OR IGNORE INTO _norn_marking_subject (world, object_type, id) SELECT world, object_type, id FROM _norn_marking_snapshot WHERE object_type=?1 AND id=?2 AND is_current=1",
+                2,
+            ),
+            (
+                "INSERT INTO _norn_marking_current (world, object_type, subject, property, version, markings) SELECT s.world, s.object_type, m.subject, '', s.version, ?3 FROM _norn_marking_snapshot AS s JOIN _norn_marking_subject AS m ON m.world=s.world AND m.object_type=s.object_type AND m.id=s.id WHERE s.object_type=?1 AND s.id=?2 AND s.is_current=1",
+                3,
+            ),
+            (
+                "INSERT INTO _norn_marking_version (world, object_type, subject, property, version, markings) SELECT s.world, s.object_type, m.subject, '', s.version, ?3 FROM _norn_marking_snapshot AS s JOIN _norn_marking_subject AS m ON m.world=s.world AND m.object_type=s.object_type AND m.id=s.id WHERE s.object_type=?1 AND s.id=?2 AND s.is_current=0",
+                3,
+            ),
+            (
+                "UPDATE _norn_marking_snapshot SET nonempty_slots=nonempty_slots+1 WHERE object_type=?1 AND id=?2",
+                2,
+            ),
+        ] {
+            engine.execute(sql, &values[..count]).unwrap();
+        }
+    }
+
+    fn only_the_call_is_marked(store: &HostStore<NativeEngine>, marked: bool) {
+        let read = store.read();
+        let call = norn_kernel::ACTION_CALL_TYPE;
+        for (ty, key, expected) in [
+            (call, "treasury.disburse/kim", marked),
+            ("treasury.Ledger", "l1", false),
+        ] {
+            let version = Some(read.version(norn_cell::MAIN_WORLD, ty, key).unwrap());
+            let marks = read
+                .fact_occurrence_markings(norn_cell::MAIN_WORLD, ty, key, version)
+                .unwrap()
+                .unwrap();
+            assert_eq!(marks.contains("treasury.balance"), expected, "{ty}");
+            if ty != call {
+                let fields = read
+                    .effective_markings(norn_cell::MAIN_WORLD, ty, key, version)
+                    .unwrap()
+                    .unwrap();
+                let note = &fields["note"];
+                assert!(!note.iter().any(|mark| mark == "treasury.balance"));
+            }
+        }
+    }
+
     fn named_by_its_record(links: [Option<bool>; 3], marked: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            NativeEngine::open(&dir.path().join("record.sqlite"), StoreOptions::default()).unwrap()
+        };
         let mut store = revised_store_on(
-            memory(),
+            open(),
             &linked_documents(),
             &[(0, "till", 1, 70), (1, "till", 2, 70)],
         );
@@ -2874,13 +2931,12 @@ mod confidential_outcome {
                 .map(|present| ledger_link("l1", present))
                 .into_iter()
                 .collect();
-            if marked && !batch.writes.is_empty() {
-                batch
-                    .marking_action_call_labels
-                    .insert("treasury.balance".to_owned());
-            }
             store.commit(&batch).unwrap();
         }
+        if marked {
+            mark_the_call(&open());
+        }
+        only_the_call_is_marked(&store, marked);
         let host = dev_host(store, demo_scope(), Shelved).unwrap();
         let moved = links[1].is_some();
         for (actor, expected) in [
