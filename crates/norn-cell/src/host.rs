@@ -257,6 +257,14 @@ impl<E, C, I, S: SqlEngine> SqliteCell<E, C, I, S> {
         self.record_privacy_event(&key, opened.ledger_event()?)
     }
 
+    pub fn record_emergency_access(
+        &mut self,
+        entry: &crate::store::EmergencyAccess,
+    ) -> Result<CommitOutcome, CellError> {
+        let (_, head) = self.store.read().ledger_tail()?;
+        self.record_privacy_event(&format!("emergency-access:{head}"), entry.ledger_event()?)
+    }
+
     pub fn record_refused_acceptance(
         &mut self,
         attempt: &str,

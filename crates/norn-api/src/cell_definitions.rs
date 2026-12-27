@@ -40,6 +40,8 @@ pub mod codes {
     pub const MARKING_ON_SAVED_RECORDS: &str = "defs.marking_on_saved_records";
     pub const MARKING_DROPPED: &str = "defs.marking_dropped";
     pub const MARKING_ON_LINKED_RECORDS: &str = "defs.marking_on_linked_records";
+    pub const ACCESS_ENDS: &str = "defs.access_ends";
+    pub const ACCESS_CHANGED: &str = "defs.access_changed";
 }
 
 fn submitted_artifacts_schema() -> utoipa::openapi::schema::Array {
@@ -385,12 +387,33 @@ fn admission_diagnostics(accepted: &Accepted<'_>) -> Result<Vec<RefusalDiagnosti
     Ok(diagnostics)
 }
 
-fn marking_advice(changes: &norn_cell::MarkingChanges) -> Vec<RefusalDiagnostic> {
-    let warning = |code: &str, message: String| RefusalDiagnostic {
+fn warning(code: &str, message: String) -> RefusalDiagnostic {
+    RefusalDiagnostic {
         severity: "warning".to_owned(),
         span: None,
         ..RefusalDiagnostic::error(code, message, "")
+    }
+}
+
+fn access_advice(losing: &[String]) -> Option<RefusalDiagnostic> {
+    const NAMED: usize = 50;
+    let named: Vec<&str> = losing.iter().take(NAMED).map(String::as_str).collect();
+    let more = match losing.len().saturating_sub(named.len()) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
     };
+    (!named.is_empty()).then(|| {
+        warning(
+            codes::ACCESS_ENDS,
+            format!(
+                "these callers have used this workspace and have no record in force: {}{more}. Their access ends when this is installed. A service account also gets in through the person its key names as responsible, which isn't known here. Callers who only read aren't listed",
+                named.join(", ")
+            ),
+        )
+    })
+}
+
+fn marking_advice(changes: &norn_cell::MarkingChanges) -> Vec<RefusalDiagnostic> {
     let mut found = Vec::new();
     if !changes.marked_after_saving.is_empty() {
         let types: Vec<&str> = changes
@@ -574,6 +597,15 @@ fn prepare_change<E: SqlEngine>(
         if !unchanged {
             let changes = store.marking_changes(&model).map_err(preflight_refusal)?;
             diagnostics.extend(marking_advice(&changes));
+            let losing = host.admit_declaration(&cell, &model)?;
+            if model.membership() != store.model().membership() {
+                diagnostics.push(warning(
+                    codes::ACCESS_CHANGED,
+                    "this changes the declaration of who may use this workspace. A plan names the callers it knows who would lose access, if you may audit this workspace and read every record the installed declaration uses"
+                        .to_owned(),
+                ));
+            }
+            diagnostics.extend(access_advice(&losing));
         }
         let new_object_types = unserved_object_types(store.model(), &model);
         (

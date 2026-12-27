@@ -186,6 +186,37 @@ export const balance = Norn.goal(ops, {
 
 Declare the laws and views above the goal. `constraints` lists row laws that already hold on every commit, so evaluating the goal does not check them again. Every objective view must use the goal's access policy. `POST /v1/goals/ops.balance/evaluate` takes `{"weights":{"takings":7}}` and returns each measure, its contribution and the score, where higher is better. It covers the rows the caller may read. If one objective is withheld, the whole goal is refused with `goal.withheld`.
 
+### Who has active access
+
+`Norn.membership` names the record type that says who works here. From then on every read, action and live page asks it first, before any role or grant:
+
+```ts
+export const members = Norn.membership(desk, {
+  id: "members",
+  on: Member,
+  subject: "person",
+  status: "status",
+  active: ["active"],
+  from: "starts",
+  until: "ends",
+  timezone: "Africa/Cairo",
+  keepers: { property: "role", anyOf: ["owner"] },
+  withoutRecord: ["service:importer"],
+})
+```
+
+A caller needs one record whose `subject` is their id (`user:ada`), whose `status` is listed in `active`, and whose first and last day include today. Both days count, and an empty day sets no limit. Everyone else gets `authz.no_active_access`. A service account without a record of its own is judged by its responsible person, if its token names one. `withoutRecord` lists callers that need no record, each by its full id.
+
+- The properties the declaration reads can't carry a marking. Whoever changes it has to be allowed to read every record of the type. If a record keeps a marking from earlier, someone who may reveal it has to make the change.
+- The records can't be evidence that an action reviews.
+- A guest needs a record or an entry in `withoutRecord` as well, under `guest:` and the person id of the grant.
+- One record is enough. If people work in several companies in one cell, limit each company with its own rules as well.
+- A workspace has one declaration. `norn cell plan` names the callers it knows who would lose access, if you may audit the workspace and read every record the installed declaration uses.
+- At least one record of a keeper has to stay in force without a last day. Its `subject` has to be a person's id, which starts with `user:`. A change that would end the last one is refused.
+- Only a keeper can change the declaration. Definitions that leave it out are refused.
+- The cell needs a release that reads storage version 19 from then on. An older release refuses the cell and its later backups. Make a backup right before you install the first declaration.
+- If nobody can get in, start the server with `--emergency-access user:ada --emergency-operator NAME --emergency-reason TEXT`. It lets one person in for eight hours and records who, by whom and why.
+
 ### Installed report pages
 
 A typed screen can reuse a view from its pack. For the ratings view above, put the domain in `src/desk.ts` and the screen in `exact/ratings.screen.ts`. Reference the view export directly so admission can resolve each column without running application code.

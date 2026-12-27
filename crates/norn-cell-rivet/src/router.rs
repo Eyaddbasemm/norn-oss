@@ -207,6 +207,13 @@ impl Router {
             }
             return (StatusCode::OK, "ok").into_response();
         }
+        if path == crate::access::ADMISSION {
+            return json_refusal(
+                StatusCode::NOT_FOUND,
+                "route.not_found",
+                "the requested route is unavailable",
+            );
+        }
         let query = request.uri().query().unwrap_or_default().to_owned();
         let target = match parse_route_target(&path, &query) {
             Ok(target) => target,

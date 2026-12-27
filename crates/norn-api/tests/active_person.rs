@@ -1,0 +1,1034 @@
+#![cfg(not(target_arch = "wasm32"))]
+#![allow(
+    clippy::indexing_slicing,
+    missing_docs,
+    reason = "a complete check over synthetic definitions"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use hegel::generators as gs;
+use norn_api::live::{CHANGES_PROTOCOL, LiveReads, LiveSession, Outgoing};
+use norn_api::policy::LocalActor;
+use norn_api::route_table::{ROUTE_TABLE, is_public_health};
+use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest};
+use norn_cell::engine::NativeEngine;
+use norn_cell::{EmergencyAccess, FactWriteRow, day_in};
+use norn_checker::{EntityArtifactSetContext, check_artifact_set};
+use norn_ir::{ArtifactEnvelope, RuntimeValue};
+use norn_kernel::authz::ActorKind;
+use norn_kernel::{FactExpectation, FactKey, FactVersion};
+use serde_json::{Value, json};
+
+use crate::carried_markings::{Failure, filled, kept, opened};
+use crate::cell_fixture::{demo_scope, put_row, writes};
+use crate::query_support::governed::commit_owned;
+
+const MEMBER: &str = "sample.Member";
+const ZONE: &str = "Africa/Cairo";
+const DAY_MS: u64 = 86_400_000;
+const EIGHT_HOURS_MS: u64 = 28_800_000;
+const STATUSES: [Option<&str>; 3] = [Some("active"), Some("suspended"), None];
+const DAYS: [Option<Day>; 4] = [
+    None,
+    Some(Day::Yesterday),
+    Some(Day::Today),
+    Some(Day::Tomorrow),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Day {
+    Yesterday,
+    Today,
+    Tomorrow,
+}
+
+impl Day {
+    fn text(self) -> Result<String, Failure> {
+        let now = DEFAULT_LOCAL_CLOCK_MS;
+        let at = match self {
+            Self::Yesterday => now.saturating_sub(DAY_MS),
+            Self::Today => now,
+            Self::Tomorrow => now.saturating_add(DAY_MS),
+        };
+        Ok(day_in(at, ZONE)?)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    status: Option<&'static str>,
+    from: Option<Day>,
+    until: Option<Day>,
+}
+
+impl Held {
+    const ACTIVE: Self = Self {
+        status: Some("active"),
+        from: None,
+        until: None,
+    };
+    const SUSPENDED: Self = Self {
+        status: Some("suspended"),
+        ..Self::ACTIVE
+    };
+
+    fn every() -> Vec<Self> {
+        let mut every = Vec::new();
+        for status in STATUSES {
+            for from in DAYS {
+                every.extend(DAYS.map(|until| Self {
+                    status,
+                    from,
+                    until,
+                }));
+            }
+        }
+        every
+    }
+
+    fn counts(self) -> bool {
+        self.status == Some("active")
+            && self.from.is_none_or(|first| first <= Day::Today)
+            && self.until.is_none_or(|last| last >= Day::Today)
+    }
+
+    fn row(self, key: &str, subject: &str) -> Result<FactWriteRow, Failure> {
+        let mut values: BTreeMap<String, RuntimeValue> = BTreeMap::from([
+            ("person".to_owned(), subject.into()),
+            ("role".to_owned(), "clerk".into()),
+        ]);
+        if let Some(status) = self.status {
+            values.insert("status".to_owned(), status.into());
+        }
+        for (name, day) in [("starts", self.from), ("ends", self.until)] {
+            if let Some(day) = day {
+                values.insert(name.to_owned(), day.text()?.as_str().into());
+            }
+        }
+        Ok(FactWriteRow::Put {
+            object_type: MEMBER.to_owned(),
+            key: key.to_owned(),
+            values,
+        })
+    }
+}
+
+fn artifact(id: &str, kind: &str, name: &str, version: &str, payload: Value) -> Value {
+    json!({
+        "irVersion": "0.1", "artifactId": id, "kind": kind, "namespace": "sample",
+        "name": name, "version": version, "lifecycle": "draft", "dependencies": [],
+        "scope": {"orgId": "org_demo", "environmentId": "dev"},
+        "provenance": {"source": "authoring_sdk"}, "payload": payload
+    })
+}
+
+fn declaration(version: &str, active: &[&str], keepers: &[&str], free: &[&str]) -> Value {
+    artifact(
+        "sample.members.membership",
+        "membership",
+        "members",
+        version,
+        json!({
+            "membershipVersion": "0.1", "objectType": MEMBER, "subject": "person",
+            "status": "status", "active": active, "from": "starts", "until": "ends",
+            "timezone": ZONE, "keepers": {"property": "role", "anyOf": keepers},
+            "withoutRecord": free
+        }),
+    )
+}
+
+fn documents() -> Result<Vec<Value>, Failure> {
+    let mut documents: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/later_markings.json"))?;
+    let property = |id: &str, kind: &str| json!({"id": id, "type": {"kind": kind}});
+    documents.push(artifact(
+        "sample.Member.entity",
+        "entity",
+        "Member",
+        "1.0.0",
+        json!({"entityVersion": "2.0", "objectType": {
+            "name": MEMBER,
+            "properties": [
+                property("person", "text"), property("role", "text"), property("status", "text"),
+                property("starts", "date"), property("ends", "date")
+            ]
+        }}),
+    ));
+    let free = ["service:importer"];
+    documents.push(declaration("1.0.0", &["active"], &["keeper"], &free));
+    Ok(documents)
+}
+
+fn roles() -> Vec<String> {
+    ["owner", "admin", "clerk", "holder", "reviewer"]
+        .map(str::to_owned)
+        .into()
+}
+
+fn person(name: &str) -> LocalActor {
+    LocalActor::new(format!("user:{name}"), roles())
+}
+
+fn key(name: &str, responsible: Option<&str>) -> LocalActor {
+    LocalActor {
+        actor_kind: ActorKind::Service,
+        responsible: responsible.map(|name| format!("user:{name}")),
+        ..LocalActor::new(format!("service:{name}"), roles()).with_auth_method("api_key")
+    }
+}
+
+fn callers(rows: &mut Vec<FactWriteRow>) -> Result<Vec<(LocalActor, bool)>, Failure> {
+    let mut callers = vec![
+        (person("kept"), true),
+        (person("stranger"), false),
+        (key("alone", None), false),
+        (key("importer", None), true),
+        (key("led-by-a-stranger", Some("stranger")), false),
+        (person("twice"), true),
+    ];
+    rows.push(FactWriteRow::Put {
+        object_type: MEMBER.to_owned(),
+        key: "kept".to_owned(),
+        values: BTreeMap::from([
+            ("person".to_owned(), "user:kept".into()),
+            ("role".to_owned(), "keeper".into()),
+            ("status".to_owned(), "active".into()),
+        ]),
+    });
+    rows.push(Held::SUSPENDED.row("twice-1", "user:twice")?);
+    rows.push(Held::ACTIVE.row("twice-2", "user:twice")?);
+    for (index, held) in Held::every().into_iter().enumerate() {
+        let name = format!("p{index}");
+        rows.push(held.row(&name, &format!("user:{name}"))?);
+        callers.push((person(&name), held.counts()));
+        callers.push((key(&format!("led-{index}"), Some(&name)), held.counts()));
+        let own = format!("own-{index}");
+        rows.push(held.row(&own, &format!("service:{own}"))?);
+        callers.push((key(&own, Some("kept")), held.counts()));
+    }
+    Ok(callers)
+}
+
+fn routes() -> Vec<(&'static str, String)> {
+    ROUTE_TABLE
+        .iter()
+        .filter(|route| {
+            route.template != "/v1/openapi.json" && !is_public_health(route.method, route.template)
+        })
+        .map(|route| {
+            let path = [
+                ("{type}", "sample.Card"),
+                ("{viewId}", "sample.all"),
+                ("{goalId}", "sample.goal"),
+                ("{actionId}", "sample.from_scan"),
+                ("{org}", "org_demo"),
+                ("{env}", "dev"),
+                ("{repo}", "main"),
+                ("{id}", "c1"),
+            ]
+            .into_iter()
+            .fold(route.template.to_owned(), |path, (name, value)| {
+                path.replace(name, value)
+            });
+            (route.method, path)
+        })
+        .collect()
+}
+
+fn asked(
+    runtime: &CellRuntime<NativeEngine>,
+    actor: Option<&LocalActor>,
+    (method, path): (&str, &str),
+) -> (u16, Value) {
+    let request = HttpRequest {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        query: "orgId=org_demo&environmentId=dev".to_owned(),
+        headers: BTreeMap::new(),
+        body: if method == "GET" { "" } else { "{}" }.to_owned(),
+    };
+    let answer = runtime.dispatch(&request, actor);
+    let told: Value = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
+    (answer.status, told["code"].clone())
+}
+
+fn followed(runtime: &CellRuntime<NativeEngine>, actor: &LocalActor) -> Vec<Outgoing> {
+    let mut session = LiveSession::new(Some(CHANGES_PROTOCOL), Some(actor.clone()));
+    let path = "/v1/objects/sample.Card?orgId=org_demo&environmentId=dev";
+    let message = json!({"type": "subscribe", "id": "cards", "path": path});
+    session.receive(&LiveReads::default(), runtime, &message.to_string())
+}
+
+fn entries(stored: &Path) -> Result<Vec<EmergencyAccess>, Failure> {
+    let ledger = kept(stored)?.read().ledger(1)?;
+    Ok(ledger
+        .iter()
+        .filter_map(|entry| EmergencyAccess::from_ledger_event(&entry.event))
+        .collect())
+}
+
+fn saved(stored: &Path) -> Result<u64, Failure> {
+    Ok(kept(stored)?.read().snapshot_version()?.0)
+}
+
+#[test]
+fn only_a_record_in_force_opens_the_workspace() -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let mut rows = vec![put_row(
+        "sample.Card",
+        "c1",
+        [("label", "one".into()), ("cost", 5_i64.into())],
+    )];
+    let callers = callers(&mut rows)?;
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+    filled(
+        &stored,
+        &documents()?,
+        &writes(demo_scope().key(), time, rows),
+    )?;
+    let before = saved(&stored)?;
+    let runtime = opened(&stored, &[])?;
+    let refused = (403, json!("authz.no_active_access"));
+    let cards = ("GET", "/v1/objects/sample.Card");
+    let routes = routes();
+    for (actor, allowed) in &callers {
+        let who = format!("{} {:?}", actor.user_id, actor.responsible);
+        let admission = runtime.admission(Some(&actor.clone().attested()));
+        assert_eq!(admission.is_ok(), *allowed, "{who}");
+        let closed = matches!(
+            followed(&runtime, actor).last(),
+            Some(Outgoing::Close { code: 4401, .. })
+        );
+        assert_eq!(closed, !allowed, "{who}");
+        let silent = LiveSession::new(Some(CHANGES_PROTOCOL), Some(actor.clone()))
+            .pulse(&LiveReads::default(), &runtime);
+        let closed = matches!(silent.last(), Some(Outgoing::Close { code: 4401, .. }));
+        assert_eq!(closed, !allowed, "{who}");
+        if *allowed {
+            assert_eq!(
+                asked(&runtime, Some(actor), cards),
+                (200, Value::Null),
+                "{who}"
+            );
+        } else {
+            for (method, path) in &routes {
+                let told = asked(&runtime, Some(actor), (method, path));
+                assert_eq!(told, refused, "{who} {method} {path}");
+            }
+        }
+    }
+    for (method, path) in &routes {
+        let told = asked(&runtime, None, (method, path));
+        assert_eq!(told, refused, "nobody {method} {path}");
+    }
+    drop(runtime);
+    assert_eq!(saved(&stored)?, before);
+    assert_eq!(callers.iter().filter(|(_, allowed)| *allowed).count(), 30);
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fields {
+    Open,
+    ReadByReviewers,
+    Marked(usize),
+    MarkedWhenSaved,
+}
+
+fn member_place(at: usize) -> String {
+    ["/0", "/1", "/2", "/3", "/4"].get(at).map_or_else(
+        || "/payload/objectType".to_owned(),
+        |property| format!("/payload/objectType/properties{property}"),
+    )
+}
+
+fn planned(
+    runtime: &CellRuntime<NativeEngine>,
+    actor: &LocalActor,
+    artifacts: &[Value],
+) -> (u16, Value) {
+    let request = HttpRequest {
+        method: "POST".to_owned(),
+        path: "/v1/cell/definitions:plan".to_owned(),
+        query: "orgId=org_demo&environmentId=dev".to_owned(),
+        headers: BTreeMap::new(),
+        body: json!({"artifacts": artifacts}).to_string(),
+    };
+    let answer = runtime.dispatch(&request, Some(actor));
+    let told = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
+    (answer.status, told)
+}
+
+#[test]
+fn a_declaration_reads_no_protected_field() -> Result<(), Failure> {
+    let kinds = [
+        Fields::Open,
+        Fields::ReadByReviewers,
+        Fields::MarkedWhenSaved,
+    ];
+    for fields in kinds.into_iter().chain((0..6).map(Fields::Marked)) {
+        let directory = tempfile::tempdir()?;
+        let stored = directory.path().join("sample.sqlite");
+        let mut documents = documents()?;
+        let _declaration = documents.pop();
+        if let Fields::Marked(at) = fields {
+            documents
+                .last_mut()
+                .and_then(|member| member.pointer_mut(&member_place(at)))
+                .ok_or("no such place")?["markings"] = json!(["sample.first"]);
+        }
+        let rules = rules_of(&mut documents)?;
+        let mut read = rules
+            .iter()
+            .find(|rule| rule["resourceType"] == "sample.Card")
+            .ok_or("no rule for cards")?
+            .clone();
+        read["resourceType"] = json!(MEMBER);
+        read["ruleId"] = json!("read_members");
+        if fields == Fields::ReadByReviewers {
+            read["allOf"] = json!([{"role": {"anyOf": ["reviewer"]}}]);
+        }
+        rules.push(read);
+        let mut rows = Vec::new();
+        let _callers = callers(&mut rows)?;
+        rows.truncate(1);
+        let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+        let card = put_row(
+            "sample.Card",
+            "c1",
+            [("label", "one".into()), ("cost", 5_i64.into())],
+        );
+        let cards = writes(demo_scope().key(), time, vec![card]);
+        filled(&stored, &documents, &cards)?;
+        let mut members = writes(demo_scope().key(), time.saturating_add(1), rows);
+        if fields == Fields::MarkedWhenSaved {
+            members.marking_reads = vec![FactExpectation {
+                key: FactKey::new("sample.Card", "c1"),
+                expected: FactVersion(1),
+            }];
+        }
+        drop(commit_owned(kept(&stored)?, &members)?);
+        let runtime = opened(&stored, &[])?;
+        for (named, trusted) in [(roles(), true), (roles()[..3].to_vec(), false)] {
+            let caller = LocalActor::new("user:owner", named);
+            let told = |role: &str| {
+                let declared = declaration("1.0.0", &["active"], &[role], &["user:owner"]);
+                planned(&runtime, &caller, &[declared])
+            };
+            let (right, wrong) = (told("keeper"), told("somebody"));
+            let who = format!("{fields:?} trusted {trusted}: {right:?} {wrong:?}");
+            let open = fields == Fields::Open || (trusted && !matches!(fields, Fields::Marked(_)));
+            if open {
+                assert_eq!((right.0, wrong.0), (200, 409), "{who}");
+                assert_eq!(wrong.1["code"], "membership.last_keeper", "{who}");
+            } else {
+                assert!(right.0 != 200 && right == wrong, "{who}");
+                if !matches!(fields, Fields::Marked(_)) {
+                    let refused = (403, json!("membership.confidential_records"));
+                    assert_eq!((right.0, right.1["code"].clone()), refused, "{who}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rules_of(documents: &mut [Value]) -> Result<&mut Vec<Value>, Failure> {
+    Ok(documents
+        .iter_mut()
+        .find(|document| document["kind"] == "policy")
+        .and_then(|policy| policy.pointer_mut("/payload/rules"))
+        .and_then(Value::as_array_mut)
+        .ok_or("no rules")?)
+}
+
+fn audit_rule() -> Value {
+    json!({
+        "actions": ["norn.audit"], "allOf": [{"role": {"anyOf": ["reviewer"]}}],
+        "resourceType": "norn.Activity", "ruleId": "audit",
+        "scope": {"dimensions": ["org", "environment"]}
+    })
+}
+
+#[test]
+fn a_plan_names_people_only_to_an_auditor_who_reads_their_records() -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let mut documents: Vec<Value> = serde_json::from_str(include_str!("fixtures/members.json"))?;
+    let rules = rules_of(&mut documents)?;
+    rules
+        .iter_mut()
+        .find(|rule| rule["ruleId"] == "read_Member")
+        .ok_or("no rule for members")?["allOf"] = json!([{"role": {"anyOf": ["holder"]}}]);
+    rules.push(audit_rule());
+    documents.push(declaration("1.0.0", &["active"], &["keeper"], &[]));
+    let mut rows = vec![
+        put_row("sample.Card", "c1", [("label", "one".into())]),
+        Held::ACTIVE.row("ben", "user:ben")?,
+    ];
+    rows.push(put_row(
+        MEMBER,
+        "ada",
+        [
+            ("person", "user:ada".into()),
+            ("role", "keeper".into()),
+            ("status", "active".into()),
+        ],
+    ));
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+    filled(&stored, &documents, &writes(demo_scope().key(), time, rows))?;
+    let runtime = opened(&stored, &[])?;
+    let body = json!({
+        "ids": {"card": "c1"}, "input": {"label": "user:ada"}, "idempotencyKey": "ben"
+    });
+    let done = posted(
+        &runtime,
+        &person("ben"),
+        "/v2/actions/sample.relabel",
+        &body,
+    )?;
+    assert_eq!(done.0, 200, "{done:?}");
+    let mut next = declaration("1.0.1", &["user:ada"], &["user:ada"], &[]);
+    let payload = next["payload"].as_object_mut().ok_or("no payload")?;
+    let _dates = (payload.remove("from"), payload.remove("until"));
+    payload.insert("objectType".to_owned(), json!("sample.Card"));
+    payload.insert("subject".to_owned(), json!("label"));
+    payload.insert("status".to_owned(), json!("label"));
+    payload["keepers"]["property"] = json!("label");
+    for audits in [false, true] {
+        for reads in [false, true] {
+            let roles = [
+                Some("admin"),
+                Some("clerk"),
+                audits.then_some("reviewer"),
+                reads.then_some("holder"),
+            ];
+            let roles = roles.into_iter().flatten().map(str::to_owned).collect();
+            let caller = LocalActor::new("user:ada", roles);
+            let (status, plan) = planned(&runtime, &caller, std::slice::from_ref(&next));
+            assert_eq!(status, 200, "{plan}");
+            let told = plan.to_string();
+            let named = told.contains("defs.access_ends") && told.contains("user:ben");
+            assert_eq!(named, audits && reads, "{audits} {reads} {told}");
+            assert!(named || !told.contains("user:ben"), "{told}");
+        }
+    }
+    Ok(())
+}
+
+fn evidence_faults(own: &[Value], base: &[Value]) -> Result<usize, Failure> {
+    let decoded = |documents: &[Value]| -> Result<Vec<ArtifactEnvelope>, Failure> {
+        Ok(serde_json::from_value(json!(documents))?)
+    };
+    let context = EntityArtifactSetContext {
+        registry: &BTreeSet::new(),
+        base: &decoded(base)?,
+        tenant: None,
+    };
+    let found = check_artifact_set(&decoded(own)?, &context);
+    Ok(found
+        .iter()
+        .filter(|found| found.code == "membership.validation.invalid_declaration")
+        .count())
+}
+
+#[test]
+fn reviewed_evidence_never_says_who_has_access() -> Result<(), Failure> {
+    let mut documents = documents()?;
+    let _declaration = documents.pop();
+    let review = "/payload/extensions/norn.v2~11.0.0/action/review/subjectType";
+    let reviewed: BTreeSet<String> = documents
+        .iter()
+        .filter_map(|document| document.pointer(review)?.as_str().map(str::to_owned))
+        .collect();
+    let directory = tempfile::tempdir()?;
+    let runtime = opened(&directory.path().join("sample.sqlite"), &documents)?;
+    let mut refused = BTreeSet::new();
+    for held in documents.iter().filter_map(|document| {
+        let held = document.pointer("/payload/objectType")?;
+        (!held.is_null()).then_some(held)
+    }) {
+        for property in held["properties"].as_array().into_iter().flatten() {
+            if property["type"]["kind"] != "text" {
+                continue;
+            }
+            let mut declared = declaration("1.0.0", &["active"], &["keeper"], &["user:owner"]);
+            let payload = declared["payload"].as_object_mut().ok_or("no payload")?;
+            let _dates = (payload.remove("from"), payload.remove("until"));
+            payload.insert("objectType".to_owned(), held["name"].clone());
+            payload.insert("subject".to_owned(), property["id"].clone());
+            payload.insert("status".to_owned(), property["id"].clone());
+            payload["keepers"]["property"] = property["id"].clone();
+            let told = planned(&runtime, &person("owner"), std::slice::from_ref(&declared));
+            let name = held["name"].as_str().ok_or("no name")?.to_owned();
+            assert_eq!(told.0 == 200, !reviewed.contains(&name), "{told:?}");
+            let (actions, mut rest): (Vec<Value>, Vec<Value>) = documents
+                .iter()
+                .cloned()
+                .partition(|document| document["kind"] == "action");
+            rest.push(declared.clone());
+            for (own, base) in [(vec![declared], documents.clone()), (actions, rest)] {
+                let found = evidence_faults(&own, &base)?;
+                assert_eq!(found == 0, !reviewed.contains(&name), "{name}");
+            }
+            if told.0 != 200 {
+                refused.insert(name);
+            }
+        }
+    }
+    assert_eq!(refused, reviewed);
+    Ok(())
+}
+
+fn check_emergency(
+    (person_id, operator, reason): (&str, &str, &str),
+    mut waits: Vec<u64>,
+) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let mut rows = Vec::new();
+    let _callers = callers(&mut rows)?;
+    let kept_only = rows.into_iter().take(1).collect();
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+    filled(
+        &stored,
+        &documents()?,
+        &writes(demo_scope().key(), time, kept_only),
+    )?;
+    let named = [
+        person("stranger"),
+        person("other"),
+        key("alone", None),
+        key("led-by-a-stranger", Some("stranger")),
+        LocalActor {
+            actor_kind: ActorKind::Service,
+            ..person("stranger")
+        },
+    ];
+    let cards = ("GET", "/v1/objects/sample.Card");
+    let answers = |runtime: &CellRuntime<NativeEngine>, open: bool| {
+        for actor in &named {
+            let let_in =
+                open && actor.actor_kind == ActorKind::User && actor.user_id == "user:stranger";
+            let wanted = if let_in { 200 } else { 403 };
+            let (status, _) = asked(runtime, Some(actor), cards);
+            assert_eq!(status, wanted, "{} {:?}", actor.user_id, actor.actor_kind);
+        }
+    };
+    let runtime = opened(&stored, &[])?;
+    answers(&runtime, false);
+    let stated = |text: &str| !text.trim().is_empty() && !text.contains('\n');
+    let complete = person_id == "user:stranger" && stated(operator) && stated(reason);
+    let entry = runtime.open_in_emergency(person_id, operator, reason).ok();
+    assert_eq!(entry.is_some(), complete);
+    answers(&runtime, complete);
+    if let Some(entry) = &entry {
+        assert_eq!(entry.until.saturating_sub(entry.from), EIGHT_HOURS_MS);
+        let again = runtime.open_in_emergency("user:other", "operator", "a second person");
+        assert!(again.is_err());
+        waits.sort_unstable();
+        for wait in waits {
+            let _now = runtime.advance_clock_to(entry.from.saturating_add(wait));
+            answers(&runtime, wait < EIGHT_HOURS_MS);
+        }
+    }
+    drop(runtime);
+    assert_eq!(entries(&stored)?, Vec::from_iter(entry));
+    answers(&opened(&stored, &[])?, false);
+    Ok(())
+}
+
+#[hegel::test(crate::hegel_cases(24))]
+fn an_emergency_start_lets_one_person_in_until_it_ends(tc: hegel::TestCase) {
+    let person = tc.draw(gs::sampled_from(vec![
+        "user:stranger",
+        "user:stranger",
+        "user:stranger",
+        "user:",
+        "service:alone",
+    ]));
+    let texts = vec![
+        "locked out",
+        "locked out",
+        "locked out",
+        "",
+        " ",
+        "locked\nout",
+    ];
+    let operator = tc.draw(gs::sampled_from(texts.clone()));
+    let reason = tc.draw(gs::sampled_from(texts));
+    let edge = EIGHT_HOURS_MS.saturating_sub(1);
+    let mut waits = vec![edge, EIGHT_HOURS_MS];
+    waits.push(tc.draw(crate::ints(0, EIGHT_HOURS_MS.saturating_mul(2))));
+    assert_eq!(
+        check_emergency((person, operator, reason), waits).map_err(|error| error.to_string()),
+        Ok(()),
+        "{person:?} {operator:?} {reason:?}"
+    );
+}
+
+const FIRST_DAY: u64 = 10;
+const NAMES: [&str; 3] = ["ada", "ben", "cleo"];
+
+#[derive(Debug, Clone, Copy)]
+struct Member {
+    keeper: bool,
+    active: bool,
+    from: Option<u64>,
+    until: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rules {
+    suspended_count: bool,
+    clerks_keep: bool,
+    free: Option<usize>,
+}
+
+impl Rules {
+    fn declared(self, version: &str) -> Value {
+        let named = |first: &'static str, second: &'static str, both: bool| {
+            if both {
+                vec![first, second]
+            } else {
+                vec![first]
+            }
+        };
+        let free: Vec<String> = self
+            .free
+            .map(|free| format!("user:{}", NAMES[free]))
+            .into_iter()
+            .collect();
+        declaration(
+            version,
+            &named("active", "suspended", self.suspended_count),
+            &named("keeper", "clerk", self.clerks_keep),
+            &free.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    }
+
+    fn in_force(self, member: Member, today: u64) -> bool {
+        (member.active || self.suspended_count) && member.covers(today)
+    }
+
+    fn admits(self, members: &[Member; 3], who: usize, today: u64) -> bool {
+        self.free == Some(who) || self.in_force(members[who], today)
+    }
+
+    fn keeps(self, member: Member, today: u64) -> bool {
+        (member.keeper || self.clerks_keep)
+            && member.until.is_none()
+            && self.in_force(member, today)
+    }
+
+    fn change(
+        self,
+        next: Self,
+        by: usize,
+        members: &[Member; 3],
+        today: u64,
+    ) -> Result<(), (u16, Value)> {
+        let refused = |status: u16, code: &str| Err((status, json!(code)));
+        if !self.admits(members, by, today) {
+            refused(403, "authz.no_active_access")
+        } else if self == next {
+            Ok(())
+        } else if !self.keeps(members[by], today) {
+            refused(403, "membership.keeper_required")
+        } else if !next.admits(members, by, today) {
+            refused(409, "membership.installer_without_access")
+        } else if !members.iter().any(|member| next.keeps(*member, today)) {
+            refused(409, "membership.last_keeper")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Member {
+    fn covers(self, today: u64) -> bool {
+        self.from.is_none_or(|first| first <= today) && self.until.is_none_or(|last| today <= last)
+    }
+
+    fn values(self) -> Result<Value, Failure> {
+        let day = |day: Option<u64>| {
+            let first = DEFAULT_LOCAL_CLOCK_MS.saturating_sub(DAY_MS.saturating_mul(FIRST_DAY));
+            day.map(|day| day_in(first.saturating_add(DAY_MS.saturating_mul(day)), ZONE))
+                .transpose()
+        };
+        Ok(json!({
+            "role": if self.keeper { "keeper" } else { "clerk" },
+            "status": if self.active { "active" } else { "suspended" },
+            "starts": day(self.from)?, "ends": day(self.until)?
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    NextDay,
+    Relabel { by: usize },
+    Change { by: usize, of: usize, to: Member },
+    Declare { by: usize, next: Rules },
+}
+
+fn posted(
+    runtime: &CellRuntime<NativeEngine>,
+    by: &LocalActor,
+    path: &str,
+    body: &Value,
+) -> Result<(u16, Value), Failure> {
+    let request = HttpRequest {
+        method: "POST".to_owned(),
+        path: path.to_owned(),
+        query: "orgId=org_demo&environmentId=dev".to_owned(),
+        headers: BTreeMap::new(),
+        body: body.to_string(),
+    };
+    let answer = runtime.dispatch(&request, Some(by));
+    Ok((answer.status, serde_json::from_str(&answer.body)?))
+}
+
+fn acted(
+    runtime: &CellRuntime<NativeEngine>,
+    by: usize,
+    action: &str,
+    body: &Value,
+) -> Result<(u16, Value), Failure> {
+    let path = format!("/v2/actions/sample.{action}");
+    let (status, told) = posted(runtime, &person(NAMES[by]), &path, body)?;
+    Ok((status, told["code"].clone()))
+}
+
+fn declared(
+    runtime: &CellRuntime<NativeEngine>,
+    by: usize,
+    artifact: &Value,
+) -> Result<Result<BTreeSet<&'static str>, (u16, Value)>, Failure> {
+    let mut body = json!({"artifacts": [artifact]});
+    let caller = person(NAMES[by]);
+    let (status, plan) = posted(runtime, &caller, "/v1/cell/definitions:plan", &body)?;
+    let unaudited = LocalActor::new(caller.user_id.clone(), roles()[..3].to_vec());
+    let (same, untold) = posted(runtime, &unaudited, "/v1/cell/definitions:plan", &body)?;
+    let names_nobody = untold["diagnostics"]
+        .as_array()
+        .is_none_or(|told| told.iter().all(|told| told["code"] != "defs.access_ends"));
+    assert_eq!((same, &untold["code"]), (status, &plan["code"]));
+    assert!(names_nobody, "{untold}");
+    let named = plan["diagnostics"].as_array().into_iter().flatten();
+    let ending: Vec<&str> = named
+        .filter(|found| found["code"] == json!("defs.access_ends"))
+        .filter_map(|found| found["message"].as_str())
+        .collect();
+    let losing = NAMES
+        .into_iter()
+        .filter(|name| {
+            ending
+                .iter()
+                .any(|text| text.contains(&format!("user:{name}")))
+        })
+        .collect();
+    let version = match status {
+        200 => plan["baseVersion"].clone(),
+        _ => json!(runtime.installed_app_definitions_version()?.unwrap_or(1)),
+    };
+    body["expectedVersion"] = version;
+    let (applied, told) = posted(runtime, &caller, "/v1/cell/definitions:apply", &body)?;
+    assert_eq!((status, &plan["code"]), (applied, &told["code"]));
+    Ok(match status {
+        200 => Ok(losing),
+        _ => Err((status, plan["code"].clone())),
+    })
+}
+
+fn check_steps(steps: &[Step]) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let mut documents: Vec<Value> = serde_json::from_str(include_str!("fixtures/members.json"))?;
+    let mut rules = Rules {
+        suspended_count: false,
+        clerks_keep: false,
+        free: None,
+    };
+    rules_of(&mut documents)?.push(audit_rule());
+    documents.push(rules.declared("1.0.0"));
+    let mut rows = vec![put_row(
+        "sample.Card",
+        "c1",
+        [("label", "label-start".into())],
+    )];
+    let mut members = [true, false, false].map(|keeper| Member {
+        keeper,
+        active: true,
+        from: None,
+        until: None,
+    });
+    for (name, member) in NAMES.iter().zip(members) {
+        rows.push(put_row(
+            MEMBER,
+            name,
+            [
+                ("person", format!("user:{name}").as_str().into()),
+                (
+                    "role",
+                    if member.keeper { "keeper" } else { "clerk" }.into(),
+                ),
+                ("status", "active".into()),
+            ],
+        ));
+    }
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+    filled(&stored, &documents, &writes(demo_scope().key(), time, rows))?;
+    let runtime = opened(&stored, &[])?;
+    let reads = LiveReads::default();
+    let mut today = FIRST_DAY;
+    let mut known = BTreeSet::new();
+    let mut screens = NAMES.map(|_name| None::<LiveSession>);
+    for (at, step) in std::iter::once(None)
+        .chain(steps.iter().map(Some))
+        .enumerate()
+    {
+        let mut label = None;
+        let key = format!("step-{at}");
+        let closed = (403, json!("authz.no_active_access"));
+        match step.copied() {
+            None => {}
+            Some(Step::NextDay) => {
+                today = today.saturating_add(1);
+                let days = DAY_MS.saturating_mul(today.saturating_sub(FIRST_DAY));
+                let _now = runtime.advance_clock_to(DEFAULT_LOCAL_CLOCK_MS.saturating_add(days));
+            }
+            Some(Step::Relabel { by }) => {
+                let text = format!("label-{at}");
+                let body = json!({
+                    "ids": {"card": "c1"}, "input": {"label": text}, "idempotencyKey": key
+                });
+                let open = rules.admits(&members, by, today);
+                let wanted = if open { (200, Value::Null) } else { closed };
+                assert_eq!(acted(&runtime, by, "relabel", &body)?, wanted, "{at}");
+                label = open.then_some(text);
+                known.extend(open.then_some(by));
+            }
+            Some(Step::Change { by, of, to }) => {
+                let body = json!({
+                    "ids": {"member": NAMES[of]}, "input": to.values()?, "idempotencyKey": key
+                });
+                let mut next = members;
+                next[of] = to;
+                let wanted = if !rules.admits(&members, by, today) {
+                    closed
+                } else if next.iter().any(|member| rules.keeps(*member, today)) {
+                    members = next;
+                    known.insert(by);
+                    (200, Value::Null)
+                } else {
+                    (409, json!("membership.last_keeper"))
+                };
+                assert_eq!(acted(&runtime, by, "change_member", &body)?, wanted, "{at}");
+            }
+            Some(Step::Declare { by, next }) => {
+                let wanted = rules.change(next, by, &members, today).map(|()| {
+                    let ends = |who: &usize| {
+                        rules.admits(&members, *who, today) && !next.admits(&members, *who, today)
+                    };
+                    known
+                        .iter()
+                        .copied()
+                        .filter(ends)
+                        .map(|who| NAMES[who])
+                        .collect()
+                });
+                let told = declared(&runtime, by, &next.declared(&format!("1.0.{at}")))?;
+                assert_eq!(told, wanted, "{at}");
+                if told.is_ok() {
+                    rules = next;
+                }
+            }
+        }
+        reads.committed(&runtime, None);
+        for ((who, name), screen) in NAMES.iter().enumerate().zip(&mut screens) {
+            let (actor, open) = (person(name), rules.admits(&members, who, today));
+            let who = format!("{name} at step {at}");
+            let admission = runtime.admission(Some(&actor.clone().attested()));
+            assert_eq!(admission.is_ok(), open, "{who}");
+            let was_open = screen.is_some();
+            let mut session = screen
+                .take()
+                .unwrap_or_else(|| LiveSession::new(Some(CHANGES_PROTOCOL), Some(actor.clone())));
+            let mut out = Vec::new();
+            if was_open {
+                out.extend(session.refresh(&reads, &runtime));
+                if !matches!(out.last(), Some(Outgoing::Close { .. })) {
+                    out.extend(session.pulse(&reads, &runtime));
+                }
+            } else {
+                let path = "/v1/objects/sample.Card?orgId=org_demo&environmentId=dev";
+                let message = json!({"type": "subscribe", "id": "cards", "path": path});
+                out.extend(session.receive(&reads, &runtime, &message.to_string()));
+            }
+            let ended = matches!(out.last(), Some(Outgoing::Close { code: 4401, .. }));
+            assert_eq!(ended, !open, "{who}: {out:?}");
+            let shown = |text: &str| {
+                out.iter().any(
+                    |sent| matches!(sent, Outgoing::Message(message) if message.contains(text)),
+                )
+            };
+            if open {
+                assert!(label.as_deref().is_none_or(shown), "{who}: {out:?}");
+                *screen = Some(session);
+            } else {
+                assert!(!shown("label-"), "{who}: {out:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[hegel::test(crate::hegel_cases(80))]
+fn access_follows_the_records_while_people_are_connected(tc: hegel::TestCase) {
+    let count = tc.draw(crate::ints(1_usize, 12));
+    let mut steps = Vec::with_capacity(count);
+    for _ in 0..count {
+        let who = || crate::ints(0_usize, NAMES.len().saturating_sub(1));
+        steps.push(match tc.draw(crate::ints(0_u8, 7)) {
+            0 => Step::NextDay,
+            1 => Step::Relabel { by: tc.draw(who()) },
+            2 | 3 => Step::Declare {
+                by: tc.draw(who()),
+                next: Rules {
+                    suspended_count: tc.draw(gs::booleans()),
+                    clerks_keep: tc.draw(gs::booleans()),
+                    free: Some(tc.draw(who())).filter(|_free| tc.draw(gs::booleans())),
+                },
+            },
+            _ => {
+                let day = || {
+                    let at = tc.draw(crate::ints(
+                        FIRST_DAY.saturating_sub(2),
+                        FIRST_DAY.saturating_add(4),
+                    ));
+                    tc.draw(gs::booleans()).then_some(at)
+                };
+                let (from, until) = (day(), day());
+                Step::Change {
+                    by: tc.draw(who()),
+                    of: tc.draw(who()),
+                    to: Member {
+                        keeper: tc.draw(gs::booleans()),
+                        active: tc.draw(gs::booleans()),
+                        from,
+                        until,
+                    },
+                }
+            }
+        });
+    }
+    assert_eq!(
+        check_steps(&steps).map_err(|error| error.to_string()),
+        Ok(()),
+        "{steps:?}"
+    );
+}

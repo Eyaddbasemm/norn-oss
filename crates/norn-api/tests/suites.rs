@@ -49,6 +49,8 @@ mod hosted_read;
 mod query_support;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod active_person;
+#[cfg(not(target_arch = "wasm32"))]
 mod carried_markings;
 #[cfg(not(target_arch = "wasm32"))]
 mod carried_places;

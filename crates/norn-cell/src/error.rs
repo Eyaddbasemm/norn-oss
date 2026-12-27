@@ -68,6 +68,7 @@ define_cell_error! {
     #[error("`{object_type}.{property}` is a lifecycle property; it changes only through a transition")] LifecycleWrite { object_type: String, property: String },
     #[error("`{object_type}` `{id}` already exists in world `{world}`")] ObjectExists { object_type: String, id: String, world: String },
     #[error("`{object_type}` `{id}` does not exist in world `{world}`")] ObjectMissing { object_type: String, id: String, world: String },
+    #[error("membership.last_keeper: no active person who can restore access would remain")] LastKeeper,
     #[error("action.write.unique_conflict")]
     UniqueConflict,
     #[error("link {key} exceeds its declared cardinality at {endpoint}")] LinkTaken { key: Box<norn_kernel::LinkKey>, endpoint: Box<norn_kernel::FactKey> },
@@ -124,6 +125,7 @@ impl CellError {
         matches!(
             self,
             Self::UniqueConflict
+                | Self::LastKeeper
                 | Self::EffectiveValues(_)
                 | Self::Value(_)
                 | Self::MissingValue { .. }

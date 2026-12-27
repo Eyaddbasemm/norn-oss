@@ -62,9 +62,11 @@ impl<'a> ScenarioBatch<'a> {
         let inner = self.base.fresh(clock_ms)?;
         if !self.artifacts.is_empty() {
             let (owner, scope) = inner.startup_owner();
-            with_actor(Some(&owner), || {
-                authorize_write(inner.host(), &scope, Some(&owner.user_id))?;
-                self.install(&inner)
+            crate::policy::at_startup(|| {
+                with_actor(Some(&owner), || {
+                    authorize_write(inner.host(), &scope, Some(&owner.user_id))?;
+                    self.install(&inner)
+                })
             })?;
             self.compiled.refresh(&inner)?;
         }

@@ -32,7 +32,8 @@ use crate::codec::{canonical_json, hash_json};
 use crate::engine::NativeEngine;
 use crate::engine::{DefaultEngine, SqlEngine, SqlValue, params};
 use crate::engine_release::{
-    JOINED_MARKINGS_VERSION, LINK_ORDER_VERSION, OPENED_REPORTS_VERSION, RESULT_SOURCES_VERSION,
+    JOINED_MARKINGS_VERSION, LINK_ORDER_VERSION, MEMBERSHIP_VERSION, OPENED_REPORTS_VERSION,
+    RESULT_SOURCES_VERSION,
 };
 use crate::error::CellError;
 use crate::export_journal;
@@ -190,6 +191,12 @@ store_dto! {
     pub struct OpenedReports {
         pub reports: Vec<OpenedReport>, pub snapshot_version: u64,
         pub actor: String, pub purpose: String, pub revealed_at: u64,
+    }
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct EmergencyAccess {
+        pub person: String, pub operator: String, pub reason: String,
+        pub from: u64, pub until: u64,
     }
     #[derive(Eq)]
     #[serde(deny_unknown_fields)]
@@ -368,6 +375,23 @@ impl OpenedReports {
         }
         let mut fields = event.as_object()?.clone();
         fields.remove("type");
+        norn_ir::runtime::decode(&Value::Object(fields)).ok()
+    }
+}
+
+const EMERGENCY_ACCESS: &str = "access.emergency";
+
+impl EmergencyAccess {
+    pub fn ledger_event(&self) -> Result<Value, CellError> {
+        tagged_event(EMERGENCY_ACCESS, self)
+    }
+
+    #[must_use]
+    pub fn from_ledger_event(event: &Value) -> Option<Self> {
+        let mut fields = event.as_object()?.clone();
+        if fields.remove("type")?.as_str() != Some(EMERGENCY_ACCESS) {
+            return None;
+        }
         norn_ir::runtime::decode(&Value::Object(fields)).ok()
     }
 }
@@ -2132,6 +2156,11 @@ impl<E: SqlEngine> HostStore<E> {
                 effective_batch,
                 !matches!(origin, CommitOrigin::Retained(_)),
             )?;
+            if !matches!(origin, CommitOrigin::Retained(_)) {
+                writer
+                    .counting_reader(commit_model)
+                    .keep_a_keeper(effective_batch, installation.is_some())?;
+            }
             let (first_event_seq, ledger_head, entries) = writer.append_events(self.fork.as_ref())?;
             if matches!(origin, CommitOrigin::Retained(_)) {
                 writer.reader().recall_holds(&effective_batch.events, commit_seq)?;
@@ -2199,6 +2228,10 @@ impl<E: SqlEngine> HostStore<E> {
             if names_sources {
                 crate::engine_release::raise_stamp(&self.conn, RESULT_SOURCES_VERSION)?;
             }
+            let installs_membership = installation.is_some() && commit_model.membership().is_some();
+            if installs_membership {
+                crate::engine_release::raise_stamp(&self.conn, MEMBERSHIP_VERSION)?;
+            }
             let record_storage_version = match origin {
                 CommitOrigin::Retained(r) => r.storage_version.as_option(),
                 CommitOrigin::Host { .. } | CommitOrigin::Current | CommitOrigin::Guest | CommitOrigin::Provisioning(..) => {
@@ -2207,6 +2240,7 @@ impl<E: SqlEngine> HostStore<E> {
                         (writer.link_order_needed, LINK_ORDER_VERSION),
                         (opens_reports, OPENED_REPORTS_VERSION),
                         (names_sources, RESULT_SOURCES_VERSION),
+                        (installs_membership, MEMBERSHIP_VERSION),
                     ]))
                 }
             };

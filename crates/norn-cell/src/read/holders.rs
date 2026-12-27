@@ -1,0 +1,177 @@
+use norn_projections::sqlite_ddl::{ID_COLUMN, WORLD_COLUMN, quote_identifier};
+
+use super::HostReader;
+use super::objects::ObjectRecord;
+use crate::engine::{SqlEngine, SqlRow, params};
+use crate::error::CellError;
+use crate::store::{CommitBatch, FactWriteRow, MAIN_WORLD};
+use crate::system::VERSIONS;
+use crate::write::Writer;
+
+const PAGE: usize = 256;
+
+pub fn day_in(millis: u64, timezone: &str) -> Result<String, CellError> {
+    let date = i64::try_from(millis)
+        .ok()
+        .and_then(|millis| norn_kernel::naming_series_date_at(millis, timezone).ok())
+        .ok_or(CellError::OutOfRange("the day in the declared time zone"))?;
+    Ok(format!(
+        "{:04}-{:02}-{:02}",
+        date.year, date.month, date.day
+    ))
+}
+
+impl<E: SqlEngine> HostReader<'_, E> {
+    pub fn any_holding(
+        &self,
+        world: &str,
+        object_type: &str,
+        (property, text): (&str, &str),
+        mut accepts: impl FnMut(&ObjectRecord) -> bool,
+    ) -> Result<bool, CellError> {
+        self.check_live()?;
+        let held = self.model().column(object_type, property)?;
+        let column = held
+            .column
+            .column
+            .as_deref()
+            .ok_or(CellError::OutOfRange("a lookup needs a physical column"))?;
+        let table = &held.table.table;
+        let id = quote_identifier(ID_COLUMN);
+        let sql = format!(
+            "SELECT {id} FROM {} INDEXED BY {} WHERE {}=?1 AND {}=?2 ORDER BY {id}",
+            quote_identifier(table),
+            quote_identifier(&format!("{table}/binding-property/{property}/asc")),
+            quote_identifier(WORLD_COLUMN),
+            quote_identifier(column),
+        );
+        self.conn.read_snapshot(|| {
+            for row in self.conn.query(&sql, params![world, text])? {
+                let id: String = SqlRow(row).get(0)?;
+                let Some(record) = self.authoritative_object(world, object_type, &id)? else {
+                    continue;
+                };
+                let of_type = crate::review_subjects::model_is_a(
+                    self.model().chain(&record.object_type)?,
+                    &self.model().interface_aliases(&record.object_type),
+                    object_type,
+                );
+                if of_type && accepts(&record) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    pub fn any_of_type(
+        &self,
+        world: &str,
+        object_type: &str,
+        mut accepts: impl FnMut(&ObjectRecord) -> bool,
+    ) -> Result<bool, CellError> {
+        let mut after = None;
+        loop {
+            let ids = self.type_ids_after(world, object_type, after.as_deref(), PAGE)?;
+            for id in &ids {
+                if self
+                    .authoritative_object(world, object_type, id)?
+                    .is_some_and(|record| accepts(&record))
+                {
+                    return Ok(true);
+                }
+            }
+            if ids.len() < PAGE {
+                return Ok(false);
+            }
+            after = ids.into_iter().next_back();
+        }
+    }
+
+    pub(crate) fn keep_a_keeper(
+        &self,
+        batch: &CommitBatch,
+        installing: bool,
+    ) -> Result<(), CellError> {
+        let Some(root) = self
+            .model()
+            .membership()
+            .filter(|_root| batch.world == MAIN_WORLD)
+        else {
+            return Ok(());
+        };
+        let object_type = root.object_type.as_str();
+        let stored_as = self.root_type(object_type)?;
+        let touched = batch
+            .writes
+            .iter()
+            .map(FactWriteRow::target)
+            .chain(batch.facts.iter().map(Writer::<E>::fact_target))
+            .any(|(changed, _key)| self.root_type(changed).is_ok_and(|held| held == stored_as));
+        if !(installing || touched) || !self.ever_held(MAIN_WORLD, object_type)? {
+            return Ok(());
+        }
+        let today = day_in(batch.logical_time, &root.timezone)?;
+        let keeps = |record: &ObjectRecord| root.keeps(&record.values, &today);
+        if installing {
+            return if self.any_of_type(MAIN_WORLD, object_type, keeps)? {
+                Ok(())
+            } else {
+                Err(CellError::LastKeeper)
+            };
+        }
+        for value in &root.keepers.any_of {
+            let held = (root.keepers.property.as_str(), value.as_str());
+            if self.any_holding(MAIN_WORLD, object_type, held, keeps)? {
+                return Ok(());
+            }
+        }
+        Err(CellError::LastKeeper)
+    }
+
+    pub fn texts_held(
+        &self,
+        world: &str,
+        object_type: &str,
+        property: &str,
+    ) -> Result<Vec<String>, CellError> {
+        self.check_live()?;
+        let stored =
+            crate::history_selection::storage_root(object_type, self.model().chain(object_type)?)
+                .ok_or_else(|| CellError::UnknownObjectType(object_type.to_owned()))?;
+        let held = self.model().column(stored, property)?;
+        let column = held
+            .column
+            .column
+            .as_deref()
+            .map(quote_identifier)
+            .ok_or(CellError::OutOfRange("a lookup needs a physical column"))?;
+        let sql = format!(
+            "SELECT DISTINCT {column} FROM {} WHERE {}=?1 AND {column} IS NOT NULL ORDER BY {column}",
+            quote_identifier(&held.table.table),
+            quote_identifier(WORLD_COLUMN),
+        );
+        self.conn
+            .query(&sql, params![world])?
+            .into_iter()
+            .map(|row| SqlRow(row).get(0))
+            .collect()
+    }
+
+    pub fn ever_held(&self, world: &str, object_type: &str) -> Result<bool, CellError> {
+        self.check_live()?;
+        let root =
+            crate::history_selection::storage_root(object_type, self.model().chain(object_type)?)
+                .ok_or_else(|| CellError::UnknownObjectType(object_type.to_owned()))?;
+        Ok(self
+            .conn
+            .query_optional(
+                &format!(
+                    "SELECT 1 FROM \"{VERSIONS}\" WHERE \"world\"=?1 AND \"root_type\"=?2 LIMIT 1"
+                ),
+                params![world, root],
+                |row| row.get::<i64>(0),
+            )?
+            .is_some())
+    }
+}

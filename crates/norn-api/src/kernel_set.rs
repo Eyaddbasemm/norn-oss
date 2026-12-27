@@ -541,6 +541,22 @@ pub fn kernel_model(artifacts: &[ArtifactEnvelope]) -> Result<Model, KernelRefus
     Model::from_snapshot(&snapshot, &stated).map_err(|e| invalid("model")(&e))
 }
 
+fn declared_membership(
+    artifacts: &[ArtifactEnvelope],
+) -> Result<Option<norn_ir::MembershipRoot>, KernelRefusal> {
+    artifacts
+        .iter()
+        .find(|artifact| artifact.kind() == ArtifactKind::Membership)
+        .map(|artifact| {
+            artifact
+                .payload
+                .to_json_value()
+                .decode::<norn_ir::MembershipRoot>()
+                .map_err(|e| invalid(&artifact.artifact_id)(&e))
+        })
+        .transpose()
+}
+
 fn kernel_snapshot(
     artifacts: &[ArtifactEnvelope],
 ) -> Result<ModelDefinitionSnapshot, KernelRefusal> {
@@ -584,6 +600,7 @@ fn kernel_snapshot(
             .filter(|artifact| artifact.kind() == ArtifactKind::Setting)
             .cloned()
             .collect(),
+        membership: declared_membership(artifacts)?,
     })
 }
 

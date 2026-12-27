@@ -314,7 +314,7 @@
     "shares_instant": "r => ensures\n    #![verifier::proof_note(\"shares_instant\")]\n    r == spec_shares_instant(relation),"
   },
   "crates/norn-ir/src/artifact_governance.rs": {
-    "@specification": "69734f19578c90637ae438a5456bd62bfe646d90c34ad08554ffb9fd79fe0d99",
+    "@specification": "900a35e7c27faaeaf2f1f6ef157ce86f1f8cc76a234d4a048b702a85769d0da3",
     "direct_artifact_write_allowed": "r => ensures\n    #![verifier::proof_note(\"direct_artifact_write_truth_table\")]\n    r == expected_direct_write(*kind, *lifecycle),",
     "proof:direct_artifact_write_truth_table": "proof fn direct_artifact_write_truth_table(\n        kind: ArtifactKind,\n        lifecycle: ArtifactLifecycle,\n    )\n        ensures\n            expected_direct_write(kind, lifecycle)\n                == !(authority_bearing(kind) && grants_runtime_authority(lifecycle)),\n            authority_bearing(kind) && grants_runtime_authority(lifecycle)\n                ==> !expected_direct_write(kind, lifecycle),\n            !authority_bearing(kind) ==> expected_direct_write(kind, lifecycle),\n            !grants_runtime_authority(lifecycle) ==> expected_direct_write(kind, lifecycle),"
   },

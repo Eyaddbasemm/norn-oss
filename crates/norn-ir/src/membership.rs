@@ -1,0 +1,115 @@
+use serde::{Deserialize, Serialize};
+
+use crate::members::IrVersion01;
+use crate::{ObjectTypeName, PropertyId, RuntimeObject, RuntimeValue};
+
+crate::members::ir_types! {
+    #[doc = " Who may use this workspace: a caller needs a current record of the"]
+    #[doc = " named type, or an entry in `withoutRecord`."]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct MembershipRoot {
+        pub membership_version: IrVersion01,
+        #[doc = " The object type that holds one record per person and role."]
+        pub object_type: ObjectTypeName,
+        #[doc = " The text property holding the caller's id (`user:ada`)."]
+        pub subject: PropertyId,
+        #[doc = " The property that says whether the record is in force."]
+        pub status: PropertyId,
+        #[doc = " The status values that count as in force."]
+        pub active: Vec<String>,
+        #[doc = " The first day the record counts. A record without one has started."]
+        opt pub from: PropertyId,
+        #[doc = " The last day the record counts. A record without one has no end."]
+        opt pub until: PropertyId,
+        #[doc = " The IANA time zone that decides which day it is."]
+        pub timezone: String,
+        #[doc = " Who can restore access; at least one of them must stay active, with no end date."]
+        pub keepers: MembershipKeepers,
+        #[doc = " Callers that need no record, each by its full id."]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub without_record: Vec<String>,
+    }
+
+    #[doc = " The records whose holder can restore access for others."]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct MembershipKeepers {
+        pub property: PropertyId,
+        pub any_of: Vec<String>,
+    }
+}
+
+fn is_day(text: &str) -> bool {
+    text.len() == 10
+        && text.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+fn names_a_person(id: &str) -> bool {
+    id.strip_prefix("user:")
+        .is_some_and(|name| !name.is_empty() && name.trim() == name)
+}
+
+fn listed(record: &RuntimeObject, property: &PropertyId, values: &[String]) -> bool {
+    matches!(record.get(property.as_str()), Some(RuntimeValue::String(value)) if values.contains(value))
+}
+
+fn bounded(
+    record: &RuntimeObject,
+    property: Option<&PropertyId>,
+    holds: impl FnOnce(&str) -> bool,
+) -> bool {
+    match property.and_then(|id| record.get(id.as_str())) {
+        None | Some(RuntimeValue::Null) => true,
+        Some(RuntimeValue::String(day)) => is_day(day) && holds(day),
+        Some(
+            RuntimeValue::Bool(_)
+            | RuntimeValue::Number(_)
+            | RuntimeValue::Array(_)
+            | RuntimeValue::Object(_),
+        ) => false,
+    }
+}
+
+impl MembershipRoot {
+    pub fn properties(&self) -> impl Iterator<Item = &PropertyId> {
+        [&self.subject, &self.status, &self.keepers.property]
+            .into_iter()
+            .chain(self.from.as_ref())
+            .chain(self.until.as_ref())
+    }
+
+    #[must_use]
+    pub fn needs_no_record(&self, caller: &str) -> bool {
+        self.without_record.iter().any(|listed| listed == caller)
+    }
+
+    #[must_use]
+    pub fn is_of(&self, record: &RuntimeObject, caller: &str) -> bool {
+        matches!(record.get(self.subject.as_str()), Some(RuntimeValue::String(id)) if id == caller)
+    }
+
+    #[must_use]
+    pub fn admits(&self, record: &RuntimeObject, caller: &str, today: &str) -> bool {
+        self.is_of(record, caller) && self.in_force(record, today)
+    }
+
+    #[must_use]
+    pub fn keeps(&self, record: &RuntimeObject, today: &str) -> bool {
+        matches!(record.get(self.subject.as_str()), Some(RuntimeValue::String(id)) if names_a_person(id))
+            && listed(record, &self.keepers.property, &self.keepers.any_of)
+            && bounded(record, self.until.as_ref(), |_last| false)
+            && self.in_force(record, today)
+    }
+
+    #[must_use]
+    pub fn in_force(&self, record: &RuntimeObject, today: &str) -> bool {
+        is_day(today)
+            && listed(record, &self.status, &self.active)
+            && bounded(record, self.from.as_ref(), |first| first <= today)
+            && bounded(record, self.until.as_ref(), |last| today <= last)
+    }
+}

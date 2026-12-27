@@ -1,5 +1,7 @@
 mod definition_cache;
+mod door;
 use definition_cache::{CachedCatalog, CachedViewResults, CachedViews};
+pub(crate) use door::Admission;
 mod install_backfill;
 mod pack_seal;
 use crate::{
@@ -37,6 +39,7 @@ pub struct DevHost<E: SqlEngine> {
     view_results: Mutex<CachedViewResults>,
     compiled_pack: RwLock<Option<Arc<crate::pack_registry::CompiledPack>>>,
     scenario: bool,
+    door: door::Door,
     pub(crate) timers: crate::timer_service::TimerPolicy,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) hosted_v2: std::sync::Mutex<crate::actions::v2::Mount>,
@@ -181,10 +184,17 @@ impl<E: SqlEngine> DevHost<E> {
             view_results: Mutex::new(CachedViewResults::default()),
             compiled_pack: RwLock::new(None),
             scenario,
+            door: door::Door::new(Arc::default()),
             timers: crate::timer_service::TimerPolicy::default(),
             #[cfg(not(target_arch = "wasm32"))]
             hosted_v2: std::sync::Mutex::default(),
         })
+    }
+
+    #[must_use]
+    pub(crate) fn with_clock(mut self, clock: Arc<crate::clock::ManualClock>) -> Self {
+        self.door = door::Door::new(clock);
+        self
     }
 
     #[must_use]
@@ -318,6 +328,15 @@ impl<E: SqlEngine> DevHost<E> {
             .is_ok();
         matches && allowed
     }
+    pub(crate) fn admit_request(&self) -> Result<(), Refusal> {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let guard = self.cell.lock();
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        guard
+            .map_err(Refusal::host)?
+            .as_ref()
+            .map_or(Ok(()), |cell| self.door.admit_request(cell))
+    }
     pub(crate) fn cell(&self) -> Result<CellGuard<'_, E>, Refusal> {
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let guard = self.cell.lock();
@@ -327,6 +346,7 @@ impl<E: SqlEngine> DevHost<E> {
             .as_ref()
             .ok_or_else(|| Refusal::host("the cell is unavailable"))?;
         Refusal::check_scrub(cell.owner().scrub_status())?;
+        self.door.admit(cell)?;
         Ok(CellGuard(guard))
     }
 
@@ -547,6 +567,7 @@ impl<E: SqlEngine> DevHost<E> {
         let cell = slot
             .as_mut()
             .ok_or_else(|| Refusal::host("the cell is unavailable"))?;
+        self.door.admit(cell)?;
         Ok(step(cell))
     }
 
@@ -794,6 +815,7 @@ impl<E: SqlEngine> DevHost<E> {
         self.enforce_pack_seal(cell.owner(), &mut input, expected_version)?;
         self.timers.admit(&input.canonical_set)?;
         let candidate_model = model(&input.canonical_set, serves_actions(cell.owner().model()))?;
+        self.check_declaration(&cell, &candidate_model)?;
         let installed = if let Some(snapshot) = snapshot {
             cell.install_reviewed_definitions(candidate_model, &input, expected_version, snapshot)
         } else if riding.is_empty() {
@@ -805,6 +827,27 @@ impl<E: SqlEngine> DevHost<E> {
         self.model_changed(&cell);
         self.accepted_sets.forget_other_than(&installed);
         Ok(installed)
+    }
+
+    pub(crate) fn open_for(
+        &self,
+        entry: (&str, &str, &str),
+    ) -> Result<norn_cell::EmergencyAccess, Refusal> {
+        let mut cell = self.cell()?;
+        self.door.open_for(&mut cell, entry)
+    }
+
+    pub(crate) fn admit_declaration(
+        &self,
+        cell: &ActionCell<E>,
+        candidate: &Model,
+    ) -> Result<Vec<String>, Refusal> {
+        self.check_declaration(cell, candidate)?;
+        self.door.losing_access(self, cell, candidate)
+    }
+
+    fn check_declaration(&self, cell: &ActionCell<E>, candidate: &Model) -> Result<(), Refusal> {
+        self.door.admit_declaration(self, cell, candidate)
     }
 
     pub(crate) fn model_changed(&self, cell: &ActionCell<E>) {

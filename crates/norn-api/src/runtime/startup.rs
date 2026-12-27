@@ -41,7 +41,9 @@ impl<E: SqlEngine> CellRuntime<E> {
             let expected = self.active_definitions_version()?.unwrap_or(1);
             let body = encode_apply_body(artifacts, expected);
             let (owner, scope) = self.startup_owner();
-            let found = match self.apply_definitions(&scope, Some(&owner), &body) {
+            let applied =
+                crate::policy::at_startup(|| self.apply_definitions(&scope, Some(&owner), &body));
+            let found = match applied {
                 Ok(applied) => self.told(&applied.plan.diagnostics),
                 Err(mut refusal) => {
                     if may_keep_running(&refusal) && already_installed(&self.host, &body)? {
@@ -96,6 +98,7 @@ impl<E: SqlEngine> CellRuntime<E> {
             codes::MARKING_ON_SAVED_RECORDS,
             codes::MARKING_ON_LINKED_RECORDS,
             codes::MARKING_DROPPED,
+            codes::ACCESS_CHANGED,
         ];
         let findings = diagnostics
             .iter()

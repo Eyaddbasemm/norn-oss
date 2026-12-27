@@ -3889,6 +3889,62 @@
       "tier": "T2"
     },
     {
+      "code": "membership.admission.property_kind",
+      "fix": "Name a stored text property for the caller, a stored text or enum property for the status and the keepers, and stored date properties for the first and last day.",
+      "message": "a membership property has a kind the declaration cannot use: {detail}",
+      "no_fix": null,
+      "severity": "error",
+      "tier": "T2"
+    },
+    {
+      "code": "membership.admission.several_declarations",
+      "fix": "Keep one membership declaration in the workspace and remove the others from the set.",
+      "message": "a workspace has one membership declaration, and this set has more: {detail}",
+      "no_fix": null,
+      "severity": "error",
+      "tier": "T2"
+    },
+    {
+      "code": "membership.admission.unknown_property",
+      "fix": "Name a property that the membership object type declares or inherits.",
+      "message": "the membership declaration names a property its object type does not have: {detail}",
+      "no_fix": null,
+      "severity": "error",
+      "tier": "T2"
+    },
+    {
+      "code": "membership.admission.unknown_type",
+      "fix": "Add the named object type to the set, or name one that is installed.",
+      "message": "the membership declaration names an object type that neither the set nor the installed base declares: {detail}",
+      "no_fix": null,
+      "severity": "error",
+      "tier": "T2"
+    },
+    {
+      "code": "membership.admission.unknown_value",
+      "fix": "Use a value that the enum property declares, spelled exactly.",
+      "message": "the membership declaration names a value its enum property does not declare: {detail}",
+      "no_fix": null,
+      "severity": "error",
+      "tier": "T2"
+    },
+    {
+      "code": "membership.validation.invalid_declaration",
+      "fix": "Fill the reported list with distinct, unpadded values, and use an IANA time zone name.",
+      "message": "a membership declaration cannot be applied: {detail}",
+      "no_fix": null,
+      "severity": "error",
+      "tier": "T2"
+    },
+    {
+      "code": "membership.validation.invalid_payload",
+      "fix": "Write the membership payload with exactly the fields of its schema.",
+      "message": "membership payload does not match its strict root",
+      "no_fix": null,
+      "severity": "error",
+      "tier": "T2"
+    },
+    {
       "code": "metric.validation.complexity_limit",
       "fix": "Reduce the reported declaration or traversal footprint to the selected profile limit and check the complete set again.",
       "message": "Metric dependencies and link paths are bounded to 64 levels.",

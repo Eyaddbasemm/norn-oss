@@ -104,5 +104,8 @@ pub(super) fn map_install_error(error: CellError) -> Refusal {
             reason.clone(),
         );
     }
+    if matches!(error, CellError::LastKeeper) {
+        return Refusal::from_cell_error(&error);
+    }
     Refusal::host(error)
 }
