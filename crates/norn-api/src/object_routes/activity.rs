@@ -559,7 +559,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
         if call.actor == self.actor {
             return Ok(true);
         }
-        if !(open || self.audits && commit.body.linked.is_empty()) {
+        if !(*open || self.audits && commit.body.linked.is_empty()) {
             return Ok(false);
         }
         let named = (call.object.object_type.as_str(), call.object.key.as_str());
