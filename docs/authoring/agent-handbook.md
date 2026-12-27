@@ -205,7 +205,7 @@ export const members = Norn.membership(desk, {
 })
 ```
 
-A caller needs one record whose `subject` is their id (`user:ada`), whose `status` is listed in `active`, and whose first and last day include today. Both days count, and an empty day sets no limit. Everyone else gets `authz.no_active_access`. A service account without a record of its own is judged by its responsible person, if its token names one. `withoutRecord` lists callers that need no record, each by its full id.
+A caller needs one record whose `subject` is their id (`user:ada`), whose `status` is listed in `active`, and whose first and last day include today. Both days count, and an empty day sets no limit. A record with an empty status gives no access. Everyone else gets `authz.no_active_access`. A service account without a record of its own is judged by its responsible person, if its token names one. `withoutRecord` lists callers that need no record, each by its full id.
 
 - The properties the declaration reads can't carry a marking. Whoever changes it has to be allowed to read every record of the type. If a record keeps a marking from earlier, someone who may reveal it has to make the change.
 - The records can't be evidence that an action reviews.
