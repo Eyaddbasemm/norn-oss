@@ -95,6 +95,7 @@ commit = [
 "crates/norn-kernel/src/action_commit/record_codec.rs" = "evolution"
 "crates/norn-kernel/src/action_commit/v2_labels.rs" = "authority"
 "crates/norn-kernel/src/action_commit/v2_confidential.rs" = "authority"
+"crates/norn-kernel/src/action_commit/v2_sources.rs" = "authority"
 "crates/norn-kernel/src/authz.rs" = "authority"
 "crates/norn-kernel/src/connector_function.rs" = "simulation"
 "crates/norn-kernel/src/limits_core.rs" = "evolution"

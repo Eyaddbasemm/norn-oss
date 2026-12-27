@@ -224,6 +224,10 @@ impl<H: CellHost + ?Sized> CellHost for Vacant<'_, '_, H> {
         self.host.link_markings(key)
     }
 
+    fn stores_link_markings(&self, key: &LinkKey) -> Result<bool, Self::Error> {
+        self.host.stores_link_markings(key)
+    }
+
     fn refuses_for_good(&self, error: &Self::Error) -> bool {
         self.host.refuses_for_good(error)
     }

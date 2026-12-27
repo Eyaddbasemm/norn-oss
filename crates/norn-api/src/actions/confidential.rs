@@ -7,9 +7,10 @@ use norn_cell::{
 use norn_checker::ifc::v2::lattice::LabelCatalog;
 use norn_ir::v2::label::IntegrityLevel;
 use norn_ir::{ActionRoot, JsonValue, MarkingId, RuntimeValue};
-use norn_kernel::action_commit::v2_exec::{V2_EXTENSION, V2Policy};
+use norn_kernel::action_commit::v2_exec::{V2_EXTENSION, V2Policy, source_markings};
 use norn_kernel::{
     ACTION_CALL_TYPE, ActionCall, ActionOutcome, ActionRefusal, CONFIDENTIAL_REFUSED_EFFECT,
+    TypeCatalog,
 };
 
 use super::{ActionCallOutcome, ActionCommit, ActionReceipt};
@@ -106,7 +107,7 @@ pub(super) fn opened<E: SqlEngine>(
 pub(super) fn record_opening<E: SqlEngine>(
     host: &DevHost<E>,
     cell: &mut ActionCell<E>,
-    policy: &V2Policy,
+    (catalog, policy): (&TypeCatalog<'_>, &V2Policy),
     call: &ActionCall<'_>,
     purpose: &str,
 ) -> Result<(), Refusal> {
@@ -118,17 +119,26 @@ pub(super) fn record_opening<E: SqlEngine>(
     if version == 0 {
         return Err(unopened());
     }
-    let markings = read
+    let mut markings = read
         .fact_occurrence_markings(MAIN_WORLD, ACTION_CALL_TYPE, &key, Some(version))
         .map_err(|_error| unopened())?
         .ok_or_else(unopened)?;
-    let ids: Vec<MarkingId> = markings.iter().cloned().map(MarkingId).collect();
     let declared = confidential_outcome_markings(call.action).unwrap_or_default();
     if !declared
         .iter()
         .all(|marking| markings.contains(marking.as_str()))
-        || !clears(host, policy, &ids, &call.actor)
     {
+        return Err(unopened());
+    }
+    let sources = read
+        .receipt_for_fact_version(MAIN_WORLD, ACTION_CALL_TYPE, &key, version)
+        .and_then(|receipt| read.result_sources(receipt.body.commit_seq))
+        .map_err(|_error| unopened())?
+        .ok_or_else(unopened)?;
+    markings
+        .extend(source_markings(&*cell, catalog, policy, &sources).map_err(|_error| unopened())?);
+    let ids: Vec<MarkingId> = markings.iter().cloned().map(MarkingId).collect();
+    if !clears(host, policy, &ids, &call.actor) {
         return Err(unopened());
     }
     let opening = MarkingReveal {

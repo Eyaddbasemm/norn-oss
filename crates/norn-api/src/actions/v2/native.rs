@@ -376,8 +376,13 @@ fn execute<E: SqlEngine>(
         .map_err(Refusal::host)?
         .map_err(|err| {
             if let Some(purpose) = opens.as_ref().filter(|_purpose| told.get())
-                && let Err(unopened) =
-                    confidential::record_opening(host, &mut cell, &retained.policy, &call, purpose)
+                && let Err(unopened) = confidential::record_opening(
+                    host,
+                    &mut cell,
+                    (&catalog, &retained.policy),
+                    &call,
+                    purpose,
+                )
             {
                 return unopened;
             }
@@ -397,7 +402,13 @@ fn execute<E: SqlEngine>(
         if refused {
             return Err(confidential::unopened());
         }
-        confidential::record_opening(host, &mut cell, &retained.policy, &call, purpose)?;
+        confidential::record_opening(
+            host,
+            &mut cell,
+            (&catalog, &retained.policy),
+            &call,
+            purpose,
+        )?;
     }
     let Some(outcome) = result else {
         return Ok(None);

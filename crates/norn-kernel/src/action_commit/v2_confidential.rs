@@ -9,7 +9,7 @@ use norn_ir::{JsonValue, MarkingId, ObjectTypeName};
 
 use crate::cell_host::{
     CellCommit, CellHost, CommitError, FactExpectation, FactKey, FactMutation, FactState,
-    FactWrite, JsonObject, LinkMarkingsLookup,
+    FactWrite, JsonObject,
 };
 use crate::commit::{CanonicalKey, CommitModel};
 use crate::decision_commit::{DecisionRefusal, FactEvent, TypeCatalog};
@@ -24,7 +24,8 @@ use super::super::types::{
 use super::super::v2_commit::V2Admitted;
 use super::effects::Clauses;
 use super::lineage;
-use super::rules::{ActionDecl, LinkLog, RefusalDecl, Snapshot, V2Policy};
+use super::rules::{ActionDecl, LinkLog, RefusalDecl, Snapshot, V2Policy, View};
+use super::sources::{self, ResultSources};
 use super::{Bound, Refused, invalid, typed, unwired};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,7 +35,6 @@ pub(super) enum OutcomeClearance {
 }
 
 const STORE_REFUSED: &str = "commit.refused";
-const UNKNOWN_LINEAGE: &str = "norn.unknown-lineage";
 
 #[derive(Clone, Copy)]
 pub(super) struct Opening<'a> {
@@ -60,8 +60,8 @@ impl Opening<'_> {
         }
     }
 
-    pub(super) fn check<X>(&self, reach: &BTreeSet<String>) -> Result<(), Refused<X>> {
-        if self.asked == OutcomeClearance::Uncleared || self.covers(reach) {
+    pub(super) fn check<X>(&self, reach: &Reach) -> Result<(), Refused<X>> {
+        if self.asked == OutcomeClearance::Uncleared || self.covers(&reach.markings) {
             Ok(())
         } else {
             Err(typed(
@@ -73,46 +73,32 @@ impl Opening<'_> {
     }
 }
 
+pub(super) struct Reach {
+    sources: ResultSources,
+    markings: BTreeSet<String>,
+}
+
+impl Reach {
+    fn attached(&self, proof: ActionReferenceReads) -> ActionReferenceReads {
+        proof
+            .with_action_call_markings(self.markings.clone())
+            .with_result_sources(self.sources.clone())
+    }
+}
+
 pub(super) fn reach<H: CellHost + ?Sized>(
-    host: &H,
-    decl: &ActionDecl,
+    view: &View<'_, H>,
+    catalog: &TypeCatalog<'_>,
+    (decl, bound, governed): (&ActionDecl, &[Bound], &[&Bound]),
     snapshot: &Snapshot,
-    summary: &IfcSummary,
-) -> Result<BTreeSet<String>, Refused<H::Error>> {
-    let mut found = outcome_marking_ids(decl);
-    let mut rows: BTreeMap<(&FactKey, u64), BTreeSet<String>> = BTreeMap::new();
-    for (key, version) in snapshot.0.values() {
-        rows.entry((key, version.0)).or_default();
-    }
-    let deciding = lineage::deciding(&snapshot.0, summary);
-    for (read, properties) in &deciding {
-        rows.entry((&read.key, read.expected.0))
-            .or_default()
-            .extend(properties.iter().cloned());
-    }
-    for ((key, version), properties) in rows.into_iter().filter(|((_, version), _)| *version != 0) {
-        let properties: Vec<&str> = properties.iter().map(String::as_str).collect();
-        let markings = host
-            .fact_property_markings(
-                key,
-                crate::cell_host::FactVersion(version),
-                Some(&properties),
-            )
-            .map_err(super::super::host_failure)?;
-        found.extend(markings.unwrap_or_else(|| BTreeSet::from([UNKNOWN_LINEAGE.to_owned()])));
-    }
-    for key in snapshot.1.values().flatten() {
-        match host
-            .link_markings(key)
-            .map_err(super::super::host_failure)?
-        {
-            LinkMarkingsLookup::Known(markings) => found.extend(markings),
-            LinkMarkingsLookup::Unavailable => {
-                found.insert(UNKNOWN_LINEAGE.to_owned());
-            }
-        }
-    }
-    Ok(found)
+) -> Result<Reach, Refused<H::Error>> {
+    let sources = sources::collect(view, catalog, (bound, governed), snapshot)?;
+    let mut markings = outcome_marking_ids(decl);
+    markings.extend(
+        sources::source_markings(view.host, catalog, view.policy, &sources)
+            .map_err(super::super::host_failure)?,
+    );
+    Ok(Reach { sources, markings })
 }
 
 pub(super) fn resolve_outcome_label<X>(
@@ -176,14 +162,14 @@ pub(super) fn check_beyond<X>(
 }
 
 pub(super) fn attach_outcome_markings<X>(
-    reach: Option<&BTreeSet<String>>,
+    reach: Option<&Reach>,
     proof: Option<ActionReferenceReads>,
 ) -> Result<Option<ActionReferenceReads>, Refused<X>> {
     let Some(reach) = reach else {
         return Ok(proof);
     };
     let proof = proof.ok_or_else(|| unwired("confidentialOutcome requires write lineage proof"))?;
-    Ok(Some(proof.with_action_call_markings(reach.clone())))
+    Ok(Some(reach.attached(proof)))
 }
 
 fn has_owned_rows_decl(raw: &JsonValue) -> bool {
@@ -413,7 +399,7 @@ pub(super) struct RefusalCommit<'a> {
     pub(super) snapshot: &'a Snapshot,
     pub(super) log: &'a LinkLog,
     pub(super) summary: &'a IfcSummary,
-    pub(super) reach: &'a BTreeSet<String>,
+    pub(super) reach: &'a Reach,
 }
 
 pub(super) fn handle_staged_refusal<H>(
@@ -609,8 +595,8 @@ where
         &filtered_summary,
         &targets,
     )
-    .ok_or_else(|| unwired("confidentialOutcome requires write lineage proof"))?
-    .with_action_call_markings(ctx.reach.clone());
+    .ok_or_else(|| unwired("confidentialOutcome requires write lineage proof"))?;
+    let proof = ctx.reach.attached(proof);
     let target = commit_model.canonical_key(&ctx.trigger_row.key);
     match host.commit_v2(commit, &admitted, None, Some(proof), None) {
         Ok(receipt) => {

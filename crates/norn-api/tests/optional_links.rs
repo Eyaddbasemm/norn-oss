@@ -6,7 +6,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use norn_cell::engine::{NativeEngine, SqlEngine as _, SqlValue};
 use norn_cell::{LinkChange, Model, SqliteCell, StoreOptions};
@@ -28,6 +28,8 @@ use crate::query_support::governed::commit_owned;
 mod effects;
 #[path = "optional_moves.rs"]
 mod moves;
+#[path = "optional_sources.rs"]
+mod sources;
 
 type Cell = SqliteCell<FactEvent, RuntimeObject, RuntimeObject, moves::Moving>;
 
@@ -213,6 +215,7 @@ impl Asked {
 
 struct Caller<'a> {
     policy: &'a V2Policy,
+    holds: &'a [&'a str],
     cleared: bool,
     releases: bool,
 }
@@ -231,13 +234,13 @@ impl ActionAuthorizer for Caller<'_> {
         Ok(())
     }
     fn reveals_marking(&self, _: &str, marking: &str) -> bool {
-        self.cleared && marking == MARKING
+        self.cleared && self.holds.contains(&marking)
     }
     fn opens_outcome(&self) -> bool {
         true
     }
     fn declassifies_marking(&self, _: &str, marking: &str) -> bool {
-        self.releases && marking == MARKING
+        self.releases && self.holds.contains(&marking)
     }
 }
 
@@ -250,6 +253,8 @@ struct Yard {
     ends: Vec<(End, usize)>,
     next: moves::Next,
     untouched: bool,
+    stored: PathBuf,
+    holds: &'static [&'static str],
 }
 
 const ROUNDS: usize = 360;
@@ -396,6 +401,8 @@ impl Yard {
             ends: ends.iter().map(|end| (*end, 0)).collect(),
             next,
             untouched: true,
+            stored: stored.to_owned(),
+            holds: &effects::BOTH,
         })
     }
 
@@ -485,6 +492,7 @@ impl Yard {
         let catalog = model.action_catalog();
         let caller = Caller {
             policy: &asked.policy,
+            holds: self.holds,
             cleared,
             releases,
         };
