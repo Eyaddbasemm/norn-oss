@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::companion::{CompanionContent, CompanionKey};
@@ -8,7 +8,7 @@ use crate::history::restore_input;
 use crate::migration::v2_laws::{SavedRecordsUnderLaws, saved_records_under_laws};
 use crate::sight_restore::{SightGap, StoredSights};
 use crate::system::META;
-use crate::{CellError, CommitOutcome, HostStore, LedgerHead, Model, StoreOptions};
+use crate::{CellError, CommitOutcome, DroppedMarking, HostStore, LedgerHead, Model, StoreOptions};
 
 macro_rules! restore_types { ($($item:item)*) => {$($item)*}; }
 
@@ -42,7 +42,7 @@ restore_types! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct HistoryDiagnosis { pub head_commit: u64, pub journal_commits: u64, pub proven_through: u64, pub first_unproven: Option<UnprovenEntry> }
     #[derive(Debug)]
-    pub struct StoreDiagnosis { pub history: HistoryDiagnosis, pub sight_gaps: Result<Vec<SightGap>, CellError>, pub marked_links: Option<Result<BTreeMap<String, u64>, CellError>>, pub laws: Option<Result<SavedRecordsUnderLaws, CellError>> }
+    pub struct StoreDiagnosis { pub history: HistoryDiagnosis, pub sight_gaps: Result<Vec<SightGap>, CellError>, pub marked_links: Option<Result<BTreeMap<String, u64>, CellError>>, pub markings_to_state_again: Option<Result<BTreeSet<DroppedMarking>, CellError>>, pub laws: Option<Result<SavedRecordsUnderLaws, CellError>> }
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct UnprovenEntry { pub seq: u64, pub commit_seq: u64, pub op: Option<String>, pub reason: String }
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +298,8 @@ impl HostStore<NativeEngine> {
             Ok(StoreDiagnosis {
                 sight_gaps: crate::sight_restore::read_gaps(&engine),
                 marked_links: proven.then(|| crate::store::links_marked_by_this_release(&engine)),
+                markings_to_state_again: proven
+                    .then(|| crate::store::markings_to_state_again(&engine)),
                 laws: at
                     .filter(|_| proven)
                     .map(|at| saved_records_under_laws(&engine, at)),

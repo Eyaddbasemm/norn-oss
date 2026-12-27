@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use norn_cell::model::{ModelDefinitionSnapshot, StatedMarkings};
 use norn_cell::system::MARKING_OCCURRENCE;
 use norn_cell::test_door::TestCommit as _;
-use norn_cell::{CommitOutcome, HostStore, LinkChange, MAIN_WORLD, Model, StoreOptions};
+use norn_cell::{
+    CommitOutcome, DroppedMarking, HostStore, LinkChange, MAIN_WORLD, Model, StoreOptions,
+};
 use norn_ir::v2::ingress::V2_EXTENSION_SLOT;
 use norn_ir::{ArtifactEnvelope, InterfaceDef, ObjectTypeDef, RuntimeValue};
 use serde_json::{Value as Json, json};
 
-use super::builders::{install_input, put_row, writes_links_batch};
+use super::builders::{delete_row, install_input, put_row, writes_batch, writes_links_batch};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 type Markings = BTreeMap<String, BTreeMap<String, Vec<String>>>;
@@ -22,14 +24,24 @@ const KEPT: &str = "yard.Kept";
 const PLACE: &str = "yard.Place";
 const TYPES: [&str; 4] = [BOX, CRATE, BAY, COLD];
 const MARK: &str = "yard.private";
+const OTHER_MARK: &str = "yard.other";
 const SCOPE: &str = "example/a";
 const RECORDS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Boxes {
+    Labelled,
+    Bare,
+    Gone,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Edition {
     marks: [bool; 4],
     kept: bool,
     in_form: [bool; 4],
+    boxes: Boxes,
+    declared: bool,
 }
 
 impl Edition {
@@ -37,6 +49,8 @@ impl Edition {
         marks: [false; 4],
         kept: false,
         in_form: [false; 4],
+        boxes: Boxes::Labelled,
+        declared: true,
     };
 
     fn whole(self) -> BTreeSet<&'static str> {
@@ -74,7 +88,9 @@ impl Edition {
             let more = match name {
                 BOX => {
                     form["implements"] = json!([KEPT, PLACE]);
-                    json!({"implements": [KEPT, PLACE], "properties": label,
+                    let bare = self.boxes == Boxes::Bare;
+                    let held = if bare { json!([]) } else { label };
+                    json!({"implements": [KEPT, PLACE], "properties": held,
                         "links": [link("bay", BAY), link("place", PLACE)]})
                 }
                 BAY => {
@@ -91,6 +107,13 @@ impl Edition {
         })
     }
 
+    fn installed(self) -> impl Iterator<Item = (Json, Json)> {
+        let kept = move |(object, _): &(Json, Json)| {
+            self.boxes != Boxes::Gone || (object["name"] != BOX && object["name"] != CRATE)
+        };
+        self.objects().into_iter().filter(kept)
+    }
+
     fn interfaces(self) -> [Json; 2] {
         let marks = if self.kept { vec![MARK] } else { Vec::new() };
         [
@@ -100,14 +123,15 @@ impl Edition {
     }
 
     fn artifacts(self) -> Vec<Json> {
-        let marking = json!({"id": MARK, "label": MARK, "severity": "high",
+        let id = if self.declared { MARK } else { OTHER_MARK };
+        let marking = json!({"id": id, "label": id, "severity": "high",
             "category": "restricted", "mask": {"kind": "redacted"}});
         let mut payloads = vec![json!({"entityVersion": "2.0", "markings": [marking]})];
         payloads.extend(
             self.interfaces()
                 .map(|interface| json!({"entityVersion": "2.0", "interface": interface})),
         );
-        payloads.extend(self.objects().map(|(object, form)| {
+        payloads.extend(self.installed().map(|(object, form)| {
             json!({"entityVersion": "2.0", "objectType": object,
                 "extensions": {V2_EXTENSION_SLOT: {"object": form}}})
         }));
@@ -121,7 +145,7 @@ impl Edition {
     }
 
     fn snapshot(self) -> Outcome<ModelDefinitionSnapshot> {
-        let objects = self.objects().map(|(object, _)| object);
+        let objects: Vec<Json> = self.installed().map(|(object, _)| object).collect();
         Ok(ModelDefinitionSnapshot {
             object_types: serde_json::from_value::<Vec<ObjectTypeDef>>(json!(objects))?,
             property_types: Vec::new(),
@@ -247,11 +271,13 @@ fn linked_types_are_named(tc: &TestCase) -> Outcome<()> {
         marks: std::array::from_fn(|_| flag() && flag()),
         kept: flag() && flag(),
         in_form,
+        ..Edition::UNMARKED
     };
     let after = Edition {
         marks: before.marks.map(|marked| marked || flag()),
         kept: before.kept || flag(),
         in_form,
+        ..Edition::UNMARKED
     };
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("cell.sqlite");
@@ -303,6 +329,100 @@ fn a_type_marked_as_a_whole_is_named_exactly_when_its_records_have_links() {
     assert_hegel(48, |tc| {
         assert_eq!(
             linked_types_are_named(&tc).map_err(|error| error.to_string()),
+            Ok(())
+        );
+    });
+}
+
+fn returning_types_keep_markings(tc: &TestCase) -> Outcome<()> {
+    let flag = || draw(tc, 0..2_u8) == 0;
+    let (declared, saved_later) = (flag(), flag());
+    let by_interface = declared && flag();
+    let marked = Edition {
+        marks: [!by_interface, false, false, false],
+        kept: by_interface,
+        in_form: [true; 4],
+        boxes: Boxes::Labelled,
+        declared,
+    };
+    let saved: Vec<&str> = [BOX, CRATE].into_iter().filter(|_| flag()).collect();
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    let label = BTreeMap::from([("label".to_owned(), RuntimeValue::from("one"))]);
+    let put = |name: &&str| put_row(*name, *name, label.clone());
+    let delete = |name: &&str| delete_row(*name, *name);
+    unmarked.install(&mut store, 2)?;
+    if !saved.is_empty() {
+        let rows = saved.iter().map(put).collect();
+        let written = store.commit(&writes_batch(SCOPE, 3, rows))?;
+        assert!(matches!(written, CommitOutcome::Committed(_)));
+    }
+    marked.install(&mut store, 4)?;
+    if !saved.is_empty() {
+        let rows = saved.iter().map(delete).collect();
+        let written = store.commit(&writes_batch(SCOPE, 5, rows))?;
+        assert!(matches!(written, CommitOutcome::Committed(_)));
+    }
+    Edition {
+        boxes: Boxes::Gone,
+        ..marked
+    }
+    .install(&mut store, 6)?;
+
+    let named_by_the_plan: BTreeSet<DroppedMarking> = saved
+        .iter()
+        .filter(|_| !declared)
+        .map(|name| DroppedMarking {
+            object_type: (*name).to_owned(),
+            property: None,
+            marking: MARK.to_owned(),
+        })
+        .collect();
+    assert_eq!(
+        store.marking_changes(&unmarked.model()?)?.dropped,
+        named_by_the_plan,
+        "{marked:?} {saved:?}"
+    );
+    let refused = unmarked.install(&mut store, 7);
+    if !declared || saved.is_empty() {
+        refused?;
+        if saved_later {
+            let rows = [BOX, CRATE].iter().map(put).collect();
+            let written = store.commit(&writes_batch(SCOPE, 8, rows))?;
+            assert!(matches!(written, CommitOutcome::Committed(_)));
+        }
+    } else {
+        let refused = refused
+            .err()
+            .ok_or("came back without its marking")?
+            .to_string();
+        for name in [BOX, CRATE] {
+            let named = refused.contains(&format!("`{MARK}` on `{name}`"));
+            assert_eq!(named, saved.contains(&name), "{refused}");
+        }
+        assert!(!refused.contains(".label"), "{refused}");
+        let returned = Edition {
+            boxes: if flag() { Boxes::Labelled } else { Boxes::Bare },
+            ..marked
+        };
+        returned.install(&mut store, 7)?;
+        assert_eq!(markings(store.model())?, markings(&returned.model()?)?);
+    }
+    drop(store);
+    let told = HostStore::diagnose_store(&path, None)?
+        .markings_to_state_again
+        .ok_or("the history isn't proven")??;
+    assert_eq!(told, BTreeSet::new(), "{marked:?} {saved:?}");
+    Ok(())
+}
+
+#[test]
+fn a_returning_type_is_refused_exactly_when_it_lacks_a_marking_its_records_had() {
+    assert_hegel(48, |tc| {
+        assert_eq!(
+            returning_types_keep_markings(&tc).map_err(|error| error.to_string()),
             Ok(())
         );
     });

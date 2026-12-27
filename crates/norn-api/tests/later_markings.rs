@@ -12,7 +12,7 @@ use hegel::generators as gs;
 use norn_api::policy::LocalActor;
 use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest};
 use norn_cell::engine::NativeEngine;
-use norn_cell::{CommitBatch, MarkingReveal};
+use norn_cell::{CommitBatch, FactWriteRow, MAIN_WORLD, MarkingReveal};
 use serde_json::{Value, json};
 
 use crate::carried_markings::{Failure, filled, holds, kept, opened, settled};
@@ -272,6 +272,107 @@ fn a_later_marking_covers_reviews_and_repeated_reveals(tc: hegel::TestCase) {
         check(place, values, saved).map_err(|error| error.to_string()),
         Ok(()),
         "{place:?} {values:?} {saved}"
+    );
+}
+
+fn without_card(documents: &[Value]) -> Result<Vec<Value>, Failure> {
+    let mut left = documents.to_vec();
+    left.retain(|document| document["artifactId"] != "sample.Card.entity");
+    left.iter_mut()
+        .find(|document| document["artifactId"] == "sample.people.policy")
+        .and_then(|document| document.pointer_mut("/payload/rules"))
+        .and_then(Value::as_array_mut)
+        .ok_or("no rules")?
+        .retain(|rule| rule["resourceType"] != "sample.Card");
+    Ok(left)
+}
+
+fn without_cost(documents: &[Value]) -> Result<Vec<Value>, Failure> {
+    let mut left = documents.to_vec();
+    let card = left
+        .iter_mut()
+        .find(|document| document["artifactId"] == "sample.Card.entity")
+        .ok_or("no card")?;
+    card.pointer_mut("/payload/objectType/properties")
+        .and_then(Value::as_array_mut)
+        .ok_or("no fields")?
+        .retain(|field| field["id"] != "cost");
+    let _cost = card
+        .pointer_mut("/payload/extensions/norn.v2~11.0.0/object/properties")
+        .and_then(Value::as_object_mut)
+        .ok_or("no form")?
+        .remove("cost");
+    Ok(left)
+}
+
+fn returned(place: Place, cost: i64, used: bool) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let marked = documents(Some(place))?;
+    drop(opened(&stored, &documents(None)?)?);
+    if used {
+        filled(&stored, &[], &card(cost, 10))?;
+    }
+    drop(opened(&stored, &marked)?);
+    if used {
+        let removed = FactWriteRow::Delete {
+            object_type: "sample.Card".to_owned(),
+            key: "c1".to_owned(),
+        };
+        let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(20);
+        filled(
+            &stored,
+            &[],
+            &writes(demo_scope().key(), time, vec![removed]),
+        )?;
+    }
+    drop(opened(&stored, &without_card(&marked)?)?);
+    let plain = opened(&stored, &documents(None)?).map(drop);
+    if !used {
+        return plain;
+    }
+    let refused = plain
+        .err()
+        .ok_or("came back without its marking")?
+        .to_string();
+    let whole = matches!(place, Place::Type | Place::Interface);
+    let at = if whole {
+        "sample.Card"
+    } else {
+        "sample.Card.cost"
+    };
+    let named = format!("`{SECOND}` on `{at}`");
+    assert!(refused.contains(&named), "{refused}");
+    if place != Place::InterfaceField {
+        let refused = opened(&stored, &without_cost(&marked)?)
+            .err()
+            .ok_or("came back without its marked field")?
+            .to_string();
+        let named = format!("`sample.Card.cost` with `{FIRST}`");
+        assert!(refused.contains(&named), "{refused}");
+    }
+    drop(opened(&stored, &marked)?);
+    let held = kept(&stored)?
+        .read()
+        .field_and_occurrence_markings(MAIN_WORLD, "sample.Card", "c1", Some(1))?
+        .ok_or("no saved version")?;
+    let (fields, whole) = held;
+    assert!(
+        whole.contains(SECOND) || fields["cost"].iter().any(|label| label == SECOND),
+        "{fields:?} {whole:?}"
+    );
+    Ok(())
+}
+
+#[hegel::test(crate::hegel_cases(16))]
+fn a_type_comes_back_with_its_markings(tc: hegel::TestCase) {
+    let place = tc.draw(gs::sampled_from(PLACES.to_vec()));
+    let cost = tc.draw(crate::ints(20_000_i64, 40_000));
+    let used = tc.draw(gs::booleans());
+    assert_eq!(
+        returned(place, cost, used).map_err(|error| error.to_string()),
+        Ok(()),
+        "{place:?} {cost} {used}"
     );
 }
 
