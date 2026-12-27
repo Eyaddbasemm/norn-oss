@@ -86,6 +86,7 @@
     "crates/norn-authoring/tests/fixtures/v2/dx/produces.ts",
     "crates/norn-authoring/tests/fixtures/v2/dx/receipt_bad.ts",
     "crates/norn-authoring/tests/fixtures/v2/dx/rejected.ts",
+    "crates/norn-authoring/tests/fixtures/v2/dx/resolve_bad.ts",
     "crates/norn-authoring/tests/fixtures/v2/dx/rows_bad.ts",
     "crates/norn-authoring/tests/fixtures/v2/dx/rows_grants.ts",
     "crates/norn-authoring/tests/fixtures/v2/dx/rows_grants_boundary.ts",

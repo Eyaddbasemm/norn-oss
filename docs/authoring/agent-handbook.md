@@ -188,6 +188,10 @@ Declare `sources: ["src"]` in the pack's `norn.json`. In the adjacent `studio.js
 
 Use `norn add` at the project root and check the full project. The installed host binds each screen to an admitted view in that company's cell. A report adds no actions, roles or grants. See the [Work host contract](../../apps/studio/WORK-HOST.md#installed-view-pages) for available controls, mixed Work pages and release checks.
 
+### Values reported by several sources
+
+Use `Norn.resolve({ ... })` in `decide` when several sources report the same value. Rank every source with `.prefer(first).fallback(next)` and finish with `.onConflict("review")` or `.onConflict("preferHighest", reason)`. Add `.when(sources, predicate, winner)` before the ranking for a rule that overrides it. Handle `outcome === "review"` explicitly because a review does not refuse the action. Amounts in different currencies go to review with the reason `"currency_mismatch"`, so read each amount directly from a property with a `currencySource`. See [Settle a value that several sources report](../../crates/norn-authoring/README.md#settle-a-value-that-several-sources-report) for the semantics and limits.
+
 ### Bounded list comparisons
 
 Use [the list query example](../../crates/norn-cli/tests/fixtures/v2/list_queries.ts) to compare ordered inputs and keep grouped evidence consistent. The runtime budget remains 10,000 units per action rule.

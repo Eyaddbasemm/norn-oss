@@ -16,6 +16,7 @@ import { Define, collaborative, link, marking } from "./define.ts"
 import type { DomainDef, DomainLaw, ObjectDef, ObjectView } from "./define.ts"
 import { goal } from "./goal.ts"
 import { lexicon } from "./lexicon.ts"
+import { resolve, review } from "./resolve.ts"
 import { view } from "./view.ts"
 
 declare const valueType: unique symbol
@@ -279,4 +280,6 @@ export const Norn = {
   lexicon,
   refuseIf: Define.refuseIf,
   match: Define.match,
+  resolve,
+  review,
 } as const
