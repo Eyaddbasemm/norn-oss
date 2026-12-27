@@ -242,7 +242,7 @@ verus! {
         field_result_matches_visible_projection(right);
     }
 
-    pub(crate) closed spec fn permitted(access: Access, predicate_visible: bool, fieldwise: bool) -> bool {
+    pub(crate) open spec fn permitted(access: Access, predicate_visible: bool, fieldwise: bool) -> bool {
         predicate_visible && match access {
             Access::Denied => false,
             Access::Limited => fieldwise,
@@ -284,7 +284,7 @@ verus! {
             =~= (before + after).filter(row_contributes()));
     }
 
-    pub(crate) closed spec fn exact_binding(
+    pub(crate) open spec fn exact_binding(
         expected: DocumentBinding,
         actual: DocumentBinding,
     ) -> bool {
@@ -293,7 +293,7 @@ verus! {
             && expected.version == actual.version
     }
 
-    pub(crate) closed spec fn binding_matches(
+    pub(crate) open spec fn binding_matches(
         expected: Option<DocumentBinding>,
         actual: DocumentBinding,
     ) -> bool {
@@ -303,7 +303,24 @@ verus! {
         }
     }
 
-    pub(crate) closed spec fn permitted_binding(
+    pub(crate) open spec fn score_key(bits: u64) -> int {
+        if bits < 0x8000_0000_0000_0000 {
+            bits as int
+        } else {
+            0x7fff_ffff_ffff_ffff - bits
+        }
+    }
+
+    pub(crate) open spec fn scan_settled(
+        top_k: nat, kept: nat, bound: int, lowest: Option<int>,
+    ) -> bool {
+        top_k == 0 || (kept >= top_k && match lowest {
+            Some(score) => bound < score,
+            None => false,
+        })
+    }
+
+    pub(crate) open spec fn permitted_binding(
         access: Access,
         predicate_visible: bool,
         fieldwise: bool,
@@ -461,4 +478,60 @@ pub(crate) const fn include_bound_document(
 ) -> bool {
     include_document(access, predicate_visible, fieldwise)
         && matches_document_binding(expected, actual)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    left < 0x8000_0000_0000_0000 && right < 0x8000_0000_0000_0000 ==> result == (left < right),
+    result == (score_key(left) < score_key(right)),
+))]
+const fn scores_below(left: u64, right: u64) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((score_key(left) < score_key(right)) == if left < 0x8000_0000_0000_0000 {
+            right < 0x8000_0000_0000_0000 && left < right
+        } else {
+            right < 0x8000_0000_0000_0000 || left > right
+        });
+    }
+    let left_negative = left >= 0x8000_0000_0000_0000;
+    let right_negative = right >= 0x8000_0000_0000_0000;
+    if left_negative != right_negative {
+        return left_negative;
+    }
+    if left_negative {
+        left > right
+    } else {
+        left < right
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == scan_settled(top_k as nat, kept as nat, score_key(bound), match lowest {
+        Some(score) => Some(score_key(score)),
+        None => None,
+    }),
+))]
+pub(crate) const fn scan_complete(
+    top_k: usize,
+    kept: usize,
+    bound: u64,
+    lowest: Option<u64>,
+) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if let Some(score) = lowest {
+            assert(scan_settled(top_k as nat, kept as nat, score_key(bound), Some(score_key(score)))
+                == (top_k == 0 || (kept >= top_k && score_key(bound) < score_key(score))));
+        }
+    }
+    if top_k == 0 {
+        return true;
+    }
+    if kept < top_k {
+        return false;
+    }
+    match lowest {
+        Some(score) => scores_below(bound, score),
+        None => false,
+    }
 }

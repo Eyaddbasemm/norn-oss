@@ -959,6 +959,9 @@ jobs:
           env -i PATH="$reader" HOME="$reader" LC_ALL=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
             python3 -BS verification/engine/report.py "$RUNNER_TEMP/replay" "$GITHUB_SHA" "$NORN_CI_BASE" \
               "$VERUS_SHA" "$SPOCK_SHA" "$CONTROLS_SHA" > "$RUNNER_TEMP/assessment.json"
+          jq -e '(.local_compositions.noninterference.queries | length) == 7 and
+                 (.runtime_mutations.rejected_mutants | length) == 8 and
+                 (.match_runtime.rejected_mutants | length) == 6' "$RUNNER_TEMP/assessment.json"
           jq -r '
             .progress as $p |
             "### End-to-end evidence",
@@ -999,7 +1002,7 @@ jobs:
       controls: ${{ steps.digests.outputs.controls }}
     if: ${{ needs.plan.result == 'success' && needs.plan.outputs.promoted_run_id == '' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read # Check out this commit.
     env:
@@ -1058,7 +1061,15 @@ jobs:
         run: norn-gate prove --verus --bind --json > "$RUNNER_TEMP/verus.json"
       - name: Reject incorrect implementations at their contracts
         if: ${{ !cancelled() }}
-        run: python3 verification/engine/controls.py > "$RUNNER_TEMP/controls.json"
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          python3 -B verification/engine/controls.py > "$RUNNER_TEMP/controls.json"
+          jq -e '(.local_compositions.noninterference.queries | length) == 7 and
+                 (.runtime.rejected_mutants | length) == 8 and
+                 (.match_runtime.rejected_mutants | length) == 6' "$RUNNER_TEMP/controls.json"
       - id: digests
         run: |
           set -euo pipefail

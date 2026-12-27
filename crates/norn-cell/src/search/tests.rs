@@ -695,6 +695,128 @@ fn hidden_document_non_interference_across_all_modes() {
     });
 }
 
+#[test]
+fn search_totals_count_only_disclosed_documents() {
+    run_async(async {
+        let auth_docs = authorized_fixture_docs();
+        let mut docs = auth_docs.clone();
+        docs.extend(hidden_adversarial_docs(5, 20));
+        let (_mem, store, loaded) =
+            publish_single_segment_store(&docs, SegmentBuildConfig::default()).await;
+        let query = SearchQuery {
+            mode: SearchMode::Bm25Wand,
+            text: Some("quantum".to_owned()),
+            vector: None,
+            substring: None,
+            filters: vec![],
+            top_k: 1,
+            include_snippets: false,
+        };
+        let found = store
+            .query_hybrid(&loaded.manifest, &bind_segment_docs(0, &auth_docs), &query)
+            .await
+            .expect("governed query");
+        assert_eq!(
+            (found.hits.len(), found.total_hits),
+            (1, 3),
+            "the total counted an undisclosed document"
+        );
+    });
+}
+
+#[test]
+fn search_never_matches_a_withheld_field() {
+    run_async(async {
+        let docs = authorized_fixture_docs();
+        let (_mem, store, loaded) =
+            publish_single_segment_store(&docs, SegmentBuildConfig::default()).await;
+        let query = SearchQuery {
+            mode: SearchMode::Trigram,
+            text: None,
+            vector: None,
+            substring: Some("audit key".to_owned()),
+            filters: vec![],
+            top_k: 5,
+            include_snippets: true,
+        };
+        let open = bind_segment_docs(0, &docs);
+        let mut limited = open.clone();
+        let withheld = BTreeSet::from(["secret_note".to_owned()]);
+        bind_doc(&mut limited, 0, &docs[0], &withheld);
+        for (visibility, expected) in [(&open, 1), (&limited, 0)] {
+            let found = store
+                .query_hybrid(&loaded.manifest, visibility, &query)
+                .await
+                .expect("governed query");
+            assert_eq!(
+                (found.hits.len(), found.total_hits),
+                (usize::from(expected == 1), expected),
+                "a withheld field decided a match"
+            );
+        }
+    });
+}
+
+#[test]
+fn search_scopes_do_not_share_cached_blocks() {
+    run_async(async {
+        let shared = TempDir::new().expect("create shared cache tempdir");
+        let mem = Arc::new(InMemory::new());
+        let docs = authorized_fixture_docs();
+        let query = SearchQuery {
+            mode: SearchMode::Bm25Exhaustive,
+            text: Some("ledger".to_owned()),
+            vector: None,
+            substring: None,
+            filters: vec![],
+            top_k: 5,
+            include_snippets: false,
+        };
+        for (scope, owned) in [
+            ("org-a/search", &docs[..3]),
+            ("org-b/search", &docs[4..]),
+            ("org-c/search", &docs[..3]),
+        ] {
+            let store = new_store(&mem, scope, Some(shared.path().to_path_buf()));
+            let encoded = SegmentBuilder::build(
+                "seg-01",
+                AnalyzerPin::default(),
+                Some(default_embedding_pin()),
+                owned,
+            )
+            .expect("build segment");
+            let entry = store
+                .publish_segment(&encoded)
+                .await
+                .expect("publish segment");
+            let manifest = base_manifest(Some(default_embedding_pin()), vec![entry], 50);
+            let loaded = store
+                .advance_manifest(None, &manifest)
+                .await
+                .expect("publish manifest");
+            let found = store
+                .query_hybrid(&loaded.manifest, &bind_segment_docs(0, owned), &query)
+                .await
+                .map(|response| response.hits.len())
+                .map_err(|error| error.to_string());
+            let expected = owned
+                .iter()
+                .filter(|doc| doc.text_fields["title"].contains("ledger"))
+                .count();
+            assert_eq!(
+                found,
+                Ok(expected),
+                "{scope} was served cached blocks of another scope"
+            );
+            assert_eq!(
+                store.stats().cache_hits,
+                0,
+                "{scope} reused a block from another scope"
+            );
+        }
+    });
+}
+
 fn build_wand_parity_docs() -> (Vec<SearchDocument>, VisibilitySet, SegmentBuildConfig) {
     let mut docs = Vec::new();
     let mut visibility = VisibilitySet::empty();
