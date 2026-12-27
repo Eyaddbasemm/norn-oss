@@ -115,7 +115,7 @@ impl Held {
     }
 }
 
-fn artifact(id: &str, kind: &str, name: &str, version: &str, payload: Value) -> Value {
+fn artifact(id: &str, kind: &str, name: &str, version: &str, payload: &Value) -> Value {
     json!({
         "irVersion": "0.1", "artifactId": id, "kind": kind, "namespace": "sample",
         "name": name, "version": version, "lifecycle": "draft", "dependencies": [],
@@ -130,7 +130,7 @@ fn declaration(version: &str, active: &[&str], keepers: &[&str], free: &[&str]) 
         "membership",
         "members",
         version,
-        json!({
+        &json!({
             "membershipVersion": "0.1", "objectType": MEMBER, "subject": "person",
             "status": "status", "active": active, "from": "starts", "until": "ends",
             "timezone": ZONE, "keepers": {"property": "role", "anyOf": keepers},
@@ -148,7 +148,7 @@ fn documents() -> Result<Vec<Value>, Failure> {
         "entity",
         "Member",
         "1.0.0",
-        json!({"entityVersion": "2.0", "objectType": {
+        &json!({"entityVersion": "2.0", "objectType": {
             "name": MEMBER,
             "properties": [
                 property("person", "text"), property("role", "text"), property("status", "text"),
@@ -1006,7 +1006,7 @@ fn access_follows_the_records_while_people_are_connected(tc: hegel::TestCase) {
                 next: Rules {
                     suspended_count: tc.draw(gs::booleans()),
                     clerks_keep: tc.draw(gs::booleans()),
-                    free: Some(tc.draw(who())).filter(|_free| tc.draw(gs::booleans())),
+                    free: tc.draw(gs::booleans()).then(|| tc.draw(who())),
                 },
             },
             _ => {
