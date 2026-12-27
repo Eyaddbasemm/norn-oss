@@ -523,9 +523,9 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum ClaimPosition {
-        BeforeEnqueue,
-        AtEnqueue,
-        AfterEnqueue,
+        Before,
+        At,
+        After,
     }
 
     #[derive(Clone, Copy)]
@@ -726,7 +726,7 @@ mod tests {
                 row.commit_seq = row.commit_seq.saturating_add(1);
             }
             RestorePerturbation::CommandChanged => {
-                row.command.idempotency_key = "different".to_owned();
+                "different".clone_into(&mut row.command.idempotency_key);
             }
             RestorePerturbation::RunsEmptyUnsettled => row.runs.clear(),
             RestorePerturbation::RunAttemptNotOne => {
@@ -746,7 +746,7 @@ mod tests {
             }
             RestorePerturbation::RunOutcomeDiffers => {
                 if let Some(first) = row.runs.first_mut() {
-                    first.outcome = other_val.clone();
+                    other_val.clone_into(&mut first.outcome);
                 }
             }
             RestorePerturbation::StoredResultDiffers => {
@@ -755,7 +755,7 @@ mod tests {
             RestorePerturbation::SettledWithBadRun => {
                 set_outbox_result(store, "r1", ok_val)?;
                 if let Some(first) = row.runs.first_mut() {
-                    first.outcome = other_val.clone();
+                    other_val.clone_into(&mut first.outcome);
                 }
             }
             RestorePerturbation::MissingExistingRun => {
@@ -1041,18 +1041,18 @@ mod tests {
         })?;
 
         let positions = [
-            ClaimPosition::BeforeEnqueue,
-            ClaimPosition::AtEnqueue,
-            ClaimPosition::AfterEnqueue,
+            ClaimPosition::Before,
+            ClaimPosition::At,
+            ClaimPosition::After,
         ];
         finite::check_oracle(positions, |pos| -> Result<(), CellError> {
             let mut store = open_empty()?;
             let seq_f = enqueue(&mut store, 10, make_command("f", 0, Queue::Fifo))?;
             let claim_seq = claim(&mut store, 11, "f", 0)?;
             let stored_seq = match pos {
-                ClaimPosition::BeforeEnqueue => seq_f.saturating_sub(1),
-                ClaimPosition::AtEnqueue => seq_f,
-                ClaimPosition::AfterEnqueue => claim_seq,
+                ClaimPosition::Before => seq_f.saturating_sub(1),
+                ClaimPosition::At => seq_f,
+                ClaimPosition::After => claim_seq,
             };
             store.conn.execute(
                 &format!("UPDATE \"{PERFORM_CLAIM}\" SET \"commit_seq\"=?1 WHERE \"command_id\"='f' AND \"generation\"=0"),
@@ -1060,10 +1060,10 @@ mod tests {
             )?;
             let second = claim(&mut store, 12, "f", 0);
             match pos {
-                ClaimPosition::BeforeEnqueue => {
+                ClaimPosition::Before => {
                     assert!(matches!(second, Err(CellError::LedgerCorrupt { .. })));
                 }
-                ClaimPosition::AtEnqueue | ClaimPosition::AfterEnqueue => {
+                ClaimPosition::At | ClaimPosition::After => {
                     assert!(matches!(second, Err(CellError::PerformAlreadyClaimed { .. })));
                 }
             }
