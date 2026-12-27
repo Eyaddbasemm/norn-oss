@@ -825,14 +825,14 @@ enum Encoding {
 
 impl Encoding {
     fn compress(self, body: &[u8]) -> std::io::Result<(&'static str, Vec<u8>)> {
-        use std::io::Write as _;
+        use std::io::Read as _;
         match self {
             Self::Zstd => Ok(("zstd", zstd::bulk::compress(body, 1)?)),
             Self::Gzip => {
-                let mut encoder =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-                encoder.write_all(body)?;
-                Ok(("gzip", encoder.finish()?))
+                let mut encoder = flate2::read::GzEncoder::new(body, flate2::Compression::fast());
+                let mut out = Vec::new();
+                encoder.read_to_end(&mut out)?;
+                Ok(("gzip", out))
             }
         }
     }

@@ -1447,19 +1447,6 @@ enum Durability {
     Disposable,
 }
 
-fn write_contents(
-    handle: &mut std::fs::File,
-    content: &[u8],
-    durability: Durability,
-) -> std::io::Result<()> {
-    handle.write_all(content)?;
-    handle.flush()?;
-    match durability {
-        Durability::Durable => handle.sync_data(),
-        Durability::Disposable => Ok(()),
-    }
-}
-
 #[cfg(unix)]
 fn write_bytes_atomic_in_dir(
     parent_fd: std::os::fd::BorrowedFd<'_>,
@@ -1487,7 +1474,13 @@ fn write_bytes_atomic_in_dir(
     let tmp_fd = openat(parent_fd, tmp_name.as_str(), create_flags, mode)
         .map_err(|err| format!("{}: {err}", display_path.display()))?;
     let mut handle = std::fs::File::from(tmp_fd);
-    let write_res = write_contents(&mut handle, content, durability);
+    let write_res = handle
+        .write_all(content)
+        .and_then(|()| handle.flush())
+        .and_then(|()| match durability {
+            Durability::Durable => handle.sync_data(),
+            Durability::Disposable => Ok(()),
+        });
     drop(handle);
     if let Err(err) = write_res {
         if let Err(_cleanup) = unlinkat(parent_fd, tmp_name.as_str(), AtFlags::empty()) {}
@@ -1531,15 +1524,52 @@ pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<(), String
     write_bytes_atomic(path, content.as_bytes())
 }
 
-pub(crate) fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    write_atomic(path, content, Durability::Durable)
-}
-
 pub(crate) fn write_bytes_atomic_nosync(path: &Path, content: &[u8]) -> Result<(), String> {
-    write_atomic(path, content, Durability::Disposable)
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        if content.len() > MAX_OUTPUT_BYTES {
+            return Err(format!(
+                "{}: output exceeds {MAX_OUTPUT_BYTES} byte limit",
+                path.display()
+            ));
+        }
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let final_name = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| {
+                format!(
+                    "{}: target path must end in a valid UTF-8 file name",
+                    path.display()
+                )
+            })?;
+        if final_name.contains('/')
+            || final_name.contains('\0')
+            || final_name == "."
+            || final_name == ".."
+        {
+            return Err(format!("{}: invalid target file name", path.display()));
+        }
+        let parent_fd = open_dir_components_no_follow(parent)?;
+        write_bytes_atomic_in_dir(
+            parent_fd.as_fd(),
+            final_name,
+            path,
+            content,
+            Durability::Disposable,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        write_bytes_atomic(path, content)
+    }
 }
 
-fn write_atomic(path: &Path, content: &[u8], durability: Durability) -> Result<(), String> {
+pub(crate) fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     if content.len() > MAX_OUTPUT_BYTES {
         return Err(format!(
             "{}: output exceeds {MAX_OUTPUT_BYTES} byte limit",
@@ -1572,7 +1602,13 @@ fn write_atomic(path: &Path, content: &[u8], durability: Durability) -> Result<(
     {
         use std::os::fd::AsFd as _;
         let parent_fd = open_dir_components_no_follow(parent)?;
-        write_bytes_atomic_in_dir(parent_fd.as_fd(), final_name, path, content, durability)
+        write_bytes_atomic_in_dir(
+            parent_fd.as_fd(),
+            final_name,
+            path,
+            content,
+            Durability::Durable,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -1604,7 +1640,10 @@ fn write_atomic(path: &Path, content: &[u8], durability: Durability) -> Result<(
             .create_new(true)
             .open(&tmp_path)
             .map_err(|err| format!("{}: {err}", tmp_path.display()))?;
-        let write_res = write_contents(&mut handle, content, durability);
+        let write_res = handle
+            .write_all(content)
+            .and_then(|()| handle.flush())
+            .and_then(|()| handle.sync_data());
         drop(handle);
         if let Err(err) = write_res {
             if let Err(_cleanup) = std::fs::remove_file(&tmp_path) {}
