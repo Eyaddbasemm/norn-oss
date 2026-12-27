@@ -1104,7 +1104,7 @@ jobs:
       controls: ${{ steps.digests.outputs.controls }}
     if: ${{ needs.plan.result == 'success' && needs.plan.outputs.promoted_run_id == '' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read # Check out this commit.
     env:
