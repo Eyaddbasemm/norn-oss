@@ -175,6 +175,21 @@ mod tests {
     fn documents(marked: bool) -> Test<Vec<Value>> {
         let mut documents: Vec<Value> =
             serde_json::from_str(include_str!("../../tests/fixtures/later_markings.json"))?;
+        let action = documents
+            .iter()
+            .find(|document| document.get("artifactId") == Some(&"sample.from_scan.action".into()))
+            .ok_or("no action")?
+            .to_string();
+        for by in ["kim", "lee"] {
+            documents.push(serde_json::from_str(&action.replace("from_scan", by))?);
+        }
+        documents
+            .iter_mut()
+            .find(|document| document.get("kind") == Some(&"policy".into()))
+            .and_then(|policy| policy.pointer_mut("/payload/rules/0/actions"))
+            .and_then(Value::as_array_mut)
+            .ok_or("no grant")?
+            .extend([json!("sample.kim"), json!("sample.lee")]);
         let card = documents
             .iter_mut()
             .find(|document| document.get("artifactId") == Some(&"sample.Card.entity".into()))
@@ -536,11 +551,6 @@ mod tests {
             put(&mut every, "/resourceType", object_type.into())?;
             put(&mut every, "/ruleId", "every_record".into())?;
             put(&mut every, "/actions", json!([action]))?;
-            put(
-                &mut every,
-                "/allOf",
-                json!([{"role": {"anyOf": ["clerk"]}}]),
-            )?;
             held.push(every);
         }
         Ok(documents)

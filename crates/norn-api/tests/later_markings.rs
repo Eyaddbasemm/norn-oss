@@ -327,6 +327,21 @@ const SCAN: &str = "sample.Scan";
 const NOTE: &str = "sample.Note";
 
 fn with_gold(mut documents: Vec<Value>) -> Result<Vec<Value>, Failure> {
+    let action = documents
+        .iter()
+        .find(|document| document["artifactId"] == "sample.from_scan.action")
+        .ok_or("no action")?
+        .to_string();
+    for by in ["kim", "lee"] {
+        documents.push(serde_json::from_str(&action.replace("from_scan", by))?);
+    }
+    documents
+        .iter_mut()
+        .find(|document| document["kind"] == "policy")
+        .and_then(|policy| policy.pointer_mut("/payload/rules/0/actions"))
+        .and_then(Value::as_array_mut)
+        .ok_or("no grant")?
+        .extend([json!("sample.kim"), json!("sample.lee")]);
     for (id, path) in [
         ("sample.Card.entity", "/payload/objectType/properties/0"),
         ("sample.Carded.entity", "/payload/interface/properties/0"),
