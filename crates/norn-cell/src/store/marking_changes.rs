@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{HostStore, InstalledDefinitionSet};
-use crate::engine::{SqlEngine, SqlValue, params};
+use crate::engine::{SqlEngine, SqlRow, SqlValue, params};
 use crate::error::CellError;
 use crate::model::{Model, ModelDefinitionSnapshot};
 use crate::read::{HostReader, to_i64, to_u64};
@@ -63,27 +63,39 @@ fn ever_saved<E: SqlEngine>(
         .is_some())
 }
 
-fn first_saved<E: SqlEngine>(
+fn first_saved<'a, E: SqlEngine>(
     engine: &E,
-    model: &Model,
-    object_type: &str,
-) -> Result<Option<u64>, CellError> {
-    let root = crate::history_selection::storage_root(object_type, model.chain(object_type)?)
-        .ok_or_else(|| CellError::UnknownObjectType(object_type.to_owned()))?;
-    let first: Option<i64> = engine.query_row(
-        &format!(
-            r#"WITH RECURSIVE held(world) AS (
-                SELECT MIN(world) FROM "{VERSIONS}"
-                UNION ALL SELECT (SELECT MIN(world) FROM "{VERSIONS}" WHERE world > held.world)
-                FROM held WHERE held.world IS NOT NULL)
-            SELECT MIN(fv.commit_seq) FROM held CROSS JOIN "{FACT_VALUES}" AS fv
-                ON fv.world = held.world AND fv.root_type = ?1
-            WHERE fv.object_type = ?2"#
-        ),
-        params![root, object_type],
-        |row| row.get(0),
-    )?;
-    first.map(|seq| to_u64(seq, "commit_seq")).transpose()
+    model: &'a Model,
+    names: &BTreeSet<&'a str>,
+) -> Result<BTreeMap<&'a str, u64>, CellError> {
+    let mut roots: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for &name in names {
+        let root = crate::history_selection::storage_root(name, model.chain(name)?)
+            .ok_or_else(|| CellError::UnknownObjectType(name.to_owned()))?;
+        roots.entry(root).or_default().insert(name);
+    }
+    let mut first = BTreeMap::new();
+    for (root, names) in roots {
+        let saved = engine.query(
+            &format!(
+                r#"WITH RECURSIVE held(world) AS (
+                    SELECT MIN(world) FROM "{VERSIONS}"
+                    UNION ALL SELECT (SELECT MIN(world) FROM "{VERSIONS}" WHERE world > held.world)
+                    FROM held WHERE held.world IS NOT NULL)
+                SELECT fv.object_type, MIN(fv.commit_seq) FROM held CROSS JOIN "{FACT_VALUES}" AS fv
+                    ON fv.world = held.world AND fv.root_type = ?1
+                GROUP BY fv.object_type"#
+            ),
+            params![root],
+        )?;
+        for row in saved.into_iter().map(SqlRow) {
+            let object_type: String = row.get(0)?;
+            if let Some(&name) = names.get(object_type.as_str()) {
+                let _replaced = first.insert(name, to_u64(row.get(1)?, "commit_seq")?);
+            }
+        }
+    }
+    Ok(first)
 }
 
 #[derive(Debug, Default)]
@@ -140,29 +152,16 @@ impl Lost {
         Ok(())
     }
 
-    fn with_records<E: SqlEngine>(
-        mut self,
-        engine: &E,
-        candidate: &Model,
-    ) -> Result<Self, CellError> {
-        let places = self.stated.keys().chain(self.loose.keys());
-        let types: BTreeSet<String> = places.map(|found| found.object_type.clone()).collect();
-        let first = types
-            .into_iter()
-            .map(|name| {
-                let saved = first_saved(engine, candidate, &name)?;
-                Ok((name, saved))
-            })
-            .collect::<Result<BTreeMap<_, _>, CellError>>()?;
+    fn with_records(mut self, first: &BTreeMap<&str, u64>) -> Self {
         let saved_until = |found: &DroppedMarking, until: &mut u64| {
-            let saved = first.get(&found.object_type).copied().flatten();
-            saved.is_some_and(|seq| seq < *until)
+            let saved = first.get(found.object_type.as_str());
+            saved.is_some_and(|seq| *seq < *until)
         };
         self.stated.retain(saved_until);
         self.loose.retain(saved_until);
         self.loose
             .retain(|found, _| !self.stated.contains_key(found));
-        Ok(self)
+        self
     }
 }
 
@@ -173,15 +172,14 @@ fn lost_markings<E: SqlEngine>(
     without: Option<&str>,
 ) -> Result<Lost, CellError> {
     let mut lost = Lost::default();
-    let mut now = BTreeMap::new();
-    for &name in names {
-        if ever_saved(engine, candidate, name)? {
-            now.insert(name, candidate.definition_markings(name)?);
-        }
-    }
-    if now.is_empty() {
+    let first = first_saved(engine, candidate, names)?;
+    if first.is_empty() {
         return Ok(lost);
     }
+    let now = first
+        .keys()
+        .map(|&name| Ok((name, candidate.definition_markings(name)?)))
+        .collect::<Result<BTreeMap<_, _>, CellError>>()?;
     let holds = |snapshot: &ModelDefinitionSnapshot| {
         let mut types = snapshot.object_types.iter();
         types.any(|object| now.contains_key(object.name.as_str()))
@@ -220,7 +218,7 @@ fn lost_markings<E: SqlEngine>(
             until,
         )?;
     }
-    lost.with_records(engine, candidate)
+    Ok(lost.with_records(&first))
 }
 
 fn added_types<'a>(previous: &Model, candidate: &'a Model) -> BTreeSet<&'a str> {
