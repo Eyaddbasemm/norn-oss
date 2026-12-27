@@ -6,14 +6,16 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hegel::generators as gs;
+use norn_api::cell_restore::{ExportSights, backup_cell, restore_cell, restore_export};
 use norn_api::live::{CHANGES_PROTOCOL, LiveReads, LiveSession, Outgoing};
 use norn_api::policy::LocalActor;
 use norn_api::route_table::{ROUTE_TABLE, is_public_health};
 use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest};
 use norn_cell::engine::NativeEngine;
+use norn_cell::engine_release::{EngineStamp, MEMBERSHIP_VERSION, StoredVersion, stored_version};
 use norn_cell::{EmergencyAccess, FactWriteRow, day_in};
 use norn_checker::{EntityArtifactSetContext, check_artifact_set};
 use norn_ir::{ArtifactEnvelope, RuntimeValue};
@@ -180,6 +182,18 @@ fn key(name: &str, responsible: Option<&str>) -> LocalActor {
     }
 }
 
+fn keeper(name: &str) -> FactWriteRow {
+    FactWriteRow::Put {
+        object_type: MEMBER.to_owned(),
+        key: name.to_owned(),
+        values: BTreeMap::from([
+            ("person".to_owned(), format!("user:{name}").as_str().into()),
+            ("role".to_owned(), "keeper".into()),
+            ("status".to_owned(), "active".into()),
+        ]),
+    }
+}
+
 fn callers(rows: &mut Vec<FactWriteRow>) -> Result<Vec<(LocalActor, bool)>, Failure> {
     let mut callers = vec![
         (person("kept"), true),
@@ -189,15 +203,7 @@ fn callers(rows: &mut Vec<FactWriteRow>) -> Result<Vec<(LocalActor, bool)>, Fail
         (key("led-by-a-stranger", Some("stranger")), false),
         (person("twice"), true),
     ];
-    rows.push(FactWriteRow::Put {
-        object_type: MEMBER.to_owned(),
-        key: "kept".to_owned(),
-        values: BTreeMap::from([
-            ("person".to_owned(), "user:kept".into()),
-            ("role".to_owned(), "keeper".into()),
-            ("status".to_owned(), "active".into()),
-        ]),
-    });
+    rows.push(keeper("kept"));
     rows.push(Held::SUSPENDED.row("twice-1", "user:twice")?);
     rows.push(Held::ACTIVE.row("twice-2", "user:twice")?);
     for (index, held) in Held::every().into_iter().enumerate() {
@@ -323,6 +329,76 @@ fn only_a_record_in_force_opens_the_workspace() -> Result<(), Failure> {
     drop(runtime);
     assert_eq!(saved(&stored)?, before);
     assert_eq!(callers.iter().filter(|(_, allowed)| *allowed).count(), 30);
+    Ok(())
+}
+
+fn copied(stored: &Path) -> Result<Vec<(&'static str, PathBuf)>, Failure> {
+    let beside = |name: &str| stored.with_file_name(name);
+    let copies = ["file", "cell", "export", "fork"].map(|name| (name, beside(name)));
+    let [(_, file), (_, cell), (_, export), (_, fork)] = &copies;
+    CellRuntime::backup_file(stored, file).map_err(|refusal| refusal.message)?;
+    let _cell = restore_cell(stored, cell, &beside("staging"), None, false)?;
+    let folder = beside("backup");
+    let _backup = backup_cell(stored, &folder, None)?;
+    let _export = restore_export(&folder, export, ExportSights::Without)?;
+    let store = kept(stored)?;
+    let head = store.verified_head()?;
+    store.fork("trial", &head)?.backup_to_file(fork)?;
+    Ok(copies.into())
+}
+
+#[test]
+fn every_copy_of_a_workspace_opens_to_the_same_people() -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let mut rows = Vec::new();
+    let callers = callers(&mut rows)?;
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+    filled(
+        &stored,
+        &documents()?,
+        &writes(demo_scope().key(), time, rows),
+    )?;
+    let mut workspaces = copied(&stored)?;
+    workspaces.push(("original", stored));
+    let closed = (403, json!("authz.no_active_access"));
+    let cards = ("GET", "/v1/objects/sample.Card");
+    for (copy, path) in workspaces {
+        let StoredVersion::Stamped(stamp) = stored_version(&NativeEngine::open_read_only(&path)?)?
+        else {
+            return Err(format!("{copy} has no engine stamp").into());
+        };
+        let stamp: EngineStamp = serde_json::from_str(&stamp)?;
+        assert_eq!(stamp.storage, MEMBERSHIP_VERSION, "{copy}");
+        let runtime = opened(&path, &[])?;
+        for (actor, allowed) in &callers {
+            let who = format!("{copy} {} {:?}", actor.user_id, actor.responsible);
+            let admission = runtime.admission(Some(&actor.clone().attested()));
+            assert_eq!(admission.is_ok(), *allowed, "{who}");
+            let wanted = if *allowed {
+                (200, Value::Null)
+            } else {
+                closed.clone()
+            };
+            assert_eq!(asked(&runtime, Some(actor), cards), wanted, "{who}");
+        }
+        assert_eq!(asked(&runtime, None, cards), closed, "{copy}");
+        drop(runtime);
+        for successor in [None, Some("next")] {
+            let mut rows = vec![Held::SUSPENDED.row("kept", "user:kept")?];
+            rows.extend(successor.map(keeper));
+            let batch = writes(demo_scope().key(), time.saturating_add(10), rows);
+            let told = commit_owned(kept(&path)?, &batch)
+                .err()
+                .map(|refusal| refusal.to_string());
+            let last = told.as_deref().map(|told| told.contains("LastKeeper"));
+            assert_eq!(
+                last,
+                successor.is_none().then_some(true),
+                "{copy}: {told:?}"
+            );
+        }
+    }
     Ok(())
 }
 
