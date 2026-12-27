@@ -155,7 +155,9 @@ impl<E: SqlEngine> HostReader<'_, E> {
         if withheld.is_empty() || !self.model.joins_markings() {
             return Ok(sure);
         }
-        let withheld = serde_json::to_string(&withheld)?;
+        let Some(withheld) = batch_binding(&withheld)? else {
+            return Ok(sure);
+        };
         let ids: Vec<&str> = ids.iter().copied().collect();
         for chunk in ids.chunks(RECORD_READ_BATCH) {
             let mut released = BTreeSet::new();
@@ -185,7 +187,8 @@ impl<E: SqlEngine> HostReader<'_, E> {
         };
         let found = self.conn.query(
             &format!(
-                r#"SELECT DISTINCT ms.id
+                r#"SELECT q.value, c.markings IS NOT m.markings, m.world, m.object_type,
+                    ms.id, s.version, m.version, ms.subject, m.subject
                 FROM json_each(?3) AS q
                 CROSS JOIN "{MARKING_SUBJECT}" AS ms ON ms.world = ?1
                     AND ms.object_type = ?2 AND ms.id = q.value
@@ -197,13 +200,32 @@ impl<E: SqlEngine> HostReader<'_, E> {
                     AND m.property = p.value AND m.version = s.version
                 LEFT JOIN "{MARKING_CURRENT}" AS c ON c.world = ?1
                     AND c.object_type = ?2 AND c.subject = ms.subject
-                    AND c.property = m.property
-                WHERE c.markings IS NOT m.markings"#
+                    AND c.property = m.property"#
             ),
             params![world, object_type, binding, withheld],
         )?;
-        for row in found {
-            released.insert(SqlRow(row).get(0)?);
+        for raw in found {
+            let row = SqlRow(raw);
+            let (id, changed): (String, i64) = (row.get(0)?, row.get(1)?);
+            let (slot_world, slot_type, slot_id): (String, String, String) =
+                (row.get(2)?, row.get(3)?, row.get(4)?);
+            let requested = EvidenceKey {
+                world,
+                object_type,
+                id: &id,
+                version: row.get(5)?,
+            };
+            let stored = EvidenceKey {
+                world: &slot_world,
+                object_type: &slot_type,
+                id: &slot_id,
+                version: row.get(6)?,
+            };
+            let (subject, slot) = (row.get(7)?, row.get(8)?);
+            if changed != 0 || !crate::marking_evidence::same_slot(requested, stored, subject, slot)
+            {
+                released.insert(id);
+            }
         }
         Ok(())
     }

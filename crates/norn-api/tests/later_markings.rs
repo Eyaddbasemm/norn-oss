@@ -725,8 +725,7 @@ fn lived(stored: &Path, steps: &[(u64, Step)], labelled: bool) -> Result<Lived, 
         let mut store = kept(stored)?;
         for rows in commits.into_iter().filter(|rows| !rows.is_empty()) {
             open.retain(|record| rows.iter().all(|row| row.target() != *record));
-            let ends = [LINKED.0, LINKED.1];
-            beside.link &= ends
+            beside.link &= [LINKED.0, LINKED.1]
                 .iter()
                 .all(|end| saved.contains(end) && !removed.contains(end));
             let mut written = RECORDS.to_vec();
@@ -931,9 +930,25 @@ fn only_hidden_names_are_missing(steps: &[(u64, Step)], limit: usize) -> Result<
 
 #[hegel::test(crate::hegel_cases(48))]
 fn a_marked_action_record_hides_only_its_name_from_those_it_is_closed_to(tc: hegel::TestCase) {
-    let steps: Vec<(u64, Step)> = (0..tc.draw(crate::ints(2_usize, 7)))
-        .map(|_| (tc.draw(crate::ints(0_u64, 1)), step(&tc)))
-        .collect();
+    let mut steps = Vec::new();
+    if tc.draw(crate::ints(0_u8, 3)) > 0 {
+        let ends = |tc: &hegel::TestCase| -> Vec<(usize, u8, Option<i64>)> {
+            let ends = RECORDS.iter().enumerate();
+            ends.filter(|(_, record)| [LINKED.0, LINKED.1].contains(record))
+                .map(|(at, _)| (at, tc.draw(crate::ints(0_u8, 2)), None))
+                .collect()
+        };
+        let beside = Beside {
+            label: Some(tc.draw(gs::sampled_from(vec![FIRST, SECOND]))),
+            link: true,
+        };
+        let by = tc.draw(gs::sampled_from(vec!["kim", "lee"]));
+        steps.push((0, Step::Save(ends(&tc), None, Beside::default())));
+        steps.push((0, Step::Save(ends(&tc), Some(by), beside)));
+    }
+    for _ in 0..tc.draw(crate::ints(2_usize, 7)) {
+        steps.push((tc.draw(crate::ints(0_u64, 1)), step(&tc)));
+    }
     let limit = tc.draw(crate::ints(1_usize, 5));
     assert_eq!(
         only_hidden_names_are_missing(&steps, limit).map_err(|error| error.to_string()),

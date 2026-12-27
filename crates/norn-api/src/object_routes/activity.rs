@@ -758,7 +758,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
         }
         let commit = Commit::of(&body);
         let mut actions = Vec::new();
-        for call in calls.iter() {
+        for call in &*calls {
             if self.names(call, &commit)? {
                 let (call, _open) = call;
                 actions.push(ChangeAction {
