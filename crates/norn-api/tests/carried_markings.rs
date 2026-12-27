@@ -585,10 +585,13 @@ fn followed(
     (reads, place): (&LiveReads, &str),
     questions: &[Question],
     answers: &mut Answers,
-) -> Vec<Followed> {
+) -> Result<Vec<Followed>, Failure> {
     ROLES
+        .into_iter()
         .map(|role| {
-            let mut session = LiveSession::new(Some(CHANGES_PROTOCOL), Some(actor(role)));
+            let mut session =
+                LiveSession::admitted(Some(CHANGES_PROTOCOL), Some(actor(role)), runtime)
+                    .map_err(|refusal| refusal.message)?;
             for (step, (_, path, query, _)) in questions.iter().enumerate() {
                 let path = format!("{path}?orgId=org_demo&environmentId=dev{query}");
                 let message = json!({"type": "subscribe", "id": format!("s{step}"), "path": path});
@@ -598,9 +601,9 @@ fn followed(
                     (200, received(heard)),
                 );
             }
-            Followed { role, session }
+            Ok(Followed { role, session })
         })
-        .into()
+        .collect()
 }
 
 pub(crate) fn received(heard: Vec<Outgoing>) -> Value {
@@ -632,7 +635,7 @@ fn ask(
         .take_while(|(method, ..)| *method == "GET")
         .cloned()
         .collect();
-    let mut screens = followed(runtime, (&reads, place), &opened, answers);
+    let mut screens = followed(runtime, (&reads, place), &opened, answers)?;
     for (step, (method, path, query, body)) in questions.iter().enumerate() {
         for role in ROLES {
             let body = if body.is_null() {

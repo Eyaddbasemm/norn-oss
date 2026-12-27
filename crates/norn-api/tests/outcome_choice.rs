@@ -389,7 +389,8 @@ fn shown_later(role: &str, amount: i64) -> Result<Vec<Value>, Failure> {
         Ok::<_, Failure>((answer.status, told))
     };
     let reads = LiveReads::default();
-    let mut screen = LiveSession::new(Some(CHANGES_PROTOCOL), Some(actor.clone()));
+    let mut screen = LiveSession::admitted(Some(CHANGES_PROTOCOL), Some(actor.clone()), &runtime)
+        .map_err(|refusal| refusal.message)?;
     let mut found = Vec::new();
     for (step, (path, query)) in HISTORY.iter().enumerate() {
         let path = format!("{path}?orgId=org_demo&environmentId=dev{query}");

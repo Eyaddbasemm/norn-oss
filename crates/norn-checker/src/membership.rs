@@ -219,12 +219,12 @@ pub(crate) fn check_set(
     views: &ScopedViews<'_>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    let mut declared = base
+    let mut declarations = base
         .iter()
         .chain(artifacts)
         .filter(|artifact| artifact.kind() == ArtifactKind::Membership);
-    let first = declared.next();
-    for extra in declared {
+    let first = declarations.next();
+    for extra in declarations {
         out.push(Diagnostic::artifact_error(
             "membership.admission.several_declarations",
             format!(
@@ -235,13 +235,7 @@ pub(crate) fn check_set(
             "/kind",
         ));
     }
-    for artifact in artifacts {
-        if artifact.kind() != ArtifactKind::Membership {
-            continue;
-        }
-        let Ok(root) = artifact.payload.to_json_value().decode::<MembershipRoot>() else {
-            continue;
-        };
+    for (artifact, root) in declared(artifacts).chain(declared(base)) {
         for (pointer, detail) in declaration_faults(&root) {
             out.push(Diagnostic::artifact_error(
                 "membership.validation.invalid_declaration",

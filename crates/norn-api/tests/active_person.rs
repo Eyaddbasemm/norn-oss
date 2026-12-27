@@ -255,11 +255,12 @@ fn asked(
     (answer.status, told["code"].clone())
 }
 
-fn followed(runtime: &CellRuntime<NativeEngine>, actor: &LocalActor) -> Vec<Outgoing> {
-    let mut session = LiveSession::new(Some(CHANGES_PROTOCOL), Some(actor.clone()));
-    let path = "/v1/objects/sample.Card?orgId=org_demo&environmentId=dev";
-    let message = json!({"type": "subscribe", "id": "cards", "path": path});
-    session.receive(&LiveReads::default(), runtime, &message.to_string())
+fn followed(
+    runtime: &CellRuntime<NativeEngine>,
+    actor: &LocalActor,
+) -> Result<LiveSession, String> {
+    LiveSession::admitted(Some(CHANGES_PROTOCOL), Some(actor.clone()), runtime)
+        .map_err(|refusal| refusal.code)
 }
 
 fn entries(stored: &Path) -> Result<Vec<EmergencyAccess>, Failure> {
@@ -299,15 +300,9 @@ fn only_a_record_in_force_opens_the_workspace() -> Result<(), Failure> {
         let who = format!("{} {:?}", actor.user_id, actor.responsible);
         let admission = runtime.admission(Some(&actor.clone().attested()));
         assert_eq!(admission.is_ok(), *allowed, "{who}");
-        let closed = matches!(
-            followed(&runtime, actor).last(),
-            Some(Outgoing::Close { code: 4401, .. })
-        );
-        assert_eq!(closed, !allowed, "{who}");
-        let silent = LiveSession::new(Some(CHANGES_PROTOCOL), Some(actor.clone()))
-            .pulse(&LiveReads::default(), &runtime);
-        let closed = matches!(silent.last(), Some(Outgoing::Close { code: 4401, .. }));
-        assert_eq!(closed, !allowed, "{who}");
+        let told = followed(&runtime, actor).err();
+        let wanted = (!allowed).then(|| "authz.no_active_access".to_owned());
+        assert_eq!(told, wanted, "{who}");
         if *allowed {
             assert_eq!(
                 asked(&runtime, Some(actor), cards),
@@ -520,7 +515,9 @@ fn a_plan_names_people_only_to_an_auditor_who_reads_their_records() -> Result<()
     Ok(())
 }
 
-fn evidence_faults(own: &[Value], base: &[Value]) -> Result<usize, Failure> {
+type Finding = (String, String, Option<String>);
+
+fn membership_faults(own: &[Value], base: &[Value]) -> Result<BTreeSet<Finding>, Failure> {
     let decoded = |documents: &[Value]| -> Result<Vec<ArtifactEnvelope>, Failure> {
         Ok(serde_json::from_value(json!(documents))?)
     };
@@ -531,9 +528,76 @@ fn evidence_faults(own: &[Value], base: &[Value]) -> Result<usize, Failure> {
     };
     let found = check_artifact_set(&decoded(own)?, &context);
     Ok(found
-        .iter()
-        .filter(|found| found.code == "membership.validation.invalid_declaration")
-        .count())
+        .into_iter()
+        .filter(|found| found.code.as_str().starts_with("membership."))
+        .map(|found| {
+            let place = found.span.map(|span| span.pointer);
+            (found.code.as_str().to_owned(), found.message, place)
+        })
+        .collect())
+}
+
+fn member_forms() -> Result<Vec<(Option<Value>, bool)>, Failure> {
+    let documents = documents()?;
+    let member = documents.iter().rev().nth(1).ok_or("no member type")?;
+    let mut forms = vec![(Some(member.clone()), true), (None, false)];
+    let mut status = |values: Value, fits: bool| -> Result<(), Failure> {
+        let mut form = member.clone();
+        let kind = json!({"kind": "enum", "values": values});
+        *form
+            .pointer_mut(&format!("{}/type", member_place(2)))
+            .ok_or("no such place")? = kind;
+        forms.push((Some(form), fits));
+        Ok(())
+    };
+    status(json!([{"value": "active"}, {"value": "ended"}]), true)?;
+    status(json!([{"value": "ended"}]), false)?;
+    for at in 0..5 {
+        let mut dropped = member.clone();
+        dropped
+            .pointer_mut("/payload/objectType/properties")
+            .and_then(Value::as_array_mut)
+            .ok_or("no properties")?
+            .remove(at);
+        let mut marked = member.clone();
+        let mut counted = member.clone();
+        for (form, name, value) in [
+            (&mut marked, "markings", json!(["sample.first"])),
+            (&mut counted, "type", json!({"kind": "integer"})),
+        ] {
+            form.pointer_mut(&member_place(at)).ok_or("no such place")?[name] = value;
+        }
+        forms.extend([dropped, marked, counted].map(|form| (Some(form), false)));
+    }
+    Ok(forms)
+}
+
+#[test]
+fn a_declaration_is_judged_alike_however_the_set_is_split() -> Result<(), Failure> {
+    let mut others = documents()?;
+    let declared = others.pop().ok_or("no declaration")?;
+    let _member = others.pop();
+    for (member, fits) in member_forms()? {
+        let parts = [
+            vec![declared.clone()],
+            member.into_iter().collect(),
+            others.clone(),
+        ];
+        let judged = |own: [bool; 3]| {
+            let side = |wanted: bool| -> Vec<Value> {
+                let held = parts.iter().zip(own).filter(|(_, own)| *own == wanted);
+                held.flat_map(|(part, _)| part.clone()).collect()
+            };
+            membership_faults(&side(true), &side(false))
+        };
+        let whole = judged([true; 3])?;
+        assert_eq!(whole.is_empty(), fits, "{whole:?}");
+        for mask in 0..8_u8 {
+            let own = [1, 2, 4].map(|part| mask & part != 0);
+            assert_eq!(judged(own)?, whole, "{own:?}");
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -572,8 +636,11 @@ fn reviewed_evidence_never_says_who_has_access() -> Result<(), Failure> {
                 .partition(|document| document["kind"] == "action");
             rest.push(declared.clone());
             for (own, base) in [(vec![declared], documents.clone()), (actions, rest)] {
-                let found = evidence_faults(&own, &base)?;
-                assert_eq!(found == 0, !reviewed.contains(&name), "{name}");
+                let found = membership_faults(&own, &base)?;
+                let fits = !found
+                    .iter()
+                    .any(|(code, ..)| code == "membership.validation.invalid_declaration");
+                assert_eq!(fits, !reviewed.contains(&name), "{name}");
             }
             if told.0 != 200 {
                 refused.insert(name);
@@ -896,6 +963,7 @@ fn check_steps(steps: &[Step]) -> Result<(), Failure> {
     let mut today = FIRST_DAY;
     let mut known = BTreeSet::new();
     let mut screens = NAMES.map(|_name| None::<LiveSession>);
+    let mut idle = NAMES.map(|_name| None::<LiveSession>);
     for (at, step) in std::iter::once(None)
         .chain(steps.iter().map(Some))
         .enumerate()
@@ -958,26 +1026,39 @@ fn check_steps(steps: &[Step]) -> Result<(), Failure> {
             }
         }
         reads.committed(&runtime, None);
-        for ((who, name), screen) in NAMES.iter().enumerate().zip(&mut screens) {
+        for (((who, name), screen), idle) in
+            NAMES.iter().enumerate().zip(&mut screens).zip(&mut idle)
+        {
             let (actor, open) = (person(name), rules.admits(&members, who, today));
             let who = format!("{name} at step {at}");
             let admission = runtime.admission(Some(&actor.clone().attested()));
             assert_eq!(admission.is_ok(), open, "{who}");
-            let was_open = screen.is_some();
-            let mut session = screen
-                .take()
-                .unwrap_or_else(|| LiveSession::new(Some(CHANGES_PROTOCOL), Some(actor.clone())));
+            let quiet = idle
+                .as_mut()
+                .map_or_else(Vec::new, |session| session.refresh_likely(&reads, &runtime));
+            let ended = matches!(quiet.last(), Some(Outgoing::Close { code: 4401, .. }));
+            assert_eq!(ended, idle.is_some() && !open, "{who}: {quiet:?}");
+            let newcomer = followed(&runtime, &actor);
+            let told = newcomer.as_ref().err().map(String::as_str);
+            let refused = (!open).then_some("authz.no_active_access");
+            assert_eq!(told, refused, "{who}");
+            *idle = newcomer.ok().map(|fresh| idle.take().unwrap_or(fresh));
             let mut out = Vec::new();
-            if was_open {
+            let session = if let Some(mut session) = screen.take() {
                 out.extend(session.refresh(&reads, &runtime));
                 if !matches!(out.last(), Some(Outgoing::Close { .. })) {
                     out.extend(session.pulse(&reads, &runtime));
                 }
+                session
             } else {
+                let Ok(mut session) = followed(&runtime, &actor) else {
+                    continue;
+                };
                 let path = "/v1/objects/sample.Card?orgId=org_demo&environmentId=dev";
                 let message = json!({"type": "subscribe", "id": "cards", "path": path});
                 out.extend(session.receive(&reads, &runtime, &message.to_string()));
-            }
+                session
+            };
             let ended = matches!(out.last(), Some(Outgoing::Close { code: 4401, .. }));
             assert_eq!(ended, !open, "{who}: {out:?}");
             let shown = |text: &str| {

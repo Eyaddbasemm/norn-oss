@@ -8,7 +8,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::policy::{LocalActor, with_actor};
-use crate::refusal::codes;
+use crate::refusal::{Refusal, codes};
 use crate::route_table::{self, RouteEffect};
 use crate::runtime::{CellRuntime, HttpRequest, HttpResponse};
 use crate::uploads::sha256_hex;
@@ -104,8 +104,8 @@ pub trait LiveCell {
     fn written_after(&self, seq: u64) -> Vec<(u64, Written)>;
     fn ask(&self, question: &Question) -> Reply;
 
-    fn admits(&self, _actor: Option<&LocalActor>) -> bool {
-        true
+    fn admits(&self, _actor: Option<&LocalActor>) -> Result<(), Refusal> {
+        Ok(())
     }
 
     fn position(&self) -> Position {
@@ -128,10 +128,28 @@ const EXPIRED: Outgoing = Outgoing::Close {
     reason: "token expired",
 };
 
+const ACCESS_ENDED: (u16, &str) = (4401, "access ended");
+const ACCESS_UNKNOWN: (u16, &str) = (1013, "access could not be checked");
+
 const ENDED: Outgoing = Outgoing::Close {
-    code: 4401,
-    reason: "access ended",
+    code: ACCESS_ENDED.0,
+    reason: ACCESS_ENDED.1,
 };
+
+#[must_use]
+pub fn closing(refusal: &Refusal) -> (u16, &'static str) {
+    if refusal.code == codes::NO_ACTIVE_ACCESS {
+        ACCESS_ENDED
+    } else {
+        ACCESS_UNKNOWN
+    }
+}
+
+fn turned_away(cell: &dyn LiveCell, actor: Option<&LocalActor>) -> Option<Vec<Outgoing>> {
+    let refusal = cell.admits(actor).err()?;
+    let (code, reason) = closing(&refusal);
+    Some(vec![Outgoing::Close { code, reason }])
+}
 
 fn closes(out: &[Outgoing]) -> bool {
     matches!(out.last(), Some(Outgoing::Close { .. }))
@@ -590,9 +608,8 @@ impl LiveReads {
 }
 
 impl<E: SqlEngine> LiveCell for CellRuntime<E> {
-    fn admits(&self, actor: Option<&LocalActor>) -> bool {
+    fn admits(&self, actor: Option<&LocalActor>) -> Result<(), Refusal> {
         with_actor(actor, || self.host().admit_request())
-            .map_or_else(|refusal| refusal.code != codes::NO_ACTIVE_ACCESS, |()| true)
     }
 
     fn now_ms(&self) -> u64 {
@@ -746,9 +763,13 @@ fn subscribable(path: &str) -> Option<(String, String)> {
 }
 
 impl LiveSession {
-    #[must_use]
-    pub fn new(protocol: Option<&str>, actor: Option<LocalActor>) -> Self {
-        Self {
+    pub fn admitted(
+        protocol: Option<&str>,
+        actor: Option<LocalActor>,
+        cell: &dyn LiveCell,
+    ) -> Result<Self, Refusal> {
+        cell.admits(actor.as_ref())?;
+        Ok(Self {
             changes: protocol == Some(CHANGES_PROTOCOL),
             actor,
             rules: None,
@@ -758,7 +779,12 @@ impl LiveSession {
             asked: false,
             due: VecDeque::new(),
             subscriptions: BTreeMap::new(),
-        }
+        })
+    }
+
+    #[must_use]
+    pub fn person(&self) -> Option<&str> {
+        self.actor.as_ref().map(|actor| actor.user_id.as_str())
     }
 
     #[must_use]
@@ -813,10 +839,10 @@ impl LiveSession {
         actor: Option<LocalActor>,
         rules: Rules,
     ) -> Vec<Outgoing> {
-        if !cell.admits(actor.as_ref()) {
+        if let Some(closing) = turned_away(cell, actor.as_ref()) {
             self.actor = actor;
             self.rules = None;
-            return vec![ENDED];
+            return closing;
         }
         self.scope = Arc::from(short_digest(&format!("{actor:?}\n{rules:?}")));
         self.actor = actor;
@@ -1088,10 +1114,11 @@ impl LiveSession {
 
     fn follow_rules(&mut self, reads: &LiveReads, cell: &dyn LiveCell) -> Option<Vec<Outgoing>> {
         let rules = cell.rules();
-        (self.rules.as_ref() != Some(&rules)).then(|| {
-            let actor = self.actor.clone();
-            self.rebind(reads, cell, actor, rules)
-        })
+        if self.rules.as_ref() == Some(&rules) {
+            return turned_away(cell, self.actor.as_ref());
+        }
+        let actor = self.actor.clone();
+        Some(self.rebind(reads, cell, actor, rules))
     }
 
     pub fn refresh(&mut self, reads: &LiveReads, cell: &dyn LiveCell) -> Vec<Outgoing> {
@@ -1204,9 +1231,6 @@ impl LiveSession {
     }
 
     pub fn pulse(&mut self, reads: &LiveReads, cell: &dyn LiveCell) -> Vec<Outgoing> {
-        if !cell.admits(self.actor.as_ref()) {
-            return vec![ENDED];
-        }
         let at = cell.now_ms();
         let mut out = self.update_where((reads, cell), Ask::Now, |_| true);
         self.tell_behind(cell, true, &mut out);
