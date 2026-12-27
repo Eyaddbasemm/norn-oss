@@ -14,10 +14,12 @@ use norn_projections::sqlite_ddl::{
 
 pub const MOST_LINKS_COUNTED: u64 = 1_000_000;
 const MOST_MARKINGS_KEPT: usize = 32_768;
+const SAVED_ROWS_AT_ONCE: usize = 2_000;
 
 type MarkedPlaces = BTreeMap<String, Vec<(String, bool)>>;
 type MarkedTypes = BTreeMap<String, Arc<MarkedPlaces>>;
 type FirstSaved = BTreeMap<String, u64>;
+type SavedRow = (i64, String, i64);
 
 #[derive(Debug)]
 struct EarlierVersion {
@@ -26,21 +28,36 @@ struct EarlierVersion {
     marked: MarkedTypes,
 }
 
+#[derive(Debug, Default)]
+struct ReadTo {
+    last: SavedRow,
+    through: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SavedTypes {
+    pub(crate) first: FirstSaved,
+    worlds: BTreeMap<String, ReadTo>,
+    through: Option<u64>,
+}
+
 #[derive(Debug)]
 pub(crate) struct EarlierMarkings {
     pub(crate) most: usize,
+    pub(crate) step: usize,
     held: usize,
     full: bool,
     versions: BTreeMap<u64, Arc<EarlierVersion>>,
     known: BTreeSet<Arc<MarkedPlaces>>,
     saved_at: Option<(u64, String)>,
-    saved: BTreeMap<String, Arc<FirstSaved>>,
+    pub(crate) saved: BTreeMap<String, SavedTypes>,
 }
 
 impl Default for EarlierMarkings {
     fn default() -> Self {
         Self {
             most: MOST_MARKINGS_KEPT,
+            step: SAVED_ROWS_AT_ONCE,
             held: 0,
             full: false,
             versions: BTreeMap::new(),
@@ -169,6 +186,7 @@ fn last_version<E: SqlEngine>(
     if newer || kept.is_some_and(|kept| kept.receipt_sha256 != receipt) {
         *earlier = EarlierMarkings {
             most: earlier.most,
+            step: earlier.step,
             ..EarlierMarkings::default()
         };
     }
@@ -226,52 +244,156 @@ fn ever_saved<E: SqlEngine>(
         .is_some())
 }
 
+fn holds_commit<E: SqlEngine>(
+    engine: &E,
+    (commit_seq, hash): &(u64, String),
+    newest: u64,
+) -> Result<bool, CellError> {
+    let (known, newest) = (
+        to_i64(*commit_seq, "commit_seq")?,
+        to_i64(newest, "commit_seq")?,
+    );
+    if crate::history_selection::decode_high_water(Some(known), newest).is_none() {
+        return Ok(false);
+    }
+    let held = engine.query_optional(
+        r#"SELECT "hash" FROM "_norn_export_journal" WHERE "commit_seq" = ?1"#,
+        params![known],
+        |row| row.get::<String>(0),
+    )?;
+    Ok(held.as_ref() == Some(hash))
+}
+
+fn follow_head<E: SqlEngine>(engine: &E, earlier: &mut EarlierMarkings) -> Result<u64, CellError> {
+    let head = crate::export_journal::head_hash(engine)?;
+    let newest = head.as_ref().map_or(0, |(commit_seq, _)| *commit_seq);
+    if earlier.saved_at != head {
+        let continues = match &earlier.saved_at {
+            Some(known) => holds_commit(engine, known, newest)?,
+            None => false,
+        };
+        if !continues {
+            earlier.saved.clear();
+        }
+        earlier.saved_at = head;
+    }
+    Ok(newest)
+}
+
+fn saved_worlds<E: SqlEngine>(
+    engine: &E,
+    model: &Model,
+    name: &str,
+) -> Result<Vec<String>, CellError> {
+    let root = crate::history_selection::storage_root(name, model.chain(name)?)
+        .ok_or_else(|| CellError::UnknownObjectType(name.to_owned()))?;
+    let rows = engine.query(
+        &format!(
+            r#"WITH RECURSIVE held(world) AS (
+                SELECT MIN(world) FROM "{VERSIONS}"
+                UNION ALL SELECT (SELECT MIN(world) FROM "{VERSIONS}" WHERE world > held.world)
+                FROM held WHERE held.world IS NOT NULL)
+            SELECT held.world FROM held WHERE EXISTS (SELECT 1 FROM "{FACT_VALUES}" AS fv
+                WHERE fv.world = held.world AND fv.root_type = ?1)"#
+        ),
+        params![root],
+    )?;
+    rows.into_iter().map(|row| SqlRow(row).get(0)).collect()
+}
+
+fn saved_after<E: SqlEngine>(
+    engine: &E,
+    (world, root): (&str, &str),
+    (commit_seq, id, version): &SavedRow,
+    newest: u64,
+    most: usize,
+) -> Result<Vec<(String, u64, SavedRow)>, CellError> {
+    let newest = to_i64(newest, "commit_seq")?;
+    let rows = engine.query(
+        &format!(
+            r#"SELECT "object_type", "commit_seq", "id", "version" FROM "{FACT_VALUES}"
+            WHERE "world" = ?1 AND "root_type" = ?2
+                AND ("commit_seq", "id", "version") > (?3, ?4, ?5)
+            ORDER BY "commit_seq", "id", "version" LIMIT ?6"#
+        ),
+        params![
+            world,
+            root,
+            *commit_seq,
+            id,
+            *version,
+            i64::try_from(most).unwrap_or(i64::MAX)
+        ],
+    )?;
+    rows.into_iter()
+        .map(SqlRow)
+        .map(|row| {
+            let stored: i64 = row.get(1)?;
+            let commit_seq = crate::history_selection::decode_high_water(Some(stored), newest)
+                .ok_or(CellError::OutOfRange("saved commit_seq"))?;
+            Ok((row.get(0)?, commit_seq, (stored, row.get(2)?, row.get(3)?)))
+        })
+        .collect()
+}
+
+fn saved_root<'a>(model: &'a Model, name: &str) -> Result<&'a str, CellError> {
+    crate::history_selection::storage_root(name, model.chain(name)?)
+        .ok_or_else(|| CellError::UnknownObjectType(name.to_owned()))
+}
+
+fn read_saved<E: SqlEngine>(
+    engine: &E,
+    (model, name): (&Model, &str),
+    newest: u64,
+    saved: &mut SavedTypes,
+    most: usize,
+) -> Result<usize, CellError> {
+    if saved.through == Some(newest) {
+        return Ok(most);
+    }
+    let root = saved_root(model, name)?;
+    let mut left = most;
+    for world in saved_worlds(engine, model, name)? {
+        let read = saved.worlds.entry(world.clone()).or_default();
+        while read.through != Some(newest) {
+            if left == 0 {
+                return Ok(0);
+            }
+            let asked = left.min(SAVED_ROWS_AT_ONCE);
+            let rows = saved_after(engine, (&world, root), &read.last, newest, asked)?;
+            let found = rows.len();
+            for (object_type, commit_seq, last) in rows {
+                let first = saved.first.entry(object_type).or_insert(commit_seq);
+                *first = commit_seq.min(*first);
+                read.last = last;
+            }
+            if found < asked {
+                read.through = Some(newest);
+            }
+            left = left.saturating_sub(found.max(1));
+        }
+    }
+    saved.through = Some(newest);
+    Ok(left)
+}
+
 fn first_saved<'a, E: SqlEngine>(
     engine: &E,
-    model: &'a Model,
+    model: &Model,
     names: &BTreeSet<&'a str>,
     earlier: &RefCell<EarlierMarkings>,
 ) -> Result<BTreeMap<&'a str, u64>, CellError> {
-    if names.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let head = crate::export_journal::head_hash(engine)?;
-    if earlier.borrow().saved_at != head {
-        let mut earlier = earlier.borrow_mut();
-        earlier.saved.clear();
-        earlier.saved_at = head;
-    }
     let mut first = BTreeMap::new();
+    if names.is_empty() {
+        return Ok(first);
+    }
+    let mut earlier = earlier.borrow_mut();
+    let newest = follow_head(engine, &mut earlier)?;
     for &name in names {
-        let root = crate::history_selection::storage_root(name, model.chain(name)?)
-            .ok_or_else(|| CellError::UnknownObjectType(name.to_owned()))?;
-        let known = earlier.borrow().saved.get(root).cloned();
-        let saved = if let Some(saved) = known {
-            saved
-        } else {
-            let rows = engine.query(
-                &format!(
-                    r#"WITH RECURSIVE held(world) AS (
-                        SELECT MIN(world) FROM "{VERSIONS}"
-                        UNION ALL SELECT (SELECT MIN(world) FROM "{VERSIONS}" WHERE world > held.world)
-                        FROM held WHERE held.world IS NOT NULL)
-                    SELECT fv.object_type, MIN(fv.commit_seq) FROM held CROSS JOIN "{FACT_VALUES}" AS fv
-                        ON fv.world = held.world AND fv.root_type = ?1
-                    GROUP BY fv.object_type"#
-                ),
-                params![root],
-            )?;
-            let saved = rows
-                .into_iter()
-                .map(SqlRow)
-                .map(|row| Ok((row.get(0)?, to_u64(row.get(1)?, "commit_seq")?)))
-                .collect::<Result<FirstSaved, CellError>>()?;
-            let saved = Arc::new(saved);
-            let mut earlier = earlier.borrow_mut();
-            earlier.saved.insert(root.to_owned(), Arc::clone(&saved));
-            saved
-        };
-        if let Some(seq) = saved.get(name) {
+        let root = saved_root(model, name)?;
+        let saved = earlier.saved.entry(root.to_owned()).or_default();
+        let _left = read_saved(engine, (model, name), newest, saved, usize::MAX)?;
+        if let Some(seq) = saved.first.get(name) {
             first.insert(name, *seq);
         }
     }
@@ -630,6 +752,26 @@ fn dropped_markings(
 }
 
 impl<E: SqlEngine> HostStore<E> {
+    pub fn read_saves_ahead(&self, candidate: &Model) -> Result<bool, CellError> {
+        self.read().check_live()?;
+        let added = added_types(&self.model, candidate);
+        if added.is_empty() {
+            return Ok(false);
+        }
+        let mut earlier = self.earlier_markings.borrow_mut();
+        let newest = follow_head(&self.conn, &mut earlier)?;
+        let mut left = earlier.step;
+        for name in added {
+            let root = saved_root(candidate, name)?;
+            let saved = earlier.saved.entry(root.to_owned()).or_default();
+            left = read_saved(&self.conn, (candidate, name), newest, saved, left)?;
+            if saved.through != Some(newest) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn unread_definitions(&self, candidate: &Model) -> Result<Vec<u64>, CellError> {
         self.read().check_live()?;
         let added = added_types(&self.model, candidate);

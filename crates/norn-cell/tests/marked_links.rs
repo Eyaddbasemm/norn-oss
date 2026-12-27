@@ -1,6 +1,7 @@
 use crate::hegel_support::{TestCase, assert_hegel, draw};
 use std::collections::{BTreeMap, BTreeSet};
 
+use norn_cell::engine::{SqlEngine as _, SqlValue};
 use norn_cell::model::{ModelDefinitionSnapshot, StatedMarkings};
 use norn_cell::system::MARKING_OCCURRENCE;
 use norn_cell::test_door::TestCommit as _;
@@ -12,7 +13,9 @@ use norn_ir::v2::ingress::V2_EXTENSION_SLOT;
 use norn_ir::{ArtifactEnvelope, InterfaceDef, ObjectTypeDef, RuntimeValue};
 use serde_json::{Value as Json, json};
 
-use super::builders::{delete_row, install_input, put_row, writes_batch, writes_links_batch};
+use super::builders::{
+    delete_row, install_input, put_row, world_writes_batch, writes_batch, writes_links_batch,
+};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 type Markings = BTreeMap<String, BTreeMap<String, Vec<String>>>;
@@ -21,6 +24,8 @@ const BOX: &str = "yard.Box";
 const CRATE: &str = "yard.Crate";
 const BAY: &str = "yard.Bay";
 const COLD: &str = "yard.Cold";
+const TIN: &str = "yard.Tin";
+const ELSEWHERE: &str = "fork-1";
 const KEPT: &str = "yard.Kept";
 const PLACE: &str = "yard.Place";
 const TYPES: [&str; 4] = [BOX, CRATE, BAY, COLD];
@@ -33,6 +38,7 @@ const RECORDS: usize = 4;
 enum Boxes {
     Labelled,
     Bare,
+    Joined,
     Gone,
 }
 
@@ -120,7 +126,12 @@ impl Edition {
         let kept = move |(object, _): &(Json, Json)| {
             self.boxes != Boxes::Gone || (object["name"] != BOX && object["name"] != CRATE)
         };
-        self.objects().into_iter().filter(kept)
+        let joined = (self.boxes == Boxes::Joined).then(|| {
+            let object = json!({"name": TIN, "extends": BOX, "properties": [], "markings": []});
+            let form = json!({"name": TIN, "properties": {}, "markings": []});
+            (object, form)
+        });
+        self.objects().into_iter().filter(kept).chain(joined)
     }
 
     fn interfaces(self) -> [Json; 2] {
@@ -562,4 +573,110 @@ fn a_returning_type_is_refused_exactly_when_it_lacks_a_marking_its_records_had()
             Ok(())
         );
     });
+}
+
+type FirstCommits = BTreeMap<String, u64>;
+
+fn saved_in(store: &mut HostStore, world: &str, time: u64, names: &[&str]) -> Outcome<()> {
+    let label = BTreeMap::from([("label".to_owned(), RuntimeValue::from("one"))]);
+    let rows = names
+        .iter()
+        .zip(0..)
+        .map(|(name, row)| put_row(*name, format!("t{time}-{row}"), label.clone()))
+        .collect();
+    let written = store.commit(&world_writes_batch(world, SCOPE, time, rows))?;
+    assert!(matches!(written, CommitOutcome::Committed(_)));
+    Ok(())
+}
+
+fn searched(store: &HostStore) -> Outcome<FirstCommits> {
+    let rows = store.conn.query(
+        r#"SELECT "object_type", MIN("commit_seq") FROM "_norn_fact_values"
+            WHERE "root_type" = ?1 GROUP BY "object_type""#,
+        &[SqlValue::from(BOX)],
+    )?;
+    rows.into_iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Text(name), SqlValue::Integer(first)] => {
+                Ok((name.clone(), u64::try_from(*first)?))
+            }
+            other => Err(format!("{other:?}").into()),
+        })
+        .collect()
+}
+
+fn remembered(store: &HostStore) -> FirstCommits {
+    let earlier = store.earlier_markings.borrow();
+    let saved = earlier.saved.get(BOX);
+    saved.map_or_else(FirstCommits::new, |saved| saved.first.clone())
+}
+
+fn looked_at_in_steps(step: usize, pause: usize) -> Outcome<usize> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let joined = Edition {
+        boxes: Boxes::Joined,
+        ..unmarked
+    };
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    unmarked.install(&mut store, 2)?;
+    saved_in(&mut store, MAIN_WORLD, 3, &[BOX, BOX, BOX])?;
+    saved_in(&mut store, MAIN_WORLD, 4, &[BOX, BOX])?;
+    store.earlier_markings.borrow_mut().step = step;
+
+    let candidate = joined.model()?;
+    let look = |store: &HostStore| -> Outcome<bool> {
+        let more = store.read_saves_ahead(&candidate)?;
+        let (known, all) = (remembered(store), searched(store)?);
+        for (name, first) in &known {
+            assert_eq!(all.get(name), Some(first), "{step} {pause}");
+        }
+        assert!(more || known == all, "{step} {pause}: {known:?} {all:?}");
+        Ok(more)
+    };
+    let mut steps = 0_usize;
+    let mut more = true;
+    while more {
+        if steps == pause {
+            saved_in(&mut store, ELSEWHERE, 5, &[CRATE, BOX])?;
+            saved_in(&mut store, MAIN_WORLD, 6, &[CRATE])?;
+        }
+        more = look(&store)?;
+        steps = steps.saturating_add(1);
+    }
+
+    let stop = r#"CREATE TRIGGER stop BEFORE INSERT ON "_norn_definition_version"
+        BEGIN SELECT RAISE(ABORT, 'stopped'); END"#;
+    store.conn.execute(stop, &[])?;
+    let stopped = joined.install(&mut store, 7).err();
+    let stopped = stopped.ok_or("installed past the trigger")?.to_string();
+    assert!(stopped.contains("stopped"), "{stopped}");
+    store.conn.execute("DROP TRIGGER stop", &[])?;
+    saved_in(&mut store, MAIN_WORLD, 8, &[CRATE, BOX])?;
+    let _unread = store.unread_definitions(&candidate)?;
+    assert_eq!(remembered(&store), searched(&store)?, "{step} {pause}");
+
+    let last = store.read().head_commit_seq()?;
+    let last = i64::try_from(last)?;
+    for change in [
+        r#"UPDATE "_norn_fact_values" SET "object_type" = 'yard.Tin' WHERE "commit_seq" = ?1"#,
+        r#"UPDATE "_norn_export_journal" SET "hash" = 'other' WHERE "commit_seq" = ?1"#,
+    ] {
+        store.conn.execute(change, &[SqlValue::from(last)])?;
+    }
+    while look(&store)? {}
+    let first = remembered(&store).get(TIN).copied();
+    assert_eq!(first, Some(u64::try_from(last)?), "{step} {pause}");
+    Ok(steps)
+}
+
+#[test]
+fn saved_types_read_in_steps_match_one_complete_search() {
+    for step in 1..=9 {
+        for pause in 0..=9 {
+            let steps = looked_at_in_steps(step, pause).map_err(|error| error.to_string());
+            assert!(steps.is_ok(), "{step} {pause}: {steps:?}");
+        }
+    }
 }

@@ -17,12 +17,13 @@ use crate::cell_fixture::{demo_scope, put_row, writes};
 const RECORD: &str = r#"SELECT "hash", "record" FROM "_norn_export_journal""#;
 const SET: &str = r#"SELECT "version","receipt_sha256","canonical_set""#;
 const ONE: &str = r#"WHERE "version"=?1"#;
-const SAVED: &str = "GROUP BY fv.object_type";
+const SAVED: &str = r#"SELECT "object_type", "commit_seq", "id", "version""#;
 
 #[derive(Debug, Default)]
 struct Reads {
     records: BTreeMap<i64, usize>,
     sets: BTreeSet<i64>,
+    asked: usize,
     saved: usize,
 }
 
@@ -50,11 +51,12 @@ impl SqlEngine for Counting {
         {
             reads.sets.insert(*version);
         }
-        if sql.contains(SAVED) {
-            reads.saved = reads.saved.saturating_add(1);
+        let found = self.inner.query(sql, params)?;
+        if sql.starts_with(SAVED) {
+            reads.asked = reads.asked.saturating_add(1);
+            reads.saved = reads.saved.saturating_add(found.len());
         }
-        drop(reads);
-        self.inner.query(sql, params)
+        Ok(found)
     }
     fn transaction<T, X: From<CellError>>(&self, f: impl FnOnce() -> Result<T, X>) -> Result<T, X> {
         self.inner.transaction(f)
@@ -206,7 +208,7 @@ fn returning(versions: usize) -> Result<(), Failure> {
     let mut sets = Vec::new();
     for (verb, version) in [("plan", None), ("plan", None), ("apply", active)] {
         let found = asked(&cell, verb, &back, version)?;
-        assert!(found.saved <= 1, "{versions} {verb}: {found:?}");
+        assert!(found.asked <= 1, "{versions} {verb}: {found:?}");
         sets.push(&found.sets & &before);
         for (commit, count) in found.records {
             let total: &mut usize = read.entry(commit).or_default();
@@ -222,17 +224,10 @@ fn returning(versions: usize) -> Result<(), Failure> {
     Ok(())
 }
 
-fn added(types: usize, roots: &[&str]) -> Result<(), Failure> {
-    let directory = tempfile::tempdir()?;
-    let stored = directory.path().join("sample.sqlite");
-    let first = documents()?;
-    drop(opened(&stored, &first)?);
-    let cell = counting(&stored)?;
-    let active = cell.0.active_definitions_version();
-    let active = active.map_err(|refusal| refusal.message)?;
+fn joining(first: &[Value], types: usize, roots: &[&str]) -> Result<Vec<Value>, Failure> {
     let mut new = Vec::new();
     for root in roots {
-        let base = named(&first, &format!("sample.{root}.entity"))?;
+        let base = named(first, &format!("sample.{root}.entity"))?;
         for number in 0..types {
             let name = format!("{root}{number}");
             let mut more = base.clone();
@@ -258,10 +253,22 @@ fn added(types: usize, roots: &[&str]) -> Result<(), Failure> {
             new.push(more);
         }
     }
+    Ok(new)
+}
+
+fn added(types: usize, roots: &[&str]) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let first = documents()?;
+    drop(opened(&stored, &first)?);
+    let new = joining(&first, types, roots)?;
+    let cell = counting(&stored)?;
+    let active = cell.0.active_definitions_version();
+    let active = active.map_err(|refusal| refusal.message)?;
     for (verb, version) in [("plan", None), ("plan", None), ("apply", active)] {
         let found = asked(&cell, verb, &new, version)?;
         assert!(
-            found.saved <= roots.len(),
+            found.asked <= roots.len(),
             "{types} {roots:?} {verb}: {found:?}"
         );
     }
@@ -282,5 +289,36 @@ fn saved_types_are_asked_once_per_root_type() -> Result<(), Failure> {
         added(types, &["Scan"])?;
         added(types, &["Scan", "Card"])?;
     }
+    Ok(())
+}
+
+fn scans_saved(stored: &Path, tick: u64, count: usize) -> Result<(), Failure> {
+    let rows = (0..count)
+        .map(|row| {
+            let key = format!("s{tick}-{row}");
+            put_row("sample.Scan", key, [("graph", "one".into())])
+        })
+        .collect();
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(tick);
+    filled(stored, &[], &writes(demo_scope().key(), time, rows))
+}
+
+#[test]
+fn a_plan_after_a_save_looks_at_the_new_records_only() -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let first = documents()?;
+    drop(opened(&stored, &first)?);
+    scans_saved(&stored, 10, 7)?;
+    let new = joining(&first, 2, &["Scan"])?;
+    let cell = counting(&stored)?;
+    let mut looked_at = Vec::new();
+    for (tick, saved) in [(20, 0), (30, 0), (40, 1), (50, 3)] {
+        if saved > 0 {
+            scans_saved(&stored, tick, saved)?;
+        }
+        looked_at.push(asked(&cell, "plan", &new, None)?.saved);
+    }
+    assert_eq!(looked_at, [7, 0, 1, 3]);
     Ok(())
 }

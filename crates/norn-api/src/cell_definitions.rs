@@ -619,15 +619,22 @@ fn read_earlier_definitions<E: SqlEngine>(
     host: &DevHost<E>,
     accepted: &Accepted<'_>,
 ) -> Result<(), Refusal> {
-    let unread = {
+    let served = {
         let cell = host.cell()?;
-        let store = cell.owner();
-        accepted
-            .served(serves_actions(store.model()))
-            .ok()
-            .and_then(|model| store.unread_definitions(&model).ok())
-            .unwrap_or_default()
+        accepted.served(serves_actions(cell.owner().model()))
     };
+    let Ok(candidate) = served else {
+        return Ok(());
+    };
+    loop {
+        let more = host.cell()?.owner().read_saves_ahead(&candidate);
+        if !more.is_ok_and(|more| more) {
+            break;
+        }
+        host.let_waiting_requests_in();
+    }
+    let unread = host.cell()?.owner().unread_definitions(&candidate);
+    let unread = unread.unwrap_or_default();
     for version in unread {
         host.let_waiting_requests_in();
         let read = host.cell()?.owner().read_definitions_ahead(version);
