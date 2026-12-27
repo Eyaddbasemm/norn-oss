@@ -118,7 +118,6 @@ durable = [
 "apps/studio/worker" = "ui"
 "packages/norn-sdk/src" = "delivery"
 "packages/norn-sdk/src/perform.ts" = "external"
-"packages/norn-sdk/src/session.ts" = "ui"
 "packages/norn-reconcile/src" = "ui"
 "packages/norn-reconcile/src/retry.ts" = "external"
 "registry/catalog.json" = "source"
