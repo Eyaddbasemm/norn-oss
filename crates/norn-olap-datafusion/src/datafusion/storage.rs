@@ -1282,15 +1282,17 @@ mod scan_tests {
     use crate::datafusion::{Cancellation, Settings, TenantId};
     use datafusion::arrow::array::ArrayRef;
 
-    fn fixture() -> (tempfile::TempDir, Engine, DataFrame) {
-        let root = tempfile::tempdir().unwrap();
+    type TestResult<T = ()> = Result<T, String>;
+
+    fn fixture() -> TestResult<(tempfile::TempDir, Engine, DataFrame)> {
+        let root = tempfile::tempdir().map_err(|err| err.to_string())?;
         let engine = Engine::new(Settings {
             root: root.path().to_owned(),
             memory_limit: "1MiB".to_owned(),
             threads: 1,
         })
-        .unwrap();
-        let tenant = TenantId::try_from("a".repeat(64)).unwrap();
+        .map_err(|err| err.to_string())?;
+        let tenant = TenantId::try_from("a".repeat(64))?;
         let frame = engine
             .with(&tenant, |t| {
                 assert!(Arc::ptr_eq(
@@ -1299,7 +1301,8 @@ mod scan_tests {
                 ));
                 let file = t.objects().join("rows.parquet");
                 let values: ArrayRef = Arc::new(UInt64Array::from_iter_values(0..4096));
-                let batch = RecordBatch::try_from_iter([("id", values)]).unwrap();
+                let batch = RecordBatch::try_from_iter([("id", values)])
+                    .map_err(|err| engine_error(err.to_string()))?;
                 let mut sink = Sink::create(&file, &batch.schema())?;
                 sink.write(&batch)?;
                 assert_eq!(sink.finish()?, 4096);
@@ -1309,23 +1312,23 @@ mod scan_tests {
                     Some(vec!["id".to_owned()]),
                 ))
             })
-            .unwrap();
-        (root, engine, frame)
+            .map_err(|err| format!("{err:?}"))?;
+        Ok((root, engine, frame))
     }
 
-    fn ids(batch: &RecordBatch) -> &[u64] {
-        batch
+    fn ids(batch: &RecordBatch) -> TestResult<&[u64]> {
+        Ok(batch
             .column(0)
             .as_any()
             .downcast_ref::<UInt64Array>()
-            .unwrap()
-            .values()
+            .ok_or_else(|| "expected u64 id column".to_owned())?
+            .values())
     }
 
     #[tokio::test]
-    async fn nested_runtime_scans_reuse_the_worker_pool() {
-        let (_root, engine, _frame) = fixture();
-        let tenant = TenantId::try_from("a".repeat(64)).unwrap();
+    async fn nested_runtime_scans_reuse_the_worker_pool() -> TestResult {
+        let (_root, engine, _frame) = fixture()?;
+        let tenant = TenantId::try_from("a".repeat(64))?;
         let rows = engine
             .with(&tenant, |t| {
                 super::scan_files(
@@ -1346,32 +1349,42 @@ mod scan_tests {
                     },
                 )
             })
-            .unwrap();
+            .map_err(|err| format!("{err:?}"))?;
         assert_eq!(rows, 4096);
         assert_eq!(engine.admission.pool().reserved(), 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn parquet_fold_matches_materialized_rows_with_one_batch_of_headroom() {
-        let (_root, engine, frame) = fixture();
+    async fn parquet_fold_matches_materialized_rows_with_one_batch_of_headroom() -> TestResult {
+        let (_root, engine, frame) = fixture()?;
         let admission = &engine.admission;
         let pool = admission.pool();
-        let materialized = scan_parquet(frame.clone(), admission).await.unwrap();
+        let materialized = scan_parquet(frame.clone(), admission)
+            .await
+            .map_err(|err| format!("{err:?}"))?;
         assert!(materialized.batches.len() > 1);
         let sizes = materialized
             .batches
             .iter()
             .map(RecordBatch::get_array_memory_size);
-        let peak = sizes.clone().max().unwrap();
+        let peak = sizes
+            .clone()
+            .max()
+            .ok_or_else(|| "missing batch peak".to_owned())?;
         let total: usize = sizes.sum();
         assert_eq!(pool.reserved(), total);
-        let expected: Vec<u64> = materialized.batches.iter().flat_map(ids).copied().collect();
+        let mut expected = Vec::new();
+        for batch in &materialized.batches {
+            expected.extend_from_slice(ids(batch)?);
+        }
         assert_eq!(expected, (7..4096).collect::<Vec<u64>>());
         drop(materialized);
         assert_eq!(pool.reserved(), 0);
 
         let pad = admission.lease("other work");
-        pad.try_grow(engine.memory.saturating_sub(peak)).unwrap();
+        pad.try_grow(engine.memory.saturating_sub(peak))
+            .map_err(|err| err.to_string())?;
         assert!(
             matches!(scan_parquet(frame.clone(), admission).await, Err(err) if err.code == EXHAUSTED)
         );
@@ -1382,19 +1395,21 @@ mod scan_tests {
                 pool.reserved().saturating_sub(pad.size()),
                 rec.get_array_memory_size()
             );
-            actual.extend_from_slice(ids(rec));
+            let slice = ids(rec).map_err(engine_error)?;
+            actual.extend_from_slice(slice);
             Ok(())
         })
         .await
-        .unwrap();
+        .map_err(|err| format!("{err:?}"))?;
         assert_eq!(actual, expected);
         drop(pad);
         assert_eq!(pool.reserved(), 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn visitor_error_and_cancellation_release_charged_batches() {
-        let (_root, engine, frame) = fixture();
+    async fn visitor_error_and_cancellation_release_charged_batches() -> TestResult {
+        let (_root, engine, frame) = fixture()?;
         let admission = &engine.admission;
         let pool = admission.pool();
         let failed = scan_parquet_fold(frame.clone(), admission, |_rec| {
@@ -1418,5 +1433,6 @@ mod scan_tests {
         });
         assert!(matches!(cancelled, Err(err) if err.code == "analytics.busy"));
         assert_eq!(pool.reserved(), 0);
+        Ok(())
     }
 }

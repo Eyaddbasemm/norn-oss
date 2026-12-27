@@ -1592,7 +1592,10 @@ fn remote_runtime_disables_default_spill() -> TestResult {
     let runtime = super::executor::query_runtime(&pool)?;
     assert!(!runtime.disk_manager.tmp_files_enabled());
     assert!(runtime.disk_manager.create_tmp_file("remote sort").is_err());
-    assert!(runtime.disk_manager.temp_dir_paths().is_empty());
+    assert_eq!(
+        runtime.disk_manager.temp_dir_paths(),
+        Vec::<std::path::PathBuf>::new()
+    );
     Ok(())
 }
 
