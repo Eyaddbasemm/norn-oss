@@ -143,6 +143,31 @@ fn definitions(course: &Course) -> Result<Vec<Value>, Failure> {
     Ok(documents)
 }
 
+fn named(documents: &mut [Value]) -> Result<(), Failure> {
+    let text = json!({"type": "string"});
+    let ids = found(documents, LOOK, "/payload/inputSchema/properties/ids")?;
+    ids["required"] = json!(["bay", "case", "slot"]);
+    ids["properties"] = json!({"bay": text, "case": text, "slot": text});
+    let action = found(documents, LOOK, &format!("{FORM}/action"))?;
+    action["contract"]["bindings"] = json!([
+        {"mode": "pin", "name": "case", "objectType": CASE},
+        {"mode": "pin", "name": "bay", "objectType": BAY},
+        {"mode": "pin", "name": "slot", "objectType": SLOT}
+    ]);
+    let slice = json!([
+        {"key": "triggerObject", "name": "case", "objectType": CASE},
+        {"key": {"link": {"from": "case", "link": "bay"}}, "name": "bay", "objectType": BAY},
+        {"key": {"link": {"from": "bay", "link": "slot"}}, "name": "slot", "objectType": SLOT}
+    ]);
+    action["slice"] = slice.clone();
+    for list in ["writes", "preconditions"] {
+        for stated in action[list].as_array_mut().into_iter().flatten() {
+            stated["rule"]["slice"] = slice.clone();
+        }
+    }
+    Ok(())
+}
+
 fn shaped(mut asked: Vec<Value>, course: &Course) -> Result<Asked, Failure> {
     if course.has(Step::Released) {
         let rules = found(&mut asked, "yard.desk.policy", "/payload/rules")?;
@@ -164,27 +189,7 @@ fn shaped(mut asked: Vec<Value>, course: &Course) -> Result<Asked, Failure> {
         body["result"] = json!(4);
     }
     if course.has(Step::Found) {
-        let text = json!({"type": "string"});
-        let ids = found(&mut asked, LOOK, "/payload/inputSchema/properties/ids")?;
-        ids["required"] = json!(["bay", "case", "slot"]);
-        ids["properties"] = json!({"bay": text, "case": text, "slot": text});
-        let action = found(&mut asked, LOOK, &format!("{FORM}/action"))?;
-        action["contract"]["bindings"] = json!([
-            {"mode": "pin", "name": "case", "objectType": CASE},
-            {"mode": "pin", "name": "bay", "objectType": BAY},
-            {"mode": "pin", "name": "slot", "objectType": SLOT}
-        ]);
-        let slice = json!([
-            {"key": "triggerObject", "name": "case", "objectType": CASE},
-            {"key": {"link": {"from": "case", "link": "bay"}}, "name": "bay", "objectType": BAY},
-            {"key": {"link": {"from": "bay", "link": "slot"}}, "name": "slot", "objectType": SLOT}
-        ]);
-        action["slice"] = slice.clone();
-        for list in ["writes", "preconditions"] {
-            for stated in action[list].as_array_mut().into_iter().flatten() {
-                stated["rule"]["slice"] = slice.clone();
-            }
-        }
+        named(&mut asked)?;
     }
     Asked::of(&asked)
 }
@@ -403,6 +408,9 @@ fn check(course: &Course) -> Result<(), Failure> {
     for at in ["/payload/objectType".to_owned(), format!("{FORM}/object")] {
         found(&mut documents, "yard.Purse.entity", &at)?["markings"] = json!([OTHER]);
     }
+    if course.has(Step::Found) {
+        named(&mut documents)?;
+    }
     let ends = [End::Filled, End::Filled];
     asked_with(&ends, (&plain, &documents), |yard| {
         let about = if course.has(Step::Narrower) {
@@ -430,12 +438,10 @@ fn check(course: &Course) -> Result<(), Failure> {
         )?;
         let first = BTreeSet::from([MARKING.to_owned()]);
         assert_eq!(now(yard, &accepts, &listed)?, first);
-        assert!(
-            yard.shown()?
-                .iter()
-                .skip(2)
-                .all(|kept| kept.as_ref() == Some(&first))
-        );
+        let shown = yard.shown()?;
+        let kept: Vec<_> = shown.iter().skip(2).collect();
+        let wanted = Some(first);
+        assert_eq!(kept, [&wanted, &wanted], "{:?}", course.0);
         changed(yard, course, &about)?;
         let found = now(yard, &accepts, &listed)?;
         assert_eq!(found.contains(OTHER), course.closes(), "{found:?}");
