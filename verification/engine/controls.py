@@ -892,6 +892,30 @@ def batch_material():
             "rejected_mutants": rejected}, mutations, examples
 
 
+def resolve_norn_cell_library(stdout):
+    library = None
+    directories = set()
+    for line in stdout.splitlines():
+        record = json.loads(line)
+        if record.get("reason") != "compiler-artifact":
+            continue
+        for filename in record["filenames"]:
+            path = Path(filename)
+            if path.suffix not in {".rlib", ".rmeta", ".so"}:
+                continue
+            directories.add(path.parent)
+            if (path.parent / "deps").is_dir():
+                directories.add(path.parent / "deps")
+            if record["target"]["name"] in {"norn-cell", "norn_cell"} and path.suffix == ".rlib":
+                if library is not None and not library.samefile(path):
+                    raise ValueError(f"ambiguous norn_cell artifacts: {library}, {path}")
+                library = path.resolve(strict=True)
+    if library is None:
+        raise ValueError("missing norn_cell rlib artifact")
+    search = [arg for directory in sorted(directories) for arg in ("-L", f"dependency={directory}")]
+    return library, search
+
+
 def check_batch_runtime(work):
     evidence, mutations, examples = batch_material()
     work.mkdir()
@@ -912,26 +936,7 @@ def check_batch_runtime(work):
          "--message-format=json-render-diagnostics"],
         cwd=work, env=env, check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
     )
-    library = None
-    directories = set()
-    for line in build.stdout.splitlines():
-        record = json.loads(line)
-        if record.get("reason") != "compiler-artifact":
-            continue
-        for filename in record["filenames"]:
-            path = Path(filename)
-            if path.suffix not in {".rlib", ".rmeta", ".so"}:
-                continue
-            directories.add(path.parent)
-            if (path.parent / "deps").is_dir():
-                directories.add(path.parent / "deps")
-            if record["target"]["name"] in {"norn-cell", "norn_cell"} and path.suffix == ".rlib":
-                if library is not None and not library.samefile(path):
-                    raise ValueError(f"ambiguous norn_cell artifacts: {library}, {path}")
-                library = path.resolve(strict=True)
-    if library is None:
-        raise ValueError("missing norn_cell rlib artifact")
-    search = [arg for directory in sorted(directories) for arg in ("-L", f"dependency={directory}")]
+    library, search = resolve_norn_cell_library(build.stdout)
     for code, example in examples:
         probe = subprocess.run(["rustc", "--edition=2024", "--crate-type=lib", "--emit=metadata",
                                 *search, "--extern", f"norn_cell={library}", "-"],
