@@ -11,13 +11,14 @@ use std::path::Path;
 use hegel::generators as gs;
 use norn_api::policy::LocalActor;
 use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest};
-use norn_cell::engine::{NativeEngine, SqlEngine as _};
+use norn_cell::engine::{NativeEngine, SqlEngine};
 use norn_cell::{CommitBatch, FactWriteRow, LinkChange, MAIN_WORLD, MarkingReveal, StoreOptions};
 use serde_json::{Value, json};
 
 use crate::carried_markings::{Failure, filled, holds, kept, opened, settled};
 use crate::cell_fixture::{demo_scope, put_row, writes};
 use crate::query_support::governed::commit_owned;
+use crate::store_answers::faulty;
 
 const FIRST: &str = "sample.first";
 const SECOND: &str = "sample.second";
@@ -560,8 +561,8 @@ fn damage(stored: &Path, (at, version): (usize, u64)) -> Result<(), Failure> {
     Ok(())
 }
 
-fn listed(
-    runtime: &CellRuntime<NativeEngine>,
+fn listed<E: SqlEngine>(
+    runtime: &CellRuntime<E>,
     (role, roles): (&str, &[&str]),
     asked: &str,
 ) -> Result<(Vec<Value>, Option<String>), Failure> {
@@ -1049,5 +1050,68 @@ fn a_marked_action_record_hides_only_its_name_from_those_it_is_closed_to(tc: heg
         only_hidden_names_are_missing((&steps, opening), limit).map_err(|error| error.to_string()),
         Ok(()),
         "{limit} {steps:?}"
+    );
+}
+
+fn a_failed_read_closes_one_entry(steps: &[(u64, Step)]) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("feed.sqlite");
+    drop(lived(&stored, steps, true)?);
+    let reader = READERS[2];
+    let (whole, _) = listed(&opened(&stored, &[])?, reader, "&limit=100")?;
+    let mut closed = BTreeSet::new();
+    for step in 0..1_000 {
+        let (runtime, faults) = faulty(&stored)?;
+        faults.action_markings.set(Some(step));
+        let found = listed(&runtime, reader, "&limit=100");
+        if faults.action_markings.take().is_some() {
+            assert_eq!(found?.0, whole);
+            assert!(!closed.is_empty(), "no answer was closed");
+            return Ok(());
+        }
+        let Ok((found, _)) = found else { continue };
+        if found.is_empty() {
+            continue;
+        }
+        assert_eq!(found.len(), whole.len());
+        let mut changed = Vec::new();
+        for (at, (found, whole)) in found.iter().zip(&whole).enumerate() {
+            if found != whole {
+                let mut expected = whole.clone();
+                assert_eq!(expected["change"]["attribution"], "recorded");
+                expected["change"]["attribution"] = json!("unclear");
+                expected["change"]["actions"] = json!([]);
+                assert_eq!(*found, expected);
+                changed.push(at);
+            }
+        }
+        assert!(changed.len() < 2, "{step}: {changed:?}");
+        closed.extend(changed);
+    }
+    Err("more than 1,000 reads".into())
+}
+
+#[hegel::test(crate::hegel_cases(16))]
+fn a_failed_read_of_an_action_record_is_not_remembered(tc: hegel::TestCase) {
+    let steps: Vec<(u64, Step)> = (0..tc.draw(crate::ints(1_usize, 3)))
+        .map(|_| {
+            let first = tc.draw(crate::ints(0_usize, 4));
+            let more = tc.draw(crate::ints(1_usize, 2));
+            let rows = (first..=first.saturating_add(more))
+                .map(|at| (at, tc.draw(crate::ints(0_u8, 2)), Some(1)))
+                .collect();
+            let beside = Beside {
+                label: tc.draw(gs::sampled_from(vec![None, Some(FIRST), Some(SECOND)])),
+                link: false,
+            };
+            let by = tc.draw(gs::sampled_from(vec!["kim", "lee"]));
+            let days = tc.draw(crate::ints(0_u64, 1));
+            (days, Step::Save(rows, Some(by), beside))
+        })
+        .collect();
+    assert_eq!(
+        a_failed_read_closes_one_entry(&steps).map_err(|error| error.to_string()),
+        Ok(()),
+        "{steps:?}"
     );
 }
