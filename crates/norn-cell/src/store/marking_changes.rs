@@ -5,9 +5,9 @@ use std::sync::Arc;
 use super::{HostStore, InstalledDefinitionSet};
 use crate::engine::{SqlEngine, SqlRow, SqlValue, params};
 use crate::error::CellError;
-use crate::model::Model;
-use crate::read::{HostReader, definition_by_version, to_i64, to_u64};
-use crate::system::{FACT_VALUES, LINK_VERSIONS, MARKING_OCCURRENCE, VERSIONS};
+use crate::model::{MarkedObjects, Model};
+use crate::read::{HostReader, to_i64, to_u64};
+use crate::system::{DEFINITION_VERSION, FACT_VALUES, LINK_VERSIONS, MARKING_OCCURRENCE, VERSIONS};
 use norn_projections::sqlite_ddl::{
     ID_COLUMN, SOURCE_COLUMN, TARGET_COLUMN, TYPE_COLUMN, WORLD_COLUMN, quote_identifier,
 };
@@ -83,17 +83,16 @@ impl EarlierMarkings {
     }
 }
 
-fn marked_types(model: &Model) -> Result<MarkedTypes, CellError> {
+fn marked_types(objects: &MarkedObjects) -> MarkedTypes {
     let mut found = MarkedTypes::new();
-    for object in model.object_types() {
-        let name = object.name.as_str();
+    for (name, stated) in objects.definition_markings() {
         let mut places = MarkedPlaces::new();
-        for (place, markings) in model.definition_markings(name)? {
+        for (place, markings) in stated {
             if !markings.is_empty() {
                 let markings = markings
                     .into_iter()
                     .map(|marking| {
-                        let loose = model.is_loose_marking(name, &place, &marking);
+                        let loose = objects.is_loose_marking(name, &place, &marking);
                         (marking, loose)
                     })
                     .collect();
@@ -104,7 +103,23 @@ fn marked_types(model: &Model) -> Result<MarkedTypes, CellError> {
             found.insert(name.to_owned(), Arc::new(places));
         }
     }
-    Ok(found)
+    found
+}
+
+fn installing_commit<E: SqlEngine>(engine: &E, version: u64) -> Result<Option<u64>, CellError> {
+    let newest = crate::export_journal::head_hash(engine)?.map_or(0, |(commit_seq, _)| commit_seq);
+    let newest = to_i64(newest, "commit_seq")?;
+    engine
+        .query_optional(
+            &format!(r#"SELECT "commit_seq" FROM "{DEFINITION_VERSION}" WHERE "version"=?1"#),
+            params![to_i64(version, "definitions version")?],
+            |row| row.get::<i64>(0),
+        )?
+        .map(|stored| {
+            crate::history_selection::decode_high_water(Some(stored), newest)
+                .ok_or(CellError::OutOfRange("definitions commit_seq"))
+        })
+        .transpose()
 }
 
 fn stated_in<E: SqlEngine>(
@@ -119,9 +134,8 @@ fn stated_in<E: SqlEngine>(
         seq,
         reason: reason.to_owned(),
     };
-    let commit_seq = definition_by_version(engine, version)?
-        .ok_or_else(|| corrupt(version, "installed definitions version is missing"))?
-        .commit_seq;
+    let commit_seq = installing_commit(engine, version)?
+        .ok_or_else(|| corrupt(version, "installed definitions version is missing"))?;
     let install = crate::export_journal::read_record(engine, commit_seq)?
         .and_then(|record| record.definition_install)
         .filter(|install| install.installed.version == version)
@@ -131,7 +145,7 @@ fn stated_in<E: SqlEngine>(
                 "installed definitions version has no typed export record",
             )
         })?;
-    let marked = marked_types(&Model::from_retained_install(&install)?)?;
+    let marked = marked_types(&MarkedObjects::of_retained_install(&install)?);
     let found = EarlierVersion {
         commit_seq,
         receipt_sha256: install.installed.receipt_sha256,
@@ -356,7 +370,7 @@ fn lost_markings<E: SqlEngine>(
         && let Some(record) = crate::export_journal::read_record(engine, 1)?
         && let Some(initial) = record.initial_model.as_ref()
     {
-        let before = marked_types(&Model::from_initial_snapshot(initial)?)?;
+        let before = marked_types(&MarkedObjects::of_initial_snapshot(initial)?);
         lost.note(&before, (candidate, &now), until);
     }
     Ok(lost.with_records(&first))
