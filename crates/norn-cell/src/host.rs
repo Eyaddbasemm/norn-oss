@@ -234,6 +234,29 @@ impl<E, C, I, S: SqlEngine> SqliteCell<E, C, I, S> {
         self.record_reveal(&format!("reveal::{head}"), reveal)
     }
 
+    pub fn record_opened_reports(
+        &mut self,
+        idempotency_key: &str,
+        opened: &crate::store::OpenedReports,
+    ) -> Result<CommitOutcome, CellError> {
+        let first = self
+            .store
+            .read()
+            .receipt_by_idempotency_key(MAIN_WORLD, idempotency_key)?
+            .is_none();
+        let key = if first {
+            idempotency_key.to_owned()
+        } else {
+            let (_, head) = self.store.read().ledger_tail()?;
+            format!("reports::{head}")
+        };
+        let opened = crate::store::OpenedReports {
+            revealed_at: self.now.as_millis(),
+            ..opened.clone()
+        };
+        self.record_privacy_event(&key, opened.ledger_event()?)
+    }
+
     pub fn record_refused_acceptance(
         &mut self,
         attempt: &str,
@@ -1299,6 +1322,9 @@ where
     fn link_markings(&self, key: &LinkKey) -> Result<LinkMarkingsLookup, CellError> {
         crate::link_lineage::link_markings_for_key(&self.store.read(), key)
             .map(|m| m.map_or(LinkMarkingsLookup::Unavailable, LinkMarkingsLookup::Known))
+    }
+    fn refuses_for_good(&self, error: &CellError) -> bool {
+        error.refuses_for_good()
     }
 
     fn commit(

@@ -12,6 +12,7 @@ import {
   type RefusalCategory,
   type RunProof,
   type Settlement,
+  type SubmitOptions,
   type SubmitResult,
   maskedValue,
   revealed,
@@ -239,6 +240,27 @@ export type ViewKey<Row> = {
   [K in TextColumn<Row>]: Readonly<Pick<Row, K> & Partial<Pick<Row, TextColumn<Row>>>>
 }[TextColumn<Row>]
 
+/** Required fields: `read`. Optional fields: `key`. */
+export interface ViewToReveal<Row> {
+  readonly read: ViewRead<string, Row>
+  readonly key?: ViewKey<Row>
+}
+
+/** Required fields: `purpose`, `idempotencyKey`. */
+export interface RevealReason {
+  readonly purpose: string
+  readonly idempotencyKey: string
+}
+
+export type RevealedViews<Rows extends ReadonlyArray<unknown>> =
+  | {
+      readonly ok: true
+      readonly rows: { readonly [Index in keyof Rows]: ReadonlyArray<Rows[Index]> }
+      readonly snapshotVersion: number
+      readonly receiptHash: string
+    }
+  | { readonly ok: false; readonly refusal: Refusal }
+
 const textKey = (key: unknown): key is Readonly<Record<string, string>> =>
   isRecord(key) && Object.keys(key).length > 0 && Object.values(key).every(value => typeof value === "string")
 
@@ -454,7 +476,7 @@ export interface PreparedIntent<Id extends string> {
   readonly body: string
 }
 
-/** Required fields: `planCapacity`, `watchCapacity`, `checkCapacity`, `review`, `openReview`, `accept`, `watchObject`, `prepare`, `submit`, `useNornAction`, `check`, `retry`, `useNornObject`, `list`, `lookupView`, `view`, `invalidate`, `subscribe`. */
+/** Required fields: `planCapacity`, `watchCapacity`, `checkCapacity`, `review`, `openReview`, `accept`, `watchObject`, `prepare`, `submit`, `useNornAction`, `check`, `retry`, `useNornObject`, `list`, `lookupView`, `view`, `revealViews`, `invalidate`, `subscribe`. */
 export interface NornClient {
   readonly planCapacity: <Row>(view: ViewRead<string, Row>, goal: CapacityGoal<NoInfer<Row>>) => Promise<DecisionResult>
   readonly watchCapacity: <Row>(view: ViewRead<string, Row>, goal: CapacityGoal<NoInfer<Row>>, receive: (result: DecisionResult) => void) => () => void
@@ -470,7 +492,7 @@ export interface NornClient {
     action: ActionCaller<Id, In, Out>,
     call: In,
   ) => { readonly ok: true; readonly intent: PreparedIntent<Id> } | { readonly ok: false; readonly refusal: Refusal }
-  readonly submit: <Id extends string, In, Out>(action: ActionCaller<Id, In, Out>, intent: IntentId, input: In) => Promise<SubmitResult<Out>>
+  readonly submit: <Id extends string, In, Out>(action: ActionCaller<Id, In, Out>, intent: IntentId, input: In, options?: Pick<SubmitOptions, "openResult">) => Promise<SubmitResult<Out>>
   readonly useNornAction: <Id extends string, In, Out>(action: ActionCaller<Id, In, Out>, call?: In) => ActionHookState<In, Out, Id>
   readonly check: <Id extends string, In, Out>(action: ActionCaller<Id, In, Out>, call: In) => Promise<ActionHookState<In, Out, Id>>
   readonly retry: <Id extends string, In, Out>(action: ActionCaller<Id, In, Out>, call: In) => Promise<ActionHookState<In, Out, Id>>
@@ -485,6 +507,9 @@ export interface NornClient {
   readonly view: <Id extends string, Row>(
     read: ViewRead<Id, Row>,
   ) => Promise<{ readonly ok: true; readonly rows: ReadonlyArray<Row> } | { readonly ok: false; readonly refusal: Refusal }>
+  readonly revealViews: <Rows extends ReadonlyArray<unknown>>(
+    views: { readonly [Index in keyof Rows]: ViewToReveal<Rows[Index]> }, reason: RevealReason,
+  ) => Promise<RevealedViews<Rows>>
   readonly invalidate: (scope?: InvalidateScope) => void
   readonly subscribe: (listener: () => void) => () => void
 }
@@ -519,6 +544,14 @@ const TOKEN_MARGIN_MS = 5_000
 
 const canonical = (value: unknown): string =>
   JSON.stringify(value, (_key, item: unknown) => (isRecord(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : item)) ?? "null"
+
+const unopened = (raw: unknown, viewId: string): Refusal | null => {
+  const names = field(raw, "withheld")
+  if (names === undefined || (Array.isArray(names) && names.length === 0)) return null
+  return field(raw, "revealable") === true
+    ? clientRefusal("view.reveal_required", `${viewId} has protected values; open it with revealViews and a reason`, "permission", false)
+    : clientRefusal("view.withheld", `${viewId} has values you may not see`, "permission", false)
+}
 
 const reason = (error: unknown): string => (error instanceof NornRequestError ? `${error.refusal.code}: ${error.message}` : String(error))
 
@@ -578,7 +611,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
   let nextIntent = 1
   const bound = new Map<string, string>()
   const routed = new Map<string, unknown>()
-  const frozenSubmitters = new WeakMap<object, (body: string, idempotencyKey: string) => Promise<SubmitResult<unknown>>>()
+  const frozenSubmitters = new WeakMap<object, (body: string, idempotencyKey: string, openResult?: string) => Promise<SubmitResult<unknown>>>()
   const bind = (idempotencyKey: string, actionId: string, body: string): Refusal | null => {
     const payload = `${actionId}\u0000${body}`
     const held = bound.get(idempotencyKey)
@@ -644,8 +677,9 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
   ): ActionHookState<In, Out, Id> => {
     const keys = new Map<string, string>()
     let recoveryKey: string | null = null
+    let recoveryOptions: SubmitOptions = {}
     const preview = mint<ActionHookState<In, Out, Id>["optimisticPreview"]>(local?.optimisticPreview ?? null)
-    const submitWire = (body: string, requestedKey?: string): Promise<SubmitResult<Out>> => Effect.runPromise(Effect.gen(function* (): Effect.fn.Return<SubmitResult<Out>> {
+    const submitWire = (body: string, requestedKey?: string, openResult?: string): Promise<SubmitResult<Out>> => Effect.runPromise(Effect.gen(function* (): Effect.fn.Return<SubmitResult<Out>> {
         if (body !== checkedBody) return { ok: false, status: "refused", refusal: stale() }
         const idempotencyKey =
           requestedKey ?? (checkedKey !== null && body === checkedBody ? checkedKey : (keys.get(body) ?? newKey()))
@@ -655,12 +689,16 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
         if (local !== null && checks.get(key) === ticket) settleAction(key, action.actionId, state, { status: "pending", idempotencyKey })
         const frozenValue: unknown = JSON.parse(body)
         const wireBody = local !== null ? { ...mint<object>(frozenValue), idempotencyKey } : frozenValue
+        const sendOptions = { idempotencyKey, ...(openResult === undefined ? {} : { openResult }) }
         const submitted = yield* Effect.option(Effect.tryPromise(() =>
-          selection === undefined ? transport.submit(action.actionId, wireBody, { idempotencyKey }) :
-            transport.applyCapacity!(action.actionId, wireBody, { idempotencyKey }, selection)))
+          selection === undefined ? transport.submit(action.actionId, wireBody, sendOptions) :
+            transport.applyCapacity!(action.actionId, wireBody, sendOptions, selection)))
         const result = Option.isSome(submitted) ? mint<SubmitResult<Out>>(submitted.value) : null
         if (result === null || (!result.ok && result.refusal.code === "norn.submit.unknown")) {
-          if (selection) recoveryKey = idempotencyKey
+          if (selection) {
+            recoveryKey = idempotencyKey
+            recoveryOptions = sendOptions
+          }
           const unknown = result?.refusal ?? clientRefusal("norn.submit.unknown", UNKNOWN, "internal")
           if (local !== null && checks.get(key) === ticket) settleAction(key, action.actionId, state, { status: "unknown", idempotencyKey, message: UNKNOWN })
           return { ok: false, status: "refused", refusal: unknown }
@@ -695,7 +733,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
         recoverReceipt: async (): Promise<SubmitResult<Out>> => {
           const idempotencyKey = recoveryKey
           if (!idempotencyKey || !checkedBody || !transport.applyCapacity) return { ok: false, status: "refused", refusal: stale() }
-          const recovered = await transport.applyCapacity(action.actionId, JSON.parse(checkedBody), { idempotencyKey },
+          const recovered = await transport.applyCapacity(action.actionId, JSON.parse(checkedBody), recoveryOptions,
             { ...selection, recoverOnly: true })
           if (recovered.ok) {
             recoveryKey = null
@@ -708,7 +746,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
         if (recoveryKey !== null || checks.get(key) !== ticket || proof !== state.proof) return Effect.succeed<SubmitResult<Out>>({ ok: false, status: "refused", refusal: stale() })
         const encoded = action.encode(input)
         if (!encoded.ok) return Effect.succeed<SubmitResult<Out>>({ ok: false, status: "refused", refusal: invalidInput(encoded) })
-        return Effect.promise(() => submitWire(canonical(encoded.value), submitOptions?.idempotencyKey))
+        return Effect.promise(() => submitWire(canonical(encoded.value), submitOptions?.idempotencyKey, submitOptions?.openResult))
       })),
       maskedFields: local?.maskedFields ?? [],
       revealPrompt: local?.revealPrompt ?? null,
@@ -756,7 +794,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
     intents.set(intentId, { actionId: action.actionId, body, idempotencyKey })
     return { ok: true, intent: Object.freeze({ intentId, actionId: action.actionId, idempotencyKey, body }) }
   }
-  const submit: NornClient["submit"] = <Id extends string, In, Out>(action: ActionCaller<Id, In, Out>, intentId: IntentId, input: In): Promise<SubmitResult<Out>> => Effect.runPromise(Effect.gen(function* (): Effect.fn.Return<SubmitResult<Out>> {
+  const submit: NornClient["submit"] = <Id extends string, In, Out>(action: ActionCaller<Id, In, Out>, intentId: IntentId, input: In, options?: Pick<SubmitOptions, "openResult">): Promise<SubmitResult<Out>> => Effect.runPromise(Effect.gen(function* (): Effect.fn.Return<SubmitResult<Out>> {
       const intent = intents.get(intentId)
       if (intent === undefined || intent.actionId !== action.actionId) {
         return { ok: false, status: "refused", refusal: clientRefusal("norn.intent.unknown", `${intentId} is not a prepared ${action.actionId} intent`, "invalid", false) }
@@ -772,8 +810,8 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
       const submitFrozen = frozenSubmitters.get(state)
       const result =
         submitFrozen !== undefined
-          ? mint<SubmitResult<Out>>(yield* Effect.promise(() => submitFrozen(intent.body, intent.idempotencyKey)))
-          : yield* Effect.promise(() => state.submit(input, state.proof, { idempotencyKey: intent.idempotencyKey }))
+          ? mint<SubmitResult<Out>>(yield* Effect.promise(() => submitFrozen(intent.body, intent.idempotencyKey, options?.openResult)))
+          : yield* Effect.promise(() => state.submit(input, state.proof, { ...options, idempotencyKey: intent.idempotencyKey }))
       if (result.ok || (result.status === "refused" && result.refusal.code === "norn.submit.unknown")) routed.set(intentId, state)
       return result
   }))
@@ -880,6 +918,8 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
     const rows = field(raw, "rows")
     if (field(raw, "viewId") !== read.viewId || field(raw, "limit") !== 1 || typeof version !== "number" ||
       !Number.isSafeInteger(version) || version < 0 || !Array.isArray(rows) || rows.length > 1) return malformed()
+    const closed = unopened(raw, read.viewId)
+    if (closed !== null) return { ok: false as const, refusal: closed }
     if (rows.length === 0) return { ok: true as const, row: null, snapshotVersion: version }
     const row: unknown = rows[0]
     if (!Object.entries(selected).every(([name, value]) => field(row, name) === value)) return malformed()
@@ -897,6 +937,8 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
       const raw = response.success
       const listed = isRecord(raw) && raw["viewId"] === read.viewId ? raw["rows"] : null
       if (!Array.isArray(listed) || listed.length > read.limit) return { ok: false as const, refusal: clientRefusal("transport.malformed_view", `the rows of ${read.viewId} did not decode`, "internal", false) }
+      const closed = unopened(raw, read.viewId)
+      if (closed !== null) return { ok: false as const, refusal: closed }
       const rows: Array<Row> = []
       for (const [index, item] of listed.entries()) {
         const decoded = read.decode(item)
@@ -904,6 +946,50 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
         rows.push(decoded.value)
       }
       return { ok: true as const, rows }
+  }))
+  const revealViews: NornClient["revealViews"] = <Rows extends ReadonlyArray<unknown>>(
+    views: { readonly [Index in keyof Rows]: ViewToReveal<Rows[Index]> }, { purpose, idempotencyKey }: RevealReason,
+  ) => Effect.runPromise(Effect.gen(function* (): Effect.fn.Return<RevealedViews<Rows>> {
+    const reveal = transport.revealViews
+    if (reveal === undefined) return { ok: false, refusal: clientRefusal("transport.view_unsupported", "this transport cannot open views", "internal", false) }
+    const asked: ReadonlyArray<{ readonly read: ViewRead<string, unknown>; readonly key?: unknown }> = views
+    const keys = asked.map(({ key }) => key === undefined ? null : Object.freeze(isRecord(key) ? { ...key } : {}))
+    if (!keys.every(key => key === null || textKey(key))) return { ok: false, refusal: clientRefusal("view.key_invalid", "expected a nonempty text key", "invalid", false) }
+    const request = {
+      views: asked.map(({ read }, index) => {
+        const key = keys[index]
+        return textKey(key) ? { viewId: read.viewId, key } : { viewId: read.viewId, limit: read.limit }
+      }),
+      purpose, idempotencyKey,
+    }
+    const answer = yield* Effect.result(Effect.tryPromise(() => reveal.call(transport, request)))
+    if (Result.isFailure(answer)) {
+      const error = answer.failure.cause
+      return { ok: false, refusal: error instanceof NornRequestError ? error.refusal : clientRefusal("transport.unreachable", reason(error), "internal") }
+    }
+    const malformed: RevealedViews<Rows> = { ok: false, refusal: clientRefusal("transport.malformed_view", "the opened views did not decode", "internal", false) }
+    const raw = answer.success
+    const version = field(raw, "snapshotVersion")
+    const receiptHash = field(field(raw, "receipt"), "receiptHash")
+    const opened = field(raw, "views")
+    if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 0 || typeof receiptHash !== "string" ||
+      receiptHash.length === 0 || !Array.isArray(opened) || opened.length !== asked.length) return malformed
+    const all: Array<ReadonlyArray<unknown>> = []
+    for (const [index, { read }] of asked.entries()) {
+      const key = keys[index] ?? null
+      const one: unknown = opened[index]
+      const listed = field(one, "rows")
+      if (field(one, "viewId") !== read.viewId || field(one, "snapshotVersion") !== version ||
+        !Array.isArray(listed) || listed.length > (key === null ? read.limit : 1)) return malformed
+      const rows: Array<unknown> = []
+      for (const item of listed) {
+        const decoded = read.decode(item)
+        if (!decoded.ok || !Object.entries(key ?? {}).every(([name, value]) => field(item, name) === value)) return malformed
+        rows.push(decoded.value)
+      }
+      all.push(rows)
+    }
+    return { ok: true, rows: mint<{ readonly [Index in keyof Rows]: ReadonlyArray<Rows[Index]> }>(all), snapshotVersion: version, receiptHash }
   }))
   return {
     planCapacity: (view, goal) => planCapacity(transport, view, goal),
@@ -952,6 +1038,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
     list,
     view,
     lookupView,
+    revealViews,
     invalidate,
     subscribe: (listener) => {
       listeners.add(listener)
@@ -962,7 +1049,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
 
 export { reviewEvidence, openReview, acceptReview, historyFor, confirmedFacts, type ReviewedClaim, type OpenedReview, type ProtectedReview, type ReviewAnswer, type ReviewCommit } from "./review.ts"
 export { createHttpTransport, NornRequestError } from "./http.ts"
-export type { FetchLike, HttpTransportOptions, LiveSource, NornTransport, ObjectQueryWire } from "./http.ts"
+export type { FetchLike, HttpTransportOptions, LiveSource, NornTransport, ObjectQueryWire, RevealViewsWire } from "./http.ts"
 export { clientRefusal, decodeEnvelope, decodePage, decodePending, decodeReceipt, decodeRefusal } from "./wire.ts"
 export type { ActionReceipt, EnvelopePage, ObjectEnvelope, QueryTotal } from "./wire.ts"
 export type { MaskMode, Masked, MaskedField, PendingDecision, Refusal, RefusalCategory, SubmitOptions, SubmitResult } from "../v2/hooks.ts"

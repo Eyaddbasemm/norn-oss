@@ -4,10 +4,12 @@ use super::{
 };
 use crate::privacy::MarkingCatalog;
 use norn_ir::RuntimeValue;
+use norn_kernel::action_commit::v2_exec::SavedInputPolicy;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 const LIMIT: usize = 32;
@@ -324,11 +326,51 @@ pub(super) fn calendar_day(day: u64) -> Result<String, Refusal> {
     Ok(format!("{year:04}-{month:02}-{date:02}"))
 }
 
+#[derive(Default)]
+pub(super) struct ClosedOutcomes(RefCell<BTreeMap<u64, Option<Arc<SavedInputPolicy>>>>);
+
+impl ClosedOutcomes {
+    fn holds<E: SqlEngine>(
+        &self,
+        reader: &HostReader<'_, E>,
+        receipt: &norn_cell::Receipt,
+    ) -> Result<bool, Refusal> {
+        let calls: Vec<_> = receipt
+            .body
+            .written
+            .iter()
+            .filter(|write| write.object_type == norn_kernel::ACTION_CALL_TYPE)
+            .collect();
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        let version = receipt.body.definitions_version;
+        let known = self.0.borrow().get(&version).cloned();
+        let policy = if let Some(policy) = known {
+            policy
+        } else {
+            let policy = reader
+                .saved_input_policy(version)
+                .map_err(|_error| not_found())?;
+            self.0.borrow_mut().insert(version, policy.clone());
+            policy
+        };
+        Ok(calls.iter().any(|call| match &policy {
+            Some(policy) => call
+                .key
+                .split_once('/')
+                .is_none_or(|(action, _key)| policy.closes_outcome(action)),
+            None => crate::actions::confidential::keeps_markings(reader, &call.key, call.version),
+        }))
+    }
+}
+
 struct Seen {
     values: BTreeMap<String, RuntimeValue>,
     changes: FieldChanges,
     source: Option<FoundSource>,
     hidden: BTreeSet<String>,
+    closed: bool,
 }
 
 struct Entry {
@@ -336,6 +378,7 @@ struct Entry {
     source: Option<FoundSource>,
     changed: BTreeMap<String, Option<u64>>,
     veiled: bool,
+    closed: bool,
 }
 
 struct Walk {
@@ -388,6 +431,7 @@ impl Walk {
                 source: seen.source,
                 changed: BTreeMap::new(),
                 veiled,
+                closed: seen.closed,
             });
         }
         self.held
@@ -435,9 +479,13 @@ impl Entry {
         let Self {
             mut changes,
             source,
-            changed,
+            mut changed,
             veiled,
+            closed,
         } = self;
+        if closed {
+            changed.clear();
+        }
         if !every && changed.is_empty() && (veiled || partial) {
             return None;
         }
@@ -518,6 +566,7 @@ pub(super) struct History<'a, 's, E: SqlEngine> {
     pub(super) current: &'a ObjectRecord,
     pub(super) revealed: &'a BTreeSet<String>,
     pub(super) audits: bool,
+    pub(super) closed: &'a ClosedOutcomes,
 }
 
 impl<E: SqlEngine> History<'_, '_, E> {
@@ -546,6 +595,7 @@ impl<E: SqlEngine> History<'_, '_, E> {
                 return Ok(None);
             }
             let receipt = receipt.ok_or_else(not_found)?;
+            let closed = self.closed.holds(reader, &receipt)?;
             let source = if sources {
                 reported_source(self.settled, reader, &row, &receipt, self.revealed)?
             } else {
@@ -561,21 +611,23 @@ impl<E: SqlEngine> History<'_, '_, E> {
                 reported_source_hidden: false,
                 earlier: BTreeMap::new(),
             };
-            Ok(Some((row, changes, source, hidden)))
+            Ok(Some((row, changes, source, hidden, closed)))
         })?;
-        Ok(seen.and_then(|(row, changes, source, hidden)| {
+        Ok(seen.and_then(|(row, changes, source, hidden, closed)| {
             match hidden.filter(|_hidden| self.readable(&row)) {
                 Some(hidden) => Some(Seen {
                     values: row.values,
                     changes,
                     source,
                     hidden,
+                    closed,
                 }),
                 None => self.audits.then(|| Seen {
                     values: BTreeMap::new(),
                     changes,
                     source: None,
                     hidden: current.values.keys().cloned().collect(),
+                    closed,
                 }),
             }
         }))
@@ -675,6 +727,7 @@ pub fn get_object_lineage<E: SqlEngine>(
         Ok((row, revealed, protected))
     })?;
     let settled = Settled::new(host, access, &actor);
+    let closed = ClosedOutcomes::default();
     let history = History {
         host,
         access,
@@ -682,6 +735,7 @@ pub fn get_object_lineage<E: SqlEngine>(
         current: &current,
         revealed: &revealed,
         audits: false,
+        closed: &closed,
     };
     if !history.readable(&current) {
         return Err(not_found());
@@ -720,6 +774,15 @@ mod tests {
         base: u64,
         every: bool,
     ) -> Vec<(u64, Vec<String>)> {
+        shown_beside(history, protected, (base, every), None)
+    }
+
+    fn shown_beside(
+        history: &[Version],
+        protected: &BTreeSet<String>,
+        (base, every): (u64, bool),
+        closed: Option<u64>,
+    ) -> Vec<(u64, Vec<String>)> {
         let current: BTreeMap<String, RuntimeValue> = NAMES
             .map(|name| (name.to_owned(), RuntimeValue::Null))
             .into();
@@ -751,6 +814,7 @@ mod tests {
                     .filter(|(_, (_, hidden))| *opaque || *hidden)
                     .map(|(name, _)| (*name).to_owned())
                     .collect(),
+                closed: closed == Some(version),
             };
             found.extend(walk.older(version, (every || !opaque).then_some(seen)));
         }
@@ -809,6 +873,40 @@ mod tests {
             let listed = found.iter().any(|(version, _)| *version == newest);
             assert_eq!(listed, compared);
             assert_eq!(found.last().unwrap().0, 1);
+        }
+    }
+
+    #[hegel::test(crate::hegel_cases(256))]
+    fn a_closed_result_is_listed_the_same_whatever_it_was(tc: hegel::TestCase) {
+        let value = || gs::integers::<i64>().min_value(0).max_value(2);
+        let version = norn_testkit::hegel::tuples!(value(), value());
+        let drawn: Vec<(i64, i64)> = tc.draw(gs::vecs(version).min_size(2).max_size(LIMIT));
+        let last = u64::try_from(drawn.len()).unwrap_or(2);
+        let closed = tc.draw(gs::integers::<u64>().min_value(2).max_value(last));
+        let base = tc.draw(gs::integers::<u64>().max_value(last.saturating_sub(1)));
+        let raised = |by: i64| -> Vec<Version> {
+            (1_u64..)
+                .zip(&drawn)
+                .map(|(version, (left, right))| {
+                    let added = if version >= closed { by } else { 0 };
+                    let left = left.saturating_add(added);
+                    (false, [(left, false), (*right, false)])
+                })
+                .collect()
+        };
+        for protected in [BTreeSet::new(), BTreeSet::from(["right".to_owned()])] {
+            for every in [false, true] {
+                let told = |by| shown_beside(&raised(by), &protected, (base, every), Some(closed));
+                let found = told(0);
+                assert_eq!(found, told(7), "{drawn:?}");
+                let mut others = shown(&raised(0), &protected, base, every);
+                others.retain(|(version, _)| *version != closed);
+                let (own, listed): (Vec<_>, Vec<_>) = found
+                    .into_iter()
+                    .partition(|(version, _)| *version == closed);
+                assert_eq!(listed, others, "{drawn:?}");
+                assert!(own.iter().all(|(_, names)| names.is_empty()), "{drawn:?}");
+            }
         }
     }
 

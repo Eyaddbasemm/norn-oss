@@ -448,6 +448,18 @@ fn revealed_value_schema() -> utoipa::openapi::schema::Schema {
 
 pub const MAX_PURPOSE_CHARS: usize = 500;
 
+pub(crate) fn check_purpose(purpose: &str) -> Result<(), Refusal> {
+    if purpose.trim().is_empty()
+        || purpose.chars().count() > MAX_PURPOSE_CHARS
+        || purpose.chars().any(char::is_control)
+    {
+        return Err(Refusal::invalid(format!(
+            "purpose must be 1..={MAX_PURPOSE_CHARS} characters without control characters"
+        )));
+    }
+    Ok(())
+}
+
 fn reveal_denied() -> Refusal {
     Refusal::new(
         http::StatusCode::FORBIDDEN,
@@ -516,6 +528,7 @@ pub fn reveal<E: SqlEngine>(
     };
     let row = identity.with_values(values);
     let ids = markings
+        .by_field()
         .get(wanted.property)
         .cloned()
         .ok_or_else(crate::object_routes::not_found)?;
@@ -580,9 +593,7 @@ pub fn reveal<E: SqlEngine>(
 
 const REVEAL_ATTEMPTS: usize = 8;
 
-pub(crate) fn settled(
-    mut attempt: impl FnMut() -> Result<NornRevealed, Refusal>,
-) -> Result<NornRevealed, Refusal> {
+pub(crate) fn settled<T>(mut attempt: impl FnMut() -> Result<T, Refusal>) -> Result<T, Refusal> {
     let moved = crate::object_routes::snapshot_moved();
     for _ in 1..REVEAL_ATTEMPTS {
         match attempt() {
@@ -615,7 +626,7 @@ impl WantedReveal<'_> {
     }
 }
 
-fn reveal_conflict() -> Refusal {
+pub(crate) fn reveal_conflict() -> Refusal {
     Refusal::new(
         http::StatusCode::CONFLICT,
         "reveal.idempotency_conflict",
@@ -624,7 +635,7 @@ fn reveal_conflict() -> Refusal {
     )
 }
 
-fn recorded(outcome: CommitOutcome) -> Result<Receipt, Refusal> {
+pub(crate) fn recorded(outcome: CommitOutcome) -> Result<Receipt, Refusal> {
     match outcome {
         CommitOutcome::Committed(receipt) => Ok(receipt),
         CommitOutcome::Replayed(_) => Err(Refusal::host("the reveal was not recorded")),
