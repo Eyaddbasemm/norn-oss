@@ -653,6 +653,97 @@ fn linked(present: bool) -> LinkChange {
     }
 }
 
+fn reads_a_marking(stored: &Path, batch: &CommitBatch) -> Result<bool, Failure> {
+    let store = kept(stored)?;
+    let reader = store.read();
+    let marked = |(object_type, id): (&str, &str), whole: bool| -> Result<bool, Failure> {
+        let version = reader.version(MAIN_WORLD, object_type, id)?;
+        if version == 0 {
+            return Ok(false);
+        }
+        for version in [None, Some(version)] {
+            let (fields, own) = reader
+                .field_and_occurrence_markings(MAIN_WORLD, object_type, id, version)?
+                .ok_or("no saved version")?;
+            if !own.is_empty() || whole && fields.values().any(|labels| !labels.is_empty()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let written: Vec<_> = batch.writes.iter().map(FactWriteRow::target).collect();
+    let acts = written
+        .iter()
+        .any(|(object_type, _)| *object_type == norn_kernel::ACTION_CALL_TYPE);
+    for end in [LINKED.0, LINKED.1] {
+        if marked(end, false)? {
+            return Ok(true);
+        }
+    }
+    for record in written {
+        if acts && marked(record, true)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn link_is_open(stored: &Path, batch: &mut CommitBatch, present: bool) -> Result<bool, Failure> {
+    batch.links = vec![linked(present)];
+    if !reads_a_marking(stored, batch)? {
+        return Ok(true);
+    }
+    let refused = commit_owned(kept(stored)?, batch)
+        .err()
+        .ok_or("a link was saved from marked data")?
+        .to_string();
+    assert!(refused.ends_with(": ClassifiedLinkMutation"), "{refused}");
+    batch.links.clear();
+    Ok(false)
+}
+
+fn mark_the_action(stored: &Path, batch: &CommitBatch, label: &str) -> Result<(), Failure> {
+    let call = norn_kernel::ACTION_CALL_TYPE;
+    let mut written = batch.writes.iter().map(FactWriteRow::target);
+    let Some((_, key)) = written.find(|(object_type, _)| *object_type == call) else {
+        return Ok(());
+    };
+    let labels = || -> Result<BTreeSet<String>, Failure> {
+        let store = kept(stored)?;
+        let found = store
+            .read()
+            .fact_occurrence_markings(MAIN_WORLD, call, key, Some(1))?;
+        Ok(found.ok_or("the action is not saved")?)
+    };
+    let mut held = labels()?;
+    let first = i64::from(held.is_empty());
+    held.insert(label.to_owned());
+    let all = json!(held).to_string();
+    let engine = NativeEngine::open(stored, StoreOptions::default())?;
+    for (sql, value) in [
+        (
+            "INSERT OR IGNORE INTO _norn_marking_subject (world, object_type, id) SELECT world, object_type, id FROM _norn_marking_snapshot WHERE object_type=?1 AND id=?2 AND is_current=1 AND ?3<>''",
+            all.as_str().into(),
+        ),
+        (
+            "INSERT INTO _norn_marking_current (world, object_type, subject, property, version, markings) SELECT s.world, s.object_type, m.subject, '', s.version, ?3 FROM _norn_marking_snapshot AS s JOIN _norn_marking_subject AS m ON m.world=s.world AND m.object_type=s.object_type AND m.id=s.id WHERE s.object_type=?1 AND s.id=?2 AND s.is_current=1 ON CONFLICT (world, object_type, subject, property) DO UPDATE SET markings=excluded.markings",
+            all.as_str().into(),
+        ),
+        (
+            "INSERT INTO _norn_marking_version (world, object_type, subject, property, version, markings) SELECT s.world, s.object_type, m.subject, '', s.version, ?3 FROM _norn_marking_snapshot AS s JOIN _norn_marking_subject AS m ON m.world=s.world AND m.object_type=s.object_type AND m.id=s.id WHERE s.object_type=?1 AND s.id=?2 AND s.is_current=0 ON CONFLICT (world, object_type, subject, property, version) DO UPDATE SET markings=excluded.markings",
+            all.as_str().into(),
+        ),
+        (
+            "UPDATE _norn_marking_snapshot SET nonempty_slots=nonempty_slots+?3 WHERE object_type=?1 AND id=?2",
+            first.into(),
+        ),
+    ] {
+        engine.execute(sql, &[call.into(), key.into(), value])?;
+    }
+    assert_eq!(labels()?, held);
+    Ok(())
+}
+
 type Records = BTreeSet<(&'static str, &'static str)>;
 
 struct Lived {
@@ -744,16 +835,13 @@ fn lived(stored: &Path, steps: &[(u64, Step)], labelled: bool) -> Result<Lived, 
             }
             time = time.saturating_add(1);
             let mut batch = writes(demo_scope().key(), time, rows);
-            if beside.link {
-                joined = !joined;
-                batch.links = vec![linked(joined)];
-            }
-            if labelled {
-                let labels = beside.label.map(str::to_owned);
-                batch.marking_action_call_labels.extend(labels);
-            }
+            beside.link = beside.link && link_is_open(stored, &mut batch, !joined)?;
+            joined ^= beside.link;
             told.insert(time, beside);
             (store, _) = commit_owned(store, &batch)?;
+            if let Some(label) = beside.label.filter(|_label| labelled) {
+                mark_the_action(stored, &batch, label)?;
+            }
         }
     }
     Ok(Lived {
@@ -899,10 +987,15 @@ fn unnamed(entry: &Value, beside: &BTreeMap<u64, Beside>, reader: &str) -> Resul
     Ok(hidden && (reader != "auditor" || beside.link))
 }
 
-fn only_hidden_names_are_missing(steps: &[(u64, Step)], limit: usize) -> Result<(), Failure> {
+fn only_hidden_names_are_missing(
+    (steps, opening): (&[(u64, Step)], bool),
+    limit: usize,
+) -> Result<(), Failure> {
     let directory = tempfile::tempdir()?;
     let [plain, labelled] = ["plain", "labelled"].map(|name| directory.path().join(name));
     let beside = lived(&plain, steps, false)?.beside;
+    let both = |save: &Beside| save.link && save.label.is_some();
+    assert!(!opening || beside.values().any(both), "no marked link");
     drop(lived(&labelled, steps, true)?);
     let (plain, labelled) = (opened(&plain, &[])?, opened(&labelled, &[])?);
     for reader in READERS {
@@ -931,27 +1024,27 @@ fn only_hidden_names_are_missing(steps: &[(u64, Step)], limit: usize) -> Result<
 #[hegel::test(crate::hegel_cases(48))]
 fn a_marked_action_record_hides_only_its_name_from_those_it_is_closed_to(tc: hegel::TestCase) {
     let mut steps = Vec::new();
-    if tc.draw(crate::ints(0_u8, 3)) > 0 {
-        let ends = |tc: &hegel::TestCase| -> Vec<(usize, u8, Option<i64>)> {
-            let ends = RECORDS.iter().enumerate();
-            ends.filter(|(_, record)| [LINKED.0, LINKED.1].contains(record))
-                .map(|(at, _)| (at, tc.draw(crate::ints(0_u8, 2)), None))
-                .collect()
+    let opening = tc.draw(crate::ints(0_u8, 3)) > 0;
+    if opening {
+        let end = |record: (&str, &str)| {
+            let at = RECORDS.iter().position(|known| *known == record);
+            (at.unwrap_or_default(), tc.draw(crate::ints(0_u8, 2)), None)
         };
         let beside = Beside {
             label: Some(tc.draw(gs::sampled_from(vec![FIRST, SECOND]))),
             link: true,
         };
         let by = tc.draw(gs::sampled_from(vec!["kim", "lee"]));
-        steps.push((0, Step::Save(ends(&tc), None, Beside::default())));
-        steps.push((0, Step::Save(ends(&tc), Some(by), beside)));
+        let ends = vec![end(LINKED.0), end(LINKED.1)];
+        steps.push((0, Step::Save(ends, None, Beside::default())));
+        steps.push((0, Step::Save(vec![end(LINKED.0)], Some(by), beside)));
     }
     for _ in 0..tc.draw(crate::ints(2_usize, 7)) {
         steps.push((tc.draw(crate::ints(0_u64, 1)), step(&tc)));
     }
     let limit = tc.draw(crate::ints(1_usize, 5));
     assert_eq!(
-        only_hidden_names_are_missing(&steps, limit).map_err(|error| error.to_string()),
+        only_hidden_names_are_missing((&steps, opening), limit).map_err(|error| error.to_string()),
         Ok(()),
         "{limit} {steps:?}"
     );
