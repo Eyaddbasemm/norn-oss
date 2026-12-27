@@ -611,14 +611,7 @@ fn actor_unavailable(message: &str) -> Response {
 }
 
 fn json_refusal(status: StatusCode, code: &str, message: &str) -> Response {
-    let body = json!({
-        "format": "norn/refusal@2",
-        "code": code,
-        "message": message,
-        "explanation": message,
-        "retryable": status.is_server_error(),
-    })
-    .to_string();
+    let body = crate::blob_store::refusal_body(status, code, message);
     (status, [("content-type", "application/json")], body).into_response()
 }
 
