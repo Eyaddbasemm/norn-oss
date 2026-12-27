@@ -4,13 +4,16 @@ use std::path::Path;
 use norn_api::live::{CHANGES_PROTOCOL, LiveReads, LiveSession};
 use norn_api::{HttpRequest, policy::LocalActor};
 use norn_cell::engine::{NativeEngine, SqlEngine as _};
-use norn_cell::{MarkingReveal, StoreOptions};
+use norn_cell::{MAIN_WORLD, MarkingReveal, StoreOptions};
 use norn_checker::v2_ext::codes::IFC_FLOW;
 use norn_ir::ArtifactEnvelope;
 use serde_json::{Value, json};
 
 use super::carried_markings::{Failure, filled, kept, opened, received, settled};
 use crate::cell_fixture::{demo_scope, put_row, writes};
+
+#[path = "outcome_sources.rs"]
+mod sources;
 
 const ACTION: &str = "/v2/actions/treasury.disburse";
 const CALL: &str = "norn.ActionCall";
@@ -487,6 +490,17 @@ fn a_result_with_two_markings_opens_for_a_holder_of_both() -> Result<(), Failure
     let stored = directory.path().join("vault.sqlite");
     vault(&stored)?;
     closed_calls(&stored)?;
+    for role in [HOLDER, BOTH] {
+        for (amount, _) in AMOUNTS {
+            let key = format!("treasury.disburse/{role}-{amount}");
+            let store = kept(&stored)?;
+            let marks = store
+                .read()
+                .fact_occurrence_markings(MAIN_WORLD, CALL, &key, Some(1))?
+                .ok_or("the call is not saved")?;
+            assert!(marks.contains(TREASURY), "{key}");
+        }
+    }
     altered(&stored, &wider())?;
     for amount in AMOUNTS {
         let body = call(&format!("{HOLDER}-{}", amount.0), amount.0, Choice::Open);

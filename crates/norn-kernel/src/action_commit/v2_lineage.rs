@@ -112,7 +112,7 @@ pub(super) fn beyond_empty(
         .collect()
 }
 
-pub(super) fn deciding(
+fn deciding(
     rows: &BTreeMap<ReadPath, (FactKey, FactVersion)>,
     summary: &IfcSummary,
 ) -> Vec<(FactExpectation, Vec<String>)> {
@@ -171,5 +171,6 @@ pub(super) fn proof<E, C, I>(
         laws_digest,
         cleared_link_markings: BTreeSet::new(),
         action_call_markings: BTreeSet::new(),
+        result_sources: None,
     })
 }

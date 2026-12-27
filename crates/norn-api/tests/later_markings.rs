@@ -12,7 +12,7 @@ use hegel::generators as gs;
 use norn_api::policy::LocalActor;
 use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest};
 use norn_cell::engine::{NativeEngine, SqlEngine as _};
-use norn_cell::{CommitBatch, FactWriteRow, MAIN_WORLD, MarkingReveal, StoreOptions};
+use norn_cell::{CommitBatch, FactWriteRow, LinkChange, MAIN_WORLD, MarkingReveal, StoreOptions};
 use serde_json::{Value, json};
 
 use crate::carried_markings::{Failure, filled, holds, kept, opened, settled};
@@ -371,6 +371,11 @@ fn with_gold(mut documents: Vec<Value>) -> Result<Vec<Value>, Failure> {
     note["name"] = json!("Note");
     note["payload"]["objectType"]["name"] = json!(NOTE);
     note["payload"]["extensions"]["norn.v2/1.0.0"]["object"]["name"] = json!(NOTE);
+    let cardinality = json!({"from": "many", "required": false, "to": "one"});
+    note["payload"]["objectType"]["links"] =
+        json!([{"id": "card", "target": CARD, "cardinality": cardinality}]);
+    note["payload"]["extensions"]["norn.v2/1.0.0"]["object"]["links"] =
+        json!({"card": {"target": CARD, "cardinality": cardinality}});
     let card = documents
         .iter_mut()
         .find(|document| document["artifactId"] == "sample.Card.entity")
@@ -423,15 +428,22 @@ fn with_gold(mut documents: Vec<Value>) -> Result<Vec<Value>, Failure> {
     Ok(documents)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct Beside {
+    label: Option<&'static str>,
+    link: bool,
+}
+
 #[derive(Debug, Clone)]
 enum Step {
-    Save(Vec<(usize, u8, Option<i64>)>, Option<&'static str>),
+    Save(Vec<(usize, u8, Option<i64>)>, Option<&'static str>, Beside),
     Rewrite(usize, u16),
     Remove(usize),
     Release(usize),
     Mark(Place),
 }
 
+const LINKED: ((&str, &str), (&str, &str)) = ((NOTE, "b1"), (CARD, "c1"));
 const RECORDS: [(&str, &str); 7] = [
     (CARD, "c1"),
     (CARD, "c2"),
@@ -479,6 +491,10 @@ fn step(tc: &hegel::TestCase) -> Step {
                 })
                 .collect(),
             tc.draw(gs::sampled_from(vec![None, Some("kim"), Some("lee")])),
+            Beside {
+                label: tc.draw(gs::sampled_from(vec![None, Some(FIRST), Some(SECOND)])),
+                link: tc.draw(crate::ints(0_u8, 2)) == 0,
+            },
         ),
     }
 }
@@ -612,19 +628,56 @@ struct Asked {
     damaged: Option<(usize, u64)>,
 }
 
-fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
-    let directory = tempfile::tempdir()?;
-    let stored = directory.path().join("feed.sqlite");
-    drop(opened(&stored, &with_gold(documents(None)?)?)?);
+fn linked(present: bool) -> LinkChange {
+    let ((object_type, source), (target_type, target)) = LINKED;
+    let (object_type, source) = (object_type.to_owned(), source.to_owned());
+    let (link, target) = ("card".to_owned(), target.to_owned());
+    let target_type = Some(target_type.to_owned());
+    if present {
+        LinkChange::Add {
+            object_type,
+            link,
+            source,
+            target,
+            values: BTreeMap::new(),
+            target_type,
+        }
+    } else {
+        LinkChange::Remove {
+            object_type,
+            link,
+            source,
+            target,
+            target_type,
+        }
+    }
+}
+
+type Records = BTreeSet<(&'static str, &'static str)>;
+
+struct Lived {
+    open: Records,
+    removed: Records,
+    saved: Records,
+    plain: Records,
+    marked: Option<Place>,
+    beside: BTreeMap<u64, Beside>,
+}
+
+fn lived(stored: &Path, steps: &[(u64, Step)], labelled: bool) -> Result<Lived, Failure> {
+    drop(opened(stored, &with_gold(documents(None)?)?)?);
     let mut time = DEFAULT_LOCAL_CLOCK_MS;
     let (mut open, mut removed, mut marked) = (BTreeSet::new(), BTreeSet::new(), None);
     let (mut saved, mut plain) = (BTreeSet::new(), BTreeSet::new());
+    let (mut joined, mut told) = (false, BTreeMap::new());
     for (days, step) in steps {
         time = time
             .saturating_add(days.saturating_mul(DAY_MS))
             .saturating_add(1);
+        let mut beside = Beside::default();
         let commits: Vec<Vec<FactWriteRow>> = match step {
-            Step::Save(rows, by) => {
+            Step::Save(rows, by, others) => {
+                beside = *others;
                 let rows: BTreeMap<usize, FactWriteRow> = rows
                     .iter()
                     .filter(|(at, ..)| !removed.contains(&RECORDS[*at]))
@@ -641,9 +694,10 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
             Step::Rewrite(at, times) => (0..*times)
                 .map(|time| vec![row(*at, u8::from(time % 2 == 0), Some(1))])
                 .collect(),
+            Step::Remove(at) if joined && [LINKED.0, LINKED.1].contains(&RECORDS[*at]) => continue,
             Step::Remove(at) => {
                 let (object_type, id) = RECORDS[*at];
-                let store = kept(&stored)?;
+                let store = kept(stored)?;
                 let found = store.read().object(MAIN_WORLD, object_type, id)?;
                 if found.is_none() {
                     continue;
@@ -655,22 +709,26 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
                 }]]
             }
             Step::Release(at) => {
-                if release(&stored, *at)? {
+                if release(stored, *at)? {
                     open.insert(RECORDS[*at]);
                 }
                 continue;
             }
             Step::Mark(_) if marked.is_some() => continue,
             Step::Mark(place) => {
-                drop(opened(&stored, &with_gold(documents(Some(*place))?)?)?);
+                drop(opened(stored, &with_gold(documents(Some(*place))?)?)?);
                 time = time.saturating_add(5_000);
                 marked = Some(*place);
                 continue;
             }
         };
-        let mut store = kept(&stored)?;
+        let mut store = kept(stored)?;
         for rows in commits.into_iter().filter(|rows| !rows.is_empty()) {
             open.retain(|record| rows.iter().all(|row| row.target() != *record));
+            let ends = [LINKED.0, LINKED.1];
+            beside.link &= ends
+                .iter()
+                .all(|end| saved.contains(end) && !removed.contains(end));
             let mut written = RECORDS.to_vec();
             written.retain(|record| rows.iter().any(|row| row.target() == *record));
             let unmarked = marked.is_none()
@@ -686,9 +744,40 @@ fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
                 }
             }
             time = time.saturating_add(1);
-            (store, _) = commit_owned(store, &writes(demo_scope().key(), time, rows))?;
+            let mut batch = writes(demo_scope().key(), time, rows);
+            if beside.link {
+                joined = !joined;
+                batch.links = vec![linked(joined)];
+            }
+            if labelled {
+                let labels = beside.label.map(str::to_owned);
+                batch.marking_action_call_labels.extend(labels);
+            }
+            told.insert(time, beside);
+            (store, _) = commit_owned(store, &batch)?;
         }
     }
+    Ok(Lived {
+        open,
+        removed,
+        saved,
+        plain,
+        marked,
+        beside: told,
+    })
+}
+
+fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("feed.sqlite");
+    let Lived {
+        open,
+        removed,
+        saved,
+        plain,
+        marked,
+        ..
+    } = lived(&stored, steps, true)?;
     let runtime = opened(&stored, &[])?;
     let within: String = ["from", "to"]
         .iter()
@@ -794,5 +883,61 @@ fn the_feed_is_the_feeds_of_its_records_put_together(tc: hegel::TestCase) {
         feeds_agree(&steps, &asked).map_err(|error| error.to_string()),
         Ok(()),
         "{steps:?}"
+    );
+}
+
+fn unnamed(entry: &Value, beside: &BTreeMap<u64, Beside>, reader: &str) -> Result<bool, Failure> {
+    let Some(at) = entry.pointer("/change/at").and_then(Value::as_u64) else {
+        return Ok(false);
+    };
+    let beside = beside.get(&at).ok_or("never saved")?;
+    let sees = match reader {
+        "reviewer" => beside.label.is_some(),
+        "holder" => beside.label == Some(FIRST),
+        _ => false,
+    };
+    let hidden = beside.label.is_some() && !sees;
+    Ok(hidden && (reader != "auditor" || beside.link))
+}
+
+fn only_hidden_names_are_missing(steps: &[(u64, Step)], limit: usize) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let [plain, labelled] = ["plain", "labelled"].map(|name| directory.path().join(name));
+    let beside = lived(&plain, steps, false)?.beside;
+    drop(lived(&labelled, steps, true)?);
+    let (plain, labelled) = (opened(&plain, &[])?, opened(&labelled, &[])?);
+    for reader in READERS {
+        for by in ["", "&actor=kim", "&actionId=sample.lee"] {
+            let mut expected = Vec::new();
+            for mut entry in each_page(&plain, reader, by, limit)? {
+                if unnamed(&entry, &beside, reader.0)? {
+                    if !by.is_empty() {
+                        continue;
+                    }
+                    let change = &mut entry["change"];
+                    if change["attribution"] == "recorded" {
+                        change["attribution"] = json!("unclear");
+                        change["actions"] = json!([]);
+                    }
+                }
+                expected.push(entry);
+            }
+            let found = each_page(&labelled, reader, by, limit)?;
+            assert_eq!(found, expected, "{reader:?}{by}");
+        }
+    }
+    Ok(())
+}
+
+#[hegel::test(crate::hegel_cases(48))]
+fn a_marked_action_record_hides_only_its_name_from_those_it_is_closed_to(tc: hegel::TestCase) {
+    let steps: Vec<(u64, Step)> = (0..tc.draw(crate::ints(2_usize, 7)))
+        .map(|_| (tc.draw(crate::ints(0_u64, 1)), step(&tc)))
+        .collect();
+    let limit = tc.draw(crate::ints(1_usize, 5));
+    assert_eq!(
+        only_hidden_names_are_missing(&steps, limit).map_err(|error| error.to_string()),
+        Ok(()),
+        "{limit} {steps:?}"
     );
 }

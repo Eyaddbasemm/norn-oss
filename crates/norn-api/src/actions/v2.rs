@@ -361,13 +361,11 @@ fn marks<E: SqlEngine>(
 ) -> Result<BTreeMap<String, BTreeSet<String>>, norn_cell::CellError> {
     let unknown = || UNKNOWN_LINEAGE.to_owned();
     let (object_type, id) = (key.object_type.as_str(), key.key.as_str());
-    let occurrence =
-        reader.fact_occurrence_markings(MAIN_WORLD, object_type, id, Some(version.0))?;
-    let snapshot = match occurrence {
-        Some(_) => reader.effective_markings(MAIN_WORLD, object_type, id, Some(version.0))?,
-        None => None,
-    };
-    let mut row = occurrence.unwrap_or_default();
+    let (snapshot, mut row) =
+        match reader.field_and_occurrence_markings(MAIN_WORLD, object_type, id, Some(version.0))? {
+            Some((markings, occurrence)) => (Some(markings), occurrence),
+            None => (None, BTreeSet::new()),
+        };
     if snapshot.is_none() {
         row.insert(unknown());
     }
@@ -451,7 +449,12 @@ impl SharedV2Pack {
                 definitions.push(json!({ "kind": "object", "payload": object }));
             }
             if let Some(action) = extension.get("action") {
-                let id = action.pointer("/contract/actionId").and_then(Value::as_str);
+                let owner = if extension.get("proseEdit").is_some() {
+                    "/contract/bindings/0/objectType"
+                } else {
+                    "/contract/actionId"
+                };
+                let id = action.pointer(owner).and_then(Value::as_str);
                 namespaces.extend(id.and_then(|id| id.rsplit_once('.')).map(|(ns, _)| ns));
                 definitions.push(json!({ "kind": "action", "payload": action }));
             }

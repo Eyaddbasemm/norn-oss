@@ -6,10 +6,10 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use norn_cell::engine::{NativeEngine, SqlEngine as _, SqlValue};
-use norn_cell::{LinkChange, Model, SqliteCell, StoreOptions};
+use norn_cell::{LinkChange, MAIN_WORLD, Model, SqliteCell, StoreOptions};
 use norn_ir::{ActionRoot, ArtifactEnvelope, RuntimeObject, RuntimeValue};
 use norn_kernel::action_commit::{preflight_action, v2_exec::V2Policy};
 use norn_kernel::{
@@ -28,6 +28,8 @@ use crate::query_support::governed::commit_owned;
 mod effects;
 #[path = "optional_moves.rs"]
 mod moves;
+#[path = "optional_sources.rs"]
+mod sources;
 
 type Cell = SqliteCell<FactEvent, RuntimeObject, RuntimeObject, moves::Moving>;
 
@@ -213,6 +215,7 @@ impl Asked {
 
 struct Caller<'a> {
     policy: &'a V2Policy,
+    holds: &'a [&'a str],
     cleared: bool,
     releases: bool,
 }
@@ -231,13 +234,13 @@ impl ActionAuthorizer for Caller<'_> {
         Ok(())
     }
     fn reveals_marking(&self, _: &str, marking: &str) -> bool {
-        self.cleared && marking == MARKING
+        self.cleared && self.holds.contains(&marking)
     }
     fn opens_outcome(&self) -> bool {
         true
     }
     fn declassifies_marking(&self, _: &str, marking: &str) -> bool {
-        self.releases && marking == MARKING
+        self.releases && self.holds.contains(&marking)
     }
 }
 
@@ -250,6 +253,8 @@ struct Yard {
     ends: Vec<(End, usize)>,
     next: moves::Next,
     untouched: bool,
+    stored: PathBuf,
+    holds: &'static [&'static str],
 }
 
 const ROUNDS: usize = 360;
@@ -396,6 +401,8 @@ impl Yard {
             ends: ends.iter().map(|end| (*end, 0)).collect(),
             next,
             untouched: true,
+            stored: stored.to_owned(),
+            holds: &effects::BOTH,
         })
     }
 
@@ -485,6 +492,7 @@ impl Yard {
         let catalog = model.action_catalog();
         let caller = Caller {
             policy: &asked.policy,
+            holds: self.holds,
             cleared,
             releases,
         };
@@ -709,6 +717,22 @@ fn a_held_marking_follows_the_record_and_the_link() -> Result<(), Failure> {
         stores(&[filled], held, |yard| {
             let asked = Asked::of(&documents(1, Use::Written, [false; 4], false)?)?;
             assert_eq!(yard.answer(&asked, false, filled)?, UNCLEARED, "{held:?}");
+            Ok(())
+        })?;
+    }
+    for (held, follows) in [(Held::Record(BAY), true), (Held::Nothing, false)] {
+        stores(&[End::Filled], held, |yard| {
+            let asked = Asked::of(&documents(1, Use::Governed, [false; 4], true)?)?;
+            let told = yard.answer(&asked, true, End::Filled)?;
+            assert_eq!(told, saved(Use::Governed, 1, End::Filled), "{held:?}");
+            let call = &yard.last[1];
+            let version = yard.cell.load(call)?.version;
+            let read = yard.cell.owner().read();
+            let marks = read
+                .fact_occurrence_markings(MAIN_WORLD, ACTION_CALL_TYPE, &call.key, Some(version.0))?
+                .ok_or("the call is not saved")?;
+            assert_eq!(marks.contains(MARKING), follows, "{held:?}");
+            assert!(follows || marks.is_empty(), "{marks:?}");
             Ok(())
         })?;
     }
