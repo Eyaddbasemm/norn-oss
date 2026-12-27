@@ -18,6 +18,7 @@ use norn_projections::sqlite_ddl::{
 };
 use norn_projections::{SqliteSchema, project_logical_sqlite_ddl, project_sqlite_ddl};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IntoDeserializer};
+use serde_json::value::RawValue;
 
 use crate::codec::hash_json;
 use crate::error::CellError;
@@ -362,6 +363,11 @@ pub struct StatedMarkings {
     as_saved: bool,
 }
 
+#[derive(Deserialize)]
+struct StatedKind {
+    kind: ArtifactKind,
+}
+
 impl StatedMarkings {
     pub fn of_artifacts(artifacts: &[ArtifactEnvelope]) -> Result<Self, CellError> {
         let contracts = MarkingContracts::of_artifacts(artifacts)
@@ -390,6 +396,17 @@ impl StatedMarkings {
         Self::of_artifacts(&serde_json::from_str::<Vec<ArtifactEnvelope>>(
             &set.canonical_set,
         )?)
+    }
+
+    pub(crate) fn of_entities(canonical_set: &str) -> Result<Self, CellError> {
+        let mut entities = Vec::new();
+        for artifact in serde_json::from_str::<Vec<&RawValue>>(canonical_set)? {
+            let stated: StatedKind = serde_json::from_str(artifact.get())?;
+            if stated.kind == ArtifactKind::Entity {
+                entities.push(serde_json::from_str::<ArtifactEnvelope>(artifact.get())?);
+            }
+        }
+        Self::of_artifacts(&entities)
     }
 
     fn apply(
@@ -574,7 +591,7 @@ impl MarkedObjects {
     pub(crate) fn of_retained_install(
         install: &crate::store::DefinitionInstallRecord,
     ) -> Result<Self, CellError> {
-        let stated = StatedMarkings::of_installed(&install.installed)?;
+        let stated = StatedMarkings::of_entities(&install.installed.canonical_set)?;
         Self::of_snapshot(&install.model, &stated)
     }
 

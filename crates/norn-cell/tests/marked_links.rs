@@ -575,6 +575,117 @@ fn a_returning_type_is_refused_exactly_when_it_lacks_a_marking_its_records_had()
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Damage {
+    Nothing,
+    NoKind,
+    NumberAsKind,
+    UnknownKind,
+    NoVersion,
+    TextAsPayload,
+    UnreadableForm,
+    Twice,
+    CutShort,
+}
+
+const DAMAGE: [Damage; 9] = [
+    Damage::Nothing,
+    Damage::NoKind,
+    Damage::NumberAsKind,
+    Damage::UnknownKind,
+    Damage::NoVersion,
+    Damage::TextAsPayload,
+    Damage::UnreadableForm,
+    Damage::Twice,
+    Damage::CutShort,
+];
+
+impl Damage {
+    fn done_to(self, artifacts: &mut Vec<Json>, at: usize) -> Outcome<String> {
+        let part = artifacts.get_mut(at).ok_or("no such part")?;
+        let fields = part.as_object_mut().ok_or("not an object")?;
+        match self {
+            Self::Nothing | Self::CutShort => {}
+            Self::NoKind => {
+                let _kind = fields.remove("kind");
+            }
+            Self::NumberAsKind => fields["kind"] = json!(7),
+            Self::UnknownKind => fields["kind"] = json!("other"),
+            Self::NoVersion => {
+                let _version = fields.remove("version");
+            }
+            Self::TextAsPayload => fields["payload"] = json!("text"),
+            Self::UnreadableForm => fields["payload"] = json!({"objectType": 7}),
+            Self::Twice => {
+                let again = part.clone();
+                artifacts.push(again);
+            }
+        }
+        let mut set = serde_json::to_string(artifacts)?;
+        if self == Self::CutShort {
+            let _end = set.pop();
+        }
+        Ok(set)
+    }
+}
+
+fn entities_state_the_same(tc: &TestCase) -> Outcome<()> {
+    let flag = || draw(tc, 0..2_u8) == 0;
+    let edition = Edition {
+        marks: std::array::from_fn(|_| flag()),
+        kept: flag(),
+        in_form: std::array::from_fn(|_| flag()),
+        boxes: if flag() {
+            Boxes::Labelled
+        } else {
+            Boxes::Joined
+        },
+        declared: flag(),
+        marked_label: flag(),
+    };
+    let mut artifacts = edition.artifacts();
+    let first = artifacts.first().ok_or("no parts")?.clone();
+    let markings = first.get("payload").ok_or("no payload")?.clone();
+    for kind in ["action", "policy", "setting", "law"] {
+        let mut other = first.clone();
+        other["kind"] = json!(kind);
+        other["artifactId"] = json!(format!("yard.part.{kind}"));
+        other["payload"] = json!({"markings": markings["markings"], "objectType": {"name": BOX,
+            "markings": [OTHER_MARK], "properties": []}});
+        let at = usize::from(draw(tc, 0..5_u8)).min(artifacts.len());
+        artifacts.insert(at, other);
+    }
+    let damage = DAMAGE
+        .into_iter()
+        .nth(usize::from(draw(tc, 0..9_u8)))
+        .ok_or("no such damage")?;
+    let at = usize::from(draw(tc, 0..9_u8));
+    let entity = artifacts.get(at).ok_or("no such part")?["kind"] == "entity";
+    let set = damage.done_to(&mut artifacts, at)?;
+    let all = serde_json::from_str::<Vec<ArtifactEnvelope>>(&set)
+        .map_err(CellError::from)
+        .and_then(|artifacts| StatedMarkings::of_artifacts(&artifacts));
+    let entities = StatedMarkings::of_entities(&set);
+    let skipped = !entity && matches!(damage, Damage::NoVersion | Damage::TextAsPayload);
+    match (all, entities) {
+        (Ok(all), Ok(entities)) => assert_eq!(all, entities, "{damage:?} {set}"),
+        (Err(_), Err(_)) => {}
+        (Err(_), Ok(_)) => assert!(skipped, "{damage:?} {set}"),
+        (Ok(_), Err(error)) => return Err(format!("{damage:?} {error} {set}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn entities_alone_state_the_same_markings() {
+    assert_hegel(200, |tc| {
+        assert_eq!(
+            entities_state_the_same(&tc).map_err(|error| error.to_string()),
+            Ok(())
+        );
+    });
+}
+
 fn returned_after(change: Option<&str>) -> Outcome<()> {
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("cell.sqlite");
