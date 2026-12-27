@@ -12,7 +12,7 @@ use norn_cell::{CellError, FactWriteRow, StoreOptions};
 use serde_json::{Value, json};
 
 use crate::carried_markings::{Failure, filled, kept, opened};
-use crate::cell_fixture::{demo_scope, put_row, retained, writes};
+use crate::cell_fixture::{demo_scope, put_row, writes};
 
 const RECORD: &str = r#"SELECT "hash", "record" FROM "_norn_export_journal""#;
 const SET: &str = r#"SELECT "version","receipt_sha256","canonical_set""#;
@@ -131,13 +131,12 @@ fn installed(stored: &Path, sets: &[Vec<Value>]) -> Result<(), Failure> {
     let head = store.read().head_commit_seq()?;
     for (set, tick) in sets.iter().zip(head.saturating_mul(10)..) {
         let artifacts: Vec<norn_ir::ArtifactEnvelope> = serde_json::from_value(json!(set))?;
-        let model = norn_api::kernel_set::serving_model(&artifacts)?;
-        let canonical = norn_ir::RuntimeValue::from_json(json!(set))?.canonical_json()?;
-        let input = retained(
-            String::from_utf8(canonical)?,
-            format!("edition-{tick}"),
-            DEFAULT_LOCAL_CLOCK_MS.saturating_add(tick),
-        );
+        let admitted = norn_api::kernel_set::admit_kernel_set(&artifacts)
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let stated = norn_api::kernel_set::retained_artifacts(admitted.canonical_set())?;
+        let model = norn_api::kernel_set::serving_model(&stated)?;
+        let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(tick);
+        let input = norn_api::provision::install_input(&admitted, time);
         let version = store.read().active_definitions_version()?;
         let _installed = store.install_definitions(model, input, version, &demo_scope().key())?;
     }
