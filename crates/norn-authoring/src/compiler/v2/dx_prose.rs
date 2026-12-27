@@ -11,7 +11,8 @@ use tsrs_core::P;
 use super::dx::{Declared, Registry, object_ref, rule_payload, snake};
 use super::dx_policy::action_ref;
 use super::model::{
-    ActionDecl, DomainDecl, GuardDecl, ObjectDecl, PropertyDecl, RefusalDecl, WriteDecl,
+    ActionDecl, DomainDecl, GuardDecl, ObjectDecl, PropertyDecl, ReceiptDecl, RefusalDecl,
+    WriteDecl,
 };
 use super::syntax::{Namespace, Record, Scope};
 use super::{DefinitionKind, Payload};
@@ -377,6 +378,7 @@ pub(super) fn blanks(
     params: &BTreeMap<String, CoreType>,
     slice: &[SliceDeclaration],
     written: &[WriteDecl],
+    receipt: Option<&ReceiptDecl>,
     at: P<Node>,
 ) -> Result<Vec<(WriteDecl, CoreProgram)>, CompileError> {
     let mut out = Vec::new();
@@ -385,11 +387,16 @@ pub(super) fn blanks(
             continue;
         }
         let decl = registry.local_or_base_object(&binding.object_type.0);
+        let receipt = receipt.filter(|receipt| receipt.binding == binding.name);
         for (field, property) in decl.into_iter().flat_map(|decl| &decl.properties) {
-            let omitted = !written
-                .iter()
-                .any(|write| write.binding == binding.name && write.property.0 == *field);
-            if !property.prose || !omitted || !matches!(property.ty, CoreType::Text { .. }) {
+            let received = receipt.is_some_and(|receipt| {
+                receipt.digest_property.0 == *field || receipt.result_bindings.contains_key(field)
+            });
+            let filled = received
+                || written
+                    .iter()
+                    .any(|write| write.binding == binding.name && write.property.0 == *field);
+            if !property.prose || filled || !matches!(property.ty, CoreType::Text { .. }) {
                 continue;
             }
             let core =

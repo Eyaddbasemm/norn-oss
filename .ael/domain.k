@@ -148,6 +148,8 @@ style.Rule("actions_for_facts_live_text_for_prose") {
     description = """
     A number, status or decision is never hidden in text. A note, brief or message is never locked behind a form.
     Type written text as T.prose with a byte limit. Each field gets its own edit action, and Norn.edits grants it to a role.
+    Live merging is not built yet. Each save replaces the whole field. A save that sends seen is refused when the text has changed since it was opened.
+    Without seen, the later save replaces the earlier one with no warning.
     """
     scope = [ref.component("downstream_app"), ref.component("studio"), ref.component("ts_authoring_sdk")]
 }
@@ -763,6 +765,7 @@ impl.Bind(ref.invariant("exact_amounts_with_units")) {
 
 impl.Bind(ref.invariant("actions_for_facts_live_text_for_prose")) {
     unverified = [
+        impl.Gap { reason = "T.prose is not edited together live. Each save replaces the whole field, and edits by two people are never merged. Without seen, the later save replaces the earlier one with no warning." }
         impl.Gap { reason = "No test covers two people editing one T.prose field at the same time." }
         impl.Gap { reason = "No check notices a text property that holds a status, amount or decision." }
     ]

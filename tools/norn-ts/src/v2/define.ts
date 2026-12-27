@@ -34,7 +34,7 @@ type Unwrapped<S> = S extends Marked<infer Inner>
   : ValueOf<S>
 type Unmarked<S> = Unwrapped<S>
 type ValueSpec = TypeSpec<unknown> | Marked<TypeSpec<unknown>>
-type IsProse<S> = S extends Marked<infer Inner> ? IsProse<Inner> : S extends TypeSpec<unknown, "norn.prose"> ? true : false
+type IsProse<S> = S extends Marked<infer Inner> ? IsProse<Inner> : S extends LinkSpec<unknown> ? false : S extends TypeSpec<unknown, "norn.prose"> ? true : false
 type ProseKeys<Props> = { [K in keyof Props]: IsProse<Props[K]> extends true ? K : never }[keyof Props] & string
 type KeyableFields<Props> = Exclude<keyof Props & string, ProseKeys<Props>>
 type PropertySpecs = Readonly<Record<string, ValueSpec | LinkSpec<unknown>>>

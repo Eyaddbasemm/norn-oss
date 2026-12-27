@@ -132,7 +132,9 @@ export const floor = Norn.access(desk, {
 })
 ```
 
-Each field gets its own action, here `desk.ticket.note.edit`. It pins the record as `record`, takes `text` and writes only that field. It refuses text equal to the saved text with `desk.prose_unchanged`. An empty optional field counts as empty text. An action that creates the record may leave a required field out; it then starts as empty text.
+Each field gets its own action, here `desk.ticket.note.edit`. It pins the record as `record`, takes `text` and writes only that field. It refuses text equal to the saved text with `desk.prose_unchanged`. An empty optional field counts as empty text. An action that creates the record may leave a required field out; it then starts as empty text, unless `acceptReceipt` fills it.
+
+Each save replaces the whole field; edits by two people are not merged. Send `seen` with the save, and it is refused when the text has changed since that person opened the record. Without `seen`, the later save replaces the earlier one with no warning.
 
 The policy's `roles` may use every edit action of its domain. In `grants` and in the `actions` of an `abac` rule, `Norn.edits(Ticket)` names all of them and `Norn.edits(Ticket, "note")` names one. The right to another action never gives the right to edit text. `norn check` warns with `v2.prose.no_editor` when no role may edit a field, and when a role may edit a protected field but lacks its marking in `declassify` or `reveal`.
 

@@ -657,6 +657,22 @@
     }
   },
   {
+    "file": "dx/prose_receipt.ts",
+    "probes": {
+      "/outcome": "ok",
+      "/diagnostics/0": null,
+      "/definitions/7/binding": "receive",
+      "/definitions/7/payload/writes/0/property": "code",
+      "/definitions/7/payload/writes/1/property": "note",
+      "/definitions/7/payload/writes/2": null,
+      "/definitions/7/payload/acceptReceipt/binding": "letter",
+      "/definitions/7/payload/acceptReceipt/digestProperty": "digest",
+      "/definitions/7/payload/acceptReceipt/resultBindings": { "body": "body" },
+      "/corePrograms/desk.receive.write.letter.body": null,
+      "/corePrograms/desk.receive.write.letter.note/body/lets/0/op/value/value": ""
+    }
+  },
+  {
     "file": "dx/prose_bad.ts",
     "probes": {
       "/outcome": "err",

@@ -156,9 +156,16 @@ pub(super) fn action(
         preflight_only: flag(scope, &record, "preflightOnly")?,
         global: flag(scope, &record, "global")?,
     };
-    for (write, core) in
-        super::dx_prose::blanks(registry, &contract, &params, &slice, &finished.writes, spec)?
-    {
+    let blanks = super::dx_prose::blanks(
+        registry,
+        &contract,
+        &params,
+        &slice,
+        &finished.writes,
+        receipt.as_ref(),
+        spec,
+    )?;
+    for (write, core) in blanks {
         finished.cores.push((write.rule.rule_id.clone(), core));
         finished.writes.push(write);
     }
