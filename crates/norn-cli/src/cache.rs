@@ -303,19 +303,22 @@ fn format_trust_warning(path: &Path, failure: TrustFailure) -> String {
     )
 }
 
+#[cfg(all(unix, test))]
+fn record_trust_warning(invocation: &Invocation, line: &str) {
+    invocation
+        .warnings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(line.to_owned());
+}
+
+#[cfg(all(unix, not(test)))]
+fn record_trust_warning(_invocation: &Invocation, _line: &str) {}
+
 #[cfg(unix)]
 fn emit_trust_warning(invocation: &Invocation, path: &Path, failure: TrustFailure) {
     let line = format_trust_warning(path, failure);
-    #[cfg(test)]
-    {
-        invocation
-            .warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(line.clone());
-    }
-    #[cfg(not(test))]
-    let _invocation = invocation;
+    record_trust_warning(invocation, &line);
     let mut stderr = io::stderr().lock();
     let _written = writeln!(stderr, "{line}");
 }
@@ -357,19 +360,29 @@ impl Cache {
         }
         let dir = Self::resolve_dir(&invocation.args, env_lookup)?;
         let fingerprint = binary_fingerprint()?;
-        #[cfg(unix)]
-        {
-            Self::checked(invocation, dir, fingerprint, current_uid())
-        }
-        #[cfg(not(unix))]
-        {
-            let _invocation = invocation;
-            Some(Self {
-                dir,
-                fingerprint,
-                disabled: AtomicBool::new(false),
-            })
-        }
+        Self::open_for_platform(invocation, dir, fingerprint)
+    }
+
+    #[cfg(unix)]
+    fn open_for_platform(
+        invocation: &Invocation,
+        dir: PathBuf,
+        fingerprint: String,
+    ) -> Option<Self> {
+        Self::checked(invocation, dir, fingerprint, current_uid())
+    }
+
+    #[cfg(not(unix))]
+    fn open_for_platform(
+        _invocation: &Invocation,
+        dir: PathBuf,
+        fingerprint: String,
+    ) -> Option<Self> {
+        Some(Self {
+            dir,
+            fingerprint,
+            disabled: AtomicBool::new(false),
+        })
     }
 
     #[cfg(unix)]
@@ -593,130 +606,132 @@ impl Entry {
         }
     }
 
+    #[cfg(unix)]
     fn read_verified_bytes(&self) -> Option<Vec<u8>> {
         with_cache(|invocation, cache| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                match check_existing_dir(&cache.dir, cache.owner_uid) {
-                    Ok(true) => {}
-                    Ok(false) => return None,
-                    Err(failure) => {
-                        cache.disable(invocation, &cache.dir, failure);
-                        return None;
-                    }
+            use std::os::unix::fs::MetadataExt as _;
+            match check_existing_dir(&cache.dir, cache.owner_uid) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(failure) => {
+                    cache.disable(invocation, &cache.dir, failure);
+                    return None;
                 }
-                let parent = self.path.parent()?;
-                match check_existing_dir(parent, cache.owner_uid) {
-                    Ok(true) => {}
-                    Ok(false) => return None,
-                    Err(failure) => {
-                        cache.disable(invocation, parent, failure);
-                        return None;
-                    }
+            }
+            let parent = self.path.parent()?;
+            match check_existing_dir(parent, cache.owner_uid) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(failure) => {
+                    cache.disable(invocation, parent, failure);
+                    return None;
                 }
-                match fs::symlink_metadata(&self.path) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        cache.disable(invocation, &self.path, TrustFailure::Symlink);
-                        return None;
-                    }
-                    Ok(meta) if !meta.is_file() => {
-                        cache.disable(invocation, &self.path, TrustFailure::NotRegularFile);
-                        return None;
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
-                    Err(_) => {
-                        cache.disable(invocation, &self.path, TrustFailure::Unreadable);
-                        return None;
-                    }
+            }
+            match fs::symlink_metadata(&self.path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    cache.disable(invocation, &self.path, TrustFailure::Symlink);
+                    return None;
                 }
-                let opened = match crate::cell::open_regular_file_no_follow(&self.path) {
-                    Ok(file) => file,
-                    Err(_) => {
-                        if fs::symlink_metadata(&self.path)
-                            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-                        {
-                            return None;
-                        }
-                        cache.disable(invocation, &self.path, TrustFailure::Unreadable);
-                        return None;
-                    }
-                };
-                let Ok(meta) = opened.metadata() else {
+                Ok(meta) if !meta.is_file() => {
+                    cache.disable(invocation, &self.path, TrustFailure::NotRegularFile);
+                    return None;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+                Err(_) => {
                     cache.disable(invocation, &self.path, TrustFailure::Unreadable);
                     return None;
-                };
-                if let Err(failure) = check_unix_metadata(
-                    ExpectedKind::RegularFile,
-                    false,
-                    meta.is_file(),
-                    meta.uid(),
-                    meta.mode(),
-                    cache.owner_uid,
-                ) {
-                    cache.disable(invocation, &self.path, failure);
+                }
+            }
+            let Ok(opened) = crate::cell::open_regular_file_no_follow(&self.path) else {
+                if fs::symlink_metadata(&self.path)
+                    .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+                {
                     return None;
                 }
-                crate::cell::read_file_bytes_bounded(
-                    &self.path,
-                    opened,
-                    MAX_ENTRY_BYTES,
-                    "cache entry size limit",
-                )
-                .ok()
+                cache.disable(invocation, &self.path, TrustFailure::Unreadable);
+                return None;
+            };
+            let Ok(meta) = opened.metadata() else {
+                cache.disable(invocation, &self.path, TrustFailure::Unreadable);
+                return None;
+            };
+            if let Err(failure) = check_unix_metadata(
+                ExpectedKind::RegularFile,
+                false,
+                meta.is_file(),
+                meta.uid(),
+                meta.mode(),
+                cache.owner_uid,
+            ) {
+                cache.disable(invocation, &self.path, failure);
+                return None;
             }
-            #[cfg(not(unix))]
-            {
-                let _unused = (invocation, cache);
-                crate::cell::read_regular_file_bytes_bounded(
-                    &self.path,
-                    MAX_ENTRY_BYTES,
-                    "cache entry size limit",
-                )
-                .ok()
-            }
+            crate::cell::read_file_bytes_bounded(
+                &self.path,
+                opened,
+                MAX_ENTRY_BYTES,
+                "cache entry size limit",
+            )
+            .ok()
         })
         .flatten()
     }
 
+    #[cfg(not(unix))]
+    fn read_verified_bytes(&self) -> Option<Vec<u8>> {
+        with_cache(|_, _| {
+            crate::cell::read_regular_file_bytes_bounded(
+                &self.path,
+                MAX_ENTRY_BYTES,
+                "cache entry size limit",
+            )
+            .ok()
+        })
+        .flatten()
+    }
+
+    #[cfg(unix)]
     fn prepare_write_dir(&self) -> bool {
         with_cache(|invocation, cache| {
             let Some(parent) = self.path.parent() else {
                 return false;
             };
-            #[cfg(unix)]
-            {
-                if let Err(failure) = check_existing_dir(&cache.dir, cache.owner_uid) {
-                    cache.disable(invocation, &cache.dir, failure);
-                    return false;
-                }
-                if let Err(failure) = check_existing_dir(parent, cache.owner_uid) {
-                    cache.disable(invocation, parent, failure);
-                    return false;
-                }
-                if let Err(failure) = check_existing_entry(&self.path, cache.owner_uid) {
-                    cache.disable(invocation, &self.path, failure);
-                    return false;
-                }
-                if create_private_dir(parent).is_err() {
-                    return false;
-                }
-                if let Err(failure) = check_present_dir(&cache.dir, cache.owner_uid) {
-                    cache.disable(invocation, &cache.dir, failure);
-                    return false;
-                }
-                if let Err(failure) = check_present_dir(parent, cache.owner_uid) {
-                    cache.disable(invocation, parent, failure);
-                    return false;
-                }
-                true
+            if let Err(failure) = check_existing_dir(&cache.dir, cache.owner_uid) {
+                cache.disable(invocation, &cache.dir, failure);
+                return false;
             }
-            #[cfg(not(unix))]
-            {
-                let _unused = (invocation, cache);
-                create_private_dir(parent).is_ok()
+            if let Err(failure) = check_existing_dir(parent, cache.owner_uid) {
+                cache.disable(invocation, parent, failure);
+                return false;
             }
+            if let Err(failure) = check_existing_entry(&self.path, cache.owner_uid) {
+                cache.disable(invocation, &self.path, failure);
+                return false;
+            }
+            if create_private_dir(parent).is_err() {
+                return false;
+            }
+            if let Err(failure) = check_present_dir(&cache.dir, cache.owner_uid) {
+                cache.disable(invocation, &cache.dir, failure);
+                return false;
+            }
+            if let Err(failure) = check_present_dir(parent, cache.owner_uid) {
+                cache.disable(invocation, parent, failure);
+                return false;
+            }
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    #[cfg(not(unix))]
+    fn prepare_write_dir(&self) -> bool {
+        with_cache(|_, _| {
+            let Some(parent) = self.path.parent() else {
+                return false;
+            };
+            create_private_dir(parent).is_ok()
         })
         .unwrap_or(false)
     }
@@ -994,15 +1009,22 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            check_unix_metadata(ExpectedKind::RegularFile, false, true, 1000, 0o100644, 1000),
+            check_unix_metadata(
+                ExpectedKind::RegularFile,
+                false,
+                true,
+                1000,
+                0o100_644,
+                1000
+            ),
             Ok(())
         );
         assert_eq!(
-            check_unix_metadata(ExpectedKind::Directory, true, false, 1000, 0o120777, 1000),
+            check_unix_metadata(ExpectedKind::Directory, true, false, 1000, 0o120_777, 1000),
             Err(TrustFailure::Symlink)
         );
         assert_eq!(
-            check_unix_metadata(ExpectedKind::Directory, false, false, 1000, 0o100600, 1000),
+            check_unix_metadata(ExpectedKind::Directory, false, false, 1000, 0o100_600, 1000),
             Err(TrustFailure::NotDirectory)
         );
         assert_eq!(
@@ -1014,7 +1036,7 @@ mod tests {
             Err(TrustFailure::WrongOwner)
         );
         assert_eq!(
-            check_unix_metadata(ExpectedKind::RegularFile, false, true, 0, 0o100600, 1000),
+            check_unix_metadata(ExpectedKind::RegularFile, false, true, 0, 0o100_600, 1000),
             Err(TrustFailure::WrongOwner)
         );
         for mode in [0o40720, 0o40770, 0o40775, 0o40702, 0o40777] {
@@ -1023,7 +1045,7 @@ mod tests {
                 Err(TrustFailure::WritableByOthers)
             );
         }
-        for mode in [0o100620, 0o100660, 0o100602, 0o100666] {
+        for mode in [0o100_620, 0o100_660, 0o100_602, 0o100_666] {
             assert_eq!(
                 check_unix_metadata(ExpectedKind::RegularFile, false, true, 1000, mode, 1000),
                 Err(TrustFailure::WritableByOthers)
