@@ -13,6 +13,8 @@ use norn_ir::v2::ingress::V2_EXTENSION_SLOT;
 use norn_ir::{ArtifactEnvelope, InterfaceDef, ObjectTypeDef, RuntimeValue};
 use serde_json::{Value as Json, json};
 
+use crate::store::EarlierMarkings;
+
 use super::builders::{
     delete_row, install_input, put_row, world_writes_batch, writes_batch, writes_links_batch,
 };
@@ -39,6 +41,7 @@ enum Boxes {
     Labelled,
     Bare,
     Joined,
+    Moved,
     Gone,
 }
 
@@ -126,8 +129,13 @@ impl Edition {
         let kept = move |(object, _): &(Json, Json)| {
             self.boxes != Boxes::Gone || (object["name"] != BOX && object["name"] != CRATE)
         };
-        let joined = (self.boxes == Boxes::Joined).then(|| {
-            let object = json!({"name": TIN, "extends": BOX, "properties": [], "markings": []});
+        let base = match self.boxes {
+            Boxes::Joined => Some(BOX),
+            Boxes::Moved => Some(BAY),
+            Boxes::Labelled | Boxes::Bare | Boxes::Gone => None,
+        };
+        let joined = base.map(|base| {
+            let object = json!({"name": TIN, "extends": base, "properties": [], "markings": []});
             let form = json!({"name": TIN, "properties": {}, "markings": []});
             (object, form)
         });
@@ -572,6 +580,104 @@ fn a_returning_type_is_refused_exactly_when_it_lacks_a_marking_its_records_had()
             returning_types_keep_markings(&tc).map_err(|error| error.to_string()),
             Ok(())
         );
+    });
+}
+
+fn returned_under(root: Boxes, saved: bool, ahead: Ahead) -> Outcome<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let joined = Edition {
+        boxes: Boxes::Joined,
+        ..unmarked
+    };
+    let back = Edition {
+        boxes: root,
+        ..unmarked
+    };
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    unmarked.install(&mut store, 2)?;
+    joined.install(&mut store, 3)?;
+    let first = if saved { BOX } else { BAY };
+    saved_in(&mut store, MAIN_WORLD, 4, &[first])?;
+    unmarked.install(&mut store, 5)?;
+    let layouts = store.read().installed_definition_versions()?;
+    let layouts: BTreeSet<String> = layouts.into_iter().map(|found| found.ddl_hash).collect();
+    assert_eq!(layouts.len(), 2);
+    let last = store.read().active_definitions_version()?;
+    let last = last.ok_or("no definitions")?;
+    if ahead == Ahead::Full {
+        store.earlier_markings.borrow_mut().most = 2;
+    }
+    if ahead != Ahead::Nothing {
+        for version in 1..=last {
+            let more = store.read_definitions_ahead(version)?;
+            assert_eq!(more, ahead == Ahead::Everything);
+        }
+    }
+    let planned = store.check_definitions(&back.model()?, &back.input(6)?, Some(last));
+    let installed = back.install(&mut store, 6);
+    let (planned, installed) = (
+        planned.err().map(|error| error.to_string()),
+        installed.err().map(|error| error.to_string()),
+    );
+    let refused = root == Boxes::Moved && saved;
+    let text = format!(
+        "cannot reintroduce object type `{TIN}` under root `{BAY}` \
+         because retained versions exist under prior root `{BOX}`"
+    );
+    for found in [planned, installed] {
+        let named = found.as_ref().is_some_and(|found| found.contains(&text));
+        assert_eq!(
+            found.is_some(),
+            refused,
+            "{root:?} {saved} {ahead:?}: {found:?}"
+        );
+        assert_eq!(named, refused, "{root:?} {saved} {ahead:?}: {found:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_type_returns_under_another_root_only_without_records_under_the_first() {
+    for root in [Boxes::Joined, Boxes::Moved] {
+        for saved in [true, false] {
+            for ahead in AHEAD {
+                let returned = returned_under(root, saved, ahead);
+                let returned = returned.map_err(|error| error.to_string());
+                assert_eq!(returned, Ok(()), "{root:?} {saved} {ahead:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn held_storage_chains_are_the_ones_of_each_version() {
+    assert_hegel(100, |tc| {
+        let chains = [
+            None,
+            Some(None),
+            Some(Some(vec![BOX.to_owned()])),
+            Some(Some(vec![BAY.to_owned(), BOX.to_owned()])),
+        ];
+        let mut held = EarlierMarkings::default();
+        let mut given = BTreeMap::new();
+        for _ in 0..12 {
+            let version = u64::from(draw(&tc, 1..9_u8));
+            if given.contains_key(&version) {
+                continue;
+            }
+            let chain = usize::from(draw(&tc, 0..4_u8));
+            let chain = chains.iter().nth(chain).cloned().flatten();
+            if let Some(chain) = &chain {
+                held.hold_chain(version, BOX.to_owned(), chain.clone());
+            }
+            given.insert(version, chain);
+        }
+        for version in 0..10 {
+            let expected = given.get(&version).cloned().flatten();
+            assert_eq!(held.chain_in(version, BOX), expected, "{version} {given:?}");
+        }
     });
 }
 

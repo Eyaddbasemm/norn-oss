@@ -197,7 +197,7 @@ fn returning(versions: usize) -> Result<(), Failure> {
         .cloned()
         .collect();
     let last = i64::try_from(active.ok_or("no active version")?)?;
-    let before: BTreeSet<i64> = (3..last).collect();
+    let before: BTreeSet<i64> = (1..last).collect();
     let layouts: BTreeSet<&str> = earlier
         .iter()
         .skip(1)
@@ -217,7 +217,7 @@ fn returning(versions: usize) -> Result<(), Failure> {
     }
     let none = BTreeSet::new();
     assert_eq!(sets, [before, none.clone(), none], "{versions}");
-    for version in earlier.iter().filter(|version| version.version > 2) {
+    for version in &earlier {
         let commit = i64::try_from(version.commit_seq)?;
         assert_eq!(read.get(&commit), Some(&1), "{versions} {commit}: {read:?}");
     }

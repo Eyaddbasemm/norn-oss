@@ -153,7 +153,7 @@ pub(crate) fn preflight_definition_install<E: SqlEngine>(
         previous_model,
         candidate,
         (previous_artifacts.as_deref(), &artifacts),
-        retained,
+        (retained, earlier),
         (&scope_ref, None),
         (!install.deferred_law_check).then_some(install.input.installed_at),
     )?;

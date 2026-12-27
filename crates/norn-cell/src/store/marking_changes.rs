@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::{HostStore, InstalledDefinitionSet};
 use crate::engine::{SqlEngine, SqlRow, SqlValue, params};
 use crate::error::CellError;
+use crate::migration::{StorageChains, storage_chains};
 use crate::model::{MarkedObjects, Model};
 use crate::read::{HostReader, to_i64, to_u64};
 use crate::system::{DEFINITION_VERSION, FACT_VALUES, LINK_VERSIONS, MARKING_OCCURRENCE, VERSIONS};
@@ -42,6 +43,21 @@ pub(crate) struct SavedTypes {
 }
 
 #[derive(Debug)]
+struct HeldChain {
+    chain: Option<Vec<String>>,
+    first: u64,
+    last: u64,
+}
+
+impl HeldChain {
+    fn next_to(&self, version: u64, chain: Option<&Vec<String>>) -> bool {
+        self.chain.as_ref() == chain
+            && (self.last.checked_add(1) == Some(version)
+                || version.checked_add(1) == Some(self.first))
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct EarlierMarkings {
     pub(crate) most: usize,
     pub(crate) step: usize,
@@ -49,6 +65,7 @@ pub(crate) struct EarlierMarkings {
     full: bool,
     versions: BTreeMap<u64, Arc<EarlierVersion>>,
     known: BTreeSet<Arc<MarkedPlaces>>,
+    chains: BTreeMap<String, Vec<HeldChain>>,
     saved_at: Option<(u64, String)>,
     pub(crate) saved: BTreeMap<String, SavedTypes>,
 }
@@ -62,6 +79,7 @@ impl Default for EarlierMarkings {
             full: false,
             versions: BTreeMap::new(),
             known: BTreeSet::new(),
+            chains: BTreeMap::new(),
             saved_at: None,
             saved: BTreeMap::new(),
         }
@@ -69,7 +87,12 @@ impl Default for EarlierMarkings {
 }
 
 impl EarlierMarkings {
-    fn keep(&mut self, version: u64, mut found: EarlierVersion) -> Arc<EarlierVersion> {
+    fn keep(
+        &mut self,
+        version: u64,
+        mut found: EarlierVersion,
+        chains: StorageChains,
+    ) -> Arc<EarlierVersion> {
         let mut size = found.marked.len().saturating_add(1);
         let mut unknown = Vec::new();
         let mut shared = MarkedTypes::new();
@@ -87,6 +110,16 @@ impl EarlierMarkings {
             shared.insert(name, places);
         }
         found.marked = shared;
+        for (name, chain) in &chains {
+            let held = self.chains.get(name).map_or_default(Vec::as_slice);
+            if !held
+                .iter()
+                .any(|held| held.next_to(version, chain.as_ref()))
+            {
+                let links = chain.as_ref().map_or(0, Vec::len);
+                size = size.saturating_add(links).saturating_add(1);
+            }
+        }
         let found = Arc::new(found);
         let held = self.held.saturating_add(size);
         if held > self.most {
@@ -95,8 +128,47 @@ impl EarlierMarkings {
             self.held = held;
             self.known.extend(unknown);
             self.versions.insert(version, Arc::clone(&found));
+            for (name, chain) in chains {
+                self.hold_chain(version, name, chain);
+            }
         }
         found
+    }
+
+    pub(crate) fn hold_chain(&mut self, version: u64, name: String, chain: Option<Vec<String>>) {
+        let held = self.chains.entry(name).or_default();
+        if let Some(next) = held
+            .iter_mut()
+            .find(|held| held.next_to(version, chain.as_ref()))
+        {
+            next.first = next.first.min(version);
+            next.last = next.last.max(version);
+        } else {
+            held.push(HeldChain {
+                chain,
+                first: version,
+                last: version,
+            });
+        }
+    }
+
+    pub(crate) fn storage_chains<'a>(
+        &self,
+        (version, commit_seq): (u64, u64),
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Option<StorageChains> {
+        if self.versions.get(&version)?.commit_seq != commit_seq {
+            return None;
+        }
+        let chain_of = |name: &str| Some((name.to_owned(), self.chain_in(version, name)?));
+        Some(names.into_iter().filter_map(chain_of).collect())
+    }
+
+    pub(crate) fn chain_in(&self, version: u64, name: &str) -> Option<Option<Vec<String>>> {
+        let held = self.chains.get(name)?;
+        held.iter()
+            .find(|held| (held.first..=held.last).contains(&version))
+            .map(|held| held.chain.clone())
     }
 }
 
@@ -163,15 +235,16 @@ fn stated_in<E: SqlEngine>(
             )
         })?;
     let marked = marked_types(&MarkedObjects::of_retained_install(&install)?);
+    let chains = storage_chains(&install.model.object_types, |_| true);
     let found = EarlierVersion {
         commit_seq,
         receipt_sha256: install.installed.receipt_sha256,
         marked,
     };
-    Ok(earlier.borrow_mut().keep(version, found))
+    Ok(earlier.borrow_mut().keep(version, found, chains))
 }
 
-fn last_version<E: SqlEngine>(
+pub(crate) fn last_version<E: SqlEngine>(
     engine: &E,
     model: &Model,
     earlier: &RefCell<EarlierMarkings>,
