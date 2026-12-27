@@ -15,63 +15,88 @@ on:
       - "crates/*/examples/*_measure.rs"
 permissions: {}
 jobs:
-  sample:
+  build:
     runs-on: ubuntu-24.04
-    concurrency:
-      group: ${{ inputs.from_release && format('performance-release-{0}', github.run_id) || 'performance' }}
-      queue: max
-    timeout-minutes: 90
+    timeout-minutes: 60
     permissions:
       contents: read # Check out the measured revision.
-      actions: read # Read elapsed CI times, without job logs or artifacts from other runs.
+    strategy:
+      matrix:
+        include:
+          - side: before
+            ref: 63ab9a7fbb1e9c9c9dc6db104f0fbc4fb7c5ee65
+          - side: after
+            ref: ${{ github.sha }}
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
       CARGO_INCREMENTAL: "0"
-      # A release caller provides an already built CLI. The scheduled job also runs native examples.
-      RELEASE_BUILD: ${{ inputs.from_release == true }}
+      RUSTFLAGS: -C force-frame-pointers=yes
+      CFLAGS: -fno-omit-frame-pointer
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          ref: ${{ matrix.ref }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
           no-cache: true
       - name: Build
-        env:
-          RUSTFLAGS: -C force-frame-pointers=yes
-          CFLAGS: -fno-omit-frame-pointer
-          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
-          CARGO_PROFILE_RELEASE_STRIP: none
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
-          mkdir -p bins
           cargo build --locked --release -p norn-cli --bin norn
-          cp target/release/norn bins/after
-          git worktree add --detach ../before 63ab9a7fbb1e9c9c9dc6db104f0fbc4fb7c5ee65
-          (cd ../before && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --locked --release -p norn-cli --bin norn)
-          cp target/release/norn bins/before
-          ! cmp bins/before bins/after
-      - name: Measure
+          mkdir bin && cp target/release/norn "bin/${{ matrix.side }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.side }}
+          path: bin
+          retention-days: 3
+  sample:
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: performance
+      queue: max
+    timeout-minutes: 40
+    permissions:
+      contents: read # Check out the measured revision.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: bins
+          merge-multiple: true
+      - name: Compare
         run: |
-          sudo apt-get update -q && sudo apt-get install -yq linux-tools-azure linux-tools-common > /dev/null
-          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           set -o pipefail
+          chmod +x bins/*
+          if cmp -s bins/before bins/after; then exit 1; fi
           mkdir -p traces out
-          perf --version
           AFTER=bins/after bun benchmarks/performance/entries.mjs bins/before 2000 "$PWD/traces" | tee out/2000-both.json
           AFTER=bins/after ONLY=newest50 bun benchmarks/performance/entries.mjs bins/before 30000 "$PWD/traces" | tee out/30000-both.json
-          bun benchmarks/performance/entries.mjs bins/after 2000 "$PWD/traces" | tee out/2000.json
-      - name: Fold
-        if: always()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: numbers-${{ github.sha }}
+          path: out
+      - name: Profile
         run: |
+          set -o pipefail
+          sudo apt-get update -q && sudo apt-get install -yq linux-tools-azure linux-tools-common > /dev/null
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          bun benchmarks/performance/entries.mjs bins/after 2000 "$PWD/traces" | tee out/2000.json
           for file in traces/*.data; do
-            name=$(basename "$file" .data)
-            perf report -i "$file" --stdio --no-children -g none --percent-limit 0.3 > "out/$name.self.txt" 2>/dev/null || true
-            perf report -i "$file" --stdio --children -g none --percent-limit 0.5 > "out/$name.total.txt" 2>/dev/null || true
-            perf script -i "$file" -F comm,ip,sym 2>/dev/null | gzip > "out/$name.stacks.gz" || true
+            perf script --no-inline -i "$file" -F comm,ip,sym 2>/dev/null | gzip > "out/$(basename "$file" .data).stacks.gz" &
           done
+          wait
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
