@@ -17,7 +17,7 @@ permissions: {}
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 100
     permissions:
       contents: read # Check out the measured revision.
     strategy:
@@ -32,7 +32,6 @@ jobs:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: -C force-frame-pointers=yes
       CFLAGS: -fno-omit-frame-pointer
-      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
       CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
