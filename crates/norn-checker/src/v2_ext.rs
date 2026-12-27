@@ -520,8 +520,8 @@ impl World {
                 };
                 let core = &law.payload.program;
                 let governs = (law.trigger.as_str(), binding);
-                if !law_flow::framed(core, governs, writes, &shape)
-                    && !(law_flow::holds(core, governs, writes, &shape) && law.is_total())
+                if !(law_flow::framed(core, governs, writes, &shape)
+                    || law_flow::holds(core, governs, writes, &shape) && law.is_total())
                 {
                     deciding.push((binding, object_type, law));
                 }

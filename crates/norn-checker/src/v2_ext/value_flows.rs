@@ -2,10 +2,10 @@ use norn_ir::entity_v2::object::ObjectTypeDef;
 
 use super::law_flow::{self, canonical_declassify_rule};
 use super::{
-    ActionFlows, ArtifactEnvelope, Audit, BTreeMap, BTreeSet, EXT, LabelExpr, LabelSet, MarkingId,
-    ObjectTypeName, Op, ProgramFacts, PropertyId, ReadPath, Sink, Value, World, WriteTarget,
-    admit_rule_cached, aliases, approved, at, each_op, extensions, member, programs, snapshot_env,
-    strings,
+    ActionFlows, ArtifactEnvelope, Audit, BTreeMap, BTreeSet, CoreProgram, EXT, LabelExpr,
+    LabelSet, MarkingId, ObjectTypeName, Op, ProgramFacts, PropertyId, ReadPath, Sink, Value,
+    World, WriteTarget, admit_rule_cached, aliases, approved, at, each_op, extensions, member,
+    programs, snapshot_env, strings,
 };
 use crate::ifc::flow_core::covers;
 
@@ -56,6 +56,7 @@ struct Source {
 }
 
 type Sources = BTreeSet<Source>;
+type FlowsFrom<'a> = Vec<(Option<&'a MarkingId>, &'a BTreeSet<MarkedPlace>)>;
 
 #[derive(Debug, Clone, Default)]
 pub struct ValueFlows {
@@ -290,7 +291,7 @@ fn derived_fields(artifacts: &[ArtifactEnvelope], unread: &mut BTreeSet<String>)
         };
         for property in &object.properties {
             let program = property.computed.iter();
-            let read = program.flat_map(|program| program.read_paths());
+            let read = program.flat_map(CoreProgram::read_paths);
             found.extend(read.map(|path| {
                 let from = path.property;
                 (object.name.clone(), from, property.id.clone())
@@ -395,8 +396,7 @@ impl ValueFlows {
         added: &BTreeMap<MarkedPlace, BTreeSet<MarkingId>>,
         now: &BTreeMap<MarkedPlace, BTreeSet<MarkingId>>,
     ) -> BTreeSet<CopiedMarking> {
-        let mut into: BTreeMap<&MarkedPlace, Vec<(Option<&MarkingId>, &BTreeSet<MarkedPlace>)>> =
-            BTreeMap::new();
+        let mut into: BTreeMap<&MarkedPlace, FlowsFrom<'_>> = BTreeMap::new();
         for (source, to) in &self.into {
             let flows = into.entry(&source.place).or_default();
             flows.push((source.released.as_ref(), to));
