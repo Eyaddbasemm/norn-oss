@@ -26,15 +26,19 @@ import {
   type MoonTask,
   type MoonTasksMap,
   Plan,
+  REPO,
   SHARD_1_CRATES,
   affectedQueryEnv,
   canUseDocsChecks,
   cargoArgs,
+  compilerSessions,
   docsOnly,
   isDocsOnly,
   loadPlan,
+  mbxRemoteCacheWarning,
   plannedSelection,
   privateSuiteOwner,
+  readCompilerSessions,
   shardPackages,
   splitCell,
   taskArchives,
@@ -64,7 +68,7 @@ import {
 
 const BOOL = Arbitrary.schema(Schema.Boolean)
 const CRATE_IDS = ["c0", "c1", "c2", "c3", "c4"] as const
-const NATIVE2_MEMBERS = ["rust:tests-2", "rivet-rust:check", "rust:features"] as const
+const NATIVE2_MEMBERS = ["rust:tests-2", "rust:admission-doctests", "rivet-rust:check", "rust:features"] as const
 const CHECKS_MEMBERS = [
   "rust:clippy",
   "guard:clippy",
@@ -130,6 +134,7 @@ function buildSyntheticTasks(opts?: { readonly sharedRunInCI?: boolean; readonly
     rust: {
       format: makeTask(),
       shared: makeTask([], true, opts?.sharedRunInCI ?? true),
+      "admission-doctests": makeTask(),
       features: makeTask(),
       ...Object.fromEntries([...CRATE_SCOPED].map(name => [name.split(":")[1]!, makeTask()])),
     },
@@ -268,70 +273,139 @@ describe("SelectionCorrectness", () => {
       }),
     ))
 
-  test("PR shard splits partition affected checks and native-2 targets without loss or duplication", () =>
+  test("shard splits partition affected checks and full/affected native-2 targets without loss or duplication", () =>
     Effect.runPromise(
       withTempDir("aff-shards-", root => {
         writeFile(root, "crates/c0/Cargo.toml", '[package]\nname = "pkg-c0"\n')
         const projects: MoonProject[] = [{ id: "c0", source: "crates/c0", config: { tags: [CRATE_TAG] } }]
         const tasks = buildSyntheticTasks()
-        return checkProperty(
-          "splitChecks partitions every affected subset of checks and native-2 preserving order and collapses when pruned",
-          Arbitrary.all({
-            checksMask: between(0, (1 << CHECKS_MEMBERS.length) - 1),
-            native2Mask: between(0, (1 << NATIVE2_MEMBERS.length) - 1),
-            pruneFeatures: BOOL,
-            full: BOOL,
-          }),
-          ({ checksMask, native2Mask, pruneFeatures, full }) =>
-            Effect.gen(function* () {
-              const checksSubset = subsetFromMask(CHECKS_MEMBERS, checksMask)
-              const native2Subset = subsetFromMask(NATIVE2_MEMBERS, native2Mask)
-              const affected = new Set([...checksSubset, ...native2Subset])
-              const plan = new Plan(tasks, projects, full ? null : affected, full ? null : new Set(["c0"]), { root })
-              if (full) {
-                assert.deepEqual(yield* plan.groups({ splitChecks: true }), yield* plan.groups())
-                for (const shard of ["checks-lint", "checks-runtime", "checks-cell", "native-tests", "native-aux"]) {
-                  assert(Result.isFailure(yield* Effect.result(plan.targets(shard))))
-                }
-                return
-              }
-              if (pruneFeatures) yield* plan.pruneEmptyFeatures({ planRunner: () => Effect.succeed("skip") })
-              const expectedNative2 = pruneFeatures ? native2Subset.filter(t => t !== "rust:features") : native2Subset
-              const groups = yield* plan.groups({ splitChecks: true })
-              const perGroup = new Map<string, readonly string[]>()
-              for (const g of groups) {
-                const t = yield* plan.targets(g)
+        const shouldSplitNative2 = (selected: readonly string[]): boolean =>
+          selected.includes("rust:tests-2") &&
+          (selected.includes("rivet-rust:check") || selected.includes("rust:features"))
+        return Effect.gen(function* () {
+          const moonYaml = readFileSync(join(REPO, "scripts/moon.yml"), "utf8")
+          const native2Block = moonYaml.match(/^  native-2:\n(?:    [^\n]*\n)*?    deps:\n((?:      - "[^"]+"\n)+)/m)
+          assert(native2Block, "scripts/moon.yml native-2 deps block must exist")
+          const realNative2Deps = [...native2Block[1]!.matchAll(/^      - "([^"]+)"$/gm)].map(m => m[1]!)
+          assert.deepEqual(realNative2Deps, [...NATIVE2_MEMBERS])
+
+          for (let mask = 0; mask < 1 << NATIVE2_MEMBERS.length; mask += 1) {
+            const fullNative2 = subsetFromMask(NATIVE2_MEMBERS, mask)
+            const fullTasks: MoonTasksMap = {
+              ...tasks,
+              scripts: { ...tasks.scripts!, "native-2": makeTask(fullNative2) },
+            }
+            const fullPlan = new Plan(fullTasks, projects, null, null, { root })
+            assert.deepEqual(yield* fullPlan.groups(), ["native-1", "native-2", "checks"])
+            const split = shouldSplitNative2(fullNative2)
+            assert.deepEqual(
+              yield* fullPlan.groups({ splitChecks: true }),
+              split ? ["native-1", "native-tests", "native-aux", "checks"] : ["native-1", "native-2", "checks"],
+            )
+            const native2Deps = fullPlan.deps("scripts:native-2")
+            if (split) {
+              const nativeShards = ["native-tests", "native-aux"] as const
+              const shardTargets: string[] = []
+              for (const shard of nativeShards) {
+                const t = yield* fullPlan.targets(shard)
                 assert(t.length > 0)
-                perGroup.set(g, t)
+                assert.deepEqual(t, native2Deps.filter(x => t.includes(x)))
+                shardTargets.push(...t)
               }
+              assert.equal(new Set(shardTargets).size, shardTargets.length)
+              assert.deepEqual([...shardTargets].sort(), [...native2Deps].sort())
+              assert.deepEqual(shardTargets, [
+                ...native2Deps.filter(t => t === "rust:tests-2"),
+                ...native2Deps.filter(t => t !== "rust:tests-2"),
+              ])
+            } else {
+              assert.deepEqual(yield* fullPlan.targets("native-2"), ["scripts:native-2"])
+              if (!fullNative2.includes("rust:tests-2")) {
+                assert(Result.isFailure(yield* Effect.result(fullPlan.targets("native-tests"))))
+              }
+              if (fullNative2.every(t => t === "rust:tests-2")) {
+                assert(Result.isFailure(yield* Effect.result(fullPlan.targets("native-aux"))))
+              }
+            }
+            for (const shard of ["checks-lint", "checks-runtime", "checks-cell"]) {
+              assert(Result.isFailure(yield* Effect.result(fullPlan.targets(shard))))
+            }
+
+            for (const pruneFeatures of [false, true] as const) {
+              const plan = new Plan(tasks, projects, new Set(fullNative2), new Set(["c0"]), { root })
+              if (pruneFeatures) yield* plan.pruneEmptyFeatures({ planRunner: () => Effect.succeed("skip") })
+              const expectedNative2 = pruneFeatures ? fullNative2.filter(t => t !== "rust:features") : fullNative2
+              const groups = yield* plan.groups({ splitChecks: true })
               const nativeGroups = groups.filter(g => g.startsWith("native-"))
               assert.deepEqual(
                 nativeGroups,
-                expectedNative2.length === NATIVE2_MEMBERS.length
+                shouldSplitNative2(expectedNative2)
                   ? ["native-tests", "native-aux"]
                   : expectedNative2.length > 0
                     ? ["native-2"]
                     : [],
               )
-              assert.deepEqual(nativeGroups.flatMap(g => perGroup.get(g)!), expectedNative2)
-              const checkGroups = groups.filter(g => g.startsWith("checks"))
-              const checkTargets = checkGroups.flatMap(g => perGroup.get(g)!)
-              assert.equal(new Set(checkTargets).size, checkTargets.length)
-              assert.deepEqual([...checkTargets].sort(), [...checksSubset].sort())
-              for (const g of checkGroups) {
-                const shard = perGroup.get(g)!
-                assert.deepEqual(shard, checksSubset.filter(t => shard.includes(t)))
+              const collected: string[] = []
+              for (const g of nativeGroups) {
+                const t = yield* plan.targets(g)
+                assert(t.length > 0)
+                collected.push(...t)
               }
-              assert.equal(checkGroups.includes("checks-cell"), splitCell(checksSubset))
-              if (checksSubset.length > 0 && checksSubset.every(t => CHECKS_LINT.has(t))) {
-                assert.deepEqual(checkGroups, ["checks-lint"])
-              }
-              if (splitCell(checksSubset)) {
-                assert.deepEqual([...perGroup.get("checks-cell")!].sort(), checksSubset.filter(t => CHECKS_CELL.has(t)).sort())
-              }
+              assert.deepEqual(collected, expectedNative2)
+            }
+          }
+
+          yield* checkProperty(
+            "splitChecks partitions every affected subset of checks alongside native-2 preserving order and collapses when pruned",
+            Arbitrary.all({
+              checksMask: between(0, (1 << CHECKS_MEMBERS.length) - 1),
+              native2Mask: between(0, (1 << NATIVE2_MEMBERS.length) - 1),
+              pruneFeatures: BOOL,
             }),
-          { runs: 160 },
-        )
+            ({ checksMask, native2Mask, pruneFeatures }) =>
+              Effect.gen(function* () {
+                const checksSubset = subsetFromMask(CHECKS_MEMBERS, checksMask)
+                const native2Subset = subsetFromMask(NATIVE2_MEMBERS, native2Mask)
+                const affected = new Set([...checksSubset, ...native2Subset])
+                const plan = new Plan(tasks, projects, affected, new Set(["c0"]), { root })
+                if (pruneFeatures) yield* plan.pruneEmptyFeatures({ planRunner: () => Effect.succeed("skip") })
+                const expectedNative2 = pruneFeatures ? native2Subset.filter(t => t !== "rust:features") : native2Subset
+                const groups = yield* plan.groups({ splitChecks: true })
+                const perGroup = new Map<string, readonly string[]>()
+                for (const g of groups) {
+                  const t = yield* plan.targets(g)
+                  assert(t.length > 0)
+                  perGroup.set(g, t)
+                }
+                const nativeGroups = groups.filter(g => g.startsWith("native-"))
+                assert.deepEqual(
+                  nativeGroups,
+                  shouldSplitNative2(expectedNative2)
+                    ? ["native-tests", "native-aux"]
+                    : expectedNative2.length > 0
+                      ? ["native-2"]
+                      : [],
+                )
+                assert.deepEqual(nativeGroups.flatMap(g => perGroup.get(g)!), expectedNative2)
+                const checkGroups = groups.filter(g => g.startsWith("checks"))
+                const checkTargets = checkGroups.flatMap(g => perGroup.get(g)!)
+                assert.equal(new Set(checkTargets).size, checkTargets.length)
+                assert.deepEqual([...checkTargets].sort(), [...checksSubset].sort())
+                for (const g of checkGroups) {
+                  const shard = perGroup.get(g)!
+                  assert.deepEqual(shard, checksSubset.filter(t => shard.includes(t)))
+                }
+                assert.equal(checkGroups.includes("checks-cell"), splitCell(checksSubset))
+                if (checksSubset.length > 0 && checksSubset.every(t => CHECKS_LINT.has(t))) {
+                  assert.deepEqual(checkGroups, ["checks-lint"])
+                }
+                if (splitCell(checksSubset)) {
+                  assert.deepEqual([...perGroup.get("checks-cell")!].sort(), checksSubset.filter(t => CHECKS_CELL.has(t)).sort())
+                }
+              }),
+            { runs: 160 },
+          )
+        })
       }),
     ))
 
@@ -969,5 +1043,141 @@ describe("GraphDrift", () => {
         },
         { runs: 40 },
       ),
+    ))
+
+  test("mbxRemoteCacheWarning flags degraded remote cache sessions, renders two-line alerts, and tolerates bad report dirs", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        assert.equal(
+          mbxRemoteCacheWarning(
+            [{ hits: 0, misses: 1000, downloadedBytes: 0, uploadedBytes: 0, remoteFailures: 1000, remoteSkipped: 0 }],
+            { remoteEnabled: true, remoteMode: "read-only", namespace: "norn-oss-native-2" },
+          ) !== null,
+          true,
+        )
+        assert.equal(
+          mbxRemoteCacheWarning(
+            [{ hits: 100, misses: 1000, downloadedBytes: 0, uploadedBytes: 0, remoteFailures: 1000, remoteSkipped: 0 }],
+            { remoteEnabled: true, remoteMode: "read-only", namespace: "norn-oss-native-2" },
+          ) !== null,
+          true,
+        )
+        assert.equal(
+          mbxRemoteCacheWarning(
+            [
+              { hits: 0, misses: 5, downloadedBytes: 0, uploadedBytes: 0, remoteFailures: 1, remoteSkipped: 0 },
+              { hits: 0, misses: 4, downloadedBytes: 0, uploadedBytes: 0, remoteFailures: 0, remoteSkipped: 0 },
+            ],
+            { remoteEnabled: true, remoteMode: "read-write", namespace: "norn-oss-checks" },
+          ),
+          null,
+        )
+        assert.equal(
+          mbxRemoteCacheWarning(
+            [
+              { hits: 0, misses: 5, downloadedBytes: 0, uploadedBytes: 0, remoteFailures: 1, remoteSkipped: 0 },
+              { hits: 0, misses: 5, downloadedBytes: 0, uploadedBytes: 0, remoteFailures: 0, remoteSkipped: 0 },
+            ],
+            { remoteEnabled: true, remoteMode: "read-write", namespace: "norn-oss-checks" },
+          ) !== null,
+          true,
+        )
+        assert.equal(
+          mbxRemoteCacheWarning(
+            [{ hits: 400, misses: 200, downloadedBytes: 1024, uploadedBytes: 2048, remoteFailures: 1, remoteSkipped: 0 }],
+            { remoteEnabled: true, remoteMode: "read-write", namespace: "norn-oss-checks" },
+          ),
+          null,
+        )
+        assert.equal(
+          mbxRemoteCacheWarning(
+            [{ hits: 0, misses: 0, downloadedBytes: 0, uploadedBytes: 0, remoteFailures: 0, remoteSkipped: 500 }],
+            { remoteEnabled: true, remoteMode: "read-write", namespace: "norn-oss-checks" },
+          ),
+          null,
+        )
+
+        yield* checkProperty(
+          "mbxRemoteCacheWarning is silent when disabled or failure-free and never emits control characters",
+          Arbitrary.all({
+            remoteEnabled: BOOL,
+            readWrite: BOOL,
+            hits: between(0, 50),
+            misses: between(0, 50),
+            remoteFailures: between(0, 20),
+            remoteSkipped: between(0, 80),
+            uploadedBytes: literals([0, 1024]),
+          }),
+          s =>
+            Effect.sync(() => {
+              const msg = mbxRemoteCacheWarning(
+                [
+                  {
+                    hits: s.hits,
+                    misses: s.misses,
+                    downloadedBytes: 0,
+                    uploadedBytes: s.uploadedBytes,
+                    remoteFailures: s.remoteFailures,
+                    remoteSkipped: s.remoteSkipped,
+                  },
+                ],
+                {
+                  remoteEnabled: s.remoteEnabled,
+                  remoteMode: s.readWrite ? "read-write" : "read-only",
+                  namespace: "norn-oss-native-2",
+                },
+              )
+              if (!s.remoteEnabled || s.remoteFailures === 0) {
+                assert.equal(msg, null)
+              }
+              if (msg !== null) {
+                assert(!msg.includes("\n") && !msg.includes("\r") && !msg.includes("%"))
+                assert(msg.includes("norn-oss-native-2"))
+              }
+            }),
+          { runs: 200 },
+        )
+
+        yield* withTempDir("mbx-warn-", root =>
+          Effect.sync(() => {
+            assert.deepEqual(readCompilerSessions(join(root, "does-not-exist")), [])
+            writeFile(root, "shard-2.100.json", "{not valid json")
+            writeFile(
+              root,
+              "shard-2.101.json",
+              JSON.stringify({
+                version: 6,
+                session_duration_ns: 1_500_000_000,
+                hits: 0,
+                misses: 0,
+                unconsulted: 559,
+                prefetched_actions: 0,
+                downloaded_bytes: 0,
+                uploaded_bytes: 0,
+                predictions_loaded: 0,
+                remote_manifest_lookups: 0,
+                remote_failures: 5,
+                remote_skipped: 1038,
+              }),
+            )
+            const sessions = readCompilerSessions(root)
+            assert.equal(sessions.length, 1)
+            const withRemote = compilerSessions(root, {
+              remoteEnabled: true,
+              remoteMode: "read-write",
+              namespace: "norn-oss-native-2\ninjected%0A",
+            })
+            const markerIdx = withRemote.indexOf("> [!WARNING]")
+            assert(markerIdx >= 0)
+            assert(
+              withRemote[markerIdx + 1]!.startsWith(
+                "> mbx remote cache degraded (norn-oss-native-2injected0A, mode=read-write):",
+              ),
+            )
+            const withoutRemote = compilerSessions(root, { remoteEnabled: false })
+            assert(!withoutRemote.some(line => line.includes("[!WARNING]")))
+          }),
+        )
+      }),
     ))
 })

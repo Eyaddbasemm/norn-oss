@@ -15,7 +15,7 @@ import impact
 import replay_keys
 
 from controls import (BRIDGES, CAS, COMPOSITIONS, CONTROLS, COUNTER, HISTORY, LOCAL_COMPOSITIONS, POLICY, REPLAY,
-                      RESOLUTION, ROOT, bridge_material, check_bridge_queries, match_material, mutate,
+                      RESOLUTION, ROOT, batch_material, bridge_material, check_bridge_queries, match_material, mutate,
                       runtime_material, sha)
 
 sys.path.insert(0, str(ROOT / "verification/assurance"))
@@ -580,6 +580,7 @@ def check_locality(contracts, interfaces, features):
         require(edited(weakened, True) == (endpoints, adjacent, dependent), f"{module}: missed public change")
     rust_cases = {
         "verification/engine/booking_handoff.rs": {"commit"},
+        "verification/engine/checked_batch.rs": {"durable"},
         "verification/engine/search_noninterference.rs": {"derived"},
         "verification/engine/marking_to_grid.rs": {"durable", "authority", "derived"},
     }
@@ -832,11 +833,12 @@ def check_lean(lean, policy):
 
 def check_controls(controls, units):
     require(controls.get("match_runtime") == match_material()[0], "missing or stale match runtime controls")
+    require(controls.get("batch_runtime") == batch_material()[0], "missing or stale batch runtime controls")
     require(controls["policy_sha256"] == digest(POLICY), "stale negative controls")
     require(controls.get("runtime") == runtime_material()[0], "missing or stale runtime mutations")
     require(set(BRIDGES) == {"grid", "fields", "search", "versions"} and controls["handoffs"] == {
         key: bridge_material(key)[0] for key in BRIDGES}, "missing or stale handoff proof")
-    require(set(LOCAL_COMPOSITIONS) == {"catalogue", "overflow", "booking", "noninterference"} and controls.get("local_compositions") == {
+    require(set(LOCAL_COMPOSITIONS) == {"catalogue", "overflow", "booking", "checked_batch", "noninterference"} and controls.get("local_compositions") == {
         key: bridge_material(key)[0] for key in LOCAL_COMPOSITIONS}, "missing or stale domain composition")
     require(controls["modules"].keys() == {item[2] for item in CONTROLS}, "unbound mutation input")
     require(len(CONTROLS) == len(controls["controls"])
@@ -1132,9 +1134,11 @@ def progress(engine, units, controls):
         "spock_traces_and_scripts": local("trace-or-script"),
         "faults": {
             "rejected": len(controls["controls"]) + len(controls["match_runtime"]["rejected_mutants"])
+                        + len(controls["batch_runtime"]["rejected_mutants"])
                         + len(controls["runtime"]["rejected_mutants"]) + sum(len(item["rejected_mutants"])
                        for group in ("handoffs", "local_compositions") for item in controls[group].values()),
             "required": len(CONTROLS) + len(match_material()[0]["rejected_mutants"])
+                        + len(batch_material()[0]["rejected_mutants"])
                         + len(runtime_material()[0]["rejected_mutants"]) + sum(len(faults) for bridge in COMPOSITIONS.values()
                                            for _, faults in bridge.queries.values()),
             "evidence": "sampled",
@@ -1358,6 +1362,7 @@ def combine(folder, revision, base, expected):
            "handoff proof without an interface binding")
     reject(lambda: check_controls({**controls, "match_runtime": {}}, units), "missing match runtime controls")
     reject(lambda: check_controls({**controls, "runtime": {}}, units), "missing runtime mutations")
+    reject(lambda: check_controls({**controls, "batch_runtime": {}}, units), "missing batch controls")
     first_unit = CONTROLS[0][2]
     first_check = scopes[first_unit]["check"]
     first_pins = read(ROOT / impact.OBLIGATIONS)[first_unit]
@@ -1450,6 +1455,7 @@ def combine(folder, revision, base, expected):
         "negative_model_theorems": {name: row["counterexample"] for name, row in lean["required_laws"].items()},
         "partial_handoff_checks": handoffs, "local_compositions": local_compositions, "progress": totals,
         "runtime_mutations": controls["runtime"], "match_runtime": controls["match_runtime"],
+        "batch_runtime": controls["batch_runtime"],
         "open_providers": open_providers,
         "source_versions": source_versions,
         "marking_storage": {

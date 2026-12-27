@@ -1474,3 +1474,59 @@ fn corrupt_disk_cache_is_rejected_without_promoting_to_memory() {
         "corrupt disk cache file should be evicted from disk"
     );
 }
+
+#[test]
+fn can_prune_matches_ieee_float_comparison_across_special_values() {
+    let values = [
+        f64::NEG_INFINITY,
+        f64::MIN,
+        -10.5_f64,
+        -1.0_f64,
+        -f64::MIN_POSITIVE,
+        f64::from_bits(0x8000_0000_0000_0001_u64),
+        -0.0_f64,
+        0.0_f64,
+        f64::from_bits(1_u64),
+        f64::MIN_POSITIVE,
+        1.0_f64,
+        10.5_f64,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NAN,
+        -f64::NAN,
+        f64::from_bits(0x7ff0_0000_0000_0001_u64),
+        f64::from_bits(0xfff0_0000_0000_0001_u64),
+    ];
+    for top_k in 0_usize..=2_usize {
+        for kept in 0_usize..=2_usize {
+            for upper_bound in values {
+                let old_none = top_k == 0;
+                let new_none =
+                    super::visibility_core::scan_complete(top_k, kept, upper_bound.to_bits(), None);
+                assert_eq!(new_none, old_none);
+                for lowest in values {
+                    let old = if top_k == 0 {
+                        true
+                    } else if kept < top_k {
+                        false
+                    } else {
+                        upper_bound < lowest
+                    };
+                    let new = super::visibility_core::scan_complete(
+                        top_k,
+                        kept,
+                        upper_bound.to_bits(),
+                        Some(lowest.to_bits()),
+                    );
+                    assert_eq!(
+                        new,
+                        old,
+                        "mismatch for top_k={top_k}, kept={kept}, bound={upper_bound:?} ({:#x}), lowest={lowest:?} ({:#x})",
+                        upper_bound.to_bits(),
+                        lowest.to_bits()
+                    );
+                }
+            }
+        }
+    }
+}
