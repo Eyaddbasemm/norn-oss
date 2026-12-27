@@ -296,7 +296,7 @@ fn scans_saved(stored: &Path, tick: u64, count: usize) -> Result<(), Failure> {
     let rows = (0..count)
         .map(|row| {
             let key = format!("s{tick}-{row}");
-            put_row("sample.Scan", key, [("graph", "one".into())])
+            put_row("sample.Scan", &key, [("graph", "one".into())])
         })
         .collect();
     let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(tick);
