@@ -25,12 +25,14 @@ pub(crate) struct InvocationBudget {
     bytes_read: u64,
     max_output_bytes: usize,
     retained_output_bytes: usize,
+    pub(super) inputs: Option<std::collections::BTreeMap<PathBuf, Vec<String>>>,
 }
 
 impl InvocationBudget {
     pub(crate) const fn new() -> Self {
         Self {
             questions: None,
+            inputs: None,
             max_scanned_entries: MAX_SCANNED_ENTRIES,
             scanned_entries: 0,
             max_accepted_files: MAX_TREE_FILES,
@@ -53,6 +55,7 @@ impl InvocationBudget {
     ) -> Self {
         Self {
             questions: None,
+            inputs: None,
             max_scanned_entries,
             scanned_entries: 0,
             max_accepted_files,
@@ -223,10 +226,6 @@ impl BoundedJsonArray {
             out: Vec::new(),
             count: 0,
         }
-    }
-
-    pub(crate) const fn len(&self) -> usize {
-        self.count
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
@@ -427,6 +426,12 @@ pub(crate) fn read_opened_file_budgeted(
         if let Some(slice) = chunk.get(..count) {
             bytes.extend_from_slice(slice);
         }
+    }
+    if let Some(inputs) = &mut budget.inputs {
+        inputs
+            .entry(display_path.to_owned())
+            .or_default()
+            .push(crate::cache::sha256_hex(&bytes));
     }
     String::from_utf8(bytes)
         .map_err(|err| format!("{}: invalid UTF-8: {err}", display_path.display()))
@@ -1436,12 +1441,32 @@ fn refuse_unsafe_existing_target(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Durability {
+    Durable,
+    Disposable,
+}
+
+fn write_contents(
+    handle: &mut std::fs::File,
+    content: &[u8],
+    durability: Durability,
+) -> std::io::Result<()> {
+    handle.write_all(content)?;
+    handle.flush()?;
+    match durability {
+        Durability::Durable => handle.sync_data(),
+        Durability::Disposable => Ok(()),
+    }
+}
+
 #[cfg(unix)]
 fn write_bytes_atomic_in_dir(
     parent_fd: std::os::fd::BorrowedFd<'_>,
     final_name: &str,
     display_path: &Path,
     content: &[u8],
+    durability: Durability,
 ) -> Result<(), String> {
     use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
 
@@ -1462,10 +1487,7 @@ fn write_bytes_atomic_in_dir(
     let tmp_fd = openat(parent_fd, tmp_name.as_str(), create_flags, mode)
         .map_err(|err| format!("{}: {err}", display_path.display()))?;
     let mut handle = std::fs::File::from(tmp_fd);
-    let write_res = handle
-        .write_all(content)
-        .and_then(|()| handle.flush())
-        .and_then(|()| handle.sync_data());
+    let write_res = write_contents(&mut handle, content, durability);
     drop(handle);
     if let Err(err) = write_res {
         if let Err(_cleanup) = unlinkat(parent_fd, tmp_name.as_str(), AtFlags::empty()) {}
@@ -1490,7 +1512,13 @@ pub(crate) fn write_file_atomic_in_trusted_dir(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
-        write_bytes_atomic_in_dir(parent.as_fd(), final_name, display_path, content.as_bytes())
+        write_bytes_atomic_in_dir(
+            parent.as_fd(),
+            final_name,
+            display_path,
+            content.as_bytes(),
+            Durability::Durable,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -1504,6 +1532,14 @@ pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<(), String
 }
 
 pub(crate) fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic(path, content, Durability::Durable)
+}
+
+pub(crate) fn write_bytes_atomic_nosync(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic(path, content, Durability::Disposable)
+}
+
+fn write_atomic(path: &Path, content: &[u8], durability: Durability) -> Result<(), String> {
     if content.len() > MAX_OUTPUT_BYTES {
         return Err(format!(
             "{}: output exceeds {MAX_OUTPUT_BYTES} byte limit",
@@ -1536,7 +1572,7 @@ pub(crate) fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), Stri
     {
         use std::os::fd::AsFd as _;
         let parent_fd = open_dir_components_no_follow(parent)?;
-        write_bytes_atomic_in_dir(parent_fd.as_fd(), final_name, path, content)
+        write_bytes_atomic_in_dir(parent_fd.as_fd(), final_name, path, content, durability)
     }
     #[cfg(not(unix))]
     {
@@ -1568,10 +1604,7 @@ pub(crate) fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), Stri
             .create_new(true)
             .open(&tmp_path)
             .map_err(|err| format!("{}: {err}", tmp_path.display()))?;
-        let write_res = handle
-            .write_all(content)
-            .and_then(|()| handle.flush())
-            .and_then(|()| handle.sync_data());
+        let write_res = write_contents(&mut handle, content, durability);
         drop(handle);
         if let Err(err) = write_res {
             if let Err(_cleanup) = std::fs::remove_file(&tmp_path) {}
