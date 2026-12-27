@@ -10,6 +10,7 @@ Import only from `@norn/authoring/v2`: `Norn` (`domain`, `object`, `action`, `ru
 
 - Decimals are strings: `E.dec("0.05")`, `T.decimal({ scale: 2, lo: "0", hi: "100.00" })`. A float literal is `NORN-V2-NUMERIC`.
 - `E.div(num, den, { scale, rounding })` and `E.dateAddMonths(date, months, "clamp" | "reject")` state their mode (`NORN-V2-ROUNDING`, `NORN-V2-OVERFLOW-MODE`).
+- `E.addDays(date, days)` and `E.daysBetween(from, to)` count calendar days on plain dates, without a time zone. `daysBetween` is 0 for the same day and negative when `to` is earlier. Give an optional date a value with `E.orElse` first. On an unrestricted `T.date()`, `addDays` can leave the calendar (years 0001 to 9999), so a lifecycle guard, which must always give an answer, refuses it; `daysBetween` always has an answer.
 - Read objects through declared `slice` aliases: `E.read("loan", "balance")`.
 - `Norn.declassify(value, marking, purpose)` takes a parameter or read, a marking id and a snake_case purpose.
 - Never cast onto `ObjectId`, `Currency`, `ClaimHandle`, `Proof`, `*Proof` or `*Witness`, never write `any`, never add `@ts-ignore`, `@ts-expect-error` or `eslint-disable` to an authoring module: the compiler refuses them (`NORN-V2-BRAND-CAST`, `NORN-V2-ANY`, `NORN-V2-SUPPRESS`) with no escape hatch.
@@ -348,6 +349,33 @@ combined with `review`, `confidentialOutcome` or a produced type that uses a
 naming series. The compiler reserves the boolean system parameter
 `__norn_replay_authority_v1` for these actions. Older native hosts refuse them.
 WebAssembly can load the pack but refuses these actions locally.
+
+### Open a confidential result
+
+An action with `confidentialOutcome` tells its result only on request. Send
+`"outcome": {"open": "<reason>"}` with the save to see whether it was accepted
+or refused. The cell records the person and the reason before it answers, also
+for a repeated call. Send `"outcome": "closed"` to save without seeing the
+result. The answer then looks the same whether the action was accepted or
+refused.
+
+A caller who may reveal every marking of the outcome has to send one of the two.
+Without it the call is refused with `action.outcome_choice_required` and nothing
+is saved. A caller who may not reveal them gets the closed answer, and `open` is
+refused with `action.outcome_withheld`.
+
+To open the result, the caller must also be allowed to reveal every marking on
+the records the action uses, as they are marked now. Otherwise `open` is refused
+with `action.outcome_withheld`, or with `action.outcome_unopened` for a repeated
+call. `closed` still works.
+
+A closed result can be opened later:
+send the same call with the same `idempotencyKey` and `open`. If the call was
+processed but its result can't be opened, the answer is a 503
+`action.outcome_unopened`; the same call with `closed` confirms it. `/preflight`
+never tells the result and refuses `outcome`. The record's history and `/v1/activity` list such
+a save without its properties, accepted or not, and `/snapshot` holds no records
+for it.
 
 ### Record a blind count
 
