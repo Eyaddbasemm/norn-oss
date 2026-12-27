@@ -650,8 +650,8 @@ mod tests {
                 (records, tc.draw(hegel::generators::sampled_from(by)))
             })
             .collect();
-        let split = [0, 2].map(|ty| [(ty, 0, 1), (ty, 1, 2)]);
-        saves.push((split.concat(), Some("kim")));
+        let split = [0, 2].map(|ty| [(ty, 3, 1), (ty, 4, 2)]);
+        saves.push((split.concat(), None));
         let limit = tc.draw(hegel::generators::sampled_from(vec![2, WHOLE]));
         assert_eq!(
             remembered_as_asked(&saves, rules, &roles, limit).map_err(|error| error.to_string()),
