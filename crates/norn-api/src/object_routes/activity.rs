@@ -677,10 +677,12 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
                 .iter()
                 .filter_map(|row| Some((row, ActionCallRecord::from_values(&row.values)?)))
                 .map(|(row, call)| {
-                    let open = absent(withheld_fields(reader, row, Some(row.version), &revealed))?;
-                    Ok((call, open.is_some()))
+                    let (ty, id, version) = (&row.object_type, &row.id, Some(row.version));
+                    let marks = reader.fact_occurrence_markings(MAIN_WORLD, ty, id, version);
+                    let marks = marks.ok().flatten();
+                    (call, marks.is_some_and(|marks| marks.is_subset(&revealed)))
                 })
-                .collect::<Result<Vec<_>, Refusal>>()?;
+                .collect::<Vec<_>>();
             Ok((written_calls(&receipt), calls, receipt.body.clone(), row))
         })?;
         self.spend(written.saturating_sub(1))?;
