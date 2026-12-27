@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -328,9 +329,9 @@ CONTROLS = [
     ("publish-other-version", "admission-soundness", REPLAY, "same_authorized_call",
      "same_optional_text(approved.version, submitted.version)", "true"),
     ("publish-other-input", "execution-refinement", REPLAY, "same_authorized_call",
-     "&submitted.identity, &approved.identity, same_inputs", "&submitted.identity, &approved.identity, true"),
+     "&submitted.identity, &approved.identity, inputs", "&submitted.identity, &approved.identity, (inputs.0, inputs.0)"),
     ("publish-other-actor", "information-flow", REPLAY, "same_authorized_call",
-     "&submitted.identity, &approved.identity, same_inputs", "&approved.identity, &approved.identity, same_inputs"),
+     "&submitted.identity, &approved.identity, inputs", "&approved.identity, &approved.identity, inputs"),
     ("publish-incomplete-source-set", "execution-refinement", REPLAY, "check_publication_sources",
      "if sources.len() != live.len() {\n        return SourceCheck::Incomplete;",
      "if sources.len() != live.len() {\n        return SourceCheck::Current;"),
@@ -358,9 +359,9 @@ CONTROLS = [
     ("replay-changed-rule", "execution-refinement", REPLAY, "same_call_identity", "same_optional_text(recorded.rule_binding, call.rule_binding)", "true"),
     ("replay-ignore-trace", "execution-refinement", REPLAY, "same_call_identity", "same_trace(recorded.trace, call.trace)", "true"),
     ("replay-ignore-claim", "execution-refinement", REPLAY, "same_call_identity", "same_claim_digest(recorded.claim_binding, call.claim_binding)", "true"),
-    ("replay-changed-payload", "execution-refinement", REPLAY, "same_call_identity", "&& same_payload", "&& true"),
+    ("replay-changed-payload", "execution-refinement", REPLAY, "same_call_identity", "&& payloads.0 == payloads.1", "&& true"),
     ("replay-unbound", "execution-refinement", REPLAY, "decide_v2_replay", "if !claim_delta_bound(call.claim_binding, computed, delta)", "if false"),
-    ("replay-mismatch", "execution-refinement", REPLAY, "decide_v2_replay", "if same_call_identity(&identity, call, same_payload)", "if true"),
+    ("replay-mismatch", "execution-refinement", REPLAY, "decide_v2_replay", "if same_call_identity(&identity, call, payloads)", "if true"),
     ("replay-mismatch-as-fresh", "execution-refinement", REPLAY, "decide_v2_replay", "V2ReplayDecision::ReplayMismatch", "V2ReplayDecision::Fresh"),
     ("reject-new-bound-call", "feature-completeness", REPLAY, "decide_v2_replay", "StoredCall::Empty => V2ReplayDecision::Fresh", "StoredCall::Empty => V2ReplayDecision::ReplayMismatch"),
     ("consume-twice", "execution-refinement", CLAIMS, "decide",
@@ -805,6 +806,168 @@ def check_match(work):
     return evidence
 
 
+MODEL = "verification/engine/checked_batch.rs"
+CELL = "crates/norn-cell/src/"
+DECISION = CELL + "store/decision.rs"
+TEST = "suites::quantity_reservations::checked_batch_"
+NAMES = ("atomicity", "exactly_once", "stale_cas", "multi_write", "retry", "chain")
+FORMAL = {
+    "rollback": ("atomicity", "(s, ResultCode::Failed)",
+                 "(AbstractStore { records: staged, current_version: s.current_version, replay_log: s.replay_log }, ResultCode::Failed)"),
+    "retry": ("exactly_once", "Route::Reuse(r) => (s, ResultCode::Replayed(r))",
+              "Route::Reuse(r) => (apply_all(s, b), ResultCode::Replayed(r))"),
+    "conflict": ("exactly_once", "Route::Conflict => (s, ResultCode::Conflict)",
+                 "Route::Conflict => if prior.is_some() { (s, ResultCode::Replayed(s.replay_log[b.key].1)) } else { (s, ResultCode::Conflict) }"),
+    "stale": ("stale_cas", "route(prior, b.digest, b.base, s.current_version)",
+              "route(prior, b.digest, s.current_version, s.current_version)"),
+}
+CHECKED = CELL + "store/checked.rs"
+GLUE = {
+    "submission": ("unbound submission accepted", [
+        (CHECKED, "proof.validate(submitted, base)?;", ""),
+    ]),
+    "receipt": ("wrong receipt accepted", [
+        (CHECKED, "proof.check_receipt(body)?;", ""),
+    ]),
+    "internal": ("internal writes accepted", [
+        (CHECKED, "retained || (!host && recordless)", "true"),
+    ]),
+    "operations": ("substituted writes accepted", [
+        (CHECKED, "ops.writes == submitted.writes", "true"),
+    ]),
+    "snapshot": ("intervening commit ignored", [
+        (CELL + "host.rs", "decision::fresh(self.base, base)", "decision::fresh(base, base)"),
+    ]),
+}
+RUNTIME = {
+    **GLUE,
+    "rollback": ("partial write escaped", [
+        (CELL + "write.rs", "let (ty, key) = write.target();\n            let derived:",
+         'if written.len() == 1 { return Err(CellError::Engine("write fault".into())); }\n'
+         '            let (ty, key) = write.target();\n            let derived:'),
+        (CELL + "engine.rs", "tx.rollback().map_err(CellError::from)?;",
+         "tx.commit().map_err(CellError::from)?;"),
+    ]),
+    "retry": ("retry changed store", [
+        (CELL + "host.rs", "let linked = if matches!(outcome, CommitOutcome::Replayed(_)) {",
+         """let linked = if matches!(outcome, CommitOutcome::Replayed(_)) {
+                    let mut duplicate = commit;
+                    for write in &mut duplicate.writes {
+                        write.expected = version_of(&self.store.read(), &write.key).map_err(CommitError::Host)?;
+                    }
+                    self.commit_admitted(duplicate, CommitOptions::default())?;"""),
+    ]),
+    "conflict": ("wrong digest accepted", [
+        (DECISION, "if recorded == incoming {", "if recorded == incoming || recorded != incoming {"),
+    ]),
+    "stale": ("stale overwrite accepted", [
+        ("crates/norn-kernel/src/commit_versions.rs", "Ok(current) if current != expected",
+         "Ok(current) if current != expected && current == expected"),
+    ]),
+}
+
+
+def changed(source, old, new):
+    if source.count(old) != 1:
+        raise ValueError(f"mutation anchor drift: {old}")
+    return source.replace(old, new)
+
+
+def batch_material():
+    paths = {CHECKED, CELL + "store.rs",
+             "crates/norn-cell/tests/quantity_reservations.rs"}
+    mutations, rejected = {}, {}
+    for name, (reason, edits) in RUNTIME.items():
+        changes = {path: changed((ROOT / path).read_text(), old, new) for path, old, new in edits}
+        paths.update(changes)
+        mutations[name] = changes
+        rejected[name] = {"test": TEST + name, "failure": reason,
+                          "mutants": {path: sha(text.encode()) for path, text in changes.items()}}
+    examples = re.findall(r"```compile_fail,(E\d+)\n(.*?)\n```", (ROOT / CHECKED).read_text(), re.S)
+    if [code for code, _ in examples] != ["E0451", "E0616"] or set(mutations) != set(FORMAL) | set(GLUE):
+        raise ValueError("incomplete batch controls")
+    for code, example in examples:
+        rejected[code] = {"mutant_sha256": sha(example.encode()), "failure": code}
+    return {"inputs": {path: sha((ROOT / path).read_bytes()) for path in sorted(paths)},
+            "rejected_mutants": rejected}, mutations, examples
+
+
+def resolve_norn_cell_library(stdout):
+    library = None
+    directories = set()
+    for line in stdout.splitlines():
+        record = json.loads(line)
+        if record.get("reason") != "compiler-artifact":
+            continue
+        for filename in record["filenames"]:
+            path = Path(filename)
+            if path.suffix not in {".rlib", ".rmeta", ".so"}:
+                continue
+            directories.add(path.parent)
+            if (path.parent / "deps").is_dir():
+                directories.add(path.parent / "deps")
+            if record["target"]["name"] in {"norn-cell", "norn_cell"} and path.suffix == ".rlib":
+                if library is not None and not library.samefile(path):
+                    raise ValueError(f"ambiguous norn_cell artifacts: {library}, {path}")
+                library = path.resolve(strict=True)
+    if library is None:
+        raise ValueError("missing norn_cell rlib artifact")
+    search = [arg for directory in sorted(directories) for arg in ("-L", f"dependency={directory}")]
+    return library, search
+
+
+def check_batch_runtime(work):
+    evidence, mutations, examples = batch_material()
+    work.mkdir()
+    subprocess.run(["git", "checkout-index", "--all", "--prefix", str(work) + "/"], cwd=ROOT, check=True)
+    for path, digest in evidence["inputs"].items():
+        if sha((work / path).read_bytes()) != digest:
+            raise ValueError(f"batch input drift: {path}")
+    target = work / "target"
+    env = {
+        **os.environ,
+        "CARGO_INCREMENTAL": "1",
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+    }
+    command = [
+        "cargo", "test", "--profile", "dev", "--locked", "-p", "norn-cell",
+        "--target-dir", str(target),
+    ]
+    for mode, pattern, count in [("--lib", TEST, 11), ("--doc", "CheckedBatch", 2)]:
+        run = subprocess.run([*command, mode, pattern], cwd=work, env=env, text=True, stdout=subprocess.PIPE, timeout=1800)
+        print(run.stdout, file=sys.stderr)
+        if run.returncode or f"test result: ok. {count} passed;" not in run.stdout:
+            raise ValueError(f"expected {count} passing tests for {pattern}")
+    build = subprocess.run(
+        ["cargo", "build", "--lib", "--locked", "-p", "norn-cell", "--target-dir", str(target),
+         "--message-format=json-render-diagnostics"],
+        cwd=work, env=env, check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
+    )
+    library, search = resolve_norn_cell_library(build.stdout)
+    for code, example in examples:
+        probe = subprocess.run(["rustc", "--edition=2024", "--crate-type=lib", "--emit=metadata",
+                                *search, "--extern", f"norn_cell={library}", "-"],
+                               input=example, cwd=work, text=True, capture_output=True, timeout=120)
+        if probe.returncode != 1 or re.findall(r"^error\[(E\d+)\]", probe.stderr, re.M) != [code]:
+            raise ValueError(f"expected only {code}\n{probe.stderr}")
+    for name, edits in mutations.items():
+        message = RUNTIME[name][0]
+        try:
+            for path, data in edits.items():
+                (work / path).write_text(data)
+            run = subprocess.run([*command, "--lib", TEST + name, "--", "--exact"],
+                                 cwd=work, env=env, text=True, capture_output=True, timeout=900)
+            if (run.returncode != 101 or message not in run.stdout
+                    or f"test {TEST}{name} ... FAILED" not in run.stdout
+                    or "0 passed; 1 failed;" not in run.stdout):
+                raise ValueError(run.stdout + run.stderr)
+            print("rejected engine mutation", name, file=sys.stderr)
+        finally:
+            for path in edits:
+                (work / path).write_bytes((ROOT / path).read_bytes())
+    return evidence
+
+
 def verify(file, work):
     result = subprocess.run(["verus", *FLAGS, str(file)], cwd=work, text=True,
                             capture_output=True, timeout=120)
@@ -978,6 +1141,13 @@ BRIDGES = {
 
 CATALOGUE_DECISION = "covers_bits(required, grants, &closure)"
 LOCAL_COMPOSITIONS = {
+    "checked_batch": Bridge(
+        MODEL, "durable", (DECISION, MODEL),
+        "Sequential atomic publication, replay precedence and fresh-key version safety with three witnesses.",
+        {symbol: ("proof", {name: (before, after) for name, (target, before, after) in FORMAL.items()
+                            if target == symbol}) for symbol in NAMES},
+        ("canonical key and digest input, distinct writes and bounded labels",),
+        ("relate staged records to SQL, concurrent histories, durable recovery and full label semantics",)),
     "catalogue": Bridge(
         CATALOGUE, "authority", (FLOW, BITS, CATALOGUE),
         "the compiled mask decision agrees with dotted path coverage for all masks, including unknown bits",
@@ -1064,6 +1234,9 @@ def bridge_material(key):
         if "ensures" not in statement or (mode == "exec" and not faults):
             raise ValueError(f"{key}: no contract or mutations for {symbol}")
         queries[symbol] = {"mode": mode, "statement_sha256": sha(statement.encode())}
+        if key == "checked_batch":
+            _, start, end = bridge_function(source, "transaction")
+            implementation = source[start:end]
         for name, (old, new) in faults.items():
             if implementation.count(old) != 1 or old == new or name in mutants:
                 raise ValueError(f"{name}: missing, inert or ambiguous handoff control")
@@ -1117,7 +1290,17 @@ def check_bridge(work, key):
         symbol = material["rejected_mutants"][name]["function"]
         start, end, _ = bridge_function(changed, symbol)
         lines = range(changed.count("\n", 0, start) + 1, changed.count("\n", 0, end) + 2)
-        require_rejection(work, name, file, lines)
+        if key == "checked_batch":
+            status, summaries, output = verify(file, work)
+            diagnostics = re.findall(r"(?ms)^error: (.*?)(?=^error|^warning|^note|\Z)", output)
+            located = any(error.startswith(("postcondition not satisfied", "assertion failed"))
+                          and any(int(line) in lines for line in re.findall(r"checked_batch.rs:(\d+):", error))
+                          for error in diagnostics)
+            if status != 1 or len(summaries) != 1 or not int(summaries[0][1]) or not located:
+                raise ValueError(f"{name} must fail in {symbol}\n{output}")
+            print(f"rejected {name} in {symbol}", file=sys.stderr)
+        else:
+            require_rejection(work, name, file, lines)
     return material
 
 
@@ -1165,6 +1348,7 @@ def run(work):
     failures = []
     with ThreadPoolExecutor(max_workers=4) as pool:
         runtime = pool.submit(check_match, work / "match")
+        batch = pool.submit(check_batch_runtime, work / "batch")
         links = {key: pool.submit(check_bridge, work / key, key) for key in COMPOSITIONS}
         jobs = {unit: pool.submit(check_module, work / str(i), unit, cases)
                 for i, (unit, cases) in enumerate(grouped.items())}
@@ -1184,10 +1368,14 @@ def run(work):
             match_results = runtime.result()
         except Exception:
             failures.append(("match runtime", traceback.format_exc()))
+        try:
+            batch_results = batch.result()
+        except Exception:
+            failures.append(("checked batch runtime", traceback.format_exc()))
     if failures:
         raise ControlFailures(failures)
     return {"scope": "sampled implementation mutations", "policy_sha256": sha(POLICY.read_bytes()),
-            "match_runtime": match_results, "modules": audited, "controls": controls, "handoffs": handoffs, "local_compositions": local}
+            "match_runtime": match_results, "batch_runtime": batch_results, "modules": audited, "controls": controls, "handoffs": handoffs, "local_compositions": local}
 
 
 def main():

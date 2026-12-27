@@ -131,8 +131,10 @@ tasks:
       - "~:refresh"
       - "authoring:install"
   admission-doctests:
-    command: "cargo test --locked --doc -p norn-authz -p norn-api"
+    command: "cargo test --locked --doc -p norn-authz -p norn-api -p norn-cell"
     inputs:
+      - "/crates/norn-cell/src/store/checked.rs"
+      - "/crates/norn-cell/Cargo.toml"
       - "/crates/norn-authz/src/request.rs"
       - "/crates/norn-api/src/kernel_set.rs"
       - "/crates/norn-authz/Cargo.toml"
