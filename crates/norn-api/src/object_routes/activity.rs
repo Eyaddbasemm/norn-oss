@@ -750,13 +750,13 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
                 .collect::<Rc<[_]>>();
             Ok((written_calls(&receipt), calls, receipt, row))
         })?;
-        let Receipt { body, hash } = receipt;
-        self.named = answered.then(|| (hash, current.scope.clone(), Rc::clone(&calls)));
+        let Receipt { body, hash } = &*receipt;
+        self.named = answered.then(|| (hash.clone(), current.scope.clone(), Rc::clone(&calls)));
         self.spend(written.saturating_sub(1))?;
         if written > 0 {
-            self.weigh(&body)?;
+            self.weigh(body)?;
         }
-        let commit = Commit::of(&body);
+        let commit = Commit::of(body);
         let mut actions = Vec::new();
         for call in &*calls {
             if self.names(call, &commit)? {
