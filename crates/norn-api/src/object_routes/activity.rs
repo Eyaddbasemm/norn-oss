@@ -725,6 +725,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
         let settled = Rc::clone(&self.settled);
         let revealed = Rc::clone(&self.revealed);
         let named = self.named.take();
+        let mut answered = true;
         let (written, calls, receipt, row) = self.read(|reader| {
             let (row, receipt) = reader
                 .object_and_receipt_at_version(MAIN_WORLD, object_type, key, seen.version)
@@ -742,6 +743,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
                 .map(|(row, call)| {
                     let (ty, id, version) = (&row.object_type, &row.id, Some(row.version));
                     let marks = reader.fact_occurrence_markings(MAIN_WORLD, ty, id, version);
+                    answered &= marks.is_ok();
                     let marks = marks.ok().flatten();
                     (call, marks.is_some_and(|marks| marks.is_subset(&revealed)))
                 })
@@ -749,7 +751,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
             Ok((written_calls(&receipt), calls, receipt, row))
         })?;
         let Receipt { body, hash } = receipt;
-        self.named = Some((hash, current.scope.clone(), Rc::clone(&calls)));
+        self.named = answered.then(|| (hash, current.scope.clone(), Rc::clone(&calls)));
         self.spend(written.saturating_sub(1))?;
         if written > 0 {
             self.weigh(&body)?;
