@@ -24,7 +24,14 @@ export interface ObjectQueryWire {
   readonly after?: string
 }
 
-/** Required fields: `preflight`, `submit`, `load`. Optional fields: `applyCapacity`, `decision`, `watchView`, `watch`, `review`, `authorize`, `query`, `queryView`, `lookupView`. */
+/** Required fields: `views`, `purpose`, `idempotencyKey`. */
+export interface RevealViewsWire {
+  readonly views: ReadonlyArray<{ readonly viewId: string; readonly limit?: number; readonly key?: Readonly<Record<string, string>> }>
+  readonly purpose: string
+  readonly idempotencyKey: string
+}
+
+/** Required fields: `preflight`, `submit`, `load`. Optional fields: `applyCapacity`, `decision`, `watchView`, `watch`, `review`, `authorize`, `query`, `queryView`, `lookupView`, `revealViews`. */
 export interface NornTransport {
   readonly applyCapacity?: (actionId: string, body: unknown, options: SubmitOptions, selection: CapacitySelection) => Promise<SubmitResult<unknown>>
   readonly decision?: (viewId: string, goal: unknown) => Promise<unknown>
@@ -38,6 +45,7 @@ export interface NornTransport {
   readonly query?: (objectType: string, query: ObjectQueryWire) => Promise<unknown>
   readonly queryView?: (viewId: string, limit: number) => Promise<unknown>
   readonly lookupView?: (viewId: string, key: Readonly<Record<string, string>>) => Promise<unknown>
+  readonly revealViews?: (request: RevealViewsWire) => Promise<unknown>
 }
 
 /** Required fields: `subscribe`. */
@@ -136,7 +144,7 @@ export function transportFor(options: Omit<HttpTransportOptions, "orgId" | "envi
   }))
   const segment = (value: string): string => encodeURIComponent(value)
   const objectPath = (type: string, id: string) => `/v1/objects/${segment(type)}/${segment(id)}`
-  const send = (actionId: string, encoded: unknown, submitOptions?: SubmitOptions, selection?: CapacitySelection) => Effect.runPromise(Effect.gen(function* (): Effect.fn.Return<SubmitResult<unknown>> {
+  const sendOnce = (actionId: string, encoded: unknown, submitOptions?: SubmitOptions, selection?: CapacitySelection) => Effect.runPromise(Effect.gen(function* (): Effect.fn.Return<SubmitResult<unknown>> {
       const idempotencyKey = submitOptions?.idempotencyKey ?? field(encoded, "idempotencyKey") ?? newKey()
       if (!isRecord(encoded) || typeof idempotencyKey !== "string" ||
           (encoded.idempotencyKey !== undefined && encoded.idempotencyKey !== idempotencyKey)) {
@@ -169,6 +177,16 @@ export function transportFor(options: Omit<HttpTransportOptions, "orgId" | "envi
       }
       return { ok: false, status: "refused", refusal: decodeRefusal(unwrapRefusal(raw)) }
     }))
+  const send = async (actionId: string, encoded: unknown, submitOptions?: SubmitOptions, selection?: CapacitySelection): Promise<SubmitResult<unknown>> => {
+    const reason = submitOptions?.openResult
+    const given = submitOptions?.idempotencyKey ?? field(encoded, "idempotencyKey")
+    const keyed = given === undefined ? { ...submitOptions, idempotencyKey: newKey() } : submitOptions
+    const answer = await sendOnce(actionId, encoded, keyed, selection)
+    return reason !== undefined && isRecord(encoded) && encoded.outcome === undefined && answer.status === "refused" &&
+        answer.refusal.code === "action.outcome_choice_required"
+      ? sendOnce(actionId, { ...encoded, outcome: { open: reason } }, keyed, selection)
+      : answer
+  }
   const live = options.live
   const watch: NornTransport["watch"] = live === undefined ? undefined : (type, id, receive, unavailable) =>
     live.subscribe(scoped(objectPath(type, id)), snapshot => {
@@ -221,5 +239,6 @@ export function transportFor(options: Omit<HttpTransportOptions, "orgId" | "envi
     },
     queryView: (viewId, limit) => read(url(`/v1/views/${segment(viewId)}`, [["limit", String(limit)]])),
     lookupView: (viewId, key) => read(url(`/v1/views/${segment(viewId)}/lookup`), JSON.stringify({ key })),
+    revealViews: request => read(url("/v1/views/reveal"), JSON.stringify(request)),
   }
 }

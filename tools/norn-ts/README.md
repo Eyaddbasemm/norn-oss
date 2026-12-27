@@ -81,6 +81,27 @@ projection at one snapshot. On success the client returns `row` and
 the result unknown. The snapshot version identifies the read and provides
 no authority to reveal a property or commit a change.
 
+## Open a view that has protected values
+
+A view with a protected column answers without that column and names it in
+`withheld`. If the view filters, sorts or groups by a protected value, the
+whole view is refused with `view.reveal_required`. `client.view` and
+`client.lookupView` refuse both cases, because the rows would be incomplete.
+
+A person who may see the values opens the view with a reason:
+
+```ts
+const opened = await client.revealViews(
+  [{ read: tills({ limit: 50 }) }, { read: counts(), key: { till: "T1" } }],
+  { purpose: "Month-end review", idempotencyKey: crypto.randomUUID() },
+)
+```
+
+One call opens up to eight views at one snapshot, or none of them. The cell
+records the person, the reason and the views before it returns the rows.
+Every call is recorded, also one with the same key. `revealViews` never runs
+on its own, so ask the person before you call it.
+
 ## Mix expressions with operators
 
 Within a compiled action, `E.dec("0.00")` can appear beside a decimal property
@@ -153,5 +174,7 @@ const history = new ForecastHistory({
 ```
 
 Actionable capacity plans require a live native host. On WebAssembly and pinned mounts, omit the target for read-only forecasts. After a lost response, use `recoverReceipt()` on the checked capacity state. It reuses the selection, certificate and idempotency key and cannot submit a new write. A new certificate represents a new decision.
+
+Engines that ask for this choice refuse a save with `action.outcome_choice_required` when the action has a confidential outcome and the caller may see its result; nothing is saved. Pass `openResult` with a reason when you submit, and the client opens the result; the server records the person and the reason. The capacity panel and `submitAction` take the same option. At the transport level of such an engine, `outcome: "closed"` in the body saves without showing the result.
 
 The client retains the first forecast for each series and closed period. Subsequent governed snapshots supply realized counts, and corrections append a new outcome. `trackCapacity` subscribes without a panel. `recordCapacity` records a single returned certificate. Business periods and snapshot versions are independent clocks. Pass both to `history.score(period, snapshotVersion)` for a historical cutoff. History is local to this browser and key. Offline periods outside the returned observation window remain missing. Clearing site data removes local history. Use the returned per-series report when a history contains several models.
