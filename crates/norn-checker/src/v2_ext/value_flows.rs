@@ -274,14 +274,18 @@ fn reviewed(action: &Value, facts: &ProgramFacts) -> Sources {
     .collect()
 }
 
-fn computed(artifacts: &[ArtifactEnvelope]) -> Vec<(ObjectTypeName, PropertyId, PropertyId)> {
-    let mut found = Vec::new();
+type Derived = Vec<(ObjectTypeName, PropertyId, PropertyId)>;
+
+fn derived_fields(artifacts: &[ArtifactEnvelope], unread: &mut BTreeSet<String>) -> Derived {
+    let mut found = Derived::new();
     for artifact in artifacts {
         let payload = super::payload_json(artifact);
-        let Some(object) = payload
-            .get("objectType")
-            .and_then(|object| serde_json::from_value::<ObjectTypeDef>(object.clone()).ok())
-        else {
+        let Some(stated) = payload.get("objectType") else {
+            continue;
+        };
+        let Ok(object) = serde_json::from_value::<ObjectTypeDef>(stated.clone()) else {
+            let name = at(stated, "/name").as_str();
+            unread.insert(name.unwrap_or(&artifact.artifact_id).to_owned());
             continue;
         };
         for property in &object.properties {
@@ -292,8 +296,34 @@ fn computed(artifacts: &[ArtifactEnvelope]) -> Vec<(ObjectTypeName, PropertyId, 
                 (object.name.clone(), from, property.id.clone())
             }));
         }
+        for key in &object.identity {
+            let series = key.naming_series.iter();
+            for from in series.flat_map(|series| &series.scope_fields) {
+                let generated = key.properties.iter();
+                found.extend(generated.map(|to| (object.name.clone(), from.clone(), to.clone())));
+            }
+        }
     }
     found
+}
+
+fn earlier_form(artifact: &ArtifactEnvelope) -> Option<String> {
+    let payload = super::payload_json(artifact);
+    if artifact.kind() != norn_ir::ArtifactKind::Action || payload.pointer(EXT).is_some() {
+        return None;
+    }
+    let writes = [
+        "effectProgram",
+        "synchronousRule",
+        "quantityEffect",
+        "writes",
+        "createLinks",
+    ]
+    .into_iter()
+    .filter_map(|part| payload.get(part))
+    .any(|part| !part.is_null() && part.as_array().is_none_or(|parts| !parts.is_empty()));
+    let action_id = at(&payload, "/actionId").as_str();
+    writes.then(|| action_id.unwrap_or(&artifact.artifact_id).to_owned())
 }
 
 impl ValueFlows {
@@ -320,7 +350,8 @@ impl ValueFlows {
                     .extend(each(to));
             }
         };
-        for (object_type, from, to) in computed(artifacts) {
+        let mut unread: BTreeSet<String> = artifacts.iter().filter_map(earlier_form).collect();
+        for (object_type, from, to) in derived_fields(artifacts, &mut unread) {
             let source = Source {
                 place: MarkedPlace::field(object_type.as_str(), from.as_str()),
                 released: None,
@@ -330,7 +361,6 @@ impl ValueFlows {
                 &MarkedPlace::field(object_type.as_str(), to.as_str()),
             );
         }
-        let mut unread = BTreeSet::new();
         for (_, payload) in extensions(artifacts) {
             let Some(action) = at(&payload, EXT).get("action") else {
                 continue;
@@ -387,10 +417,7 @@ impl ValueFlows {
                 }
                 for to in *targets {
                     let held = now.get(to);
-                    if held.into_iter().flatten().any(covering) {
-                        continue;
-                    }
-                    if held.is_some() {
+                    if held.is_some_and(|held| !held.iter().any(covering)) {
                         found.insert(CopiedMarking {
                             to: to.clone(),
                             from: from.clone(),

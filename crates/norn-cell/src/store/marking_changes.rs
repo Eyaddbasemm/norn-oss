@@ -450,23 +450,43 @@ pub struct MarkingChanges {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CopiedMarkings {
     pub copies: BTreeSet<CopiedMarking>,
-    pub unread_actions: BTreeSet<String>,
+    pub unread: BTreeSet<String>,
     pub unread_versions: BTreeSet<u64>,
+    pub unread_origin: bool,
 }
 
 type Marked = BTreeMap<MarkedPlace, BTreeSet<MarkingId>>;
 
 fn marked_places(model: &Model, object_type: &str) -> Result<Marked, CellError> {
-    let mut marked = Marked::new();
-    for (place, markings) in model.definition_markings(object_type)? {
-        let place = if place == MARKING_OCCURRENCE {
-            MarkedPlace::whole(object_type)
-        } else {
-            MarkedPlace::field(object_type, &place)
-        };
-        marked.insert(place, markings.into_iter().map(MarkingId).collect());
-    }
-    Ok(marked)
+    let stated = model.definition_markings(object_type)?.into_iter();
+    Ok(stated
+        .map(|(place, markings)| marked_place(object_type, &place, markings))
+        .collect())
+}
+
+fn applied_places(model: &Model, object_type: &str) -> Result<Marked, CellError> {
+    let stated = model.definition_markings(object_type)?.into_iter();
+    let mut applied = stated
+        .map(|(place, markings)| (place, markings.into_iter().collect()))
+        .collect::<BTreeMap<String, BTreeSet<String>>>();
+    model.close_computed_markings(object_type, &mut applied)?;
+    Ok(applied
+        .into_iter()
+        .map(|(place, markings)| marked_place(object_type, &place, markings))
+        .collect())
+}
+
+fn marked_place(
+    object_type: &str,
+    place: &str,
+    markings: impl IntoIterator<Item = String>,
+) -> (MarkedPlace, BTreeSet<MarkingId>) {
+    let place = if place == MARKING_OCCURRENCE {
+        MarkedPlace::whole(object_type)
+    } else {
+        MarkedPlace::field(object_type, place)
+    };
+    (place, markings.into_iter().map(MarkingId).collect())
 }
 
 fn newly_marked_places(
@@ -536,11 +556,14 @@ impl<E: SqlEngine> HostStore<E> {
         }
         let mut now = Marked::new();
         for object in candidate.object_types() {
-            now.extend(marked_places(candidate, object.name.as_str())?);
+            now.extend(applied_places(candidate, object.name.as_str())?);
         }
         let mut flows = ValueFlows::default();
-        let mut told = CopiedMarkings::default();
         let versions = self.read().installed_definition_versions()?;
+        let mut told = CopiedMarkings {
+            unread_origin: versions.first().is_none_or(|first| first.commit_seq > 1),
+            ..CopiedMarkings::default()
+        };
         let mut read = BTreeSet::new();
         for installed in &versions {
             if !read.insert(installed.canonical_set.as_str()) {
@@ -554,7 +577,7 @@ impl<E: SqlEngine> HostStore<E> {
             }
         }
         told.copies = flows.reached(&added, &now);
-        told.unread_actions.clone_from(flows.unread());
+        told.unread.clone_from(flows.unread());
         Ok(told)
     }
 

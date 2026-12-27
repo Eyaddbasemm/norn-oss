@@ -261,17 +261,14 @@ fn the_list_agrees_with_the_flow_check(tc: &TestCase) {
         .then(|| MarkedPlace::field(TAG, "h"))
         .into_iter()
         .collect();
-    let before = artifacts(&rules, ordered, &already);
-    if !refused(&before).is_empty() {
-        return;
-    }
+    let before = artifacts(&rules, ordered, &Places::new());
+    assert_eq!(refused(&before), Places::new(), "{rules:?} {ordered}");
     let seed = if whole {
         MarkedPlace::whole(SLIP)
     } else {
         MarkedPlace::field(SLIP, "a")
     };
-    let mut marked = already.clone();
-    marked.insert(seed.clone());
+    let mut marked = Places::from([seed.clone()]);
     let mut expected = Places::new();
     loop {
         let more = refused(&artifacts(&rules, ordered, &marked));
@@ -282,6 +279,7 @@ fn the_list_agrees_with_the_flow_check(tc: &TestCase) {
             break;
         }
     }
+    expected.retain(|place| !already.contains(place));
     let mut flows = ValueFlows::default();
     flows.add(&before);
     assert_eq!(flows.unread(), &BTreeSet::new());
@@ -306,4 +304,69 @@ fn the_list_agrees_with_the_flow_check(tc: &TestCase) {
 #[test]
 fn copies_are_listed_exactly_where_the_flow_check_would_refuse_them() {
     hegel(300, |tc| the_list_agrees_with_the_flow_check(&tc));
+}
+
+fn derived_fields_carry_on(tc: &TestCase) {
+    let source = tc.draw(gs::sampled_from(vec!["a", "b", "sum", "number"]));
+    let applied = tc.draw(gs::booleans());
+    let earlier = tc.draw(gs::booleans());
+    let own = json!({"alias": "self", "property": "a"});
+    let given = Rule::Read(json!({"alias": "s", "property": source}));
+    let mut given: Vec<Value> = artifacts(&[given], false, &Places::new())
+        .iter()
+        .map(|artifact| serde_json::to_value(artifact).expect("a written artifact"))
+        .collect();
+    let slip = &mut given[1]["payload"]["objectType"];
+    slip["identity"] = json!([{
+        "name": "numbered", "properties": ["number"],
+        "namingSeries": {
+            "pattern": "{a}-{###}", "timezone": "UTC", "scopeFields": ["a"],
+            "resetPolicy": "never", "gapPolicy": "gapless_within_commit"
+        }
+    }]);
+    let sum = json!({
+        "id": "sum", "type": {"kind": "integer"},
+        "computed": {"params": [], "body": {"lets": [read(0, &own)], "result": 0}}
+    });
+    let fields = slip["properties"].as_array_mut().expect("its fields");
+    fields.extend([sum, json!({"id": "number", "type": {"kind": "text"}})]);
+    if earlier {
+        let action = &mut given[4]["payload"];
+        let form = action.as_object_mut().expect("an action");
+        form.remove("extensions");
+        form.insert(
+            "writes".to_owned(),
+            json!([{"change": "modified", "entityKind": TAG}]),
+        );
+    }
+    let given: Vec<ArtifactEnvelope> =
+        serde_json::from_value(json!(given)).expect("changed artifacts");
+    let mut flows = ValueFlows::default();
+    flows.add(&given);
+    let unread = earlier.then(|| "sample.copy".to_owned());
+    assert_eq!(flows.unread(), &unread.into_iter().collect());
+    let added = BTreeSet::from([MarkingId(ADDED.to_owned())]);
+    let seed = MarkedPlace::field(SLIP, "a");
+    let target = MarkedPlace::field(TAG, "g");
+    let mut now = BTreeMap::from([(seed.clone(), added.clone())]);
+    now.insert(target.clone(), BTreeSet::new());
+    for field in ["sum", "number"] {
+        let held = applied.then(|| added.clone());
+        now.insert(MarkedPlace::field(SLIP, field), held.unwrap_or_default());
+    }
+    let found = flows.reached(&BTreeMap::from([(seed, added)]), &now);
+    let named: Places = found.into_iter().map(|copy| copy.to).collect();
+    let mut expected = Places::new();
+    if !applied {
+        expected.extend(["sum", "number"].map(|field| MarkedPlace::field(SLIP, field)));
+    }
+    if !earlier && source != "b" {
+        expected.insert(target);
+    }
+    assert_eq!(named, expected, "{source} {applied} {earlier}");
+}
+
+#[test]
+fn copies_of_derived_fields_are_listed() {
+    hegel(64, |tc| derived_fields_carry_on(&tc));
 }

@@ -397,32 +397,34 @@ fn warning(code: &str, message: String) -> RefusalDiagnostic {
 fn copy_advice(copied: &norn_cell::CopiedMarkings) -> Vec<RefusalDiagnostic> {
     let mut found = Vec::new();
     if !copied.copies.is_empty() {
-        let copies: Vec<String> = copied
-            .copies
-            .iter()
-            .map(|copy| {
-                let (to, from) = (&copy.to, &copy.from);
-                format!(
-                    "{to} may hold values taken from {from} ({})",
-                    copy.marking.as_str()
-                )
-            })
+        let mut sources: BTreeMap<_, Vec<String>> = BTreeMap::new();
+        for copy in &copied.copies {
+            let from = format!("{} ({})", copy.from, copy.marking.as_str());
+            sources.entry(&copy.to).or_default().push(from);
+        }
+        let copies: Vec<String> = sources
+            .into_iter()
+            .map(|(to, from)| format!("{to} may hold values taken from {}", from.join(", ")))
             .collect();
         found.push(warning(
             codes::MARKING_ON_COPIED_VALUES,
             format!(
-                "this marks values that actions may have copied to other fields: {}. If those copies need the marking too, state it on the fields that hold them. This list comes from the actions installed now and earlier. It leaves out links, and copies that a person typed, that a connector made or that were written without an action",
-                copies.join(", ")
+                "this marks values that actions may have copied to other fields: {}. If those copies need the marking too, state it on the fields that hold them. This list comes from the actions installed now and earlier. It names fields only. It leaves out conditions that only decided whether an action could run, and copies that a person typed, that a connector made or that were written without an action",
+                copies.join("; ")
             ),
         ));
     }
     let versions = copied.unread_versions.iter();
     let versions = versions.map(|version| format!("definitions version {version}"));
+    let origin = copied
+        .unread_origin
+        .then(|| "the definitions the cell was created with".to_owned());
     let unread: Vec<String> = copied
-        .unread_actions
+        .unread
         .iter()
         .cloned()
         .chain(versions)
+        .chain(origin)
         .collect();
     if !unread.is_empty() {
         found.push(warning(
