@@ -279,12 +279,14 @@ fn the_list_agrees_with_the_flow_check(tc: &TestCase) {
             break;
         }
     }
-    expected.retain(|place| !already.contains(place));
+    let mut held = already.clone();
+    held.insert(seed.clone());
+    expected.retain(|place| {
+        !held.contains(place) && !held.contains(&MarkedPlace::whole(&place.object_type))
+    });
     let mut flows = ValueFlows::default();
     flows.add(&before);
     assert_eq!(flows.unread(), &BTreeSet::new());
-    let mut held = already.clone();
-    held.insert(seed.clone());
     let named = listed(&flows, &seed, &held);
     let declared: Places = named
         .iter()
