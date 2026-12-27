@@ -41,7 +41,7 @@ pub const THIS_ENGINE: EngineVersion = EngineVersion {
 };
 
 const fn newest_version(storage: u32, records: &[(u32, &str)]) -> u32 {
-    let (mut newest, mut below, mut rest) = (storage, 0, records);
+    let (mut newest, mut below, mut rest) = (storage, 0_u32, records);
     while let [(version, _), later @ ..] = rest {
         assert!(
             below == 0 || *version == below.saturating_add(1),
