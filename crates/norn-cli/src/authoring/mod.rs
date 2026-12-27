@@ -305,8 +305,7 @@ pub(crate) fn read_norn_manifest_from_dir(
             }
         }
     }
-    let _validated_strict_anchoring =
-        base_packs::parse_manifest_strict_anchoring(&parsed, &manifest_display)?;
+    let _validated_policy = base_packs::parse_manifest_policy(&parsed, &manifest_display)?;
     let _validated_foundation = base_packs::parse_manifest_foundation(&parsed, &manifest_display)?;
     let org_id = parsed
         .pointer("/scope/orgId")
@@ -873,10 +872,10 @@ fn check_source(
     }
     let (target, app_root) = project::check_target(req.source, req.boundary_root, &mut budget)?;
     let start_dir = project::start_dir(&target);
-    let (manifest_base_packs, manifest_strict_anchoring, reachability) = match app_root.as_ref() {
+    let (manifest_base_packs, manifest_policy, reachability) = match app_root.as_ref() {
         Some(matched) => base_packs::read_check_manifest(matched.as_dir(start_dir), &mut budget)
             .map_err(AuthoringFailure::Io)?,
-        None => (Vec::new(), false, None),
+        None => (Vec::new(), base_packs::ManifestPolicy::default(), None),
     };
     let (resolved_org, resolved_env, manifest) =
         resolve_check_source_scope(&target, app_root.as_ref(), req, &mut budget)?;
@@ -949,7 +948,7 @@ fn check_source(
                 &manifest_base_packs,
                 bases.key(),
             ),
-            manifest_strict_anchoring,
+            manifest_policy,
         ))
     });
     cached_source_run(entry, format, || {
@@ -964,7 +963,7 @@ fn check_source(
                 reachability,
                 installed,
                 timezone: timezone.as_deref(),
-                policy: policy.with_manifest(manifest_strict_anchoring),
+                policy: policy.with_manifest(manifest_policy),
                 scope: base_scope.scope,
             }
             .run(&artifacts, context_json),
