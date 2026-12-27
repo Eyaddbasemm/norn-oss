@@ -950,17 +950,20 @@ mod tests {
                 .into_iter()
                 .map(move |only_if_empty| (seeded, only_if_empty))
         });
-        finite::check_oracle(run_cases, |(seeded, only_if_empty)| -> Result<(), CellError> {
-            let mut store = open_empty()?;
-            enqueue(&mut store, 10, make_command("f1", 0, Queue::Fifo))?;
-            if seeded {
-                write_result_and_run(&store.conn, "f1", 0, &v1, false)?;
-            }
-            write_result_and_run(&store.conn, "f1", 0, &v2, only_if_empty)?;
-            let expected = if seeded && !only_if_empty { 2 } else { 1 };
-            assert_eq!(store.read().runs("f1")?.len(), expected);
-            Ok(())
-        })?;
+        finite::check_oracle(
+            run_cases,
+            |(seeded, only_if_empty)| -> Result<(), CellError> {
+                let mut store = open_empty()?;
+                enqueue(&mut store, 10, make_command("f1", 0, Queue::Fifo))?;
+                if seeded {
+                    write_result_and_run(&store.conn, "f1", 0, &v1, false)?;
+                }
+                write_result_and_run(&store.conn, "f1", 0, &v2, only_if_empty)?;
+                let expected = if seeded && !only_if_empty { 2 } else { 1 };
+                assert_eq!(store.read().runs("f1")?.len(), expected);
+                Ok(())
+            },
+        )?;
 
         let parked_cases = [Queue::Fifo, Queue::Parked].into_iter().flat_map(|queue| {
             [false, true].into_iter().flat_map(move |gen_match| {
@@ -1024,7 +1027,10 @@ mod tests {
             match (target, gen_match) {
                 (TargetKind::Fifo, true) => assert!(matches!(result, Ok(seq) if seq > seq_f)),
                 (TargetKind::Parked, true) => {
-                    assert!(matches!(result, Err(CellError::ParkedClaimUnsupported { .. })));
+                    assert!(matches!(
+                        result,
+                        Err(CellError::ParkedClaimUnsupported { .. })
+                    ));
                 }
                 (
                     TargetKind::Fifo
@@ -1034,7 +1040,10 @@ mod tests {
                     false,
                 )
                 | (TargetKind::SettledFifo | TargetKind::Missing, true) => {
-                    assert!(matches!(result, Err(CellError::PerformClaimNotPending { .. })));
+                    assert!(matches!(
+                        result,
+                        Err(CellError::PerformClaimNotPending { .. })
+                    ));
                 }
             }
             Ok(())
@@ -1064,7 +1073,10 @@ mod tests {
                     assert!(matches!(second, Err(CellError::LedgerCorrupt { .. })));
                 }
                 ClaimPosition::At | ClaimPosition::After => {
-                    assert!(matches!(second, Err(CellError::PerformAlreadyClaimed { .. })));
+                    assert!(matches!(
+                        second,
+                        Err(CellError::PerformAlreadyClaimed { .. })
+                    ));
                 }
             }
             Ok(())
@@ -1126,78 +1138,83 @@ mod tests {
                     .map(move |gen_match| (decision_kind, stored, gen_match))
             })
         });
-        finite::check_oracle(cases, |(kind, stored, gen_match)| -> Result<(), CellError> {
-            let mut store = open_empty()?;
-            enqueue(&mut store, 10, make_command("c", 0, Queue::Fifo))?;
-            claim(&mut store, 11, "c", 0)?;
-            seed_stored_result(&store, "c", stored, &ok_val, &other_val)?;
-            let decision = match kind {
-                DecisionKind::ConfirmedOutcome => ReconciliationDecision::ConfirmedOutcome {
-                    ok: true,
-                    outcome_digest: ok_digest,
-                },
-                DecisionKind::AuthorizeReissue => {
-                    ReconciliationDecision::AuthorizeReissue { next_generation: 1 }
-                }
-                DecisionKind::RequireCompensation => ReconciliationDecision::RequireCompensation,
-            };
-            let req_gen = u64::from(!gen_match);
-            let res = store.reconcile_outbox(SCOPE, 12, "c", req_gen, decision, None);
-            if !gen_match {
-                assert!(matches!(
-                    res,
-                    Err(CellError::OutboxLedgerRefused {
-                        refusal: OutboxLedgerRefusal::UnknownGeneration,
-                        ..
-                    })
-                ));
-                return Ok(());
-            }
-            match (kind, stored) {
-                (DecisionKind::ConfirmedOutcome, StoredResult::None) => assert!(matches!(
-                    res,
-                    Err(CellError::OutboxLedgerRefused {
-                        refusal: OutboxLedgerRefusal::NotPending,
-                        ..
-                    })
-                )),
-                (DecisionKind::ConfirmedOutcome, StoredResult::Different) => assert!(matches!(
-                    res,
-                    Err(CellError::OutboxLedgerRefused {
-                        refusal: OutboxLedgerRefusal::OutcomeDiverged,
-                        ..
-                    })
-                )),
-                (DecisionKind::ConfirmedOutcome, StoredResult::Same) => {
-                    let rec = store
-                        .export_record(res?.receipt().body.commit_seq)?
-                        .ok_or_else(|| CellError::Encoding("missing record".to_owned()))?;
+        finite::check_oracle(
+            cases,
+            |(kind, stored, gen_match)| -> Result<(), CellError> {
+                let mut store = open_empty()?;
+                enqueue(&mut store, 10, make_command("c", 0, Queue::Fifo))?;
+                claim(&mut store, 11, "c", 0)?;
+                seed_stored_result(&store, "c", stored, &ok_val, &other_val)?;
+                let decision = match kind {
+                    DecisionKind::ConfirmedOutcome => ReconciliationDecision::ConfirmedOutcome {
+                        ok: true,
+                        outcome_digest: ok_digest,
+                    },
+                    DecisionKind::AuthorizeReissue => {
+                        ReconciliationDecision::AuthorizeReissue { next_generation: 1 }
+                    }
+                    DecisionKind::RequireCompensation => {
+                        ReconciliationDecision::RequireCompensation
+                    }
+                };
+                let req_gen = u64::from(!gen_match);
+                let res = store.reconcile_outbox(SCOPE, 12, "c", req_gen, decision, None);
+                if !gen_match {
                     assert!(matches!(
-                        rec.batch.effects.first(),
-                        Some(EffectRow::ReconcileOutbox {
-                            confirmed_outcome: Some(val),
-                            ..
-                        }) if val == &ok_val
-                    ));
-                }
-                (
-                    DecisionKind::AuthorizeReissue | DecisionKind::RequireCompensation,
-                    StoredResult::None | StoredResult::Same | StoredResult::Different,
-                ) => {
-                    let rec = store
-                        .export_record(res?.receipt().body.commit_seq)?
-                        .ok_or_else(|| CellError::Encoding("missing record".to_owned()))?;
-                    assert!(matches!(
-                        rec.batch.effects.first(),
-                        Some(EffectRow::ReconcileOutbox {
-                            confirmed_outcome: None,
+                        res,
+                        Err(CellError::OutboxLedgerRefused {
+                            refusal: OutboxLedgerRefusal::UnknownGeneration,
                             ..
                         })
                     ));
+                    return Ok(());
                 }
-            }
-            Ok(())
-        })
+                match (kind, stored) {
+                    (DecisionKind::ConfirmedOutcome, StoredResult::None) => assert!(matches!(
+                        res,
+                        Err(CellError::OutboxLedgerRefused {
+                            refusal: OutboxLedgerRefusal::NotPending,
+                            ..
+                        })
+                    )),
+                    (DecisionKind::ConfirmedOutcome, StoredResult::Different) => assert!(matches!(
+                        res,
+                        Err(CellError::OutboxLedgerRefused {
+                            refusal: OutboxLedgerRefusal::OutcomeDiverged,
+                            ..
+                        })
+                    )),
+                    (DecisionKind::ConfirmedOutcome, StoredResult::Same) => {
+                        let rec = store
+                            .export_record(res?.receipt().body.commit_seq)?
+                            .ok_or_else(|| CellError::Encoding("missing record".to_owned()))?;
+                        assert!(matches!(
+                            rec.batch.effects.first(),
+                            Some(EffectRow::ReconcileOutbox {
+                                confirmed_outcome: Some(val),
+                                ..
+                            }) if val == &ok_val
+                        ));
+                    }
+                    (
+                        DecisionKind::AuthorizeReissue | DecisionKind::RequireCompensation,
+                        StoredResult::None | StoredResult::Same | StoredResult::Different,
+                    ) => {
+                        let rec = store
+                            .export_record(res?.receipt().body.commit_seq)?
+                            .ok_or_else(|| CellError::Encoding("missing record".to_owned()))?;
+                        assert!(matches!(
+                            rec.batch.effects.first(),
+                            Some(EffectRow::ReconcileOutbox {
+                                confirmed_outcome: None,
+                                ..
+                            })
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     #[test]
