@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use norn_cell::{ClaimOutcome, InstalledDefinitionInput, Model, StoreOptions};
 use norn_ir::function::{
-    CacheOrigin, ExecutionProvenance, FunctionOutcome, FunctionReceipt, ResourceUse, SuccessOutcome,
-    output_manifest_digest,
+    CacheOrigin, ExecutionProvenance, FunctionOutcome, FunctionReceipt, ResourceUse,
+    SuccessOutcome, output_manifest_digest,
 };
 use norn_ir::{ActionRoot, ArtifactEnvelope, ObjectTypeName, RuntimeObject, RuntimeValue};
 use norn_kernel::action_commit::v2_exec::{
