@@ -1,0 +1,76 @@
+name: Build pinned Exact 3 Linux tools
+
+on:
+  push:
+    branches: [ci/exact3-tools]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  exact3-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {}
+    env:
+      EXACT_REV: ad677c94054a11c2feba2181c2d39d5110203f1c
+      EXACT_TRIPLE: x86_64-unknown-linux-gnu
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Fetch pinned public Exact source
+        run: |
+          set -euo pipefail
+          df -h /
+          git init -q exact
+          cd exact
+          git fetch --no-tags --depth=1 https://github.com/expo/exact.git "$EXACT_REV"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$EXACT_REV"
+
+      - name: Install the pinned Rust toolchain
+        working-directory: exact
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update || rustup show active-toolchain
+          rustup target add wasm32-unknown-unknown
+          rustc -Vv
+
+      - name: Fetch locked crates
+        working-directory: exact
+        run: cargo fetch --locked
+
+      - name: Build the command
+        working-directory: exact
+        env:
+          EXACT_SOURCE_REVISION: ad677c94054a11c2feba2181c2d39d5110203f1c
+        run: cargo build --profile host-dev --locked -p exact-cli --bin exact
+
+      - name: Build the gesture runtime
+        working-directory: exact
+        run: cargo rustc --release --locked --target wasm32-unknown-unknown -p exact-web-motion --lib --crate-type cdylib
+
+      - name: Package
+        working-directory: exact
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/exact3"
+          mkdir -p "$out/bin"
+          cp target/host-dev/exact "$out/bin/exact"
+          strip "$out/bin/exact"
+          cp target/wasm32-unknown-unknown/release/exact_web_motion.wasm "$out/"
+          cp LICENSE "$out/"
+          "$out/bin/exact" --help | head -40
+          "$out/bin/exact" --static-web build apps/hello --out "$RUNNER_TEMP/hello"
+          grep -q "Hello world" "$RUNNER_TEMP/hello/index.html"
+          mkdir "$RUNNER_TEMP/artifact"
+          tar -czf "$RUNNER_TEMP/artifact/exact3-tools.tar.gz" -C "$out" .
+          sha256sum "$RUNNER_TEMP/artifact/exact3-tools.tar.gz"
+          ls -lR "$out"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: exact3-tools-linux-x86_64-ad677c94
+          path: ${{ runner.temp }}/artifact
+          retention-days: 90
+          if-no-files-found: error
