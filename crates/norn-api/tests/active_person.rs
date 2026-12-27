@@ -801,7 +801,9 @@ fn acted(
 ) -> Result<(u16, Value), Failure> {
     let path = format!("/v2/actions/sample.{action}");
     let (status, told) = posted(runtime, &person(NAMES[by]), &path, body)?;
-    let code = told.pointer("/refusal/code").unwrap_or(&told["code"]);
+    let code = told
+        .pointer("/refusal/code")
+        .unwrap_or_else(|| &told["code"]);
     Ok((status, code.clone()))
 }
 
