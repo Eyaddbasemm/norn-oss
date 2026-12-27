@@ -30,6 +30,7 @@ concurrency:
 jobs:
   run:
     name: one test
+    if: ${{ inputs.target != 'kernel_trace' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -81,3 +82,85 @@ jobs:
           if [[ -n $FEATURES ]]; then target+=(--features "$FEATURES"); fi
           cargo test --locked -p "$PACKAGE" "${target[@]}" -- "$FILTER" 2>&1 | tee "$RUNNER_TEMP/log"
           grep -qE '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/log" || { echo "No test matches $FILTER"; exit 1; }
+  trace:
+    name: kernel trace
+    if: ${{ inputs.target == 'kernel_trace' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read # Check out the commit.
+    env:
+      SHA: ${{ inputs.sha }}
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: --cfg kernel_trace
+    steps:
+      - name: Check the request
+        run: '[[ $SHA =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Install pinned Spock
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/spock"
+          mkdir "$dir"
+          curl -fsSL --retry 3 https://github.com/leostera/spock/releases/download/v0.20.0/spock-x86_64-unknown-linux-musl.tar.gz -o "$dir/spock.tgz"
+          echo "1a340d6e62b2861c67018a0dba00c7e1afe1aaca6a65d5e81927e3b14e1d0151  $dir/spock.tgz" | sha256sum -c -
+          tar -xzf "$dir/spock.tgz" -C "$dir" spock
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Replay approval and definition changes against their models
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/trace.mjs" <<'SCRIPT'
+          import assert from "node:assert/strict"
+          import { spawnSync } from "node:child_process"
+          import { join } from "node:path"
+          const spock = process.argv[2]
+          const run = (bin, args, input, cwd) => {
+            const result = spawnSync(bin, args, { cwd, input, encoding: "utf8", maxBuffer: 64 << 20 })
+            if (result.error) throw result.error
+            assert.equal(result.status, 0, [bin, ...args, result.stderr.slice(-6000), result.stdout.slice(-3000)].join("\n"))
+            return result.stdout.trim()
+          }
+          const DRIVERS = [
+            { pkg: "norn-kernel", target: ["--test", "suites"], test: "action_commit::approval_trace::trace_approval", model: "approval", all: true,
+              paths: [["grant", "retry"], ["grant", "rewrite", "retry", "renew", "retry"]] },
+            { pkg: "norn-cell", target: ["--lib"], test: "suites::markings::migration_trace::trace_migration", model: "visibility", all: false,
+              paths: [["populate", "add"], ["add", "populate", "widen", "tighten"], ["add", "widen", "populate", "tighten"], ["add", "widen", "tighten"], ["add", "tighten", "add"]] },
+          ]
+          let failed = 0
+          for (const { pkg, target, test, model, all, paths } of DRIVERS) {
+            try {
+              const built = run("cargo", ["test", "--locked", "--no-run", "--message-format=json-render-diagnostics", "-p", pkg, ...target])
+              const files = built.split("\n").map(line => JSON.parse(line)).filter(m => m.executable && m.profile.test).map(m => m.executable)
+              assert.equal(files.length, 1)
+              for (const path of paths) {
+                const steps = path.map(action => ({ action, args: [] }))
+                const input = [{ action: "init", args: [] }, ...steps].map(s => JSON.stringify(s)).join("\n") + "\n"
+                const text = run(files[0], [test, "--exact", "--nocapture", "--test-threads=1"], input, join(process.cwd(), "crates", pkg))
+                assert.match(text, /test result: ok\. 1 passed; 0 failed; 0 ignored/)
+                const states = text.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line))
+                assert.equal(states.length, path.length + 1)
+                const lines = states.map((state, i) => JSON.stringify({ ...steps[i - 1], state })).join("\n") + "\n"
+                const report = JSON.parse(run(spock, ["trace", `verification/kernel-v2/models/${model}.spock`, "-", "--model", model, "--json",
+                  ...(all ? ["--require-all-fields"] : []), "--require-actions", [...new Set(path)].join(",")], lines))
+                assert.equal(report.outcome.kind, "matches", JSON.stringify(report))
+                assert.equal(report.matched, states.length)
+                console.log("matches", test, path.join(" "), JSON.stringify(states.at(-1)))
+              }
+            } catch (error) {
+              failed += 1
+              console.log("FAILED", test, String(error?.message ?? error).slice(0, 8000))
+            }
+          }
+          process.exit(failed)
+          SCRIPT
+          node "$RUNNER_TEMP/trace.mjs" "$RUNNER_TEMP/spock/spock"
+      - name: Replay kernel and host observations against Spock
+        if: ${{ !cancelled() }}
+        run: node verification/kernel-v2/conformance.mjs "$RUNNER_TEMP/spock/spock"
