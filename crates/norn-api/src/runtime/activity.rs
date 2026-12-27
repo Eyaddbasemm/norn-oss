@@ -449,7 +449,7 @@ mod tests {
         }
     }
 
-    fn ruled(rules: [Rule; 3]) -> Test<Vec<Value>> {
+    fn ruled(rules: [Rule; 3], wide: Option<(&str, &str)>) -> Test<Vec<Value>> {
         let mut documents = documents(true)?;
         let named = |documents: &[Value], id: &str| -> Test<Value> {
             let found = documents
@@ -495,10 +495,17 @@ mod tests {
             }),
         )?;
         documents.extend([gold, slip]);
-        let held = documents
+        let policy = documents
             .iter_mut()
             .find(|document| document.get("kind") == Some(&"policy".into()))
-            .and_then(|policy| policy.pointer_mut("/payload/rules"))
+            .and_then(|policy| policy.get_mut("payload"))
+            .ok_or("no policy")?;
+        if wide.is_some() {
+            let payload = policy.as_object_mut().ok_or("no policy")?;
+            payload.remove("extensions");
+        }
+        let held = policy
+            .get_mut("rules")
             .and_then(Value::as_array_mut)
             .ok_or("no rules")?;
         let of_cards = |rule: &Value| rule.get("ruleId") == Some(&"read_Card".into());
@@ -523,6 +530,18 @@ mod tests {
                     }})),
             }
             held.push(own);
+        }
+        if let Some((object_type, action)) = wide {
+            let mut every = read;
+            put(&mut every, "/resourceType", object_type.into())?;
+            put(&mut every, "/ruleId", "every_record".into())?;
+            put(&mut every, "/actions", json!([action]))?;
+            put(
+                &mut every,
+                "/allOf",
+                json!([{"role": {"anyOf": ["clerk"]}}]),
+            )?;
+            held.push(every);
         }
         Ok(documents)
     }
@@ -586,9 +605,37 @@ mod tests {
         Ok(())
     }
 
-    fn remembered_as_asked(saves: &[Save], rules: [Rule; 3], roles: &[&str], limit: usize) -> Test {
+    fn actions_are_the_saved_ones(page: &Value, saves: &[Save]) -> Test {
+        let entries = page.get("entries").and_then(Value::as_array);
+        for change in entries
+            .ok_or("no entries")?
+            .iter()
+            .filter_map(|entry| entry.get("change"))
+        {
+            let at = change.get("at").and_then(Value::as_u64).ok_or("no time")?;
+            let turn = at.saturating_sub(DEFAULT_LOCAL_CLOCK_MS) / HALF_DAY_MS;
+            let save = usize::try_from(turn.saturating_sub(1))?;
+            let (_, by) = saves.get(save).ok_or("never saved")?;
+            let called = change.get("attribution") != Some(&"none".into());
+            assert_eq!(called, by.is_some());
+            let actions = change.get("actions").and_then(Value::as_array);
+            for action in actions.ok_or("no actions")? {
+                let by = by.ok_or("no action")?;
+                let known = json!({"actionId": format!("sample.{by}"), "actor": by});
+                assert_eq!(*action, known);
+            }
+        }
+        Ok(())
+    }
+
+    fn remembered_as_asked(
+        saves: &[Save],
+        (rules, wide): ([Rule; 3], Option<(&str, &str)>),
+        roles: &[&str],
+        limit: usize,
+    ) -> Test {
         let directory = tempfile::tempdir()?;
-        let runtime = opened(&directory.path().join("cards.sqlite"), &ruled(rules)?)?;
+        let runtime = opened(&directory.path().join("cards.sqlite"), &ruled(rules, wide)?)?;
         saved(&runtime, saves)?;
         let page = |limit: usize, access: &dyn ObjectAccess| -> Test<Value> {
             let page = said(answered(&runtime, (limit, u64::MAX), roles, access))?;
@@ -599,8 +646,11 @@ mod tests {
             walked: Mutex::default(),
             opened: Mutex::default(),
         };
-        assert_eq!(page(limit, &PolicyObjectAccess)?, page(limit, &each_time)?);
-        if roles.contains(&"clerk") {
+        let remembered = page(limit, &PolicyObjectAccess)?;
+        assert_eq!(remembered, page(limit, &each_time)?);
+        actions_are_the_saved_ones(&remembered, saves)?;
+        let every = wide.is_some_and(|(_, action)| action == norn_ir::access::READ_ACTION);
+        if roles.contains(&"clerk") && !every {
             let shared = Shared(Mutex::default());
             assert_ne!(page(WHOLE, &shared)?, page(WHOLE, &each_time)?);
         }
@@ -625,12 +675,19 @@ mod tests {
             }
         };
         let own = tc.draw(hegel::generators::sampled_from(vec!["eq", "ne"]));
-        let rules = if tc.draw(hegel::generators::booleans()) {
+        let (rules, conditional) = if tc.draw(hegel::generators::booleans()) {
             let card = tc.draw(hegel::generators::sampled_from(ruled.clone()));
-            [card, any(), label(own)]
+            ([card, any(), label(own)], SLIP)
         } else {
-            [label(own), any(), any()]
+            ([label(own), any(), any()], CARD)
         };
+        let wide = tc
+            .draw(hegel::generators::sampled_from(vec![
+                None,
+                Some(norn_ir::access::SLICE_READ_ACTION),
+                Some(norn_ir::access::READ_ACTION),
+            ]))
+            .map(|action| (conditional, action));
         let roles = tc.draw(hegel::generators::sampled_from(vec![
             vec!["clerk", "member"],
             vec!["clerk", "reviewer", "admin"],
@@ -656,9 +713,10 @@ mod tests {
         saves.push((split.concat(), None));
         let limit = tc.draw(hegel::generators::sampled_from(vec![2, WHOLE]));
         assert_eq!(
-            remembered_as_asked(&saves, rules, &roles, limit).map_err(|error| error.to_string()),
+            remembered_as_asked(&saves, (rules, wide), &roles, limit)
+                .map_err(|error| error.to_string()),
             Ok(()),
-            "{rules:?} {roles:?} {limit} {saves:?}"
+            "{rules:?} {wide:?} {roles:?} {limit} {saves:?}"
         );
     }
 }
