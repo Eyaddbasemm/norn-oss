@@ -722,9 +722,9 @@ fn a_held_marking_follows_the_record_and_the_link() -> Result<(), Failure> {
     }
     for (held, follows) in [(Held::Record(BAY), true), (Held::Nothing, false)] {
         stores(&[End::Filled], held, |yard| {
-            let asked = Asked::of(&documents(1, Use::Guarded, [false; 4], true)?)?;
+            let asked = Asked::of(&documents(1, Use::Governed, [false; 4], true)?)?;
             let told = yard.answer(&asked, true, End::Filled)?;
-            assert_eq!(told, saved(Use::Guarded, 1, End::Filled), "{held:?}");
+            assert_eq!(told, saved(Use::Governed, 1, End::Filled), "{held:?}");
             let call = &yard.last[1];
             let version = yard.cell.load(call)?.version;
             let read = yard.cell.owner().read();
