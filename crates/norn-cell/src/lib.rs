@@ -139,7 +139,7 @@ pub use sealed_fields::{
 };
 pub use shown_seal::{SealBinding, SealPurpose, ShownSeal};
 pub use store::{
-    AtomicBackfillSpan, CommitBatch, CommitOutcome, CommitPoint, Consumption,
+    AtomicBackfillSpan, CommitBatch, CommitOutcome, CommitPoint, Consumption, CopiedMarkings,
     DefinitionInstallRecord, DefinitionReadmission, DroppedMarking, EffectRow, FactWriteRow,
     GuardedError, HostStore, InstalledDefinitionInput, InstalledDefinitionSet, JournalMode,
     LinkChange, LinkedRow, MAIN_WORLD, MOST_LINKS_COUNTED, MarkingChanges, MarkingDeclassification,
