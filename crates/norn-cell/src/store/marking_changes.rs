@@ -96,7 +96,7 @@ impl Lost {
     fn note(
         &mut self,
         before: &Model,
-        now: &BTreeMap<&str, BTreeMap<String, Vec<String>>>,
+        (candidate, now): (&Model, &BTreeMap<&str, BTreeMap<String, Vec<String>>>),
         until: u64,
     ) -> Result<(), CellError> {
         for (&name, now) in now {
@@ -108,10 +108,14 @@ impl Lost {
             for (place, markings) in before.definition_markings(name)? {
                 let kept = now.get(&place).map_or_default(Vec::as_slice);
                 for marking in markings {
-                    if kept.contains(&marking) || kept_whole.contains(&marking) {
+                    let loose = before.is_loose_marking(name, &place, &marking);
+                    let holds = |place: &str, kept: &[String]| {
+                        kept.contains(&marking)
+                            && (loose || !candidate.is_loose_marking(name, place, &marking))
+                    };
+                    if holds(&place, kept) || holds(MARKING_OCCURRENCE, kept_whole) {
                         continue;
                     }
-                    let loose = before.is_loose_marking(name, &place, &marking);
                     let named_by_the_type = place != MARKING_OCCURRENCE
                         && whole.contains(&marking)
                         && (loose || !before.is_loose_marking(name, MARKING_OCCURRENCE, &marking));
@@ -192,7 +196,11 @@ fn lost_markings<E: SqlEngine>(
                     reason: "installed definitions version has no typed export record".to_owned(),
                 })?;
             if holds(&install.model) {
-                lost.note(&Model::from_retained_install(&install)?, &now, until)?;
+                lost.note(
+                    &Model::from_retained_install(&install)?,
+                    (candidate, &now),
+                    until,
+                )?;
             } else {
                 without.insert(installed.ddl_hash);
             }
@@ -204,7 +212,11 @@ fn lost_markings<E: SqlEngine>(
         && let Some(initial) = record.initial_model.as_ref()
         && holds(initial)
     {
-        lost.note(&Model::from_initial_snapshot(initial)?, &now, until)?;
+        lost.note(
+            &Model::from_initial_snapshot(initial)?,
+            (candidate, &now),
+            until,
+        )?;
     }
     lost.with_records(engine, candidate)
 }

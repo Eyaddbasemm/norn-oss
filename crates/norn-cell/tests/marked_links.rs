@@ -42,6 +42,7 @@ struct Edition {
     in_form: [bool; 4],
     boxes: Boxes,
     declared: bool,
+    marked_label: bool,
 }
 
 impl Edition {
@@ -51,6 +52,7 @@ impl Edition {
         in_form: [false; 4],
         boxes: Boxes::Labelled,
         declared: true,
+        marked_label: false,
     };
 
     fn whole(self) -> BTreeSet<&'static str> {
@@ -89,7 +91,13 @@ impl Edition {
                 BOX => {
                     form["implements"] = json!([KEPT, PLACE]);
                     let bare = self.boxes == Boxes::Bare;
-                    let held = if bare { json!([]) } else { label };
+                    let held = if bare {
+                        json!([])
+                    } else if self.marked_label {
+                        json!([{"id": "label", "type": {"kind": "text"}, "markings": [MARK]}])
+                    } else {
+                        label
+                    };
                     json!({"implements": [KEPT, PLACE], "properties": held,
                         "links": [link("bay", BAY), link("place", PLACE)]})
                 }
@@ -336,7 +344,7 @@ fn a_type_marked_as_a_whole_is_named_exactly_when_its_records_have_links() {
 
 fn returning_types_keep_markings(tc: &TestCase) -> Outcome<()> {
     let flag = || draw(tc, 0..2_u8) == 0;
-    let (declared, saved_later) = (flag(), flag());
+    let (declared, saved_later, marked_label) = (flag(), flag(), flag());
     let by_interface = declared && flag();
     let marked = Edition {
         marks: [!by_interface, false, false, false],
@@ -344,6 +352,7 @@ fn returning_types_keep_markings(tc: &TestCase) -> Outcome<()> {
         in_form: [true; 4],
         boxes: Boxes::Labelled,
         declared,
+        marked_label,
     };
     let saved: Vec<&str> = [BOX, CRATE].into_iter().filter(|_| flag()).collect();
     let folder = tempfile::tempdir()?;
@@ -386,7 +395,7 @@ fn returning_types_keep_markings(tc: &TestCase) -> Outcome<()> {
         "{marked:?} {saved:?}"
     );
     let refused = unmarked.install(&mut store, 7);
-    if !declared || saved.is_empty() {
+    if saved.is_empty() || !(declared || marked_label) {
         refused?;
         if saved_later {
             let rows = [BOX, CRATE].iter().map(put).collect();
@@ -399,12 +408,25 @@ fn returning_types_keep_markings(tc: &TestCase) -> Outcome<()> {
             .ok_or("came back without its marking")?
             .to_string();
         for name in [BOX, CRATE] {
-            let named = refused.contains(&format!("`{MARK}` on `{name}`"));
-            assert_eq!(named, saved.contains(&name), "{refused}");
+            let whole = refused.contains(&format!("`{MARK}` on `{name}`"));
+            let field = refused.contains(&format!("`{MARK}` on `{name}.label`"));
+            let named = saved.contains(&name);
+            assert_eq!(whole, named && declared, "{refused}");
+            assert_eq!(field, named && !declared, "{refused}");
         }
-        assert!(!refused.contains(".label"), "{refused}");
+        if declared && !by_interface {
+            let undeclared = Edition {
+                declared: false,
+                marked_label: false,
+                ..marked
+            };
+            let refused = undeclared.install(&mut store, 7).err();
+            let refused = refused.ok_or("came back with an undeclared marking")?;
+            assert!(refused.to_string().contains(MARK), "{refused}");
+        }
+        let bare = declared && flag();
         let returned = Edition {
-            boxes: if flag() { Boxes::Labelled } else { Boxes::Bare },
+            boxes: if bare { Boxes::Bare } else { Boxes::Labelled },
             ..marked
         };
         returned.install(&mut store, 7)?;
