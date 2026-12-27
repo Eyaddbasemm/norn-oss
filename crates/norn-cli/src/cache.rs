@@ -441,7 +441,7 @@ impl Entry {
         } else {
             return;
         }
-        drop(crate::authoring::atomic_io::write_bytes_atomic(
+        drop(crate::authoring::atomic_io::write_bytes_atomic_nosync(
             &self.path, &buf,
         ));
     }
@@ -534,10 +534,34 @@ impl Entry {
         } else {
             return;
         }
-        drop(crate::authoring::atomic_io::write_bytes_atomic(
+        drop(crate::authoring::atomic_io::write_bytes_atomic_nosync(
             &self.path, &buf,
         ));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_cache<T>(dir: &Path, work: impl FnOnce() -> T) -> T {
+    let cache = Cache {
+        dir: dir.to_owned(),
+        fingerprint: "test".into(),
+    };
+    Context(Some(Arc::new(Invocation {
+        args: CacheArgs {
+            no_cache: false,
+            cache_dir: None,
+        },
+        cache: OnceLock::from(Some(cache)),
+        stages: Some(Mutex::default()),
+    })))
+    .run(work)
+}
+
+#[cfg(test)]
+pub(crate) fn counts(stage: &'static str) -> (usize, usize) {
+    let mut result = (0, 0);
+    stats(stage, |stats| result = (stats.hits, stats.misses));
+    result
 }
 
 fn create_private_dir(path: &Path) -> io::Result<()> {

@@ -90,7 +90,10 @@ impl CheckPolicy {
                     scope.org,
                     scope.env,
                     cache::json_key(artifacts)?,
-                    cache::json_key(context)?,
+                    match crate::authoring::base_packs::foundation_index(context) {
+                        Some(index) => index.context_hash.clone(),
+                        None => cache::json_key(context)?,
+                    },
                 ))
             },
             || {
@@ -120,11 +123,27 @@ impl CheckPolicy {
 }
 
 #[derive(Default, serde::Deserialize)]
-struct AdvisoryContext {
+pub(crate) struct AdvisoryContext {
     #[serde(default)]
     base: Vec<norn_ir::ArtifactEnvelope>,
     #[serde(default)]
     registry: BTreeSet<norn_ir::PropertyTypeName>,
+}
+
+impl From<Vec<norn_ir::ArtifactEnvelope>> for AdvisoryContext {
+    fn from(base: Vec<norn_ir::ArtifactEnvelope>) -> Self {
+        Self {
+            base,
+            registry: BTreeSet::new(),
+        }
+    }
+}
+
+fn advisory_context(json: &str) -> Result<std::sync::Arc<AdvisoryContext>, serde_json::Error> {
+    if let Some(index) = crate::authoring::base_packs::foundation_index(json) {
+        return Ok(std::sync::Arc::clone(&index.advisory));
+    }
+    serde_json::from_str(json).map(std::sync::Arc::new)
 }
 
 fn check_with_red_team(artifacts_json: &str, context_json: &str) -> Result<(String, bool), String> {
@@ -135,14 +154,8 @@ fn check_with_red_team(artifacts_json: &str, context_json: &str) -> Result<(Stri
     };
     let mut value: Value = serde_json::from_str(&report).map_err(|error| error.to_string())?;
     let admitted = value.get("admitted").and_then(Value::as_bool) == Some(true);
-    let parsed = serde_json::from_str::<Vec<norn_ir::ArtifactEnvelope>>(artifacts_json).and_then(
-        |artifacts| {
-            Ok((
-                artifacts,
-                serde_json::from_str::<AdvisoryContext>(context_json)?,
-            ))
-        },
-    );
+    let parsed = serde_json::from_str::<Vec<norn_ir::ArtifactEnvelope>>(artifacts_json)
+        .and_then(|artifacts| advisory_context(context_json).map(|context| (artifacts, context)));
     let (artifacts, context) = match parsed {
         Ok(parsed) => parsed,
         Err(_) if !admitted => return Ok((report, false)),
