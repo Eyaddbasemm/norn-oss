@@ -1185,15 +1185,14 @@ def merge_runtime_controls(controls, runtime_controls):
 
 def combine(folder, revision, base, expected):
     names = ("engine", "lean", "verus", "spock", "controls")
+    require("runtime_controls" in expected, "missing runtime controls digest")
     files = {name: folder / (name + ".json") for name in names}
-    if "runtime_controls" in expected:
-        files["runtime_controls"] = folder / "runtime-controls.json"
+    files["runtime_controls"] = folder / "runtime-controls.json"
     digests = {name: digest(file) for name, file in files.items()}
     for name, pinned in expected.items():
         require(digests[name] == pinned, f"wrong job output for {name}")
     engine, lean, verus, spock, controls = [read(files[name]) for name in names]
-    if "runtime_controls" in expected:
-        controls = merge_runtime_controls(controls, read(files["runtime_controls"]))
+    controls = merge_runtime_controls(controls, read(files["runtime_controls"]))
     check_binding(engine, revision)
     policy = read(POLICY)
     require(policy == engine["review"]["policy"], "policy differs across tools")
@@ -1665,18 +1664,14 @@ class TestSpockPins(unittest.TestCase):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if len(args) == 6:
-        folder, revision, base, verus, spock, controls = args
-        expected = {"verus": verus, "spock": spock, "controls": controls}
-    elif len(args) == 7:
-        folder, revision, base, verus, spock, controls, runtime_controls = args
-        expected = {
-            "verus": verus,
-            "spock": spock,
-            "controls": controls,
-            "runtime_controls": runtime_controls,
-        }
-    else:
-        raise SystemExit("usage: report.py FOLDER REVISION BASE VERUS SPOCK CONTROLS [RUNTIME_CONTROLS]")
+    if len(args) != 7:
+        raise SystemExit("usage: report.py FOLDER REVISION BASE VERUS SPOCK CONTROLS RUNTIME_CONTROLS")
+    folder, revision, base, verus, spock, controls, runtime_controls = args
+    expected = {
+        "verus": verus,
+        "spock": spock,
+        "controls": controls,
+        "runtime_controls": runtime_controls,
+    }
     report = combine(Path(folder), revision, base, expected)
     print(json.dumps(report, indent=2, sort_keys=True))

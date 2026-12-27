@@ -1855,7 +1855,7 @@ fn write_bits(words: Vec<u64>, span: Span, code: u64) -> Vec<u64> {
             vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(x as int, pow2(k as nat) as int, 0, x as int);
         }
         assert forall |at: int| 0 <= at < 64*w.len() implies #[trigger] bit(out, at) ==
-            if covers(span, at) { (x >> ((at-span.offset) as u64)) & 1u64 } else { bit(w, at) } by {
+            if covers(span, at) { ((x >> ((at-span.offset) as u64)) & 1u64) as nat } else { bit(w, at) } by {
             let j = (at % 64) as u64;
             if at / 64 == word {
                 digit_at(lo, j);

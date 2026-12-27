@@ -117,8 +117,12 @@ verus! {
         }
     }
 
+    spec fn field_named(name: nat) -> spec_fn((nat, Seq<nat>)) -> bool {
+        |field: (nat, Seq<nat>)| field.0 == name
+    }
+
     spec fn column(fields: Seq<(nat, Seq<nat>)>, name: nat) -> Seq<nat> {
-        words(fields.filter(|field: (nat, Seq<nat>)| field.0 == name))
+        words(fields.filter(field_named(name)))
     }
 
     spec fn selected(query: Query, fields: Seq<(nat, Seq<nat>)>) -> bool {
@@ -426,19 +430,25 @@ verus! {
 
         proof fn projected_column(c: Caller, k: nat, fs: Seq<(nat, Seq<nat>)>, name: nat)
             requires permits(c, k, name),
-            ensures shown(c, k, fs).filter(|f: (nat, Seq<nat>)| f.0 == name)
-                == fs.filter(|f: (nat, Seq<nat>)| f.0 == name),
+            ensures shown(c, k, fs).filter(field_named(name))
+                == fs.filter(field_named(name)),
             decreases fs.len(),
         {
             reveal(Seq::filter);
             if fs.len() > 0 {
                 let p = fs.drop_last();
                 let f = fs.last();
-                let pred = |g: (nat, Seq<nat>)| g.0 == name;
+                let pred = field_named(name);
                 projected_column(c, k, p, name);
                 assert(p.push(f) =~= fs);
-                shown(c, k, p).lemma_filter_push(f, pred);
-                if !permits(c, k, f.0) { assert(f.0 != name); }
+                assert(shown(c, k, fs) == if permits(c, k, f.0) { shown(c, k, p).push(f) } else { shown(c, k, p) });
+                if permits(c, k, f.0) {
+                    shown(c, k, p).lemma_filter_push(f, pred);
+                } else {
+                    assert(f.0 != name);
+                    assert(!pred(f));
+                }
+                p.lemma_filter_push(f, pred);
             }
         }
 
@@ -646,7 +656,10 @@ verus! {
             let top = clip(rows, lim);
             assert forall |x: Row| #[trigger] rows.contains(x) && !top.contains(x) implies dominates(s, top, x) by {
                 let j = rows.lemma_contains_to_index(x);
-                if j < top.len() { assert(top[j] == x && top.contains(x)); }
+                if j < top.len() {
+                    assert(top[j] == x);
+                    assert(top.contains(x));
+                }
                 assert forall |i: int| 0 <= i < top.len() implies ahead(s, #[trigger] top[i], x) by {
                     assert(ahead(s, rows[i], rows[j]));
                 }
@@ -701,7 +714,8 @@ verus! {
             assert(certified(s, b, rest));
             assert forall |i: int, j: int| 0 <= i < keep.len() && 0 <= j < rest.len() implies
                 (#[trigger] keep[i]).key != (#[trigger] rest[j]).key by {
-                assert(all[i] == keep[i] && all.contains(keep[i]));
+                assert(all[i] == keep[i]);
+                assert(all.contains(keep[i]));
                 if keep[i] == head { assert(xs[0].key != xs[j+1].key); }
                 else {
                     let k = top.lemma_contains_to_index(keep[i]);
@@ -714,7 +728,8 @@ verus! {
             assert forall |x: Row| #[trigger] out.contains(x) implies top.contains(x) || xs.contains(x) by {
                 if keep.contains(x) {
                     let i = keep.lemma_contains_to_index(x);
-                    assert(all[i] == x && all.contains(x));
+                    assert(all[i] == x);
+                    assert(all.contains(x));
                     if x == head { assert(xs[0] == x); }
                 } else {
                     let j = rest.lemma_contains_to_index(x);
@@ -726,7 +741,10 @@ verus! {
                 if !keep.contains(x) && !rest.contains(x) {
                     if xs.contains(x) {
                         let j = xs.lemma_contains_to_index(x);
-                        if j > 0 { assert(rest[j-1] == x && rest.contains(x)); }
+                        if j > 0 {
+                            assert(rest[j-1] == x);
+                            assert(rest.contains(x));
+                        }
                     }
                     assert(all.contains(x));
                     assert(keep.len() == lim && dominates(s, keep, x));
@@ -737,7 +755,8 @@ verus! {
                 implies dominates(s, out, x) by {
                 assert(keep.len() == lim && all.len() == lim+1);
                 assert forall |i: int| 0 <= i < keep.len() implies ahead(s, #[trigger] keep[i], x) by {
-                    assert(all[i] == keep[i] && all.contains(keep[i]));
+                    assert(all[i] == keep[i]);
+                    assert(all.contains(keep[i]));
                     if top.contains(keep[i]) {
                         let j = top.lemma_contains_to_index(keep[i]);
                         assert(ahead(s, top[j], x));
@@ -797,7 +816,9 @@ verus! {
         sort(s, found);
         assert forall |i: int| 0 <= i < xs.len() implies s(#[trigger] xs[i]) <= b(xs[i]) by {
             let x = xs[i];
-            assert(xs.contains(x) && found.contains(x));
+            assert(xs[i] == x);
+            assert(xs.contains(x));
+            assert(found.contains(x));
             let j = found.lemma_contains_to_index(x);
             let pred = |r: Row| matches(query, r);
             corpus.lemma_filter_pred(pred, j);
@@ -810,10 +831,12 @@ verus! {
         scanning(s, b, lim, xs, empty);
         let out = scan(s, b, lim, xs, empty);
         assert forall |x: Row| #[trigger] out.contains(x) implies full.contains(x) by {
-            assert(xs.contains(x) && found.contains(x));
+            assert(xs.contains(x));
+            assert(found.contains(x));
         }
         assert forall |x: Row| #[trigger] full.contains(x) && !out.contains(x) implies dominates(s, out, x) by {
-            assert(found.contains(x) && xs.contains(x));
+            assert(found.contains(x));
+            assert(xs.contains(x));
         }
         same_prefix(s, out, full, out.len());
         cut(s, full, lim);
@@ -824,7 +847,9 @@ verus! {
             assert(ahead(s, out[i], out[j]));
         }
         assert forall |i: int| 0 <= i < hs.len() implies backed(query, corpus, found, #[trigger] hs[i]) by {
-            assert(out.contains(out[i]) && full.contains(out[i]) && found.contains(out[i]));
+            assert(out.contains(out[i]));
+            assert(full.contains(out[i]));
+            assert(found.contains(out[i]));
             let r = found.lemma_contains_to_index(out[i]);
             assert(hit_of(query, corpus, found[r]) == hs[i]);
         }
@@ -837,7 +862,9 @@ verus! {
                 assert(hs[j].key == x.key);
                 assert(false);
             }
-            assert(found.contains(x) && full.contains(x));
+            assert(found[r] == x);
+            assert(found.contains(x));
+            assert(full.contains(x));
             assert(dominates(s, out, x));
             assert(ahead(s, out[i], x));
         }

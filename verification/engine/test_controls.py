@@ -73,10 +73,9 @@ class ResolveNornCellLibraryTests(unittest.TestCase):
 
 class ParseModeTests(unittest.TestCase):
     def test_accepts_known_modes_and_rejects_unknown_flags(self):
-        self.assertEqual(parse_mode([]), "all")
         self.assertEqual(parse_mode(["--formal"]), "formal")
         self.assertEqual(parse_mode(["--runtime"]), "runtime")
-        for invalid in (["--unknown"], ["--formal", "--runtime"], ["formal"]):
+        for invalid in ([], ["--all"], ["--unknown"], ["--formal", "--runtime"], ["formal"]):
             with self.assertRaises(ValueError):
                 parse_mode(invalid)
 
