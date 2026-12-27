@@ -8,13 +8,19 @@ use norn_ir::v2::ty::{CoreType, IntRange, widest_decimal};
 use norn_ir::v2::view::{
     AggFn, OrderSpec, SortDirection, ViewColumn, ViewIrV2, ViewPath, ViewValue, average_type,
 };
-use norn_ir::{ObjectTypeName, PropertyId, RuntimeObject, SliceDeclaration, SliceKey};
+use norn_ir::{
+    MarkingId, MarkingIr, MarkingSeverity, MaskPolicy, ObjectTypeName, PropertyId, RuntimeObject,
+    RuntimeValue, SliceDeclaration, SliceKey,
+};
+use norn_testkit::assert_hegel;
+use norn_testkit::hegel::{TestCase, generators as gs};
 use serde_json::json;
 
 use super::{
     ArrowSnapshotBus, BusError, JsonViewRows, PagedView, RuntimePage, ViewError, charge_projection,
     closed_parts, mismatch, stored_decimal, view_table_labelled,
 };
+use crate::snapshot_bus::label_flows_to_in_catalog;
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 type Answer = Result<JsonViewRows, ViewError>;
@@ -695,8 +701,6 @@ fn projected_budget_matches_canonical_bytes_including_normalization_and_escapes(
 
 #[test]
 fn catalog_hierarchy_and_unknown_markings_govern_text_and_row_labels() -> Test {
-    use norn_ir::{MarkingId, MarkingIr, MarkingSeverity, MaskPolicy};
-
     let markings = ["contact", "contact.name", "other"].map(|id| MarkingIr {
         id: MarkingId(id.into()),
         label: id.into(),
@@ -734,5 +738,373 @@ fn catalog_hierarchy_and_unknown_markings_govern_text_and_row_labels() -> Test {
         case.compare(None),
         Err(ViewError::Withheld(PropertyId("name".into())))
     );
+    Ok(())
+}
+
+fn draw_label(tc: &TestCase, catalog: &LabelCatalog) -> LabelSet {
+    let level_value = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+    let marking = match tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) {
+        1 => Some("contact"),
+        2 => Some("contact.name"),
+        3 => Some("other"),
+        4 => Some("unknown"),
+        _ => None,
+    };
+    let base = marking.map_or_else(LabelSet::default, |id| {
+        catalog.closed_label([&MarkingId(id.into())])
+    });
+    LabelSet {
+        level: level_value,
+        ..base
+    }
+}
+
+fn draw_clearance(tc: &TestCase, catalog: &LabelCatalog) -> LabelSet {
+    let level_value = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+    let marking = match tc.draw(gs::integers::<u8>().min_value(0).max_value(9)) {
+        0..=2 => None,
+        3..=5 => Some("contact"),
+        6 | 7 => Some("contact.name"),
+        8 => Some("other"),
+        _ => Some("unknown"),
+    };
+    let base = marking.map_or_else(LabelSet::default, |id| {
+        catalog.closed_label([&MarkingId(id.into())])
+    });
+    LabelSet {
+        level: level_value,
+        ..base
+    }
+}
+
+fn draw_cleared_label(tc: &TestCase, catalog: &LabelCatalog, clearance: &LabelSet) -> LabelSet {
+    let child = catalog.closed_label([&MarkingId("contact.name".into())]);
+    match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+        0 => level(0),
+        1 => level(tc.draw(gs::integers::<u8>().min_value(0).max_value(clearance.level))),
+        2 if label_flows_to_in_catalog(Some(catalog), &child, clearance) => LabelSet {
+            level: tc.draw(gs::integers::<u8>().min_value(0).max_value(clearance.level)),
+            ..child
+        },
+        _ => clearance.clone(),
+    }
+}
+
+fn draw_biased_label(
+    tc: &TestCase,
+    catalog: &LabelCatalog,
+    clearance: &LabelSet,
+    cleared_out_of: u8,
+) -> LabelSet {
+    if tc.draw(gs::integers::<u8>().min_value(0).max_value(cleared_out_of)) == 0 {
+        draw_label(tc, catalog)
+    } else {
+        draw_cleared_label(tc, catalog, clearance)
+    }
+}
+
+fn elevated_label(catalog: &LabelCatalog, clearance: &LabelSet) -> LabelSet {
+    if clearance.level < 2 {
+        return LabelSet {
+            level: clearance.level.saturating_add(1),
+            ..clearance.clone()
+        };
+    }
+    let other = catalog.closed_label([&MarkingId("other".into())]);
+    if !label_flows_to_in_catalog(Some(catalog), &other, clearance) {
+        return LabelSet {
+            level: clearance.level,
+            ..other
+        };
+    }
+    let child = catalog.closed_label([&MarkingId("contact.name".into())]);
+    LabelSet {
+        level: clearance.level,
+        ..child
+    }
+}
+
+fn draw_row(tc: &TestCase, prices: &[RuntimeValue]) -> RuntimeObject {
+    let mut row = RuntimeObject::new();
+    let id = tc.draw(gs::integers::<i64>().min_value(0).max_value(5));
+    row.insert("id".into(), RuntimeValue::from(id));
+    let grp = match tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) {
+        0 => RuntimeValue::Null,
+        1 => RuntimeValue::from(-1_i64),
+        2 => RuntimeValue::from(0_i64),
+        _ => RuntimeValue::from(1_i64),
+    };
+    row.insert("grp".into(), grp);
+    let price_index = tc.draw(
+        gs::integers::<usize>()
+            .min_value(0)
+            .max_value(prices.len().saturating_sub(1)),
+    );
+    row.insert(
+        "price".into(),
+        prices
+            .get(price_index)
+            .cloned()
+            .unwrap_or(RuntimeValue::Null),
+    );
+    let name = match tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) {
+        0 => RuntimeValue::Null,
+        1 => RuntimeValue::from(""),
+        2 => RuntimeValue::from("a"),
+        3 => RuntimeValue::from("b"),
+        _ => RuntimeValue::from("longer"),
+    };
+    row.insert("name".into(), name);
+    let day = match tc.draw(gs::integers::<u8>().min_value(0).max_value(19)) {
+        0..=4 => RuntimeValue::Null,
+        5..=12 => RuntimeValue::from("2024-02-29"),
+        13..=18 => RuntimeValue::from("2024-03-01"),
+        _ => RuntimeValue::from("invalid"),
+    };
+    row.insert("day".into(), day);
+    row.insert("keep".into(), RuntimeValue::from(tc.draw(gs::booleans())));
+    row.insert("secret".into(), RuntimeValue::from(tc.draw(gs::booleans())));
+    row
+}
+
+fn draw_view_shape(
+    tc: &TestCase,
+    mode: u8,
+    avg_ty: &CoreType,
+    declassify_rule: &RulePayloadV3,
+) -> (Vec<ViewColumn>, Vec<PropertyId>) {
+    let text = optional(CoreType::Text { max_bytes: 64 });
+    let day = optional(CoreType::Date);
+    if mode == 0 {
+        let mut select = Vec::new();
+        let mut group_by = Vec::new();
+        if tc.draw(gs::booleans()) {
+            select.push(field("grp", optional(int())));
+            group_by.push(PropertyId("grp".into()));
+        }
+        select.push(aggregate("n", int(), AggFn::Count, None));
+        select.push(aggregate("total", amount(), AggFn::Sum, Some("price")));
+        select.push(aggregate("mean", avg_ty.clone(), AggFn::Avg, Some("price")));
+        select.push(aggregate("min_id", optional(int()), AggFn::Min, Some("id")));
+        select.push(aggregate("max_id", optional(int()), AggFn::Max, Some("id")));
+        return (select, group_by);
+    }
+    let mut select = vec![
+        field("id", int()),
+        field("grp", optional(int())),
+        field("price", optional(amount())),
+        field("name", text),
+        field("day", day),
+    ];
+    if mode == 2 {
+        select.push(ViewColumn {
+            name: "flag".into(),
+            ty: CoreType::Bool,
+            value: ViewValue::Computed {
+                rule: Box::new(declassify_rule.clone()),
+            },
+            currency_source: None,
+        });
+    } else if tc.draw(gs::booleans()) {
+        select.push(field("secret", CoreType::Bool));
+    }
+    (select, Vec::new())
+}
+
+struct GeneratedCase {
+    case: Case,
+    limit: Option<u32>,
+    chunk: usize,
+    mode: u8,
+    secret_label: LabelSet,
+}
+
+fn draw_columns(
+    tc: &TestCase,
+    catalog: &LabelCatalog,
+    clearance: &LabelSet,
+    secret_label: LabelSet,
+) -> Vec<(String, CoreType, LabelSet)> {
+    vec![
+        (
+            "id".into(),
+            int(),
+            draw_biased_label(tc, catalog, clearance, 11),
+        ),
+        (
+            "grp".into(),
+            optional(int()),
+            draw_biased_label(tc, catalog, clearance, 11),
+        ),
+        (
+            "price".into(),
+            optional(amount()),
+            draw_biased_label(tc, catalog, clearance, 11),
+        ),
+        (
+            "name".into(),
+            optional(CoreType::Text { max_bytes: 64 }),
+            draw_biased_label(tc, catalog, clearance, 11),
+        ),
+        (
+            "day".into(),
+            optional(CoreType::Date),
+            draw_biased_label(tc, catalog, clearance, 11),
+        ),
+        (
+            "keep".into(),
+            CoreType::Bool,
+            draw_biased_label(tc, catalog, clearance, 11),
+        ),
+        ("secret".into(), CoreType::Bool, secret_label),
+    ]
+}
+
+fn draw_case(
+    tc: &TestCase,
+    catalog: &Arc<LabelCatalog>,
+    prices: &[RuntimeValue],
+    avg_ty: &CoreType,
+    declassify_rule: &RulePayloadV3,
+) -> GeneratedCase {
+    let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+    let clearance = draw_clearance(tc, catalog);
+    let (select, group_by) = draw_view_shape(tc, mode, avg_ty, declassify_rule);
+    let row_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(10));
+    let rows = (0..row_count).map(|_| draw_row(tc, prices)).collect();
+    let mut case = Case::new(select, rows);
+    case.catalog = Arc::clone(catalog);
+    let secret_label = if mode == 2 && tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) > 0 {
+        elevated_label(catalog, &clearance)
+    } else {
+        draw_biased_label(tc, catalog, &clearance, 3)
+    };
+    case.columns = draw_columns(tc, catalog, &clearance, secret_label.clone());
+    let row_bias = if mode == 2 { 6 } else { 2 };
+    case.labels = (0..row_count)
+        .map(|_| draw_biased_label(tc, catalog, &clearance, row_bias))
+        .collect();
+    case.clearance = clearance;
+    if mode == 2 && tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) > 0 {
+        case.grants.insert("release".into(), secret_label.clone());
+    } else if tc.draw(gs::booleans()) {
+        case.grants
+            .insert("release".into(), draw_label(tc, catalog));
+    }
+    if tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) == 0 {
+        case.grants
+            .insert("another".into(), draw_label(tc, catalog));
+    }
+    case.view.group_by = group_by;
+    if tc.draw(gs::booleans()) {
+        case.view.filter = Some(predicate());
+    }
+    let order_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+    let max_col = case.view.select.len().saturating_sub(1);
+    for _ in 0..order_count {
+        let col_index = tc.draw(gs::integers::<usize>().min_value(0).max_value(max_col));
+        if let Some(column) = case.view.select.get(col_index) {
+            let direction = if tc.draw(gs::booleans()) {
+                SortDirection::Asc
+            } else {
+                SortDirection::Desc
+            };
+            case.view.order_by.push(OrderSpec {
+                column: column.name.clone(),
+                direction,
+            });
+        }
+    }
+    let limit = match tc.draw(gs::integers::<u8>().min_value(0).max_value(19)) {
+        0 => Some(0),
+        1 => Some(51),
+        2..=5 => None,
+        6..=8 => Some(1),
+        _ => Some(tc.draw(gs::integers::<u32>().min_value(2).max_value(12))),
+    };
+    let chunk = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+    GeneratedCase {
+        case,
+        limit,
+        chunk,
+        mode,
+        secret_label,
+    }
+}
+
+#[test]
+fn generated_direct_views_match_arrow_across_access_order_limit_and_chunks() -> Test {
+    let markings = ["contact", "contact.name", "other"].map(|id| MarkingIr {
+        id: MarkingId(id.into()),
+        label: id.into(),
+        severity: MarkingSeverity::Low,
+        category: "contact".into(),
+        mask: MaskPolicy::Redacted {},
+    });
+    let catalog = Arc::new(LabelCatalog::new(&markings));
+    let prices = [
+        RuntimeValue::Null,
+        RuntimeValue::from_json_text("-1.25")?,
+        RuntimeValue::from_json_text("0.00")?,
+        RuntimeValue::from_json_text("1.25")?,
+        RuntimeValue::from_json_text("3.00")?,
+        RuntimeValue::from_json_text("3.0")?,
+    ];
+    let avg_ty = average_type(2, None).ok_or("average type")?;
+    let program = serde_json::from_value(json!({"params":[],"body":{"lets":[
+        {"id":0,"ty":{"kind":"bool"},"op":{"kind":"read","path":{"alias":"self","property":"secret"}}},
+        {"id":1,"ty":{"kind":"bool"},"op":{"kind":"declassify","value":0,"rule":"release"}}
+    ],"result":1}}))?;
+    let declassify_rule = rule(program, CoreType::Bool);
+    let mut ok_non_empty = 0_u32;
+    let mut hidden_rows_ok = 0_u32;
+    let mut declassified_ok = 0_u32;
+    let mut grouped_ok = 0_u32;
+    let mut withheld_err = 0_u32;
+    assert_hegel(1024, |tc| {
+        let generated = draw_case(&tc, &catalog, &prices, &avg_ty, &declassify_rule);
+        let expected = generated.case.compare(generated.limit);
+        let chunked = generated.case.direct(generated.limit, generated.chunk);
+        match &expected {
+            Ok(answer) => {
+                assert_eq!(chunked, expected);
+                if !answer.rows.is_empty() {
+                    ok_non_empty = ok_non_empty.saturating_add(1);
+                }
+                if generated.case.labels.iter().any(|label| {
+                    !label_flows_to_in_catalog(
+                        Some(&generated.case.catalog),
+                        label,
+                        &generated.case.clearance,
+                    )
+                }) {
+                    hidden_rows_ok = hidden_rows_ok.saturating_add(1);
+                }
+                if generated.mode == 2
+                    && !label_flows_to_in_catalog(
+                        Some(&generated.case.catalog),
+                        &generated.secret_label,
+                        &generated.case.clearance,
+                    )
+                {
+                    declassified_ok = declassified_ok.saturating_add(1);
+                }
+                if generated.mode == 0 {
+                    grouped_ok = grouped_ok.saturating_add(1);
+                }
+            }
+            Err(error) => {
+                assert!(chunked.is_err());
+                if matches!(error, ViewError::Withheld(_)) {
+                    withheld_err = withheld_err.saturating_add(1);
+                }
+            }
+        }
+    });
+    assert!(ok_non_empty > 0);
+    assert!(hidden_rows_ok > 0);
+    assert!(declassified_ok > 0);
+    assert!(grouped_ok > 0);
+    assert!(withheld_err > 0);
     Ok(())
 }
