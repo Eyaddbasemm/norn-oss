@@ -5,8 +5,10 @@
     reason = "a complete check over synthetic definitions"
 )]
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -19,11 +21,11 @@ use norn_api::object_routes::{ObjectAccess, get_object_query, get_queried_object
 use norn_api::policy::{LocalActor, PolicyObjectAccess, with_actor};
 use norn_api::refusal::Refusal;
 use norn_api::route_table::{ROUTE_TABLE, is_public_health};
-use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest};
+use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest, LocalCellPacks};
 use norn_api::scope::CellScope;
-use norn_cell::engine::NativeEngine;
+use norn_cell::engine::{NativeEngine, SqlEngine, SqlValue};
 use norn_cell::engine_release::{EngineStamp, MEMBERSHIP_VERSION, StoredVersion, stored_version};
-use norn_cell::{EmergencyAccess, FactWriteRow, ObjectRecord, day_in};
+use norn_cell::{CellError, EmergencyAccess, FactWriteRow, ObjectRecord, StoreOptions, day_in};
 use norn_checker::{EntityArtifactSetContext, check_artifact_set};
 use norn_ir::{ArtifactEnvelope, RuntimeValue};
 use norn_kernel::authz::{AccessRequest, ActorKind};
@@ -251,8 +253,8 @@ fn routes() -> Vec<(&'static str, String)> {
         .collect()
 }
 
-fn asked(
-    runtime: &CellRuntime<NativeEngine>,
+fn asked<E: SqlEngine>(
+    runtime: &CellRuntime<E>,
     actor: Option<&LocalActor>,
     (method, path): (&str, &str),
 ) -> (u16, Value) {
@@ -431,6 +433,167 @@ fn an_account_with_a_record_of_its_own_never_follows_its_responsible_person() ->
         assert_eq!((status, plan["code"].clone()), wanted, "{who} {plan}");
     }
     Ok(())
+}
+
+struct Counting {
+    inner: NativeEngine,
+    asked: Rc<Cell<usize>>,
+}
+
+impl SqlEngine for Counting {
+    forward_engine_metadata!();
+    fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<(), CellError> {
+        self.inner.execute(sql, params)
+    }
+    fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, CellError> {
+        self.asked.set(self.asked.get().saturating_add(1));
+        self.inner.query(sql, params)
+    }
+    fn transaction<T, X: From<CellError>>(&self, f: impl FnOnce() -> Result<T, X>) -> Result<T, X> {
+        self.inner.transaction(f)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Current {
+    Nothing,
+    InForce,
+    SetAside,
+    Damaged,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    split: bool,
+    current: Current,
+    first: bool,
+}
+
+impl Kept {
+    fn documents(self) -> Result<Vec<Value>, Failure> {
+        let mut documents = narrower_members()?;
+        if !self.split {
+            return Ok(documents);
+        }
+        let at = documents
+            .iter()
+            .position(|document| document["name"] == "Member")
+            .ok_or("no member type")?;
+        let mut party = documents[at].clone();
+        party["artifactId"] = json!("sample.Party.entity");
+        party["name"] = json!("Party");
+        party["payload"]["objectType"]["name"] = json!("sample.Party");
+        let member = &mut documents[at]["payload"]["objectType"];
+        member["extends"] = json!("sample.Party");
+        let own = member["properties"]
+            .as_array_mut()
+            .ok_or("no properties")?
+            .split_off(2);
+        party["payload"]["objectType"]["properties"] = member["properties"].take();
+        member["properties"] = json!(own);
+        documents.insert(at, party);
+        Ok(documents)
+    }
+
+    const fn key(self) -> &'static str {
+        if self.first { "a" } else { "z" }
+    }
+
+    fn rows(self, ended: &[Held]) -> Result<Vec<FactWriteRow>, Failure> {
+        let mut rows = vec![keeper("kept")];
+        for (at, held) in ended.iter().enumerate() {
+            rows.push(held.row(&format!("m{at}"), "user:reader")?);
+        }
+        if self.current != Current::Nothing {
+            let mut row = Held::ACTIVE.row(self.key(), "user:reader")?;
+            if let FactWriteRow::Put {
+                object_type,
+                values,
+                ..
+            } = &mut row
+                && self.current == Current::SetAside
+            {
+                "sample.Scan".clone_into(object_type);
+                let _none = values.insert("graph".to_owned(), "one".into());
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    fn told(self, ended: &[Held]) -> Result<((u16, Value), usize), Failure> {
+        let directory = tempfile::tempdir()?;
+        let stored = directory.path().join("sample.sqlite");
+        let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+        let members = writes(demo_scope().key(), time, self.rows(ended)?);
+        filled(&stored, &self.documents()?, &members)?;
+        let count = Rc::new(Cell::new(0));
+        let engine = Counting {
+            inner: NativeEngine::open(&stored, StoreOptions::default())?,
+            asked: Rc::clone(&count),
+        };
+        let packs = LocalCellPacks {
+            base_artifacts: &[],
+            app_artifacts: &[],
+        };
+        let runtime =
+            CellRuntime::open_engine(engine, demo_scope(), DEFAULT_LOCAL_CLOCK_MS, &packs, None)
+                .map_err(|error| format!("{error:?}"))?;
+        if self.current == Current::Damaged {
+            NativeEngine::open(&stored, StoreOptions::default())?.execute(
+                "DELETE FROM \"o:sample.Member\" WHERE \"_id\"=?1",
+                &[SqlValue::Text(self.key().to_owned())],
+            )?;
+        }
+        let cards = ("GET", "/v1/objects/sample.Card");
+        let reader = person("reader");
+        let first = asked(&runtime, Some(&reader), cards);
+        count.set(0);
+        let again = asked(&runtime, Some(&reader), cards);
+        assert_eq!(first, again);
+        Ok((again, count.get()))
+    }
+}
+
+#[hegel::test(crate::hegel_cases(16))]
+fn ended_records_change_neither_the_answer_nor_the_number_of_queries(tc: hegel::TestCase) {
+    let kept = Kept {
+        split: tc.draw(gs::booleans()),
+        current: tc.draw(gs::sampled_from(vec![
+            Current::Nothing,
+            Current::InForce,
+            Current::SetAside,
+            Current::Damaged,
+        ])),
+        first: tc.draw(gs::booleans()),
+    };
+    let ended: Vec<Held> = Held::every()
+        .into_iter()
+        .filter(|held| !held.counts())
+        .collect();
+    let records = || -> Vec<Held> {
+        let count = tc.draw(crate::ints(1_usize, 24));
+        (0..count)
+            .map(|_| tc.draw(gs::sampled_from(ended.clone())))
+            .collect()
+    };
+    let (some, others) = (records(), records());
+    let told = |ended: &[Held]| kept.told(ended).map_err(|error| error.to_string());
+    let answer = match kept.current {
+        Current::InForce => (200, Value::Null),
+        Current::Damaged if kept.split => (500, json!("host.error")),
+        Current::Nothing | Current::SetAside | Current::Damaged => {
+            (403, json!("authz.no_active_access"))
+        }
+    };
+    let alone = told(&[]);
+    assert_eq!(
+        alone.as_ref().map(|(told, _)| told),
+        Ok(&answer),
+        "{kept:?}"
+    );
+    assert_eq!(told(&some), alone, "{kept:?} {some:?}");
+    assert_eq!(told(&others), alone, "{kept:?} {others:?}");
 }
 
 struct EndedDuring {

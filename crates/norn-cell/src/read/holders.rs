@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
+
+use norn_ir::{PropertyId, RuntimeObject};
 use norn_projections::sqlite_ddl::{ID_COLUMN, WORLD_COLUMN, quote_identifier};
 
 use super::HostReader;
 use super::objects::ObjectRecord;
-use crate::engine::{SqlEngine, SqlRow, params};
+use crate::engine::{SqlEngine, SqlRow, SqlValue, params};
 use crate::error::CellError;
+use crate::model::ColumnRef;
 use crate::store::{CommitBatch, FactWriteRow, MAIN_WORLD};
 use crate::system::VERSIONS;
 use crate::write::Writer;
@@ -21,13 +25,29 @@ pub fn day_in(millis: u64, timezone: &str) -> Result<String, CellError> {
     ))
 }
 
+fn looked_up(columns: &[ColumnRef<'_>], row: &SqlRow) -> Option<RuntimeObject> {
+    let (values, joined) = row.0.get(1..)?.split_at_checked(columns.len())?;
+    if joined.contains(&SqlValue::Null) {
+        return None;
+    }
+    columns
+        .iter()
+        .zip(values)
+        .map(|(held, value)| {
+            let value = crate::codec::decode(&held.table.table, held.column, value).ok()?;
+            Some((held.column.property.as_str().to_owned(), value))
+        })
+        .collect()
+}
+
 impl<E: SqlEngine> HostReader<'_, E> {
     pub fn any_holding(
         &self,
         world: &str,
         object_type: &str,
         (property, text): (&str, &str),
-        mut accepts: impl FnMut(&ObjectRecord) -> bool,
+        judged: &[&str],
+        mut accepts: impl FnMut(&RuntimeObject) -> bool,
     ) -> Result<bool, CellError> {
         self.check_live()?;
         let held = self.model().column(object_type, property)?;
@@ -37,17 +57,48 @@ impl<E: SqlEngine> HostReader<'_, E> {
             .as_deref()
             .ok_or(CellError::OutOfRange("a lookup needs a physical column"))?;
         let table = &held.table.table;
-        let id = quote_identifier(ID_COLUMN);
+        let columns = judged
+            .iter()
+            .map(|name| self.model().column(object_type, name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (world_column, id) = (quote_identifier(WORLD_COLUMN), quote_identifier(ID_COLUMN));
+        let own = quote_identifier(table);
+        let mut selected = vec![format!("{own}.{id}")];
+        let mut joined = BTreeSet::new();
+        for (of, column) in columns
+            .iter()
+            .filter_map(|held| Some((&held.table.table, held.column.column.as_deref()?)))
+        {
+            let from = quote_identifier(of);
+            selected.push(format!("{from}.{}", quote_identifier(column)));
+            if of != table {
+                joined.insert(from);
+            }
+        }
+        let complete = selected.len() > columns.len();
+        selected.extend(joined.iter().map(|from| format!("{from}.{id}")));
+        let joins = joined
+            .iter()
+            .map(|from| {
+                format!(
+                    " LEFT JOIN {from} ON {from}.{world_column}={own}.{world_column} AND {from}.{id}={own}.{id}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat();
         let sql = format!(
-            "SELECT {id} FROM {} INDEXED BY {} WHERE {}=?1 AND {}=?2 ORDER BY {id}",
-            quote_identifier(table),
+            "SELECT {} FROM {own} INDEXED BY {}{joins} WHERE {own}.{world_column}=?1 AND {own}.{}=?2 ORDER BY {own}.{id}",
+            selected.join(", "),
             quote_identifier(&format!("{table}/binding-property/{property}/asc")),
-            quote_identifier(WORLD_COLUMN),
             quote_identifier(column),
         );
         self.conn.read_snapshot(|| {
             for row in self.conn.query(&sql, params![world, text])? {
-                let id: String = SqlRow(row).get(0)?;
+                let row = SqlRow(row);
+                if complete && looked_up(&columns, &row).is_some_and(|values| !accepts(&values)) {
+                    continue;
+                }
+                let id: String = row.get(0)?;
                 let Some(record) = self.authoritative_object(world, object_type, &id)? else {
                     continue;
                 };
@@ -56,7 +107,7 @@ impl<E: SqlEngine> HostReader<'_, E> {
                     &self.model().interface_aliases(&record.object_type),
                     object_type,
                 );
-                if of_type && accepts(&record) {
+                if of_type && accepts(&record.values) {
                     return Ok(true);
                 }
             }
@@ -160,17 +211,18 @@ impl<E: SqlEngine> HostReader<'_, E> {
             return Ok(());
         }
         let today = day_in(batch.logical_time, &root.timezone)?;
-        let keeps = |record: &ObjectRecord| root.keeps(&record.values, &today);
+        let keeps = |values: &RuntimeObject| root.keeps(values, &today);
         if installing {
-            return if self.any_of_type(MAIN_WORLD, object_type, keeps)? {
+            return if self.any_of_type(MAIN_WORLD, object_type, |record| keeps(&record.values))? {
                 Ok(())
             } else {
                 Err(CellError::LastKeeper)
             };
         }
+        let judged: Vec<&str> = root.properties().map(PropertyId::as_str).collect();
         for value in &root.keepers.any_of {
             let held = (root.keepers.property.as_str(), value.as_str());
-            if self.any_holding(MAIN_WORLD, object_type, held, keeps)? {
+            if self.any_holding(MAIN_WORLD, object_type, held, &judged, keeps)? {
                 return Ok(());
             }
         }

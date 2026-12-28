@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use norn_cell::{
     CellError, EmergencyAccess, HostReader, MAIN_WORLD, Model, day_in, engine::SqlEngine,
 };
-use norn_ir::{MembershipRoot, RuntimeValue};
+use norn_ir::{MembershipRoot, PropertyId, RuntimeObject, RuntimeValue};
 use norn_kernel::LogicalTime;
 use norn_kernel::authz::ActorKind;
 
@@ -391,19 +391,23 @@ fn has_access<E: SqlEngine>(
     if !reader.model().has_type(object_type) {
         return Ok(caller.has_any(&["owner"]));
     }
-    let any = |of: &str, accepts: &dyn Fn(&norn_cell::ObjectRecord) -> bool| {
+    let judged: Vec<&str> = root.properties().map(PropertyId::as_str).collect();
+    let any = |of: &str, accepts: &dyn Fn(&RuntimeObject) -> bool| {
         match lookup {
             Lookup::Indexed => reader.any_holding(
                 MAIN_WORLD,
                 object_type,
                 (root.subject.as_str(), of),
+                &judged,
                 accepts,
             ),
-            Lookup::EveryRecord => reader.any_of_type(MAIN_WORLD, object_type, accepts),
+            Lookup::EveryRecord => {
+                reader.any_of_type(MAIN_WORLD, object_type, |record| accepts(&record.values))
+            }
         }
         .map_err(Refusal::host)
     };
-    let in_force = |of: &str| any(of, &|record| root.admits(&record.values, of, day));
+    let in_force = |of: &str| any(of, &|values| root.admits(values, of, day));
     if in_force(id)? {
         return Ok(true);
     }
