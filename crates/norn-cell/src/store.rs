@@ -27,12 +27,14 @@ pub(crate) fn probe_batch_admission(
     CheckedBatch::verify(origin, submitted, ops, base, evidence, BTreeSet::new()).map(drop)
 }
 pub(crate) use checked::WritePermit;
+mod copied_values;
 pub mod guest;
 mod install;
 mod marking_changes;
 mod optional_fields;
 mod system_write;
 
+pub use copied_values::{CopiedMarkings, EarlierSet, FlowWalk, NewlyMarked};
 pub use install::DefinitionSnapshot;
 pub(crate) use install::preflight_definition_install;
 pub use marking_changes::{DroppedMarking, MOST_LINKS_COUNTED, MarkingChanges, SavesGoal};

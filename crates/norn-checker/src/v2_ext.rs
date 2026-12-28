@@ -17,6 +17,7 @@ pub mod link_fields;
 mod obligations;
 mod presentation;
 mod prose;
+pub mod value_flows;
 pub(crate) use obligations::laws;
 mod view;
 
@@ -276,6 +277,18 @@ impl DecodedGovernedLaw {
                 .is_ok_and(|facts| facts.total())
         })
     }
+
+    fn reads_written<'w>(
+        &self,
+        path: &ReadPath,
+        binding: &str,
+        writes: &'w law_flow::Writes,
+    ) -> Option<&'w law_flow::Written> {
+        let key = (binding.to_owned(), path.property.as_str().to_owned());
+        writes
+            .get(&key)
+            .filter(|_| path.alias == self.trigger && path.hops.is_empty())
+    }
 }
 
 struct World {
@@ -283,6 +296,7 @@ struct World {
     every: LabelSet,
     objects: BTreeMap<String, Value>,
     carried: BTreeMap<String, CarriedMarkings>,
+    contracts: MarkingContracts,
     unread: BTreeMap<String, Vec<Unreadable>>,
     undeclared: BTreeMap<String, Vec<(String, MarkingId)>>,
     actions: BTreeMap<String, Value>,
@@ -446,6 +460,7 @@ impl World {
             every,
             objects,
             carried,
+            contracts,
             unread,
             undeclared,
             actions,
@@ -461,8 +476,43 @@ impl World {
         action: &Value,
         writes: &law_flow::Writes,
     ) -> (Vec<ImplicitRead>, Vec<(String, LabelSet)>) {
-        let shape = law_flow::Bindings::of_action(action, &self.objects);
         let (mut out, mut laws) = (Vec::new(), BTreeMap::<String, LabelSet>::new());
+        for (binding, object_type, law) in self.deciding_laws(action, writes) {
+            let mut read = LabelSet::default();
+            each_op(&law.payload.program, &mut |op| {
+                if let Op::Read { path } | Op::Exists { path } = op {
+                    let label = law
+                        .reads_written(path, binding, writes)
+                        .map_or_else(
+                            || self.read(&law.slice_aliases, path),
+                            |write| {
+                                let row = self.row(object_type).ok()?;
+                                Some(self.catalog.join(&row, &write.label))
+                            },
+                        )
+                        .unwrap_or_else(|| self.every.clone());
+                    read = self.catalog.join(&read, &label);
+                    out.push(ImplicitRead {
+                        guard: ValueId::from_raw(0),
+                        label: LabelExpr::Static { label },
+                    });
+                }
+            });
+            if !self.catalog.flows_to(&read, &LabelSet::default()) {
+                let entry = laws.entry(law.payload.rule_id.clone()).or_default();
+                *entry = self.catalog.join(entry, &read);
+            }
+        }
+        (out, laws.into_iter().collect())
+    }
+
+    fn deciding_laws<'a>(
+        &'a self,
+        action: &'a Value,
+        writes: &law_flow::Writes,
+    ) -> Vec<(&'a str, &'a str, &'a DecodedGovernedLaw)> {
+        let shape = law_flow::Bindings::of_action(action, &self.objects);
+        let mut deciding = Vec::new();
         for (binding, object_type) in law_flow::written(action) {
             for law in self.governed.get(object_type).into_iter().flatten() {
                 let Some(law) = law.decoded.as_ref() else {
@@ -470,40 +520,14 @@ impl World {
                 };
                 let core = &law.payload.program;
                 let governs = (law.trigger.as_str(), binding);
-                if law_flow::framed(core, governs, writes, &shape)
-                    || (law_flow::holds(core, governs, writes, &shape) && law.is_total())
+                if !(law_flow::framed(core, governs, writes, &shape)
+                    || law_flow::holds(core, governs, writes, &shape) && law.is_total())
                 {
-                    continue;
-                }
-                let mut read = LabelSet::default();
-                each_op(core, &mut |op| {
-                    if let Op::Read { path } | Op::Exists { path } = op {
-                        let key = (binding.to_owned(), path.property.as_str().to_owned());
-                        let label = match writes.get(&key) {
-                            Some(write) if path.alias == law.trigger && path.hops.is_empty() => {
-                                self.row(object_type).map_or_else(
-                                    |_| self.every.clone(),
-                                    |row| self.catalog.join(&row, &write.label),
-                                )
-                            }
-                            _ => self
-                                .read(&law.slice_aliases, path)
-                                .unwrap_or_else(|| self.every.clone()),
-                        };
-                        read = self.catalog.join(&read, &label);
-                        out.push(ImplicitRead {
-                            guard: ValueId::from_raw(0),
-                            label: LabelExpr::Static { label },
-                        });
-                    }
-                });
-                if !self.catalog.flows_to(&read, &LabelSet::default()) {
-                    let entry = laws.entry(law.payload.rule_id.clone()).or_default();
-                    *entry = self.catalog.join(entry, &read);
+                    deciding.push((binding, object_type, law));
                 }
             }
         }
-        (out, laws.into_iter().collect())
+        deciding
     }
 
     fn writes(
@@ -573,6 +597,23 @@ impl World {
         out
     }
 
+    fn audit<'a>(
+        &'a self,
+        (action_id, payload, action): (&'a str, &Value, &'a Value),
+        scope: &'a [String],
+    ) -> Audit<'a> {
+        let access = at(action, "/access").as_str();
+        let ledgered = at(payload, "/ledgered").as_bool() == Some(true);
+        Audit {
+            ledger: ledgered.then_some(action_id),
+            access,
+            scope,
+            grants: access
+                .and_then(|id| self.declassifies.get(id))
+                .unwrap_or(&NO_GRANTS),
+        }
+    }
+
     fn action(
         &self,
         site: &mut Site<'_>,
@@ -583,18 +624,8 @@ impl World {
         let action_id = at(action, "/contract/actionId")
             .as_str()
             .unwrap_or_default();
-        let access = at(action, "/access").as_str();
         let scope: Vec<String> = strings(at(payload, "/scopeRequired"));
-        let ledgered = at(payload, "/ledgered").as_bool() == Some(true);
-        let none = Grants::new();
-        let audit = Audit {
-            ledger: ledgered.then_some(action_id),
-            access,
-            scope: &scope,
-            grants: access
-                .and_then(|id| self.declassifies.get(id))
-                .unwrap_or(&none),
-        };
+        let audit = self.audit((action_id, payload, action), &scope);
         if !valid_decision_capability(action) {
             site.push(
                 codes::CORE_ADMIT,
@@ -1390,6 +1421,7 @@ pub(crate) fn exact(value: Value) -> Value {
 }
 
 static NULL: Value = Value::Null;
+static NO_GRANTS: Grants = Grants::new();
 
 pub(crate) fn at<'v>(value: &'v Value, pointer: &str) -> &'v Value {
     value.pointer(pointer).unwrap_or(&NULL)

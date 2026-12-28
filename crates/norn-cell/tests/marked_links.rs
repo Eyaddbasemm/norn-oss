@@ -7,8 +7,8 @@ use norn_cell::model::{ModelDefinitionSnapshot, StatedMarkings};
 use norn_cell::system::MARKING_OCCURRENCE;
 use norn_cell::test_door::TestCommit as _;
 use norn_cell::{
-    CellError, CommitOutcome, DroppedMarking, HostStore, InstalledDefinitionInput, LinkChange,
-    MAIN_WORLD, Model, StoreOptions,
+    CellError, CommitOutcome, CopiedMarkings, DroppedMarking, HostStore, InstalledDefinitionInput,
+    LinkChange, MAIN_WORLD, Model, StoreOptions,
 };
 use norn_ir::v2::ingress::V2_EXTENSION_SLOT;
 use norn_ir::{ArtifactEnvelope, InterfaceDef, ObjectTypeDef, RuntimeValue};
@@ -1130,4 +1130,86 @@ fn reading_saved_types_ahead_ends_while_saves_go_on() {
         let read = read_while_saving(step).map_err(|error| error.to_string());
         assert_eq!(read, Ok(()), "{step}");
     }
+}
+
+fn walked(store: &HostStore) -> Outcome<(usize, CopiedMarkings)> {
+    let marked = Edition {
+        marks: [true, false, false, false],
+        ..Edition::UNMARKED
+    };
+    let marked = marked.model()?;
+    let added = store.newly_marked(&marked, &BTreeSet::from([BOX.to_owned()]))?;
+    let added = added.ok_or("nothing is newly marked")?;
+    let active = store.read().active_definitions_version()?;
+    let mut walk = store.flow_walk(active.ok_or("no definitions")?)?;
+    let mut read = Vec::new();
+    while let Some(version) = walk.next_version() {
+        walk.add(version, store.earlier_set(version));
+        read.push(version);
+    }
+    let answer = walk.answer(&marked, &added)?;
+    store.keep_flows(walk)?;
+    Ok((read.len(), answer))
+}
+
+fn flows_kept(most: Option<usize>, expected: [usize; 4]) -> Outcome<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let joined = Edition {
+        boxes: Boxes::Joined,
+        ..unmarked
+    };
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    for (edition, time) in [(unmarked, 2), (joined, 3), (unmarked, 4)] {
+        edition.install(&mut store, time)?;
+    }
+    if let Some(most) = most {
+        store.earlier_markings.borrow_mut().most_flows = most;
+    }
+    let (first, answer) = walked(&store)?;
+    let (second, again) = walked(&store)?;
+    joined.install(&mut store, 5)?;
+    let (third, later) = walked(&store)?;
+    let raw = rusqlite::Connection::open(&path)?;
+    let change = r#"UPDATE "_norn_definition_version" SET "installed_at" = "installed_at""#;
+    assert_eq!(raw.execute(change, [])?, 4);
+    let (fourth, changed) = walked(&store)?;
+    assert_eq!([first, second, third, fourth], expected, "{most:?}");
+    assert_eq!(answer.unread_versions, BTreeSet::new(), "{most:?}");
+    for other in [again, later, changed] {
+        assert_eq!(other, answer, "{most:?}");
+    }
+    let kept = store.earlier_markings.borrow().flows.versions().len();
+    assert_eq!(kept, if most.is_some() { 0 } else { 4 });
+    Ok(())
+}
+
+#[test]
+fn earlier_flows_are_kept_up_to_a_limit_and_answered_in_full() -> Outcome<()> {
+    flows_kept(None, [3, 0, 1, 4])?;
+    flows_kept(Some(1), [3, 3, 4, 4])
+}
+
+#[test]
+fn a_changed_commit_or_version_is_no_longer_active() -> Outcome<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    unmarked.install(&mut store, 2)?;
+    let versions = store.read().installed_definition_versions()?;
+    let active = versions.last().ok_or("no definitions")?;
+    let (version, commit) = (active.version, active.commit_seq);
+    for (at, seq) in [
+        (version, commit),
+        (version, commit.saturating_add(1)),
+        (version.saturating_add(1), commit),
+    ] {
+        let told = store.check_active(at, seq);
+        let same = (at, seq) == (version, commit);
+        let changed = matches!(told, Err(CellError::DefinitionVersionConflict { .. }));
+        assert_eq!((told.is_ok(), changed), (same, !same), "{at} {seq}");
+    }
+    Ok(())
 }

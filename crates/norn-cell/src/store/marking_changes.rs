@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::copied_values::EarlierFlows;
 use super::{HostStore, InstalledDefinitionSet};
 use crate::engine::{SqlEngine, SqlRow, SqlValue, params};
 use crate::error::CellError;
@@ -15,6 +16,7 @@ use norn_projections::sqlite_ddl::{
 
 pub const MOST_LINKS_COUNTED: u64 = 1_000_000;
 const MOST_MARKINGS_KEPT: usize = 32_768;
+const MOST_FLOWS_KEPT: usize = 131_072;
 const SAVED_ROWS_AT_ONCE: usize = 2_000;
 
 type MarkedPlaces = BTreeMap<String, Vec<(String, bool)>>;
@@ -67,6 +69,8 @@ impl HeldChain {
 pub(crate) struct EarlierMarkings {
     pub(crate) most: usize,
     pub(crate) step: usize,
+    pub(crate) most_flows: usize,
+    pub(crate) flows: Arc<EarlierFlows>,
     file: Option<u64>,
     held: usize,
     full: bool,
@@ -82,6 +86,8 @@ impl Default for EarlierMarkings {
         Self {
             most: MOST_MARKINGS_KEPT,
             step: SAVED_ROWS_AT_ONCE,
+            most_flows: MOST_FLOWS_KEPT,
+            flows: Arc::default(),
             file: None,
             held: 0,
             full: false,
@@ -99,6 +105,7 @@ impl EarlierMarkings {
         *self = Self {
             most: self.most,
             step: self.step,
+            most_flows: self.most_flows,
             file,
             ..Self::default()
         };
@@ -220,7 +227,10 @@ fn marked_types(objects: &MarkedObjects) -> MarkedTypes {
     found
 }
 
-fn installing_commit<E: SqlEngine>(engine: &E, version: u64) -> Result<Option<u64>, CellError> {
+pub(super) fn installing_commit<E: SqlEngine>(
+    engine: &E,
+    version: u64,
+) -> Result<Option<u64>, CellError> {
     let newest = crate::export_journal::head_hash(engine)?.map_or(0, |(commit_seq, _)| commit_seq);
     let newest = to_i64(newest, "commit_seq")?;
     engine
