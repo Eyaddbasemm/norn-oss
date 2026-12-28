@@ -90,6 +90,9 @@ async fn a_route_is_known_by_its_plain_path_only() -> Result<()> {
             {
                 assert_eq!(status, 403, "{path}: {body}");
                 assert!(body.contains("authz.denied"), "{path}: {body}");
+            } else if path == ADMISSION {
+                assert_eq!(status, 404, "{path}: {body}");
+                assert!(body.contains("route.not_found"), "{path}: {body}");
             } else {
                 assert_eq!((status, &body), (200, &path));
             }
