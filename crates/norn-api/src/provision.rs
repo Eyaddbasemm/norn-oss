@@ -498,6 +498,8 @@ pub fn provision_cell<E: SqlEngine>(
         HostStore::provision_definitions(engine, model, &input, &scope.key()).map_err(|error| {
             if matches!(error, CellError::IdempotencyConflict(_)) {
                 conflict()
+            } else if matches!(error, CellError::SettingDatesUnreadable(_)) {
+                unservable(error.to_string())
             } else {
                 Refusal::host(error)
             }

@@ -11,6 +11,7 @@ use crate::entity_scopes::{ScopedViews, scope_key};
 
 fn analyze<A: Borrow<ArtifactEnvelope>>(candidates: &[A], base: &[A], pool: &[A]) -> Value {
     let (anchoring, structural, ontology_lint) = entity_reports(candidates, base, pool);
+    let setting_dates = crate::setting_dates::findings(pool);
     json!({
         "redTeam": crate::red_team::analyze_red_team(pool.iter().map(Borrow::borrow)).to_json_value(),
         "anchoring": anchoring,
@@ -18,6 +19,7 @@ fn analyze<A: Borrow<ArtifactEnvelope>>(candidates: &[A], base: &[A], pool: &[A]
         "governance": {"status": "no_declared_facts"},
         "dependencyMarkings": crate::markings::dependency_markings(pool),
         "ontologyLint": ontology_lint,
+        "settingDates": {"count": setting_dates.len(), "findings": setting_dates},
         "derivedChecks": []
     })
 }

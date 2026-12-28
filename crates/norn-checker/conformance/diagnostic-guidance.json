@@ -2868,6 +2868,14 @@
     "no_fix": "Base upgrades cannot weaken or remove an existing seal without kernel migration authority; preserve the existing seal or run an authorized migration."
   },
   {
+    "code": "setting.dates.never_in_force",
+    "fix": "Set effectiveTo to a later day than effectiveFrom, or leave it out if the version has no end. Dates are compared by whole UTC day, so two times on one day do not count as a period."
+  },
+  {
+    "code": "setting.dates.overlap",
+    "fix": "End the earlier version on the day the later one starts. effectiveTo is the first day the version no longer applies."
+  },
+  {
     "code": "setting.validation.invalid_payload",
     "fix": "Fix the SettingIR payload at the reported path to match the setting schema and declared value type."
   },

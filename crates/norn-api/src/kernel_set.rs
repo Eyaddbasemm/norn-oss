@@ -1312,6 +1312,7 @@ fn engine_advice(
         ("structural", &["nonTrivialDuplicates", "decodeErrors"][..]),
         ("anchoring", &["findings"][..]),
         ("ontologyLint", &["findings"][..]),
+        ("settingDates", &["findings"][..]),
     ] {
         for key in sources {
             let Some(items) = checks
