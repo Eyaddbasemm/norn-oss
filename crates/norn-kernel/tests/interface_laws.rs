@@ -225,26 +225,55 @@ fn refused_by_law(saved: &Result<(), CommitError<Infallible>>) -> bool {
     )
 }
 
-#[test]
-fn an_interface_law_decides_only_the_saves_that_change_what_it_reads() -> Res {
-    let (types, lawful) = (governed_type()?, direct_law(|_| ())?);
-    let mut lawless = lawful.clone();
-    for def in &mut lawless {
-        def.invariants.clear();
+const BASE: &str = "demo.Base";
+
+type Definitions = (Vec<ObjectTypeDef>, Vec<InterfaceDef>);
+
+fn declared_on(owner: Option<&str>) -> Res<Definitions> {
+    let mut interfaces = direct_law(|_| ())?;
+    if owner != Some(DIRECT) {
+        for def in &mut interfaces {
+            def.invariants.clear();
+        }
     }
+    let mut base = serde_json::to_value(governed_type()?.remove(0))?;
+    base["name"] = json!(BASE);
+    base["implements"] = json!([]);
+    let mut asset = json!({"name": ASSET, "extends": BASE, "implements": [DIRECT],
+        "properties": []});
+    for (name, def) in [(BASE, &mut base), (ASSET, &mut asset)] {
+        if owner == Some(name) {
+            def["invariants"] = json!([law(name, "direct", "integrity", 0)]);
+        }
+    }
+    let types = [base, asset].map(serde_json::from_value);
+    Ok((types.into_iter().collect::<Result<_, _>>()?, interfaces))
+}
+
+#[test]
+fn a_law_decides_only_the_saves_that_change_what_it_reads() -> Res {
+    for owner in [DIRECT, ASSET, BASE] {
+        only_changes_are_decided(declared_on(None)?, declared_on(Some(owner))?)?;
+    }
+    Ok(())
+}
+
+fn only_changes_are_decided((plain, lawless): Definitions, (types, lawful): Definitions) -> Res {
     let holds = |state: Option<i64>| state.is_some_and(|value| value >= 0);
     for before in STATES {
         for after in STATES {
             for left in [0, 1] {
                 let stored = || -> Res<Cell> {
                     let mut cell = Cell::new(|_| ())
-                        .with_types(types.clone())
+                        .with_types(plain.clone())
                         .with_interfaces(lawless.clone());
                     save(&mut cell, 0, before, 0)?;
                     Ok(cell)
                 };
                 let saved = save(
-                    &mut stored()?.with_interfaces(lawful.clone()),
+                    &mut stored()?
+                        .with_types(types.clone())
+                        .with_interfaces(lawful.clone()),
                     1,
                     after,
                     left,

@@ -260,6 +260,14 @@ fn laws_of_the_type_itself(
     Ok(laws)
 }
 
+fn decided_by(law: &RulePayloadV3, otherwise: CommitDecides) -> CommitDecides {
+    if needs_only_the_record(law) {
+        CommitDecides::WhenItsFieldsChange
+    } else {
+        otherwise
+    }
+}
+
 pub(crate) fn saved_records_under_laws<E: SqlEngine>(
     engine: &E,
     at: u64,
@@ -273,16 +281,11 @@ pub(crate) fn saved_records_under_laws<E: SqlEngine>(
             object_type.to_owned(),
             Invariant::law_id(interface.name.as_str(), law.id.as_str()),
         );
-        let commit = if needs_only_the_record(&law.rule) {
-            CommitDecides::WhenItsFieldsChange
-        } else {
-            CommitDecides::Never
-        };
         found.insert(
             key,
             SavedRecordsUnderLaw {
                 interface: Some(interface.name.as_str().to_owned()),
-                commit,
+                commit: decided_by(&law.rule, CommitDecides::Never),
                 ..SavedRecordsUnderLaw::default()
             },
         );
@@ -294,7 +297,7 @@ pub(crate) fn saved_records_under_laws<E: SqlEngine>(
         let mut laws = laws_of_the_type_itself(&model, object_type)?;
         for law in &laws {
             let key = (name.to_owned(), law.rule_id.clone());
-            found.entry(key).or_default().commit = CommitDecides::AtEverySave;
+            found.entry(key).or_default().commit = decided_by(law, CommitDecides::AtEverySave);
         }
         let known: BTreeSet<_> = laws.iter().map(|law| law.rule_id.clone()).collect();
         let others = policy.laws.get(object_type).into_iter().flatten();

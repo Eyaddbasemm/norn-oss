@@ -603,7 +603,7 @@ fn check_laws_found(stocks: &[Stock], saved_after: usize, names_the_record: bool
             (
                 "restore.shelf.is_counted",
                 None,
-                (CommitDecides::AtEverySave, true),
+                (CommitDecides::WhenItsFieldsChange, true),
                 MISSING,
                 [].as_slice(),
             ),
@@ -617,7 +617,7 @@ fn check_laws_found(stocks: &[Stock], saved_after: usize, names_the_record: bool
             (
                 "restore.shelf.is_filled",
                 None,
-                (CommitDecides::AtEverySave, false),
+                (CommitDecides::WhenItsFieldsChange, false),
                 LOW,
                 MISSING,
             ),

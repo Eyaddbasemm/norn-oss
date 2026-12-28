@@ -675,9 +675,16 @@ fn check_object_invariants<E, C, T, V: CommitView + ?Sized>(
             })?;
         for def in model.catalog.ancestry(object_type) {
             for inv in &def.invariants {
-                if inv.classification.is_integrity() {
-                    let owner = InvariantOwner::Object(def.name.clone());
-                    check_invariant(&write.key, owner, inv, &effective)?;
+                if !inv.classification.is_integrity() {
+                    continue;
+                }
+                let owner = InvariantOwner::Object(def.name.clone());
+                let checked = check_invariant(&write.key, owner, inv, &effective);
+                if checked.is_err()
+                    && !(v2_row_laws::needs_only_the_record(&inv.rule)
+                        && keeps_law_inputs(&write.key, model, view, inv, &effective)?)
+                {
+                    return checked;
                 }
             }
         }
