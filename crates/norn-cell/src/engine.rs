@@ -884,7 +884,8 @@ mod native {
             let _c = StatementCount::start(&self.conn, &[]);
             let ext: i64 = self
                 .conn
-                .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+                .prepare_cached("PRAGMA data_version")?
+                .query_row([], |r| r.get(0))?;
             u64::try_from(ext)
                 .map(Some)
                 .map_err(|_neg| CellError::OutOfRange("SQLite cache revision"))
