@@ -29,6 +29,7 @@ import {
   REPO,
   SHARD_1_CRATES,
   affectedQueryEnv,
+  assertCargoTreeFeatureParity,
   canUseDocsChecks,
   cargoArgs,
   compilerSessions,
@@ -37,9 +38,11 @@ import {
   loadPlan,
   mbxBypassWarnings,
   mbxRemoteCacheWarning,
+  parseCargoTreeFeatures,
   plannedSelection,
   privateSuiteOwner,
   readCompilerSessions,
+  runAffected,
   shardPackages,
   splitCell,
   taskArchives,
@@ -446,7 +449,11 @@ describe("SelectionCorrectness", () => {
                 const ws = subsetFromMask(universe, wsMask).sort()
                 writeFile(root, "Cargo.toml", `[workspace]\nmembers = [${ws.map(n => JSON.stringify(`crates/${n}`)).join(", ")}]\n`)
                 const chosen = subsetFromMask(ws, selMask)
-                const res = yield* Effect.result(cargoArgs((injectUnknown ? [...chosen, "no-such-crate"] : chosen).join(" "), root, shard))
+                const res = yield* Effect.result(
+                  cargoArgs((injectUnknown ? [...chosen, "no-such-crate"] : chosen).join(" "), root, shard, {
+                    resolveFeatures: () => Effect.succeed(new Map(ws.map(p => [p, []]))),
+                  }),
+                )
                 if (Result.isFailure(res)) return { refused: true as const }
                 const activeSet = new Set(chosen.length > 0 ? chosen : ws)
                 const s1 = yield* shardPackages(activeSet, "shard-1")
@@ -459,6 +466,155 @@ describe("SelectionCorrectness", () => {
           { runs: 100 },
         )
       }),
+    ))
+
+  test("parseCargoTreeFeatures and cargoArgs emit active-only features, skip cargo tree on full runs, and fail closed", () =>
+    Effect.runPromise(
+      withTempDir("aff-cargo-tree-", root =>
+        Effect.gen(function* () {
+          const parsed = yield* parseCargoTreeFeatures(
+            [
+              "norn-api v0.1.0 (/repo/crates/norn-api)|datafusion,default,http-server,native,scenario-harness",
+              "",
+              "norn-cell v0.1.0 (/repo/crates/norn-cell)|counters,default,fault-injection,native (*)",
+              "norn-cli v0.1.0 (/repo/crates/norn-cli)|default",
+              "norn-ir v0.1.0 (/repo/crates/norn-ir)|counters",
+              "norn-checker v0.1.0 (/repo/crates/norn-checker)|",
+              "norn-cell v0.1.0 (/repo/crates/norn-cell)|native,extra",
+              "",
+            ].join("\n"),
+          )
+          assert.deepEqual(parsed.get("norn-api"), ["datafusion", "default", "http-server", "native", "scenario-harness"])
+          assert.deepEqual(parsed.get("norn-cell"), ["counters", "default", "extra", "fault-injection", "native"])
+          assert.deepEqual(parsed.get("norn-cli"), ["default"])
+          assert.deepEqual(parsed.get("norn-ir"), ["counters"])
+          assert.deepEqual(parsed.get("norn-checker"), [])
+
+          for (const bad of ["norn-api v0.1.0 without-pipe", "|only-features", "   |missing-pkg"]) {
+            const badRes = yield* Effect.result(parseCargoTreeFeatures(bad))
+            assert(Result.isFailure(badRes), `expected parseCargoTreeFeatures(${JSON.stringify(bad)}) to fail`)
+          }
+
+          const universe = ["norn-api", "norn-cell", "norn-cli", "norn-ir"] as const
+          writeFile(
+            root,
+            "Cargo.toml",
+            `[workspace]\nmembers = [${universe.map(n => JSON.stringify(`crates/${n}`)).join(", ")}]\n`,
+          )
+          for (const name of universe) {
+            writeFile(root, `crates/${name}/Cargo.toml`, `[package]\nname = "${name}"\n`)
+          }
+
+          const devMap = new Map<string, readonly string[]>([
+            ["norn-api", ["datafusion", "default", "http-server", "native", "scenario-harness"]],
+            ["norn-cell", ["counters", "default", "fault-injection", "native"]],
+            ["norn-cli", ["default"]],
+            ["norn-ir", ["counters"]],
+          ])
+          const noDevMap = new Map<string, readonly string[]>([
+            ["norn-api", ["datafusion", "default", "http-server", "native", "scenario-harness"]],
+            ["norn-cell", ["default", "native"]],
+            ["norn-cli", ["default"]],
+            ["norn-ir", []],
+          ])
+
+          let calls = 0
+          const resolver = (_r: string, includeDev: boolean) => {
+            calls += 1
+            return Effect.succeed(includeDev ? devMap : noDevMap)
+          }
+
+          const fullArgs = yield* cargoArgs("", root, "all", { resolveFeatures: resolver })
+          assert.deepEqual(fullArgs, ["--workspace"])
+          assert.equal(calls, 0)
+
+          const apiDev = yield* cargoArgs("norn-api", root, "all", { includeDev: true, resolveFeatures: resolver })
+          assert.equal(calls, 1)
+          assert.deepEqual(apiDev, [
+            "--workspace",
+            "--exclude", "norn-cell",
+            "--exclude", "norn-cli",
+            "--exclude", "norn-ir",
+            "--features", "norn-api/datafusion,norn-api/http-server,norn-api/native,norn-api/scenario-harness",
+          ])
+
+          const irDev = yield* cargoArgs("norn-ir", root, "all", { includeDev: true, resolveFeatures: resolver })
+          assert.deepEqual(irDev.slice(-2), ["--features", "norn-ir/counters"])
+
+          const irNoDev = yield* cargoArgs("norn-ir", root, "all", { includeDev: false, resolveFeatures: resolver })
+          assert(!irNoDev.includes("--features"))
+
+          const cliOnly = yield* cargoArgs("norn-cli", root, "all", { includeDev: true, resolveFeatures: resolver })
+          assert(!cliOnly.includes("--features"))
+
+          const missingCrate = yield* Effect.result(
+            cargoArgs("norn-api", root, "all", {
+              resolveFeatures: () => Effect.succeed(new Map([["norn-cli", ["default"]]])),
+            }),
+          )
+          assert(Result.isFailure(missingCrate))
+
+          const resolverFails = yield* Effect.result(
+            cargoArgs("norn-api", root, "all", {
+              resolveFeatures: () => Effect.fail(new ScriptError({ message: "boom", exitCode: 1 })),
+            }),
+          )
+          assert(Result.isFailure(resolverFails))
+
+          const badFlag = yield* Effect.result(runAffected(["cargo-args", "--unknown-flag"], { root, env: {} }))
+          assert(Result.isFailure(badFlag))
+          assert(badFlag.failure instanceof ScriptError)
+          assert.equal(badFlag.failure.exitCode, 2)
+
+          const seenIncludeDev: boolean[] = []
+          const cliDevCode = yield* runAffected(["cargo-args"], {
+            root,
+            env: { NORN_CI_CRATES: "norn-ir" },
+            resolveFeatures: (_r, includeDev) => {
+              seenIncludeDev.push(includeDev)
+              return Effect.succeed(includeDev ? devMap : noDevMap)
+            },
+          })
+          assert.equal(cliDevCode, 0)
+          const cliNoDevCode = yield* runAffected(["cargo-args", "--no-dev"], {
+            root,
+            env: { NORN_CI_CRATES: "norn-ir" },
+            resolveFeatures: (_r, includeDev) => {
+              seenIncludeDev.push(includeDev)
+              return Effect.succeed(includeDev ? devMap : noDevMap)
+            },
+          })
+          assert.equal(cliNoDevCode, 0)
+          assert.deepEqual(seenIncludeDev, [true, false])
+
+          const expectedParityMap = new Map<string, readonly string[]>([
+            ["norn-api", ["native"]],
+            ["norn-ir", []],
+            ["norn-cli", []],
+          ])
+          yield* assertCargoTreeFeatureParity(
+            expectedParityMap,
+            new Set(["norn-api", "norn-ir"]),
+            new Map<string, readonly string[]>([
+              ["norn-api", ["native"]],
+              ["norn-ir", []],
+            ]),
+            "exact match",
+          )
+          const wrongMembership = yield* Effect.result(
+            assertCargoTreeFeatureParity(
+              expectedParityMap,
+              new Set(["norn-api", "norn-ir"]),
+              new Map<string, readonly string[]>([
+                ["norn-api", ["native"]],
+                ["norn-cli", []],
+              ]),
+              "equal cardinality wrong membership",
+            ),
+          )
+          assert(Result.isFailure(wrongMembership))
+        }),
+      ),
     ))
 
   test("affectedQueryEnv strips task inputEnv keys, isDocsOnly enforces markdown exclusions, and loadPlan short-circuits shared", () =>
