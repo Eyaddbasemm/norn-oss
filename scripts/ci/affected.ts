@@ -793,7 +793,7 @@ export interface CompilerSessionStats {
   readonly hits: number
   readonly misses: number
   readonly unconsulted: number
-  readonly bypasses: number
+  readonly bypasses: number | null
   readonly topBypassReason: string | null
   readonly prefetchedActions: number
   readonly downloadedBytes: number
@@ -866,30 +866,38 @@ export function readCompilerSessions(directory: string): CompilerSessionStats[] 
       remoteFailures,
       remoteSkipped,
     ] = nums as [number, number, number, number, number, number, number, number, number, number, number]
-    let bypassesBig = 0n
+    let bypasses: number | null = 0
     let topBypassReason: string | null = null
     if (stats.bypasses !== undefined) {
-      if (!isRecord(stats.bypasses)) continue
-      let topCount = 0
-      let bypassValid = true
-      for (const [kind, count] of Object.entries(stats.bypasses)) {
-        if (!isU64Int(count)) {
-          bypassValid = false
-          break
+      if (!isRecord(stats.bypasses)) {
+        bypasses = null
+      } else {
+        let bypassesBig = 0n
+        let topCount = 0
+        let bypassValid = true
+        for (const [kind, count] of Object.entries(stats.bypasses)) {
+          if (!isU64Int(count)) {
+            bypassValid = false
+            break
+          }
+          if (ROUTINE_BYPASS_PROBES.has(kind)) continue
+          bypassesBig += BigInt(count)
+          if (
+            count > topCount ||
+            (count === topCount && count > 0 && (topBypassReason === null || kind < topBypassReason))
+          ) {
+            topCount = count
+            topBypassReason = kind
+          }
         }
-        if (ROUTINE_BYPASS_PROBES.has(kind)) continue
-        bypassesBig += BigInt(count)
-        if (
-          count > topCount ||
-          (count === topCount && count > 0 && (topBypassReason === null || kind < topBypassReason))
-        ) {
-          topCount = count
-          topBypassReason = kind
+        if (!bypassValid) {
+          bypasses = null
+          topBypassReason = null
+        } else {
+          bypasses = Number(bypassesBig)
         }
       }
-      if (!bypassValid) continue
     }
-    const bypasses = Number(bypassesBig)
     const stateVals = SHARED_STATE_KEYS.map(k => stats[`shared_state_${k}`])
     const sharedState = stateVals.every(isU64Int)
       ? (stateVals as [number, number, number, number, number, number, number])
@@ -920,15 +928,16 @@ function sanitizeAnnotationValue(v: string | undefined, fallback: string): strin
 }
 
 export function mbxRemoteCacheWarning(
-  sessions: readonly Pick<
+  sessions: readonly (Pick<
     CompilerSessionStats,
     "hits" | "misses" | "downloadedBytes" | "uploadedBytes" | "remoteFailures" | "remoteSkipped"
-  >[],
+  > & { readonly unconsulted?: number })[],
   opts?: { readonly remoteEnabled?: boolean; readonly remoteMode?: string; readonly namespace?: string },
 ): string | null {
   if (!opts?.remoteEnabled || sessions.length === 0) return null
   let hits = 0
   let misses = 0
+  let unconsulted = 0
   let downloadedBytes = 0
   let uploadedBytes = 0
   let remoteFailures = 0
@@ -936,6 +945,7 @@ export function mbxRemoteCacheWarning(
   for (const s of sessions) {
     hits += s.hits
     misses += s.misses
+    unconsulted += s.unconsulted ?? 0
     downloadedBytes += s.downloadedBytes
     uploadedBytes += s.uploadedBytes
     remoteFailures += s.remoteFailures
@@ -943,10 +953,10 @@ export function mbxRemoteCacheWarning(
   }
   if (remoteFailures === 0) return null
   const degraded = BigInt(remoteFailures) + BigInt(remoteSkipped)
-  const missesBig = BigInt(misses)
-  const attempts = BigInt(hits) + (missesBig > degraded ? missesBig : degraded)
+  const uploadCandidates = opts.remoteMode === "read-write" ? BigInt(misses) + BigInt(unconsulted) : BigInt(misses)
+  const attempts = BigInt(hits) + (uploadCandidates > degraded ? uploadCandidates : degraded)
   const majorityDegraded = attempts > 0n && degraded * 2n > attempts
-  const writerUploadsZero = opts.remoteMode === "read-write" && misses >= 10 && uploadedBytes === 0
+  const writerUploadsZero = opts.remoteMode === "read-write" && uploadCandidates >= 10n && uploadedBytes === 0
   if (!majorityDegraded && !writerUploadsZero) return null
   const ns = sanitizeAnnotationValue(opts.namespace, "unknown")
   const mode = sanitizeAnnotationValue(opts.remoteMode, "read-only")
@@ -1001,7 +1011,7 @@ export function compilerSessions(
   let incremental: string[] = []
   for (const s of sessions) {
     rows.push(
-      `| ${s.session} | ${(s.durationNs / 1e9).toFixed(1)} | ${s.hits} | ${s.misses} | ${s.unconsulted} | ${s.bypasses} | ${s.prefetchedActions} | ${(s.downloadedBytes / 2 ** 20).toFixed(1)} | ` +
+      `| ${s.session} | ${(s.durationNs / 1e9).toFixed(1)} | ${s.hits} | ${s.misses} | ${s.unconsulted} | ${s.bypasses ?? "n/a"} | ${s.prefetchedActions} | ${(s.downloadedBytes / 2 ** 20).toFixed(1)} | ` +
         `${(s.uploadedBytes / 2 ** 20).toFixed(1)} | ${s.predictionsLoaded} | ${s.remoteManifestLookups} | ${s.remoteFailures} | ${s.remoteSkipped} |`,
     )
     if (s.sharedState) {
