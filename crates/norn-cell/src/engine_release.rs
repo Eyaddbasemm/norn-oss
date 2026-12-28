@@ -44,6 +44,13 @@ pub const THIS_ENGINE: EngineVersion = EngineVersion {
     upgrades_from: UPGRADES_FROM,
 };
 
+const _: () = assert!(
+    0 < THIS_ENGINE.upgrades_from
+        && THIS_ENGINE.upgrades_from <= THIS_ENGINE.storage
+        && THIS_ENGINE.storage <= THIS_ENGINE.reads_through,
+    "engine release window must satisfy 0 < upgrades_from <= storage <= reads_through"
+);
+
 const fn newest_version(storage: u32, records: &[(u32, &str)]) -> u32 {
     let (mut newest, mut below, mut rest) = (storage, 0_u32, records);
     while let [(version, _), later @ ..] = rest {
@@ -346,6 +353,17 @@ mod tests {
                     ),
                     "store open must refuse unsupported upgrade"
                 );
+                assert!(
+                    matches!(
+                        exported,
+                        Err(CellError::EngineUpgradeUnsupported {
+                            cell: got_cell,
+                            engine: got_engine,
+                            ..
+                        }) if got_cell == cell && got_engine == storage
+                    ),
+                    "export admit must refuse unsupported upgrade"
+                );
             } else if cell >= storage {
                 assert_eq!(admitted.expect("current stamp admits"), Admission::Current);
                 assert_eq!(exported.expect("current export admits"), Admission::Current);
@@ -389,6 +407,66 @@ mod tests {
                 ),
                 "export admit must refuse engine downgrade"
             );
+        });
+    }
+
+    #[test]
+    fn engine_release_missing_version_and_stamp_format_parity() {
+        assert_eq!(STAMP_FORMAT, "norn.cell.engine/1");
+        assert_hegel(64, |tc| {
+            let upgrades_from = draw(&tc, 1_u32..=20_u32);
+            let storage = upgrades_from.saturating_add(draw(&tc, 0_u32..=10_u32));
+            let reads_through = storage.saturating_add(draw(&tc, 0_u32..=10_u32));
+            let engine = EngineVersion {
+                storage,
+                reads_through,
+                upgrades_from,
+            };
+
+            let unstamped = admit(&StoredVersion::Unstamped, engine);
+            let missing_export = admit_export(None, engine);
+            if upgrades_from > 1 {
+                assert!(
+                    matches!(
+                        unstamped,
+                        Err(CellError::EngineUpgradeUnsupported {
+                            cell: 1,
+                            engine: got_engine,
+                            ..
+                        }) if got_engine == storage
+                    ),
+                    "unstamped store must be refused when upgrades_from > 1"
+                );
+                assert!(
+                    matches!(
+                        missing_export,
+                        Err(CellError::EngineUpgradeUnsupported {
+                            cell: 1,
+                            engine: got_engine,
+                            ..
+                        }) if got_engine == storage
+                    ),
+                    "export without storageVersion must be refused when upgrades_from > 1"
+                );
+            } else if storage == 1 {
+                assert_eq!(
+                    unstamped.expect("unstamped v1 store admits as current"),
+                    Admission::Current
+                );
+                assert_eq!(
+                    missing_export.expect("v1 export without version admits as current"),
+                    Admission::Current
+                );
+            } else {
+                assert_eq!(
+                    unstamped.expect("unstamped store admits as upgrade from v1"),
+                    Admission::Upgrade { from: 1 }
+                );
+                assert_eq!(
+                    missing_export.expect("export without version admits as upgrade from v1"),
+                    Admission::Upgrade { from: 1 }
+                );
+            }
         });
     }
 }
