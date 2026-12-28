@@ -95,7 +95,10 @@ impl<E: SqlEngine> HostReader<'_, E> {
         self.conn.read_snapshot(|| {
             for row in self.conn.query(&sql, params![world, text])? {
                 let row = SqlRow(row);
-                if complete && looked_up(&columns, &row).is_some_and(|values| !accepts(&values)) {
+                if complete
+                    && looked_up(&columns, &row)
+                        .is_some_and(|values| !accepts(&values) && row.0.is_empty())
+                {
                     continue;
                 }
                 let id: String = row.get(0)?;
