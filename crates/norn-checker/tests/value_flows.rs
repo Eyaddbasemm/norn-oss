@@ -429,7 +429,7 @@ fn the_list_agrees_with_the_flow_check(tc: &TestCase) {
     assert_eq!(flows.unread(), &BTreeSet::new());
     let found = listed(&flows, &seed, &held);
     let expected = Listed {
-        allowed: &all - &copied,
+        allowed: all.difference(&copied).cloned().collect(),
         copied,
     };
     let named = Listed {
