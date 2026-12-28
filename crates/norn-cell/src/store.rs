@@ -18,7 +18,7 @@ pub(crate) fn probe_batch_admission(
             CommitOrigin::Host {
                 settlement: None,
                 auto_fence: false,
-                link_context: crate::link_lineage::HostLinkContext::default(),
+                link_reads: &[],
             },
             checked::Evidence::Submitted(proof),
         ),
@@ -872,7 +872,7 @@ enum CommitOrigin<'a> {
     Host {
         settlement: Option<&'a ParkedSettlement>,
         auto_fence: bool,
-        link_context: crate::link_lineage::HostLinkContext<'a>,
+        link_reads: &'a [norn_kernel::LinkReadExpectation],
     },
     Current,
     Guest,
@@ -1590,7 +1590,7 @@ impl<E: SqlEngine> HostStore<E> {
             submitted,
             settlement,
             false,
-            crate::link_lineage::HostLinkContext::default(),
+            &[],
             guard,
             probe,
         )
@@ -1598,7 +1598,7 @@ impl<E: SqlEngine> HostStore<E> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "internal commit seam with fence and link context"
+        reason = "internal commit seam with fence and link reads"
     )]
     pub(crate) fn commit_guarded_submitted_with_fence<X>(
         &mut self,
@@ -1606,14 +1606,14 @@ impl<E: SqlEngine> HostStore<E> {
         submitted: Option<&Value>,
         settlement: Option<&ParkedSettlement>,
         auto_fence: bool,
-        link_context: crate::link_lineage::HostLinkContext<'_>,
+        link_reads: &[norn_kernel::LinkReadExpectation],
         guard: impl FnOnce(&HostReader<'_, E>) -> Result<crate::host::VerifiedSubmission, X>,
         probe: &mut dyn FnMut(CommitPoint) -> Result<(), CellError>,
     ) -> Result<(norn_kernel::CommitVersions, CommitOutcome), GuardedError<X>> {
         let origin = CommitOrigin::Host {
             settlement,
             auto_fence,
-            link_context,
+            link_reads,
         };
         self.commit_guarded_inner(
             batch,
@@ -2121,8 +2121,8 @@ impl<E: SqlEngine> HostStore<E> {
             }
             let (admitted, evidence) = guard(&reader).map_err(GuardedError::Guard)?;
             let traversed_link_markings = match origin {
-                CommitOrigin::Host { link_context, .. } => {
-                    crate::link_lineage::traversed_link_markings(&reader, &effective_batch.world, link_context.link_reads)?
+                CommitOrigin::Host { link_reads, .. } => {
+                    crate::link_lineage::traversed_link_markings(&reader, &effective_batch.world, link_reads)?
                 }
                 CommitOrigin::Current | CommitOrigin::Guest | CommitOrigin::Provisioning(..) | CommitOrigin::Retained(_) => BTreeSet::new(),
             };
@@ -2185,12 +2185,7 @@ impl<E: SqlEngine> HostStore<E> {
                 }
                 let quantity_result = writer.apply_quantity()?;
                 probe(CommitPoint::FactsApplied)?;
-                let guard_origin = match origin {
-                    CommitOrigin::Retained(_) => crate::link_guard::CommitGuardOrigin::Retained,
-                    CommitOrigin::Host { .. } => crate::link_guard::CommitGuardOrigin::Host,
-                    CommitOrigin::Current | CommitOrigin::Guest | CommitOrigin::Provisioning(..) => crate::link_guard::CommitGuardOrigin::DirectStore,
-                };
-                let linked = writer.apply_links(crate::link_guard::LinkGuardMode::from_origin(guard_origin))?;
+                let linked = writer.apply_links(matches!(origin, CommitOrigin::Host { .. }))?;
                 probe(CommitPoint::LinksApplied)?;
                 crate::identity::validate_commit(
                     &writer.reader(),
