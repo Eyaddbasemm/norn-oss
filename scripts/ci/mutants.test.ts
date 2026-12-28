@@ -4,6 +4,13 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, w
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect } from "./lib/runtime.ts"
+import {
+  buildTestCodeExcludeRegexes,
+  findRustTestOnlySpans,
+  intRangeRegex,
+  isTestOnlyCfgPredicate,
+  scanRust,
+} from "./lib/rust-cfg-test.ts"
 import { VERUS_VERSION } from "./local-fast-loop.ts"
 import {
   CARGO_COMPILE_FAILED_CODE,
@@ -52,7 +59,11 @@ import {
   computeBucketCoverageStatuses,
   computeCanonicalVerusBounds,
   decryptPrivateReport,
+  deriveEffectiveJobAttempts,
   deriveTestTimeoutSeconds,
+  discoverCanonicalInventory,
+  discoverSlicePlan,
+  discoverTestCodeExcludeRegexes,
   encryptPrivateReport,
   epochDayToIsoDate,
   evaluateRequiredCaught,
@@ -60,10 +71,13 @@ import {
   extractRustCompileDiagnostics,
   extractVerusRejectionExcerpt,
   filterTargetMutants,
+  filterTestCodeMutants,
   loadPriorManifests,
   parseMutantLocation,
   parseOutcomesJson,
+  parseExpectedAttemptsJson,
   parsePriorManifest,
+  parseShardArtifactDirName,
   parseSpkiPublicKeyPem,
   parseVerusSummaries,
   parseVerusVersion,
@@ -73,8 +87,12 @@ import {
   renderCoverageMarkdown,
   rotationDayUtc,
   runCaptureExact,
+  runMutantsCli,
+  runSubprocessWithDeadline,
   sanitizeCargoMutantsEnv,
   sanitizeMutantsEnv,
+  selectHistoryArtifactId,
+  selectShardArtifactDirectories,
   selectShardIds,
   selectWriteRotationBucket,
   sha256Hex,
@@ -460,16 +478,22 @@ describe("nightly mutation testing registry and sharding", () => {
     assert(nightly.includes("--plan-result"))
     assert(nightly.includes("--shards-result"))
     assert(nightly.includes("--verus-result"))
+    assert(nightly.includes('--run-attempt "$CURRENT_RUN_ATTEMPT"'))
+    assert(nightly.includes('--jobs-json "$jobs_file"'))
+    assert(nightly.includes("--deadline-minutes 10"))
+    assert(nightly.includes("mutants.ts select-history-artifact"))
+    assert(nightly.includes("jobs?filter=all&per_page=100"))
     assert(nightly.includes("--write-bucket"))
     assert(nightly.includes("--epoch-day"))
     assert(nightly.includes("--history-dir"))
     assert(nightly.includes("--history-status"))
+    assert(nightly.includes("name: nightly (mutants-verify)"))
+    assert(nightly.includes("name: mutants-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}"))
+    assert(nightly.includes("name: mutants-shard-kernel-timer-verus-attempt-${{ github.run_attempt }}"))
+    assert(nightly.includes("name: mutants-verify-attempt-${{ github.run_attempt }}"))
+    assert(!nightly.includes("mutants-kernel-authz"))
+    assert(nightly.split("overwrite: false").length - 1 >= 3)
     assert(nightly.includes("workflows/nightly.yml/runs?branch=main&status=completed"))
-    assert(
-      nightly.includes(
-        '.name == "nightly (mutants-kernel-authz)" and .status == "completed" and (.conclusion == "success" or .conclusion == "failure")',
-      ),
-    )
     assert(!nightly.includes('.workflow_runs[] | select(.conclusion == "success"'))
     assert(nightly.includes(".head_repository.id == .repository.id"))
     assert(nightly.includes("actions: read"))
@@ -590,6 +614,7 @@ describe("nightly mutation testing registry and sharding", () => {
         commitShas: [sha],
         generatedAt: `${epochDayToIsoDate(day)}T22:00:00.000Z`,
         totalRawFileMutants: 0,
+        totalExcludedTestCodeMutants: 0,
         totalEquivalentMutants: 0,
         totalEquivalentVerified: 0,
         totalDiscovered: 0,
@@ -1710,7 +1735,7 @@ describe("nightly mutation testing registry and sharding", () => {
     assert.equal(merged.totalVerusKilled, 30)
     assert.equal(merged.totalUntested, 0)
     const md = renderCoverageMarkdown(merged)
-    assert(md.includes("554 raw mutants (551 active, 3 proved equivalent [3 verified by Verus])"))
+    assert(md.includes("554 raw mutants (551 active, 3 proved equivalent [3 verified by Verus], 0 test-only excluded)"))
     assert(md.includes("viable tested 551: caught 521, Verus killed 30"))
     assert(md.includes(PRIVATE_REPORT_FILENAME))
     assert(!md.includes("Exact-Named Equivalent Mutants"))
@@ -2222,7 +2247,7 @@ describe("nightly mutation testing registry and sharding", () => {
       rawFileInventory: unaccountedMutant,
     })
     assert.equal(unaccounted.ok, false)
-    assert(unaccounted.errors.some(e => e.includes("neither assigned to a target nor declared equivalent")))
+    assert(unaccounted.errors.some(e => e.includes("neither assigned to a target, declared equivalent, nor excluded as test-only")))
 
     const singleUntested = fullValidManifests(rawFileInventory).map(m =>
       m.shardId === "cell-write-0"
@@ -3145,5 +3170,1207 @@ describe("nightly mutation testing registry and sharding", () => {
     for (const token of forbiddenLeaks) {
       assert.equal(allPublicText.includes(token), false, `public output leaked forbidden token: ${token}`)
     }
+  })
+
+  test("all-run per-bucket completion and pass/fail isolate buckets while keeping merged status fail-closed", () => {
+    const rawFileInventory = fullRawFileInventory()
+    const allManifests = fullValidManifests(rawFileInventory)
+    const day = 20820
+
+    const survivorOnlyInBucket2 = allManifests.map(m =>
+      m.shardId === "cell-write-2"
+        ? {
+            ...m,
+            slices: m.slices.map(s => ({
+              ...s,
+              caughtCount: s.caughtCount - 1,
+              missedCount: 1,
+              exitCode: 2,
+              publicErrorCodes: ["survived_mutants"] as const,
+            })),
+          }
+        : m,
+    )
+    const mergedWithB2Survivor = verifyRunManifests(survivorOnlyInBucket2, {
+      expectedCommitSha: TEST_SHA,
+      expectedKeyFingerprint: TEST_KEY_FINGERPRINT,
+      planResult: "success",
+      shardsResult: "failure",
+      verusResult: "success",
+      writeBucket: null,
+      epochDay: day,
+      rawFileInventory,
+    })
+    assert.equal(mergedWithB2Survivor.ok, false)
+    const writeSummarySurv = mergedWithB2Survivor.targets.find(t => t.targetId === ROTATED_TARGET_ID)!
+    assert.equal(writeSummarySurv.fullyTested, true)
+    assert.equal(writeSummarySurv.ok, false)
+    assert.equal(mergedWithB2Survivor.bucketResults?.length, WRITE_ROTATION_BUCKETS)
+    for (const b of [0, 1, 3]) {
+      assert.equal(mergedWithB2Survivor.bucketResults![b]!.fullyTested, true)
+      assert.equal(mergedWithB2Survivor.bucketResults![b]!.passed, true)
+      assert.equal(mergedWithB2Survivor.bucketCoverage[b]!.lastCompleteDateUtc, epochDayToIsoDate(day))
+      assert.equal(mergedWithB2Survivor.bucketCoverage[b]!.lastCompletePassed, true)
+    }
+    assert.equal(mergedWithB2Survivor.bucketResults![2]!.fullyTested, true)
+    assert.equal(mergedWithB2Survivor.bucketResults![2]!.passed, false)
+    assert.equal(mergedWithB2Survivor.bucketResults![2]!.missed, 1)
+    assert.equal(mergedWithB2Survivor.bucketCoverage[2]!.lastCompleteDateUtc, epochDayToIsoDate(day))
+    assert.equal(mergedWithB2Survivor.bucketCoverage[2]!.lastCompletePassed, false)
+
+    const parsedSurvPrior = parsePriorManifest(JSON.parse(JSON.stringify(mergedWithB2Survivor)))
+    assert.notEqual(parsedSurvPrior, null)
+    const extractedSurv = extractCompletedBuckets(parsedSurvPrior!, targetById(ROTATED_TARGET_ID).shardCount)
+    assert.equal(extractedSurv.length, 4)
+    assert.equal(extractedSurv.find(o => o.bucket === 0)!.passed, true)
+    assert.equal(extractedSurv.find(o => o.bucket === 1)!.passed, true)
+    assert.equal(extractedSurv.find(o => o.bucket === 2)!.passed, false)
+    assert.equal(extractedSurv.find(o => o.bucket === 3)!.passed, true)
+
+    const missingShardInBucket2 = allManifests.filter(m => m.shardId !== "cell-write-2")
+    const mergedWithB2Missing = verifyRunManifests(missingShardInBucket2, {
+      expectedCommitSha: TEST_SHA,
+      expectedKeyFingerprint: TEST_KEY_FINGERPRINT,
+      planResult: "success",
+      shardsResult: "failure",
+      verusResult: "success",
+      writeBucket: null,
+      epochDay: day,
+      rawFileInventory,
+    })
+    assert.equal(mergedWithB2Missing.ok, false)
+    assert.equal(mergedWithB2Missing.targets.find(t => t.targetId === ROTATED_TARGET_ID)!.fullyTested, false)
+    for (const b of [0, 1, 3]) {
+      assert.equal(mergedWithB2Missing.bucketResults![b]!.fullyTested, true)
+      assert.equal(mergedWithB2Missing.bucketResults![b]!.passed, true)
+      assert.equal(mergedWithB2Missing.bucketCoverage[b]!.lastCompleteDateUtc, epochDayToIsoDate(day))
+      assert.equal(mergedWithB2Missing.bucketCoverage[b]!.lastCompletePassed, true)
+    }
+    assert.equal(mergedWithB2Missing.bucketResults![2]!.fullyTested, false)
+    assert.equal(mergedWithB2Missing.bucketResults![2]!.passed, false)
+    assert.equal(mergedWithB2Missing.bucketCoverage[2]!.lastCompleteDateUtc, null)
+    assert.equal(mergedWithB2Missing.bucketCoverage[2]!.lastCompletePassed, null)
+
+    const { bucketResults: _omittedBucketResults, ...legacyWithoutBucketResults } = mergedWithB2Survivor
+    const legacyExtracted = extractCompletedBuckets(legacyWithoutBucketResults, targetById(ROTATED_TARGET_ID).shardCount)
+    assert.equal(legacyExtracted.length, 4)
+    assert(legacyExtracted.every(o => o.passed === false))
+
+    const forgedPassedWithSurvivor: RunCoverageManifest = {
+      ...mergedWithB2Survivor,
+      bucketResults: mergedWithB2Survivor.bucketResults!.map(b =>
+        b.bucket === 2 ? { ...b, passed: true } : b,
+      ),
+    }
+    assert.deepEqual(extractCompletedBuckets(forgedPassedWithSurvivor, targetById(ROTATED_TARGET_ID).shardCount), [])
+
+    const forgedPassedWhenNotTested: RunCoverageManifest = {
+      ...mergedWithB2Missing,
+      bucketResults: mergedWithB2Missing.bucketResults!.map(b =>
+        b.bucket === 2 ? { ...b, passed: true } : b,
+      ),
+    }
+    assert.deepEqual(extractCompletedBuckets(forgedPassedWhenNotTested, targetById(ROTATED_TARGET_ID).shardCount), [])
+
+    const forgedDuplicateBucket: RunCoverageManifest = {
+      ...mergedWithB2Survivor,
+      bucketResults: [mergedWithB2Survivor.bucketResults![0]!, mergedWithB2Survivor.bucketResults![0]!],
+    }
+    assert.equal(parsePriorManifest(forgedDuplicateBucket), null)
+    assert.deepEqual(extractCompletedBuckets(forgedDuplicateBucket, targetById(ROTATED_TARGET_ID).shardCount), [])
+
+    const forgedWriteTargetOkFalseAllBucketsPass: RunCoverageManifest = {
+      ...mergedWithB2Survivor,
+      targets: mergedWithB2Survivor.targets.map(t =>
+        t.targetId === ROTATED_TARGET_ID ? { ...t, missed: 0, caught: t.caught + 1, ok: false } : t,
+      ),
+      bucketResults: mergedWithB2Survivor.bucketResults!.map(b =>
+        b.bucket === 2 ? { ...b, missed: 0, caught: b.caught + 1, passed: true } : b,
+      ),
+    }
+    assert.deepEqual(
+      extractCompletedBuckets(forgedWriteTargetOkFalseAllBucketsPass, targetById(ROTATED_TARGET_ID).shardCount),
+      [],
+    )
+
+    const forgedTargetCaughtZero: RunCoverageManifest = {
+      ...mergedWithB2Survivor,
+      targets: mergedWithB2Survivor.targets.map(t =>
+        t.targetId === ROTATED_TARGET_ID ? { ...t, caught: 0, unviable: t.unviable + t.caught } : t,
+      ),
+    }
+    assert.deepEqual(extractCompletedBuckets(forgedTargetCaughtZero, targetById(ROTATED_TARGET_ID).shardCount), [])
+
+    const b0 = mergedWithB2Survivor.bucketResults![0]!
+    const forgedZeroCaughtBucket: RunCoverageManifest = {
+      ...mergedWithB2Survivor,
+      targets: mergedWithB2Survivor.targets.map(t =>
+        t.targetId === ROTATED_TARGET_ID
+          ? { ...t, caught: t.caught - b0.caught, unviable: t.unviable + b0.caught }
+          : t,
+      ),
+      bucketResults: mergedWithB2Survivor.bucketResults!.map(b =>
+        b.bucket === 0 ? { ...b, caught: 0, unviable: b.unviable + b.caught, passed: true } : b,
+      ),
+    }
+    assert.deepEqual(extractCompletedBuckets(forgedZeroCaughtBucket, targetById(ROTATED_TARGET_ID).shardCount), [])
+  })
+
+  test("bounded listing deadlines fail closed in shard discovery and verify inventory", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "norn-mutants-list-timeout-"))
+    try {
+      const binDir = join(tmp, "bin")
+      mkdirSync(binDir, { recursive: true })
+      for (const targetId of ["kernel-version", "kernel-timer-verus"]) {
+        const targetFile = join(tmp, targetById(targetId).file)
+        mkdirSync(join(targetFile, ".."), { recursive: true })
+        writeFileSync(targetFile, "pub fn prod() -> bool { true }\n", "utf8")
+      }
+      const fakeCargo = join(binDir, "cargo")
+      writeFileSync(fakeCargo, "#!/bin/sh\nexec sleep 5\n", "utf8")
+      chmodSync(fakeCargo, 0o755)
+      const slowEnv = { PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}` }
+
+      const startShard = Date.now()
+      const nextestSlice = { targetId: "kernel-version", shardIndex: 0, shardCount: 1 }
+      const timedShard = await Effect.runPromise(
+        discoverSlicePlan(tmp, slowEnv, nextestSlice, Date.now() + 200, 30),
+      )
+      assert(Date.now() - startShard < 3_000)
+      assert.equal(timedShard.deadlineExceeded, true)
+      assert(timedShard.publicErrorCodes.includes("discovery_failed"))
+      assert(timedShard.publicErrorCodes.includes("deadline_exceeded"))
+
+      const startPerCall = Date.now()
+      const timedPerCall = await Effect.runPromise(
+        discoverSlicePlan(tmp, slowEnv, nextestSlice, Date.now() + 60_000, 0.2),
+      )
+      assert(Date.now() - startPerCall < 3_000)
+      assert.equal(timedPerCall.deadlineExceeded, false)
+      assert(timedPerCall.publicErrorCodes.includes("discovery_failed"))
+      assert(!timedPerCall.publicErrorCodes.includes("deadline_exceeded"))
+
+      const startVerus = Date.now()
+      const verusSlice = { targetId: "kernel-timer-verus", shardIndex: 0, shardCount: 1 }
+      const timedVerus = await Effect.runPromise(
+        discoverSlicePlan(tmp, slowEnv, verusSlice, Date.now() + 200, 30),
+      )
+      assert(Date.now() - startVerus < 3_000)
+      assert.equal(timedVerus.deadlineExceeded, true)
+      assert(timedVerus.publicErrorCodes.includes("discovery_failed"))
+      assert(timedVerus.publicErrorCodes.includes("deadline_exceeded"))
+
+      const startVerify = Date.now()
+      const invExit = await Effect.runPromise(
+        Effect.exit(
+          discoverCanonicalInventory(tmp, slowEnv, [targetById("kernel-version")], Date.now() + 200, 30),
+        ),
+      )
+      assert(Date.now() - startVerify < 3_000)
+      assert.equal(invExit._tag, "Failure")
+      assert(String(invExit.cause).includes("canonical mutant inventory listing timed out"))
+
+      const orphanBinDir = join(tmp, "orphan-bin")
+      mkdirSync(orphanBinDir, { recursive: true })
+      const orphanCargo = join(orphanBinDir, "cargo")
+      writeFileSync(orphanCargo, "#!/bin/sh\n(sleep 3) &\nprintf '[]\\n'\nexit 0\n", "utf8")
+      chmodSync(orphanCargo, 0o755)
+      const orphanEnv = { PATH: `${orphanBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}` }
+
+      const startOrphanSlice = Date.now()
+      const orphanSlice = await Effect.runPromise(
+        discoverSlicePlan(tmp, orphanEnv, nextestSlice, Date.now() + 250, 30),
+      )
+      assert(Date.now() - startOrphanSlice < 2_000)
+      assert.equal(orphanSlice.deadlineExceeded, true)
+      assert(orphanSlice.publicErrorCodes.includes("discovery_failed"))
+      assert(orphanSlice.publicErrorCodes.includes("deadline_exceeded"))
+
+      const startOrphanInv = Date.now()
+      const orphanInvExit = await Effect.runPromise(
+        Effect.exit(
+          discoverCanonicalInventory(tmp, orphanEnv, [targetById("kernel-version")], Date.now() + 250, 30),
+        ),
+      )
+      assert(Date.now() - startOrphanInv < 2_000)
+      assert.equal(orphanInvExit._tag, "Failure")
+      assert(String(orphanInvExit.cause).includes("canonical mutant inventory listing timed out"))
+
+      for (const badPayload of ["{}", "[]", "[{}]"]) {
+        const badJsonDir = join(tmp, `bad-json-${badPayload.length}`)
+        mkdirSync(badJsonDir, { recursive: true })
+        const badCargo = join(badJsonDir, "cargo")
+        writeFileSync(badCargo, `#!/bin/sh\nprintf '%s\\n' '${badPayload}'\nexit 0\n`, "utf8")
+        chmodSync(badCargo, 0o755)
+        const badEnv = { PATH: `${badJsonDir}:${process.env.PATH ?? "/usr/bin:/bin"}` }
+        const badPlan = await Effect.runPromise(
+          discoverSlicePlan(tmp, badEnv, nextestSlice, Date.now() + 5_000, 5),
+        )
+        assert(badPlan.publicErrorCodes.includes("discovery_failed"))
+      }
+
+      const sigtermIgnoreBinDir = join(tmp, "sigterm-ignore-bin")
+      mkdirSync(sigtermIgnoreBinDir, { recursive: true })
+      const pidFile = join(tmp, "sigterm-ignore.pid")
+      const stubbornCargo = join(sigtermIgnoreBinDir, "cargo")
+      writeFileSync(
+        stubbornCargo,
+        `#!/bin/sh\ntrap '' TERM\necho $$ > "${pidFile}"\nsleep 10\n`,
+        "utf8",
+      )
+      chmodSync(stubbornCargo, 0o755)
+      const stubbornEnv = { PATH: `${sigtermIgnoreBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}` }
+      const startStubborn = Date.now()
+      const stubbornSlice = await Effect.runPromise(
+        discoverSlicePlan(tmp, stubbornEnv, nextestSlice, Date.now() + 200, 30),
+      )
+      assert(Date.now() - startStubborn < 3_000)
+      assert.equal(stubbornSlice.deadlineExceeded, true)
+      const stubbornPid = Number(readFileSync(pidFile, "utf8").trim())
+      assert(Number.isInteger(stubbornPid) && stubbornPid > 0)
+      let stillAlive = true
+      try {
+        process.kill(stubbornPid, 0)
+      } catch {
+        stillAlive = false
+      }
+      assert.equal(stillAlive, false)
+
+      for (const badDeadline of ["0", "-1", "abc", "1\n::notice::CANARY_INJECT"]) {
+        const badExit = await Effect.runPromise(
+          Effect.exit(
+            runMutantsCli([
+              "verify",
+              "--dir",
+              tmp,
+              "--out",
+              join(tmp, "out.json"),
+              "--deadline-minutes",
+              badDeadline,
+            ]),
+          ),
+        )
+        assert.equal(badExit._tag, "Failure")
+        assert(!String(badExit.cause).includes("CANARY_INJECT"))
+      }
+      for (const [flag, val] of [
+        ["--history-status", "bad\n::notice::CANARY_FLAG"],
+        ["--write-bucket", "99\n::notice::CANARY_FLAG"],
+        ["--epoch-day", "abc\n::notice::CANARY_FLAG"],
+      ] as const) {
+        const badFlagExit = await Effect.runPromise(
+          Effect.exit(
+            runMutantsCli(["verify", "--dir", tmp, "--out", join(tmp, "out.json"), flag, val]),
+          ),
+        )
+        assert.equal(badFlagExit._tag, "Failure")
+        assert(!String(badFlagExit.cause).includes("CANARY_FLAG"))
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test("retry artifact selection chooses highest valid attempt without falling back on broken retries", async () => {
+    assert.deepEqual(parseShardArtifactDirName("mutants-shard-cell-write-2-attempt-1"), {
+      kind: "attempt",
+      shardId: "cell-write-2",
+      attempt: 1,
+    })
+    assert.deepEqual(parseShardArtifactDirName("mutants-shard-cell-write-2-attempt-12"), {
+      kind: "attempt",
+      shardId: "cell-write-2",
+      attempt: 12,
+    })
+    assert.deepEqual(parseShardArtifactDirName("mutants-shard-cell-write-2"), {
+      kind: "legacy",
+      shardId: "cell-write-2",
+      attempt: 1,
+    })
+    assert.deepEqual(parseShardArtifactDirName("plain-test-dir"), {
+      kind: "unstructured",
+      shardId: null,
+      attempt: 1,
+    })
+    for (const badDir of [
+      "mutants-shard-cell-write-2-attempt-0",
+      "mutants-shard-cell-write-2-attempt-abc",
+      "mutants-shard-cell-write-2-attempt-1-attempt-2",
+      "mutants-shard-",
+      "mutants-shard-BadUpper-attempt-1",
+    ]) {
+      assert.deepEqual(parseShardArtifactDirName(badDir), { kind: "invalid" })
+    }
+
+    const tmp = mkdtempSync(join(tmpdir(), "norn-mutants-retry-"))
+    try {
+      const kp = await generateTestRsaKeypair()
+      const pubKeyPath = join(tmp, "pub.pem")
+      writeFileSync(pubKeyPath, kp.publicPem, "utf8")
+
+      const rawFileInventory = fullRawFileInventory()
+      const bucket2Manifests = fullValidManifests(rawFileInventory, kp.keyFingerprint).filter(m => {
+        if (!m.shardId.startsWith("cell-write-")) return true
+        const idx = Number(m.shardId.slice("cell-write-".length))
+        return idx % WRITE_ROTATION_BUCKETS === 2
+      })
+
+      const writeShardDir = async (
+        baseDir: string,
+        dirName: string,
+        manifest: PublicShardManifest,
+      ) => {
+        const dir = join(baseDir, dirName)
+        mkdirSync(dir, { recursive: true })
+        const privatePayload: PrivateShardReport = {
+          schemaVersion: PUBLIC_MANIFEST_SCHEMA_VERSION,
+          shardId: manifest.shardId,
+          runner: manifest.runner,
+          commitSha: manifest.commitSha,
+          generatedAt: manifest.generatedAt,
+          completed: manifest.completed,
+          deadlineExceeded: manifest.deadlineExceeded,
+          slices: [],
+        }
+        const aad = `${ENCRYPTED_REPORT_FORMAT}:${manifest.shardId}:${manifest.commitSha}`
+        const encrypted = await encryptPrivateReport(privatePayload, kp.publicPem, aad)
+        const updatedManifest: PublicShardManifest = {
+          ...manifest,
+          privateReport: {
+            filename: PRIVATE_REPORT_FILENAME,
+            format: encrypted.envelope.format,
+            alg: encrypted.envelope.alg,
+            keyFingerprint: encrypted.envelope.keyFingerprint,
+            sha256: encrypted.sha256,
+            bytes: encrypted.bytes,
+          },
+        }
+        writeFileSync(join(dir, "manifest.json"), `${JSON.stringify(updatedManifest, null, 2)}\n`, "utf8")
+        writeFileSync(join(dir, PRIVATE_REPORT_FILENAME), encrypted.json, "utf8")
+      }
+
+      const retryPassDir = join(tmp, "retry-pass")
+      for (const m of bucket2Manifests) {
+        if (m.shardId === "cell-write-2") {
+          const failedAttempt1: PublicShardManifest = {
+            ...m,
+            slices: m.slices.map(s => ({
+              ...s,
+              caughtCount: s.caughtCount - 1,
+              missedCount: 1,
+              exitCode: 2,
+              publicErrorCodes: ["survived_mutants"] as const,
+            })),
+          }
+          await writeShardDir(retryPassDir, "mutants-shard-cell-write-2-attempt-1", failedAttempt1)
+          await writeShardDir(retryPassDir, "mutants-shard-cell-write-2-attempt-2", m)
+        } else {
+          await writeShardDir(retryPassDir, `mutants-shard-${m.shardId}-attempt-1`, m)
+        }
+      }
+
+      const selOk = selectShardArtifactDirectories(retryPassDir, { maxRunAttempt: 2 })
+      assert.deepEqual(selOk.errors, [])
+      const cw2Selected = selOk.selected.find(s => s.dirShardId === "cell-write-2")!
+      assert.equal(cw2Selected.attempt, 2)
+      assert.deepEqual(cw2Selected.supersededAttempts, [1])
+
+      const copiedJobsPages = [
+        {
+          jobs: bucket2Manifests.map(m => ({
+            name: `nightly (mutants-${m.shardId})`,
+            run_attempt: 1,
+            status: "completed",
+            conclusion: m.shardId === "cell-write-2" ? "failure" : "success",
+            started_at: "2026-12-28T01:00:00Z",
+            completed_at: "2026-12-28T01:30:00Z",
+          })),
+        },
+        {
+          jobs: bucket2Manifests.map(m => ({
+            name: `nightly (mutants-${m.shardId})`,
+            run_attempt: 2,
+            status: "completed",
+            conclusion: "success",
+            started_at: m.shardId === "cell-write-2" ? "2026-12-28T02:00:00Z" : "2026-12-28T01:00:00Z",
+            completed_at: m.shardId === "cell-write-2" ? "2026-12-28T02:30:00Z" : "2026-12-28T01:30:00Z",
+          })),
+        },
+      ]
+      const derivedAttempts = deriveEffectiveJobAttempts(copiedJobsPages)
+      assert.notEqual(derivedAttempts, null)
+      assert.equal(derivedAttempts!.get("cell-write-2"), 2)
+      assert.equal(derivedAttempts!.get("cell-write-6"), 1)
+      assert.equal(derivedAttempts!.get("kernel-timer-verus"), 1)
+      const copiedJobsPath = join(tmp, "copied-jobs.json")
+      writeFileSync(copiedJobsPath, JSON.stringify(copiedJobsPages), "utf8")
+
+      const outPass = join(tmp, "merged-pass.json")
+      const verifyPassCode = await Effect.runPromise(
+        runMutantsCli([
+          "verify",
+          "--dir",
+          retryPassDir,
+          "--out",
+          outPass,
+          "--expected-sha",
+          TEST_SHA,
+          "--public-key",
+          pubKeyPath,
+          "--plan-result",
+          "success",
+          "--shards-result",
+          "success",
+          "--verus-result",
+          "success",
+          "--run-attempt",
+          "2",
+          "--jobs-json",
+          copiedJobsPath,
+          "--write-bucket",
+          "2",
+          "--epoch-day",
+          "20820",
+        ]),
+      )
+      assert.equal(verifyPassCode, 0)
+      const mergedPass = JSON.parse(readFileSync(outPass, "utf8")) as RunCoverageManifest
+      assert.equal(mergedPass.ok, true)
+
+      assert.deepEqual(
+        selectHistoryArtifactId(
+          [
+            {
+              jobs: [
+                {
+                  name: "nightly (mutants-verify)",
+                  run_attempt: 1,
+                  status: "completed",
+                  conclusion: "failure",
+                  started_at: "2026-12-28T04:55:00Z",
+                  completed_at: "2026-12-28T04:56:00Z",
+                },
+              ],
+            },
+            {
+              jobs: [
+                {
+                  name: "nightly (mutants-verify)",
+                  run_attempt: 2,
+                  status: "completed",
+                  conclusion: "failure",
+                  started_at: "2026-12-28T04:55:00Z",
+                  completed_at: "2026-12-28T04:56:00Z",
+                },
+              ],
+            },
+          ],
+          [{ artifacts: [{ id: 101, name: "mutants-verify-attempt-1", expired: false }] }],
+        ),
+        { ok: true, artifactId: 101 },
+      )
+      assert.deepEqual(
+        selectHistoryArtifactId(
+          [
+            {
+              jobs: [
+                {
+                  name: "nightly (mutants-kernel-authz)",
+                  run_attempt: 1,
+                  status: "completed",
+                  conclusion: "failure",
+                  started_at: "2026-12-28T04:55:00Z",
+                  completed_at: "2026-12-28T04:56:00Z",
+                },
+                {
+                  name: "nightly (mutants-kernel-authz)",
+                  run_attempt: 2,
+                  status: "completed",
+                  conclusion: "failure",
+                  started_at: "2026-12-28T04:55:00Z",
+                  completed_at: "2026-12-28T04:56:00Z",
+                },
+              ],
+            },
+          ],
+          [{ artifacts: [{ id: 99, name: "mutants-kernel-authz", expired: false }] }],
+        ),
+        { ok: true, artifactId: 99 },
+      )
+      assert.deepEqual(
+        selectHistoryArtifactId(
+          [
+            {
+              jobs: [
+                {
+                  name: "nightly (mutants-verify)",
+                  run_attempt: 1,
+                  status: "completed",
+                  conclusion: "failure",
+                  started_at: "2026-12-28T04:55:00Z",
+                  completed_at: "2026-12-28T04:56:00Z",
+                },
+                {
+                  name: "nightly (mutants-verify)",
+                  run_attempt: 2,
+                  status: "completed",
+                  conclusion: "success",
+                  started_at: "2026-12-28T05:10:00Z",
+                  completed_at: "2026-12-28T05:11:00Z",
+                },
+              ],
+            },
+          ],
+          [
+            {
+              artifacts: [
+                { id: 101, name: "mutants-verify-attempt-1", expired: false },
+                { id: 102, name: "mutants-verify-attempt-2", expired: true },
+              ],
+            },
+          ],
+        ),
+        { ok: true, artifactId: null },
+      )
+      const malformedHistory = selectHistoryArtifactId([{ jobs: [{ name: 42 }] }], [{ artifacts: [] }])
+      assert.equal(malformedHistory.ok, false)
+      const missingStatusHistory = selectHistoryArtifactId(
+        [{ jobs: [{ name: "nightly (mutants-verify)", run_attempt: 1 }] }],
+        [{ artifacts: [{ id: 101, name: "mutants-verify-attempt-1", expired: false }] }],
+      )
+      assert.equal(missingStatusHistory.ok, false)
+      const missingConclusionHistory = selectHistoryArtifactId(
+        [{ jobs: [{ name: "nightly (mutants-verify)", run_attempt: 1, status: "completed" }] }],
+        [{ artifacts: [{ id: 101, name: "mutants-verify-attempt-1", expired: false }] }],
+      )
+      assert.equal(missingConclusionHistory.ok, false)
+      const badJobsPath = join(tmp, "bad-history-jobs.json")
+      const okArtsPath = join(tmp, "ok-history-arts.json")
+      writeFileSync(badJobsPath, JSON.stringify([{ jobs: [{ name: 42 }] }]), "utf8")
+      writeFileSync(okArtsPath, JSON.stringify([{ artifacts: [] }]), "utf8")
+      const malformedCliCode = await Effect.runPromise(
+        runMutantsCli(["select-history-artifact", "--jobs", badJobsPath, "--artifacts", okArtsPath]),
+      )
+      assert.equal(malformedCliCode, 1)
+
+      const exceededAttempt = selectShardArtifactDirectories(retryPassDir, { maxRunAttempt: 1 })
+      assert(exceededAttempt.errors.some(e => e.includes("exceeds current run attempt 1")))
+
+      const missingRetryAttempts = parseExpectedAttemptsJson({ "cell-write-2": 2, "cell-write-6": 1 })
+      assert.notEqual(missingRetryAttempts, null)
+      const onlyAttempt1Dir = join(tmp, "only-attempt-1")
+      for (const m of bucket2Manifests) {
+        await writeShardDir(onlyAttempt1Dir, `mutants-shard-${m.shardId}-attempt-1`, m)
+      }
+      const missingRetrySel = selectShardArtifactDirectories(onlyAttempt1Dir, {
+        maxRunAttempt: 2,
+        expectedAttempts: missingRetryAttempts!,
+        expectedShardIds: new Set(bucket2Manifests.map(m => m.shardId)),
+      })
+      assert(missingRetrySel.errors.some(e => e.includes("missing artifact for latest job attempt 2")))
+      assert(missingRetrySel.errors.some(e => e.includes("missing job attempt metadata")))
+
+      const emptyAttemptsSel = selectShardArtifactDirectories(onlyAttempt1Dir, {
+        maxRunAttempt: 2,
+        expectedAttempts: new Map(),
+        expectedShardIds: new Set(bucket2Manifests.map(m => m.shardId)),
+      })
+      assert(emptyAttemptsSel.errors.some(e => e.includes("missing job attempt metadata")))
+
+      const nestedAttackDir = join(tmp, "nested-attack")
+      for (const m of bucket2Manifests) {
+        await writeShardDir(nestedAttackDir, `mutants-shard-${m.shardId}-attempt-1`, m)
+      }
+      await writeShardDir(
+        join(nestedAttackDir, "mutants-shard-cell-write-2-attempt-1"),
+        "mutants-shard-cell-write-6-attempt-2",
+        bucket2Manifests.find(m => m.shardId === "cell-write-6")!,
+      )
+      const nestedSel = selectShardArtifactDirectories(nestedAttackDir, { maxRunAttempt: 2 })
+      assert.equal(nestedSel.selected.find(s => s.dirShardId === "cell-write-6")!.attempt, 1)
+
+      const unstructuredRejectDir = join(tmp, "unstructured-reject")
+      await writeShardDir(
+        unstructuredRejectDir,
+        "plain-shard-dir",
+        bucket2Manifests.find(m => m.shardId === "cell-write-2")!,
+      )
+      const unstructuredSel = selectShardArtifactDirectories(unstructuredRejectDir, { maxRunAttempt: 1 })
+      assert(unstructuredSel.errors.some(e => e.includes("unexpected unstructured shard artifact directory")))
+
+      const crossBoundaryDir = join(tmp, "cross-boundary-rerun")
+      const bucket1WriteManifests = fullValidManifests(rawFileInventory, kp.keyFingerprint).filter(
+        m => m.shardId.startsWith("cell-write-") && Number(m.shardId.slice("cell-write-".length)) % WRITE_ROTATION_BUCKETS === 1,
+      )
+      for (const m of bucket1WriteManifests) {
+        await writeShardDir(crossBoundaryDir, `mutants-shard-${m.shardId}-attempt-1`, m)
+      }
+      for (const m of bucket2Manifests) {
+        await writeShardDir(crossBoundaryDir, `mutants-shard-${m.shardId}-attempt-2`, m)
+      }
+      const crossAttemptsPath = join(tmp, "cross-attempts.json")
+      writeFileSync(
+        crossAttemptsPath,
+        JSON.stringify(Object.fromEntries(bucket2Manifests.map(m => [m.shardId, 2]))),
+        "utf8",
+      )
+      const crossOut = join(tmp, "merged-cross.json")
+      const crossCode = await Effect.runPromise(
+        runMutantsCli([
+          "verify",
+          "--dir",
+          crossBoundaryDir,
+          "--out",
+          crossOut,
+          "--expected-sha",
+          TEST_SHA,
+          "--public-key",
+          pubKeyPath,
+          "--plan-result",
+          "success",
+          "--shards-result",
+          "success",
+          "--verus-result",
+          "success",
+          "--run-attempt",
+          "2",
+          "--expected-attempts",
+          crossAttemptsPath,
+          "--write-bucket",
+          "2",
+          "--epoch-day",
+          "20820",
+        ]),
+      )
+      assert.equal(crossCode, 0)
+      assert.equal((JSON.parse(readFileSync(crossOut, "utf8")) as RunCoverageManifest).ok, true)
+
+      const brokenAttempt2Dir = join(tmp, "broken-attempt-2")
+      for (const m of bucket2Manifests) {
+        await writeShardDir(brokenAttempt2Dir, `mutants-shard-${m.shardId}-attempt-1`, m)
+      }
+      mkdirSync(join(brokenAttempt2Dir, "mutants-shard-cell-write-2-attempt-2"), { recursive: true })
+      const missingManifestCode = await Effect.runPromise(
+        runMutantsCli([
+          "verify",
+          "--dir",
+          brokenAttempt2Dir,
+          "--out",
+          join(tmp, "out-missing.json"),
+          "--expected-sha",
+          TEST_SHA,
+          "--public-key",
+          pubKeyPath,
+          "--plan-result",
+          "success",
+          "--shards-result",
+          "success",
+          "--verus-result",
+          "success",
+          "--run-attempt",
+          "2",
+          "--write-bucket",
+          "2",
+          "--epoch-day",
+          "20820",
+        ]),
+      )
+      assert.equal(missingManifestCode, 1)
+
+      const mismatchedDir = join(tmp, "mismatch-attempt-2")
+      for (const m of bucket2Manifests) {
+        await writeShardDir(mismatchedDir, `mutants-shard-${m.shardId}-attempt-1`, m)
+      }
+      const otherShard = bucket2Manifests.find(m => m.shardId === "cell-write-6")!
+      await writeShardDir(mismatchedDir, "mutants-shard-cell-write-2-attempt-2", otherShard)
+      const mismatchCode = await Effect.runPromise(
+        runMutantsCli([
+          "verify",
+          "--dir",
+          mismatchedDir,
+          "--out",
+          join(tmp, "out-mismatch.json"),
+          "--expected-sha",
+          TEST_SHA,
+          "--public-key",
+          pubKeyPath,
+          "--plan-result",
+          "success",
+          "--shards-result",
+          "success",
+          "--verus-result",
+          "success",
+          "--run-attempt",
+          "2",
+          "--write-bucket",
+          "2",
+          "--epoch-day",
+          "20820",
+        ]),
+      )
+      assert.equal(mismatchCode, 1)
+
+      const sameAttemptDupDir = join(tmp, "same-attempt-dup")
+      for (const m of bucket2Manifests) {
+        await writeShardDir(sameAttemptDupDir, `mutants-shard-${m.shardId}-attempt-1`, m)
+      }
+      await writeShardDir(
+        sameAttemptDupDir,
+        "mutants-shard-cell-write-2",
+        bucket2Manifests.find(m => m.shardId === "cell-write-2")!,
+      )
+      const sameAttemptDupCode = await Effect.runPromise(
+        runMutantsCli([
+          "verify",
+          "--dir",
+          sameAttemptDupDir,
+          "--out",
+          join(tmp, "out-dup.json"),
+          "--expected-sha",
+          TEST_SHA,
+          "--public-key",
+          pubKeyPath,
+          "--plan-result",
+          "success",
+          "--shards-result",
+          "success",
+          "--verus-result",
+          "success",
+          "--run-attempt",
+          "1",
+          "--write-bucket",
+          "2",
+          "--epoch-day",
+          "20820",
+        ]),
+      )
+      assert.equal(sameAttemptDupCode, 1)
+
+      for (const badAttempt of ["0", "-1", "abc", "1\n::notice::CANARY_ATTEMPT"]) {
+        const badExit = await Effect.runPromise(
+          Effect.exit(
+            runMutantsCli([
+              "verify",
+              "--dir",
+              retryPassDir,
+              "--out",
+              join(tmp, "out-bad.json"),
+              "--run-attempt",
+              badAttempt,
+            ]),
+          ),
+        )
+        assert.equal(badExit._tag, "Failure")
+        assert(!String(badExit.cause).includes("CANARY_ATTEMPT"))
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test("timeout cleanup surfaces explicit failure when SIGKILL cannot confirm process exit", async () => {
+    const signalsA: NodeJS.Signals[] = []
+    const failedKillThrow = await runSubprocessWithDeadline(
+      () => ({
+        stdout: null,
+        stderr: null,
+        exited: new Promise<number>(() => undefined),
+        kill(sig) {
+          signalsA.push(sig)
+          if (sig === "SIGKILL") throw new Error("EPERM")
+        },
+      }),
+      Date.now() + 20,
+      { termGraceMs: 20, killConfirmMs: 30 },
+    )
+    assert.equal(failedKillThrow.timedOut, true)
+    assert.equal(failedKillThrow.cleanupFailed, true)
+    assert.deepEqual(signalsA, ["SIGTERM", "SIGKILL"])
+
+    const signalsB: NodeJS.Signals[] = []
+    const failedUnconfirmed = await runSubprocessWithDeadline(
+      () => ({
+        stdout: null,
+        stderr: null,
+        exited: new Promise<number>(() => undefined),
+        kill(sig) {
+          signalsB.push(sig)
+        },
+      }),
+      Date.now() + 20,
+      { termGraceMs: 20, killConfirmMs: 30 },
+    )
+    assert.equal(failedUnconfirmed.timedOut, true)
+    assert.equal(failedUnconfirmed.cleanupFailed, true)
+    assert.deepEqual(signalsB, ["SIGTERM", "SIGKILL"])
+
+    let resolveRace!: (code: number) => void
+    const raceExited = new Promise<number>(resolve => {
+      resolveRace = resolve
+    })
+    const okRaceExit = await runSubprocessWithDeadline(
+      () => ({
+        stdout: null,
+        stderr: null,
+        exited: raceExited,
+        kill(sig) {
+          if (sig === "SIGKILL") {
+            resolveRace(137)
+            throw new Error("ESRCH")
+          }
+        },
+      }),
+      Date.now() + 20,
+      { termGraceMs: 20, killConfirmMs: 50 },
+    )
+    assert.equal(okRaceExit.timedOut, true)
+    assert.equal(okRaceExit.cleanupFailed, false)
+
+    const signalsC: NodeJS.Signals[] = []
+    let resolveHangingChild!: (code: number) => void
+    const hangingChildExit = new Promise<number>(resolve => {
+      resolveHangingChild = resolve
+    })
+    const hangingCancelStream = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {
+        return new Promise<void>(() => undefined)
+      },
+    })
+    const startHangingCancel = Date.now()
+    const hangingCancelOutcome = await runSubprocessWithDeadline(
+      () => ({
+        stdout: hangingCancelStream,
+        stderr: null,
+        exited: hangingChildExit,
+        kill(sig) {
+          signalsC.push(sig)
+          if (sig === "SIGKILL") resolveHangingChild(137)
+        },
+      }),
+      Date.now() + 15,
+      { termGraceMs: 15, killConfirmMs: 40 },
+    )
+    assert(Date.now() - startHangingCancel < 500)
+    assert.equal(hangingCancelOutcome.timedOut, true)
+    assert.equal(hangingCancelOutcome.cleanupFailed, true)
+    assert.deepEqual(signalsC, ["SIGTERM", "SIGKILL"])
+  })
+
+  test("general Rust cfg(test) exclusion rule skips test-only helpers without dropping production code", async () => {
+    assert.equal(isTestOnlyCfgPredicate("test"), true)
+    assert.equal(isTestOnlyCfgPredicate('all(test, feature = "native")'), true)
+    assert.equal(isTestOnlyCfgPredicate('all(feature = "native", all(test, unix))'), true)
+    assert.equal(isTestOnlyCfgPredicate("any(test, all(test, unix))"), true)
+    assert.equal(isTestOnlyCfgPredicate("not(not(test))"), true)
+    assert.equal(isTestOnlyCfgPredicate('any(test, feature = "native")'), false)
+    assert.equal(isTestOnlyCfgPredicate("not(test)"), false)
+    assert.equal(isTestOnlyCfgPredicate('all(feature = "native", not(test))'), false)
+    assert.equal(isTestOnlyCfgPredicate("all(test, not(test))"), false)
+    assert.equal(isTestOnlyCfgPredicate("any()"), false)
+    assert.equal(isTestOnlyCfgPredicate("all()"), false)
+    assert.equal(isTestOnlyCfgPredicate("all(test"), false)
+    assert.equal(isTestOnlyCfgPredicate("not(test, unix)"), false)
+    assert.equal(isTestOnlyCfgPredicate('feature = "native"'), false)
+
+    for (let lo = 0; lo <= 55; lo += 1) {
+      for (let hi = lo; hi <= 55; hi += 1) {
+        const re = new RegExp(`^${intRangeRegex(lo, hi)}$`)
+        for (let x = 0; x <= 60; x += 1) {
+          assert.equal(re.test(String(x)), x >= lo && x <= hi)
+        }
+      }
+    }
+    const largeRe = new RegExp(`^${intRangeRegex(489, 1323)}$`)
+    assert.equal(largeRe.test("488"), false)
+    assert.equal(largeRe.test("489"), true)
+    assert.equal(largeRe.test("999"), true)
+    assert.equal(largeRe.test("1000"), true)
+    assert.equal(largeRe.test("1323"), true)
+    assert.equal(largeRe.test("1324"), false)
+    assert.throws(() => intRangeRegex(2 ** 53, 2 ** 53))
+    assert.throws(() => intRangeRegex(1, 2 ** 53))
+
+    const syntheticRust = [
+      "pub fn prod_before() -> bool { true }",
+      '#[cfg_attr(test, derive(Debug))]',
+      "pub struct ProdStruct { pub x: u32 }",
+      '#[cfg(any(test, feature = "native"))]',
+      "pub fn prod_or_test() -> bool { true }",
+      "#[cfg(not(test))]",
+      "pub fn prod_only() -> bool { true }",
+      '#[cfg(all(test, feature = "native"))]',
+      "mod tests {",
+      "    fn helper() -> bool { false }",
+      "}",
+      "#[cfg(test)] fn inline_test() -> bool { false } pub fn inline_prod() -> bool { true }",
+      "#[cfg(test)] fn shifted(_: &[u8; 1 << 10]) -> bool { false }",
+      "pub fn after_shifted(x: u32) -> bool { (x >> 1) != 0 }",
+      "#[cfg(test)] fn nested_gen() -> Result<<u8 as Into<u16>>::Output, ()> { Ok(0) }",
+      "pub fn after_nested_gen() -> bool { true }",
+      "#[cfg(test)] const TEST_CONST: usize = 1;",
+      "pub fn after_const() -> bool { true }",
+      "pub fn prod_with_cfg_if(flag: bool) -> bool {",
+      "    #[cfg(test)]",
+      "    if flag { return true; } else { return false; }",
+      "    !flag",
+      "}",
+      "mod inner_attr_tests {",
+      '    #![cfg(all(test, feature = "native"))]',
+      "    fn inner_helper() -> bool { false }",
+      "}",
+      "pub fn prod_tail() -> bool { true }",
+    ].join("\n")
+
+    const synRegexes = buildTestCodeExcludeRegexes("crates/demo/src/lib.rs", syntheticRust)
+    assert.equal(synRegexes.length, 1)
+    const synRe = new RegExp(synRegexes[0]!)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:1:1: replace prod_before"), false)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:3:1: replace ProdStruct"), false)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:5:1: replace prod_or_test"), false)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:7:1: replace prod_only"), false)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:10:5: replace helper"), true)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:12:14: replace inline_test"), true)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:12:55: replace inline_prod"), false)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:13:14: replace shifted"), true)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:14:1: replace after_shifted"), false)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:15:14: replace nested_gen"), true)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:16:1: replace after_nested_gen"), false)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:18:1: replace after_const"), false)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:21:5: replace if"), true)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:22:5: replace !flag"), false)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:26:5: replace inner_helper"), true)
+    assert.equal(synRe.test("crates/demo/src/lib.rs:28:1: replace prod_tail"), false)
+
+    const escapeCases: readonly { readonly label: string; readonly source: string }[] = [
+      {
+        label: "single parameter cfg(test)",
+        source: "fn prod(#[cfg(test)] _debug: bool) -> bool {\n    1 < 2\n}\n",
+      },
+      {
+        label: "trailing parameter cfg(test)",
+        source: "fn admit(a: u32, #[cfg(test)] b: u32) -> bool {\n    a > 1\n}\n",
+      },
+      {
+        label: "generic type param cfg(test)",
+        source: "fn f<#[cfg(test)] T>(a: u32) -> u32 {\n    a + 1\n}\n",
+      },
+      {
+        label: "generic const param cfg(test)",
+        source: "fn g<#[cfg(test)] const N: usize>(a: u32) -> u32 {\n    a + 1\n}\n",
+      },
+      {
+        label: "call arg cfg(test) inside if condition",
+        source: "fn h(a: u32) -> u32 {\n    if g(a, #[cfg(test)] 2) {\n        return a + 1;\n    }\n    0\n}\n",
+      },
+      {
+        label: "array element cfg(test)",
+        source: "fn arr(a: u32) -> u32 {\n    [a, #[cfg(test)] 2].iter().map(|v| v + 1).sum()\n}\n",
+      },
+      {
+        label: "closure parameter cfg(test)",
+        source: "fn clos() -> u32 {\n    let f = |a: u32, #[cfg(test)] b: u32| {\n        a + 1\n    };\n    f(1, 2)\n}\n",
+      },
+      {
+        label: "stringify macro inner cfg(test)",
+        source: "const S: &str = stringify!(#![cfg(test)]);\nfn prod() -> bool {\n    1 < 2\n}\n",
+      },
+      {
+        label: "top-level macro inner cfg(test)",
+        source: "m!(#![cfg(test)]);\nfn prod() -> bool {\n    1 < 2\n}\n",
+      },
+      {
+        label: "macro_rules inner cfg(test)",
+        source: "macro_rules! m { () => { #![cfg(test)] fn f() {} }; }\nfn prod() -> bool {\n    1 < 2\n}\n",
+      },
+      {
+        label: "mid-file inner cfg(test)",
+        source: "fn first() -> bool { true }\n#![cfg(test)]\nfn second() -> bool {\n    1 < 2\n}\n",
+      },
+      {
+        label: "unicode identifier starting with if in match arm",
+        source: "fn prod(x: u32) -> u32 {\n    match x {\n        #[cfg(test)] ifπ if ifπ == 0 => 0,\n        _ => { x + 1 }\n    }\n}\n",
+      },
+      {
+        label: "unicode macro brace form with inner cfg(test)",
+        source: "mπ!{#![cfg(test)] fn a() { 1 + 2 }}\nfn prod() -> bool {\n    1 < 2\n}\n",
+      },
+    ]
+    for (const tc of escapeCases) {
+      assert.deepEqual(
+        buildTestCodeExcludeRegexes("crates/demo/src/escape.rs", tc.source),
+        [],
+        `escape case '${tc.label}' must not exclude production code`,
+      )
+    }
+
+    const commaLetSrc = [
+      "fn wrapper(x: u32) -> u32 {",
+      "    #[cfg(test)] let _: Result<u32, ()> = Ok(x + 1);",
+      "    #[cfg(test)] let _add = |a:u32,b:u32| a + b;",
+      "    #[cfg(test)] const M: Result<u32, ()> = Ok(1 + 2);",
+      "    x + 1",
+      "}",
+    ].join("\n")
+    const commaLetRegexes = buildTestCodeExcludeRegexes("crates/demo/src/comma.rs", commaLetSrc)
+    assert.equal(commaLetRegexes.length, 1)
+    const commaLetRe = new RegExp(commaLetRegexes[0]!)
+    assert.equal(commaLetRe.test("crates/demo/src/comma.rs:2:48: replace + with -"), true)
+    assert.equal(commaLetRe.test("crates/demo/src/comma.rs:3:45: replace + with -"), true)
+    assert.equal(commaLetRe.test("crates/demo/src/comma.rs:4:50: replace + with -"), true)
+    assert.equal(commaLetRe.test("crates/demo/src/comma.rs:5:7: replace + with -"), false)
+
+    const emojiCharSrc = "mod q {\n    #[cfg(test)]\n    fn a() { let _ = ['😀','{']; }\n    fn g() -> u32 { 1 + 2 }\n}\n"
+    const emojiScanned = scanRust(emojiCharSrc)
+    assert.equal(emojiScanned.codeOnly.length, emojiCharSrc.length)
+    assert(!emojiScanned.codeOnly.includes("😀"))
+    assert(!emojiScanned.codeOnly.includes("'{'"))
+    const emojiRegexes = buildTestCodeExcludeRegexes("crates/demo/src/emoji.rs", emojiCharSrc)
+    assert.equal(emojiRegexes.length, 1)
+    const emojiRe = new RegExp(emojiRegexes[0]!)
+    assert.equal(emojiRe.test("crates/demo/src/emoji.rs:3:5: replace a"), true)
+    assert.equal(emojiRe.test("crates/demo/src/emoji.rs:4:21: replace + with - in g"), false)
+
+    const liveExcludes = await Effect.runPromise(discoverTestCodeExcludeRegexes(REPO, MUTANT_TARGETS))
+    assert.deepEqual(liveExcludes["crates/norn-kernel/src/timer_schedule.rs"], [])
+    assert.deepEqual(liveExcludes["crates/norn-authz/src/scope_core.rs"], [])
+    assert.deepEqual(liveExcludes["crates/norn-kernel/src/read_token_check.rs"], [])
+    assert.deepEqual(liveExcludes["crates/norn-kernel/src/version_check.rs"], [])
+    const outboxGenSrc = readFileSync(join(REPO, "crates/norn-cell/src/outbox_generations.rs"), "utf8")
+    const outboxGenSpans = findRustTestOnlySpans(outboxGenSrc)
+    assert.equal(outboxGenSpans.length, 1)
+    assert.equal(outboxGenSpans[0]!.startLine, 490)
+    assert.equal(outboxGenSpans[0]!.endLine, outboxGenSrc.split("\n").length - (outboxGenSrc.endsWith("\n") ? 1 : 0))
+    const outboxGenRe = new RegExp(liveExcludes["crates/norn-cell/src/outbox_generations.rs"]![0]!)
+    assert.equal(
+      outboxGenRe.test("crates/norn-cell/src/outbox_generations.rs:480:1: replace record_compensation"),
+      false,
+    )
+    assert.equal(
+      outboxGenRe.test("crates/norn-cell/src/outbox_generations.rs:600:5: replace tests::helper"),
+      true,
+    )
+
+    const target = targetById("cell-outbox-generations")
+    const listArgs = buildListMutantsArgs(target, undefined, liveExcludes[target.file]!)
+    assert(listArgs.includes("--exclude-re"))
+    assert(listArgs.includes(liveExcludes[target.file]![0]!))
+    const runArgs = buildRunMutantsArgs(
+      target,
+      { targetId: target.id, shardIndex: 0, shardCount: 6 },
+      "/tmp/out",
+      60,
+      NEXTEST_MUTANTS_CONFIG_REL,
+      liveExcludes[target.file]!,
+    )
+    assert(runArgs.includes("--exclude-re"))
+    assert(runArgs.includes(liveExcludes[target.file]![0]!))
+
+    const sampleRaw = [
+      "crates/norn-cell/src/outbox_generations.rs:120:5: replace prod_fn -> bool with true",
+      "crates/norn-cell/src/outbox_generations.rs:600:5: replace tests::helper -> bool with true",
+    ]
+    assert.deepEqual(filterTestCodeMutants(sampleRaw, liveExcludes[target.file]!), [sampleRaw[1]!])
+    assert.deepEqual(filterTargetMutants(sampleRaw, target, liveExcludes[target.file]!), [sampleRaw[0]!])
+
+    const singleTarget = [targetById("kernel-version")]
+    const singleShard = MUTANT_SHARDS.filter(s => s.id === "kernel-version")
+    const testExcludesForSingle = {
+      "crates/norn-kernel/src/version_check.rs": ["^crates/norn-kernel/src/version_check\\.rs:900:[0-9]+: "],
+    }
+    const rawSingle = [
+      "crates/norn-kernel/src/version_check.rs:10:5: replace f -> bool with true",
+      "crates/norn-kernel/src/version_check.rs:900:5: replace tests::helper -> bool with true",
+    ]
+    const validSingleManifest: PublicShardManifest = {
+      schemaVersion: PUBLIC_MANIFEST_SCHEMA_VERSION,
+      shardId: "kernel-version",
+      runner: "nextest",
+      commitSha: TEST_SHA,
+      generatedAt: "2026-12-28T00:00:00.000Z",
+      completed: true,
+      deadlineExceeded: false,
+      privateReport: {
+        filename: PRIVATE_REPORT_FILENAME,
+        format: ENCRYPTED_REPORT_FORMAT,
+        alg: ENCRYPTED_REPORT_ALG,
+        keyFingerprint: TEST_KEY_FINGERPRINT,
+        sha256: "b".repeat(64),
+        bytes: 128,
+      },
+      slices: [
+        {
+          targetId: "kernel-version",
+          mode: "nextest",
+          package: "norn-kernel",
+          shardIndex: 0,
+          shardCount: 1,
+          sharding: "single",
+          timeoutMultiplier: 3,
+          minimumTestTimeoutSeconds: 20,
+          buildTimeoutSeconds: DEFAULT_BUILD_TIMEOUT_SECONDS,
+          discoveredCount: 1,
+          assignedCount: 1,
+          caughtCount: 1,
+          verusKilledCount: 0,
+          verusKillEvidenceValidCount: 0,
+          equivalentVerifiedCount: 0,
+          equivalentEvidenceValidCount: 0,
+          missedCount: 0,
+          timeoutCount: 0,
+          unviableCount: 0,
+          unviableEvidenceValidCount: 0,
+          infraErrorCount: 0,
+          duplicateOutcomeCount: 0,
+          unknownOutcomeCount: 0,
+          untestedCount: 0,
+          baseline: {
+            summary: "Success",
+            buildSeconds: 1,
+            testSeconds: 1,
+            buildExitCode: 0,
+            testExitCode: 0,
+            verusVerifiedCount: null,
+          },
+          derivedTestTimeoutSeconds: 20,
+          requiredCaughtOk: true,
+          workingTreeCleanAfter: true,
+          deadlineExceeded: false,
+          exitCode: 0,
+          cargoMutantsVersion: CARGO_MUTANTS_VERSION,
+          verusVersion: null,
+          publicErrorCodes: [],
+        },
+      ],
+    }
+    const verifiedWithExcluded = verifyRunManifests([validSingleManifest], {
+      expectedCommitSha: TEST_SHA,
+      expectedKeyFingerprint: TEST_KEY_FINGERPRINT,
+      rawFileInventory: { "crates/norn-kernel/src/version_check.rs": rawSingle },
+      testCodeExcludeRegexesByFile: testExcludesForSingle,
+      targets: singleTarget,
+      shards: singleShard,
+      equivalentMutants: [],
+      epochDay: 20820,
+    })
+    assert.equal(verifiedWithExcluded.ok, true, JSON.stringify(verifiedWithExcluded.errors))
+    assert.equal(verifiedWithExcluded.totalRawFileMutants, 2)
+    assert.equal(verifiedWithExcluded.totalExcludedTestCodeMutants, 1)
+    assert.equal(verifiedWithExcluded.totalDiscovered, 1)
+    const md = renderCoverageMarkdown(verifiedWithExcluded)
+    assert(md.includes("1 test-only excluded"))
+    assert(md.includes("| **Total** | - | 1/1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | yes | ok |"))
+
+    const missingExclusion = verifyRunManifests([validSingleManifest], {
+      expectedCommitSha: TEST_SHA,
+      expectedKeyFingerprint: TEST_KEY_FINGERPRINT,
+      rawFileInventory: { "crates/norn-kernel/src/version_check.rs": rawSingle },
+      testCodeExcludeRegexesByFile: {},
+      targets: singleTarget,
+      shards: singleShard,
+      equivalentMutants: [],
+      epochDay: 20820,
+    })
+    assert.equal(missingExclusion.ok, false)
   })
 })
