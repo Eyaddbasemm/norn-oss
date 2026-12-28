@@ -263,15 +263,15 @@ export class Plan {
         group === "checks-runtime" ||
         group === "checks-cell"
       ) {
-        if (full) {
-          return yield* Effect.fail(new ScriptError({ message: "PR shards require affected scope", exitCode: 1 }))
-        }
         let shard: string[]
         if (group.startsWith("native-")) {
           const primary = group === "native-tests"
-          const native2 = yield* getTargets("native-2")
+          const native2 = full ? getDeps("scripts:native-2") : yield* getTargets("native-2")
           shard = native2.filter(target => (target === "rust:tests-2") === primary)
         } else {
+          if (full) {
+            return yield* Effect.fail(new ScriptError({ message: "PR shards require affected scope", exitCode: 1 }))
+          }
           const checks = yield* getTargets("checks")
           const cell = splitCell(checks)
           shard = checks.filter(target => {
@@ -361,6 +361,7 @@ export class Plan {
   groups(opts?: { readonly splitChecks?: boolean }): Effect.Effect<readonly string[], AppError> {
     const { full } = this
     const getTargets = (g: string) => this.targets(g)
+    const getDeps = (t: string) => this.deps(t)
     return Effect.gen(function* () {
       const splitChecks = opts?.splitChecks ?? false
       const groups: string[] = []
@@ -368,9 +369,9 @@ export class Plan {
         const t = yield* getTargets(group)
         if (t.length > 0) groups.push(group)
       }
-      if (splitChecks && !full && groups.includes("native-2")) {
-        const native2 = new Set(yield* getTargets("native-2"))
-        if (native2.has("rust:tests-2") && native2.has("rivet-rust:check") && native2.has("rust:features")) {
+      if (splitChecks && groups.includes("native-2")) {
+        const native2 = new Set(full ? getDeps("scripts:native-2") : yield* getTargets("native-2"))
+        if (native2.has("rust:tests-2") && (native2.has("rivet-rust:check") || native2.has("rust:features"))) {
           const idx = groups.indexOf("native-2")
           groups.splice(idx, 1, "native-tests", "native-aux")
         }
@@ -779,19 +780,55 @@ const SHARED_STATE_KEYS = [
   "pack_duration_ns",
 ] as const
 
+const ROUTINE_BYPASS_PROBES = new Set([
+  "compiler-query",
+  "standard-input",
+  "cc-compiler-query",
+  "cc-standard-input",
+])
+
+export interface CompilerSessionStats {
+  readonly session: string
+  readonly durationNs: number
+  readonly hits: number
+  readonly misses: number
+  readonly unconsulted: number
+  readonly bypasses: number | null
+  readonly topBypassReason: string | null
+  readonly prefetchedActions: number
+  readonly downloadedBytes: number
+  readonly uploadedBytes: number
+  readonly predictionsLoaded: number
+  readonly remoteManifestLookups: number
+  readonly remoteFailures: number
+  readonly remoteSkipped: number
+  readonly sharedState: readonly [number, number, number, number, number, number, number] | null
+}
+
 function isU64Int(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value < 2 ** 64
 }
 
-export function compilerSessions(directory: string): string[] {
-  if (!existsSync(directory) || !lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return []
-  const rows: string[] = []
-  let incremental: string[] = []
-  for (const name of readdirSync(directory).sort()) {
+export function readCompilerSessions(directory: string): CompilerSessionStats[] {
+  let names: string[]
+  try {
+    if (!existsSync(directory) || !lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return []
+    names = readdirSync(directory).sort()
+  } catch {
+    return []
+  }
+  const sessions: CompilerSessionStats[] = []
+  for (const name of names) {
     const match = COMPILER_FILE_RE.exec(name)
     if (!match) continue
     const filePath = join(directory, name)
-    if (!isRegularFile(filePath)) continue
+    let regular = false
+    try {
+      regular = isRegularFile(filePath)
+    } catch {
+      continue
+    }
+    if (!regular) continue
     const parsed = Effect.runSync(
       Effect.result(
         Effect.flatMap(readFileText(filePath), text =>
@@ -816,25 +853,184 @@ export function compilerSessions(directory: string): string[] {
       nums.push(v)
     }
     if (!valid) continue
-    const [ns, hits, misses, unknown, fetched, size, sent, predictions, manifests, errors, skipped] = nums as [
-      number, number, number, number, number, number, number, number, number, number, number,
-    ]
-    rows.push(
-      `| ${match[1]!} | ${(ns / 1e9).toFixed(1)} | ${hits} | ${misses} | ${unknown} | ${fetched} | ${(size / 2 ** 20).toFixed(1)} | ` +
-        `${(sent / 2 ** 20).toFixed(1)} | ${predictions} | ${manifests} | ${errors} | ${skipped} |`,
-    )
+    const [
+      durationNs,
+      hits,
+      misses,
+      unconsulted,
+      prefetchedActions,
+      downloadedBytes,
+      uploadedBytes,
+      predictionsLoaded,
+      remoteManifestLookups,
+      remoteFailures,
+      remoteSkipped,
+    ] = nums as [number, number, number, number, number, number, number, number, number, number, number]
+    let bypasses: number | null = 0
+    let topBypassReason: string | null = null
+    if (stats.bypasses !== undefined) {
+      if (!isRecord(stats.bypasses)) {
+        bypasses = null
+      } else {
+        let bypassesBig = 0n
+        let topCount = 0
+        let bypassValid = true
+        for (const [kind, count] of Object.entries(stats.bypasses)) {
+          if (!isU64Int(count)) {
+            bypassValid = false
+            break
+          }
+          if (ROUTINE_BYPASS_PROBES.has(kind)) continue
+          bypassesBig += BigInt(count)
+          if (
+            count > topCount ||
+            (count === topCount && count > 0 && (topBypassReason === null || kind < topBypassReason))
+          ) {
+            topCount = count
+            topBypassReason = kind
+          }
+        }
+        if (!bypassValid) {
+          bypasses = null
+          topBypassReason = null
+        } else {
+          bypasses = Number(bypassesBig)
+        }
+      }
+    }
     const stateVals = SHARED_STATE_KEYS.map(k => stats[`shared_state_${k}`])
-    if (stateVals.every(isU64Int)) {
-      const [restored, fetchedBytes, fetchNs, unpackNs, packed, packedBytes, packNs] = stateVals as [
-        number, number, number, number, number, number, number,
-      ]
+    const sharedState = stateVals.every(isU64Int)
+      ? (stateVals as [number, number, number, number, number, number, number])
+      : null
+    sessions.push({
+      session: match[1]!,
+      durationNs,
+      hits,
+      misses,
+      unconsulted,
+      bypasses,
+      topBypassReason,
+      prefetchedActions,
+      downloadedBytes,
+      uploadedBytes,
+      predictionsLoaded,
+      remoteManifestLookups,
+      remoteFailures,
+      remoteSkipped,
+      sharedState,
+    })
+  }
+  return sessions
+}
+
+function sanitizeAnnotationValue(v: string | undefined, fallback: string): string {
+  return (v ?? fallback).replace(/[\r\n%]/g, "").trim() || fallback
+}
+
+export function mbxRemoteCacheWarning(
+  sessions: readonly (Pick<
+    CompilerSessionStats,
+    "hits" | "misses" | "downloadedBytes" | "uploadedBytes" | "remoteFailures" | "remoteSkipped"
+  > & { readonly unconsulted?: number })[],
+  opts?: { readonly remoteEnabled?: boolean; readonly remoteMode?: string; readonly namespace?: string },
+): string | null {
+  if (!opts?.remoteEnabled || sessions.length === 0) return null
+  let hits = 0
+  let misses = 0
+  let unconsulted = 0
+  let downloadedBytes = 0
+  let uploadedBytes = 0
+  let remoteFailures = 0
+  let remoteSkipped = 0
+  for (const s of sessions) {
+    hits += s.hits
+    misses += s.misses
+    unconsulted += s.unconsulted ?? 0
+    downloadedBytes += s.downloadedBytes
+    uploadedBytes += s.uploadedBytes
+    remoteFailures += s.remoteFailures
+    remoteSkipped += s.remoteSkipped
+  }
+  if (remoteFailures === 0) return null
+  const degraded = BigInt(remoteFailures) + BigInt(remoteSkipped)
+  const uploadCandidates = opts.remoteMode === "read-write" ? BigInt(misses) + BigInt(unconsulted) : BigInt(misses)
+  const attempts = BigInt(hits) + (uploadCandidates > degraded ? uploadCandidates : degraded)
+  const majorityDegraded = attempts > 0n && degraded * 2n > attempts
+  const writerUploadsZero = opts.remoteMode === "read-write" && uploadCandidates >= 10n && uploadedBytes === 0
+  if (!majorityDegraded && !writerUploadsZero) return null
+  const ns = sanitizeAnnotationValue(opts.namespace, "unknown")
+  const mode = sanitizeAnnotationValue(opts.remoteMode, "read-only")
+  return (
+    `mbx remote cache degraded (${ns}, mode=${mode}): ${remoteFailures} failures, ${remoteSkipped} skipped, ` +
+    `${hits} hits, ${misses} misses, ${(downloadedBytes / 2 ** 20).toFixed(1)} MiB downloaded, ` +
+    `${(uploadedBytes / 2 ** 20).toFixed(1)} MiB uploaded`
+  )
+}
+
+export function mbxBypassWarnings(
+  sessions: readonly Pick<
+    CompilerSessionStats,
+    "session" | "hits" | "misses" | "unconsulted" | "bypasses" | "topBypassReason"
+  >[],
+  opts?: { readonly namespace?: string },
+): string[] {
+  const ns = sanitizeAnnotationValue(opts?.namespace, "unknown")
+  const warnings: string[] = []
+  for (const s of sessions) {
+    if (
+      !isU64Int(s.bypasses) ||
+      !isU64Int(s.hits) ||
+      !isU64Int(s.misses) ||
+      !isU64Int(s.unconsulted) ||
+      s.bypasses < 10
+    ) {
+      continue
+    }
+    const bypassed = BigInt(s.bypasses)
+    const total = BigInt(s.hits) + BigInt(s.misses) + BigInt(s.unconsulted) + bypassed
+    if (total === 0n || bypassed * 2n <= total) continue
+    const pct = Number((bypassed * 1000n) / total) / 10
+    const session = sanitizeAnnotationValue(s.session, "unknown")
+    const reason = s.topBypassReason ? sanitizeAnnotationValue(s.topBypassReason, "") : ""
+    const reasonPart = reason ? `, top=${reason}` : ""
+    warnings.push(
+      `mbx cache mostly bypassed (${session}, ${ns}): ${s.bypasses}/${total} compilations bypassed ` +
+        `(${pct.toFixed(1)}%${reasonPart}), ${s.hits} hits, ${s.misses} misses, ${s.unconsulted} not looked up`,
+    )
+  }
+  return warnings
+}
+
+export function compilerSessions(
+  directory: string,
+  opts?: { readonly remoteEnabled?: boolean; readonly remoteMode?: string; readonly namespace?: string },
+): string[] {
+  const sessions = readCompilerSessions(directory)
+  if (sessions.length === 0) return []
+  const rows: string[] = []
+  let incremental: string[] = []
+  for (const s of sessions) {
+    rows.push(
+      `| ${s.session} | ${(s.durationNs / 1e9).toFixed(1)} | ${s.hits} | ${s.misses} | ${s.unconsulted} | ${s.bypasses ?? "n/a"} | ${s.prefetchedActions} | ${(s.downloadedBytes / 2 ** 20).toFixed(1)} | ` +
+        `${(s.uploadedBytes / 2 ** 20).toFixed(1)} | ${s.predictionsLoaded} | ${s.remoteManifestLookups} | ${s.remoteFailures} | ${s.remoteSkipped} |`,
+    )
+    if (s.sharedState) {
+      const [restored, fetchedBytes, fetchNs, unpackNs, packed, packedBytes, packNs] = s.sharedState
       incremental.push(
-        `| ${match[1]!} | ${restored} | ${(fetchedBytes / 2 ** 20).toFixed(1)} | ${(fetchNs / 1e9).toFixed(2)} | ` +
+        `| ${s.session} | ${restored} | ${(fetchedBytes / 2 ** 20).toFixed(1)} | ${(fetchNs / 1e9).toFixed(2)} | ` +
           `${(unpackNs / 1e9).toFixed(2)} | ${packed} | ${(packedBytes / 2 ** 20).toFixed(1)} | ${(packNs / 1e9).toFixed(2)} |`,
       )
     }
   }
-  if (rows.length === 0) return []
+  const remoteWarning = mbxRemoteCacheWarning(sessions, opts)
+  const warnings = [
+    ...(remoteWarning ? [remoteWarning] : []),
+    ...mbxBypassWarnings(sessions, opts),
+  ]
+  const warningBlock =
+    warnings.length > 0
+      ? ["", "> [!WARNING]", ...warnings.flatMap((w, i) => (i === 0 ? [`> ${w}`] : [">", `> ${w}`]))]
+      : []
   if (incremental.length > 0) {
     incremental = [
       "",
@@ -846,9 +1042,10 @@ export function compilerSessions(directory: string): string[] {
     ]
   }
   return [
+    ...warningBlock,
     "",
-    "| Compiler session | Seconds | Hits | Misses | No lookup | Prefetched | Download MiB | Upload MiB | Predictions | Manifest lookups | Remote errors | Remote skipped |",
-    `|---|${"---:|".repeat(11)}`,
+    "| Compiler session | Seconds | Hits | Misses | No lookup | Bypassed | Prefetched | Download MiB | Upload MiB | Predictions | Manifest lookups | Remote errors | Remote skipped |",
+    `|---|${"---:|".repeat(12)}`,
     ...rows,
     ...incremental,
   ]
@@ -1134,7 +1331,13 @@ export function taskTimes(
       lines.push(`| \`${name}\` | ${secs} | ${status} |`)
     }
     if (env.NORN_CI_MBX_REPORTS) {
-      lines.push(...compilerSessions(env.NORN_CI_MBX_REPORTS))
+      lines.push(
+        ...compilerSessions(env.NORN_CI_MBX_REPORTS, {
+          remoteEnabled: Boolean(env.MBX_REMOTE_URL),
+          ...(env.MBX_REMOTE_MODE ? { remoteMode: env.MBX_REMOTE_MODE } : {}),
+          ...(env.MBX_REMOTE_NAMESPACE ? { namespace: env.MBX_REMOTE_NAMESPACE } : {}),
+        }),
+      )
     }
     if (tests1Failed) {
       const junit = opts?.junit ?? ciRest1Junit(reportPath, env)

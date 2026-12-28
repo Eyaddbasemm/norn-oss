@@ -11,12 +11,14 @@ use std::path::Path;
 use hegel::generators as gs;
 use norn_api::policy::LocalActor;
 use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest};
-use norn_cell::engine::NativeEngine;
-use norn_cell::{CommitBatch, FactWriteRow, MAIN_WORLD, MarkingReveal};
+use norn_cell::engine::{NativeEngine, SqlEngine};
+use norn_cell::{CommitBatch, FactWriteRow, LinkChange, MAIN_WORLD, MarkingReveal, StoreOptions};
 use serde_json::{Value, json};
 
 use crate::carried_markings::{Failure, filled, holds, kept, opened, settled};
 use crate::cell_fixture::{demo_scope, put_row, writes};
+use crate::query_support::governed::commit_owned;
+use crate::store_answers::faulty;
 
 const FIRST: &str = "sample.first";
 const SECOND: &str = "sample.second";
@@ -406,9 +408,6 @@ fn a_type_comes_back_with_its_markings(tc: hegel::TestCase) {
 
 #[cfg(feature = "native")]
 fn forget(stored: &Path, lost: i64) -> Result<(), Failure> {
-    use norn_cell::StoreOptions;
-    use norn_cell::engine::SqlEngine as _;
-
     NativeEngine::open(stored, StoreOptions::default())?.execute(
         r#"DELETE FROM "_norn_export_journal" WHERE "commit_seq" IN (SELECT "commit_seq"
             FROM "_norn_export_journal" ORDER BY "commit_seq" DESC LIMIT ?1)"#,
@@ -595,4 +594,805 @@ fn a_diagnosis_lists_the_markings_to_state_again() -> Result<(), Failure> {
     }
     assert_eq!(with_entries, 11);
     Ok(())
+}
+
+const DAY_MS: u64 = 86_400_000;
+const READERS: [(&str, &[&str]); 4] = [
+    ("clerk", &["clerk"]),
+    ("holder", &["holder"]),
+    ("reviewer", &["reviewer"]),
+    ("auditor", &["clerk", "auditor"]),
+];
+const GOLD: &str = "sample.Gold";
+const CARD: &str = "sample.Card";
+const SCAN: &str = "sample.Scan";
+const NOTE: &str = "sample.Note";
+
+fn with_gold(mut documents: Vec<Value>) -> Result<Vec<Value>, Failure> {
+    let action = documents
+        .iter()
+        .find(|document| document["artifactId"] == "sample.from_scan.action")
+        .ok_or("no action")?
+        .to_string();
+    for by in ["kim", "lee"] {
+        documents.push(serde_json::from_str(&action.replace("from_scan", by))?);
+    }
+    documents
+        .iter_mut()
+        .find(|document| document["kind"] == "policy")
+        .and_then(|policy| policy.pointer_mut("/payload/rules/0/actions"))
+        .and_then(Value::as_array_mut)
+        .ok_or("no grant")?
+        .extend([json!("sample.kim"), json!("sample.lee")]);
+    for (id, path) in [
+        ("sample.Card.entity", "/payload/objectType/properties/0"),
+        ("sample.Carded.entity", "/payload/interface/properties/0"),
+    ] {
+        let field = documents
+            .iter_mut()
+            .find(|document| document["artifactId"] == id)
+            .and_then(|document| document.pointer_mut(path));
+        if let Some(field) = field {
+            field["constraints"]["nullable"] = json!(true);
+        }
+    }
+    let scan = documents
+        .iter_mut()
+        .find(|document| document["artifactId"] == "sample.Scan.entity")
+        .ok_or("no scan")?;
+    scan.pointer_mut("/payload/objectType/properties")
+        .and_then(Value::as_array_mut)
+        .ok_or("no fields")?
+        .push(json!({"id": "label", "type": {"kind": "text"}}));
+    let form = scan
+        .pointer_mut("/payload/extensions/norn.v2~11.0.0/object/properties")
+        .ok_or("no form")?;
+    form["label"] = json!({"type": {"kind": "text", "maxBytes": 32}});
+    let mut note = scan.clone();
+    note["artifactId"] = json!("sample.Note.entity");
+    note["name"] = json!("Note");
+    note["payload"]["objectType"]["name"] = json!(NOTE);
+    note["payload"]["extensions"]["norn.v2/1.0.0"]["object"]["name"] = json!(NOTE);
+    let cardinality = json!({"from": "many", "required": false, "to": "one"});
+    note["payload"]["objectType"]["links"] =
+        json!([{"id": "card", "target": CARD, "cardinality": cardinality}]);
+    note["payload"]["extensions"]["norn.v2/1.0.0"]["object"]["links"] =
+        json!({"card": {"target": CARD, "cardinality": cardinality}});
+    let card = documents
+        .iter_mut()
+        .find(|document| document["artifactId"] == "sample.Card.entity")
+        .ok_or("no card")?;
+    let kind = card
+        .pointer_mut("/payload/extensions/norn.v2~11.0.0/object/properties/cost/type")
+        .ok_or("no cost")?;
+    *kind = json!({"kind": "option", "inner": kind.take()});
+    let mut gold = card.clone();
+    gold["artifactId"] = json!("sample.Gold.entity");
+    gold["name"] = json!("Gold");
+    gold["payload"]["objectType"] = json!({"name": GOLD, "extends": CARD, "properties": []});
+    gold["payload"]["extensions"] = json!({"norn.v2/1.0.0": {"object": {
+        "name": GOLD, "extends": CARD, "properties": {},
+        "scope": ["org", "environment"], "version": "1.0.0"
+    }}});
+    documents.extend([gold, note]);
+    let policy = documents
+        .iter_mut()
+        .find(|document| document["kind"] == "policy")
+        .and_then(|policy| policy.pointer_mut("/payload/rules"))
+        .and_then(Value::as_array_mut)
+        .ok_or("no rules")?;
+    for (copied, object_type, rule_id) in [(CARD, GOLD, "read_Gold"), (SCAN, NOTE, "read_Note")] {
+        let mut rule = policy
+            .iter()
+            .find(|rule| rule["resourceType"] == copied)
+            .ok_or("no rule")?
+            .clone();
+        rule["resourceType"] = json!(object_type);
+        rule["ruleId"] = json!(rule_id);
+        policy.push(rule);
+    }
+    let mut audit = documents
+        .iter()
+        .find(|document| document["kind"] == "policy")
+        .ok_or("no policy")?
+        .clone();
+    audit["artifactId"] = json!("sample.audit.policy");
+    audit["name"] = json!("audit");
+    audit["payload"] = json!({
+        "accessVersion": "0.1", "policyId": "sample.audit",
+        "rules": [{
+            "ruleId": "audit", "actions": ["norn.audit"], "resourceType": "norn.Activity",
+            "scope": {"dimensions": ["org", "environment"]},
+            "allOf": [{"role": {"anyOf": ["auditor"]}}]
+        }]
+    });
+    documents.push(audit);
+    Ok(documents)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Beside {
+    label: Option<&'static str>,
+    link: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Save(Vec<(usize, u8, Option<i64>)>, Option<&'static str>, Beside),
+    Rewrite(usize, u16),
+    Remove(usize),
+    Release(usize),
+    Mark(Place),
+}
+
+const LINKED: ((&str, &str), (&str, &str)) = ((NOTE, "b1"), (CARD, "c1"));
+const RECORDS: [(&str, &str); 7] = [
+    (CARD, "c1"),
+    (CARD, "c2"),
+    (GOLD, "a1"),
+    (GOLD, "g1"),
+    (NOTE, "b1"),
+    (NOTE, "s1"),
+    (SCAN, "e1"),
+];
+
+fn row(at: usize, label: u8, cost: Option<i64>) -> FactWriteRow {
+    let (object_type, id) = RECORDS[at];
+    let label = format!("label {label}");
+    if matches!(object_type, NOTE | SCAN) {
+        let graph = format!("page {}", cost.unwrap_or_default());
+        return put_row(
+            object_type,
+            id,
+            [("graph", graph.into()), ("label", label.into())],
+        );
+    }
+    match cost {
+        Some(cost) => put_row(
+            object_type,
+            id,
+            [("label", label.into()), ("cost", cost.into())],
+        ),
+        None => put_row(object_type, id, [("label", label.into())]),
+    }
+}
+
+fn step(tc: &hegel::TestCase) -> Step {
+    let at = tc.draw(crate::ints(0_usize, RECORDS.len().saturating_sub(1)));
+    match tc.draw(crate::ints(0_u8, 11)) {
+        0 => Step::Remove(at),
+        1 | 2 => Step::Release(at),
+        3 => Step::Mark(tc.draw(gs::sampled_from(PLACES.to_vec()))),
+        4 => Step::Rewrite(at, tc.draw(crate::ints(2_u16, 300))),
+        _ => Step::Save(
+            (0..tc.draw(crate::ints(1_usize, 5)))
+                .map(|_| {
+                    let at = tc.draw(crate::ints(0_usize, RECORDS.len().saturating_sub(1)));
+                    let cost = tc.draw(gs::booleans()).then(|| tc.draw(crate::ints(1, 3)));
+                    (at, tc.draw(crate::ints(0_u8, 2)), cost)
+                })
+                .collect(),
+            tc.draw(gs::sampled_from(vec![None, Some("kim"), Some("lee")])),
+            Beside {
+                label: tc.draw(gs::sampled_from(vec![None, Some(FIRST), Some(SECOND)])),
+                link: tc.draw(crate::ints(0_u8, 2)) == 0,
+            },
+        ),
+    }
+}
+
+fn release(stored: &Path, at: usize) -> Result<bool, Failure> {
+    let (object_type, id) = RECORDS[at];
+    let property = if matches!(object_type, NOTE | SCAN) {
+        "graph"
+    } else {
+        "cost"
+    };
+    let (held, version) = {
+        let store = kept(stored)?;
+        let reader = store.read();
+        let held = reader
+            .effective_markings(MAIN_WORLD, object_type, id, None)?
+            .and_then(|mut markings| markings.remove(property))
+            .unwrap_or_default();
+        (held, reader.version(MAIN_WORLD, object_type, id)?)
+    };
+    if held.is_empty() {
+        return Ok(false);
+    }
+    let held = json!(held).to_string();
+    let version = i64::try_from(version)?;
+    let engine = NativeEngine::open(stored, StoreOptions::default())?;
+    for lifted in include_str!("fixtures/release_marking.sql").split(';') {
+        engine.execute(
+            lifted,
+            &[
+                object_type.into(),
+                id.into(),
+                version.into(),
+                held.as_str().into(),
+                property.into(),
+            ],
+        )?;
+    }
+    Ok(true)
+}
+
+fn call(actor: &str, at: usize, turn: u64) -> Result<FactWriteRow, Failure> {
+    let (object_type, id) = RECORDS[at];
+    let call: norn_kernel::ActionCallRecord = serde_json::from_value(json!({
+        "actionId": format!("sample.{actor}"), "object": {"objectType": object_type, "key": id},
+        "input": {}, "actor": actor, "turn": turn.to_string(),
+        "transition": "", "from": "", "to": ""
+    }))?;
+    Ok(FactWriteRow::Put {
+        object_type: norn_kernel::ACTION_CALL_TYPE.to_owned(),
+        key: format!("sample.{actor}/{turn}"),
+        values: call.to_values(),
+    })
+}
+
+fn damage(stored: &Path, (at, version): (usize, u64)) -> Result<(), Failure> {
+    let (object_type, id) = RECORDS[at];
+    let version = i64::try_from(version)?;
+    NativeEngine::open(stored, StoreOptions::default())?.execute(
+        "UPDATE _norn_fact_values SET hash='damaged' WHERE world='main' AND object_type=?1 AND id=?2 AND version=?3",
+        &[object_type.into(), id.into(), version.into()],
+    )?;
+    Ok(())
+}
+
+fn listed<E: SqlEngine>(
+    runtime: &CellRuntime<E>,
+    (role, roles): (&str, &[&str]),
+    asked: &str,
+) -> Result<(Vec<Value>, Option<String>), Failure> {
+    let request = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/v1/activity".to_owned(),
+        query: format!("orgId=org_demo&environmentId=dev{asked}"),
+        headers: BTreeMap::new(),
+        body: String::new(),
+    };
+    let actor = LocalActor::new(
+        format!("{role}@demo"),
+        roles
+            .iter()
+            .chain(&["member"])
+            .map(|role| (*role).to_owned())
+            .collect(),
+    );
+    let answer = runtime.dispatch(&request, Some(&actor));
+    if answer.status == 404 {
+        return Ok((Vec::new(), None));
+    }
+    let page: Value = serde_json::from_str(&answer.body)?;
+    let entries = page["entries"]
+        .as_array()
+        .ok_or_else(|| format!("{asked}: {page}"))?;
+    let next = page["nextCursor"].as_str().map(str::to_owned);
+    Ok((entries.clone(), next))
+}
+
+fn place_of(entry: &Value) -> impl Ord + use<> {
+    let text = |name: &str| entry[name].as_str().unwrap_or_default().to_owned();
+    let commit = entry.pointer("/change/commit").and_then(Value::as_u64);
+    (
+        std::cmp::Reverse(text("day")),
+        commit.is_none(),
+        std::cmp::Reverse(commit),
+        text("objectType"),
+        text("id"),
+    )
+}
+
+fn each_page(
+    runtime: &CellRuntime<NativeEngine>,
+    reader: (&str, &[&str]),
+    asked: &str,
+    limit: usize,
+) -> Result<Vec<Value>, Failure> {
+    let (mut joined, mut next) = (Vec::new(), Some(String::new()));
+    while let Some(cursor) = next {
+        let asked = format!("{asked}&limit={limit}{cursor}");
+        let (entries, more) = listed(runtime, reader, &asked)?;
+        assert!(more.is_none() || entries.len() == limit);
+        joined.extend(entries);
+        next = more.map(|cursor| format!("&cursor={cursor}"));
+    }
+    Ok(joined)
+}
+
+struct Asked {
+    limit: usize,
+    bounds: [Option<u64>; 2],
+    by: &'static str,
+    damaged: Option<(usize, u64)>,
+}
+
+fn linked(present: bool) -> LinkChange {
+    let ((object_type, source), (target_type, target)) = LINKED;
+    let (object_type, source) = (object_type.to_owned(), source.to_owned());
+    let (link, target) = ("card".to_owned(), target.to_owned());
+    let target_type = Some(target_type.to_owned());
+    if present {
+        LinkChange::Add {
+            object_type,
+            link,
+            source,
+            target,
+            values: BTreeMap::new(),
+            target_type,
+        }
+    } else {
+        LinkChange::Remove {
+            object_type,
+            link,
+            source,
+            target,
+            target_type,
+        }
+    }
+}
+
+fn reads_a_marking(stored: &Path, batch: &CommitBatch) -> Result<bool, Failure> {
+    let store = kept(stored)?;
+    let reader = store.read();
+    let marked = |(object_type, id): (&str, &str), whole: bool| -> Result<bool, Failure> {
+        let version = reader.version(MAIN_WORLD, object_type, id)?;
+        if version == 0 {
+            return Ok(false);
+        }
+        for version in [None, Some(version)] {
+            let (fields, own) = reader
+                .field_and_occurrence_markings(MAIN_WORLD, object_type, id, version)?
+                .ok_or("no saved version")?;
+            if !own.is_empty()
+                || whole && version.is_none() && fields.values().any(|labels| !labels.is_empty())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let written: Vec<_> = batch.writes.iter().map(FactWriteRow::target).collect();
+    let acts = written
+        .iter()
+        .any(|(object_type, _)| *object_type == norn_kernel::ACTION_CALL_TYPE);
+    for end in [LINKED.0, LINKED.1] {
+        if marked(end, false)? {
+            return Ok(true);
+        }
+    }
+    for record in written {
+        if acts && marked(record, true)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn link_is_open(stored: &Path, batch: &mut CommitBatch, present: bool) -> Result<bool, Failure> {
+    batch.links = vec![linked(present)];
+    if !reads_a_marking(stored, batch)? {
+        return Ok(true);
+    }
+    let refused = commit_owned(kept(stored)?, batch)
+        .err()
+        .ok_or("a link was saved from marked data")?
+        .to_string();
+    assert!(refused.ends_with(": ClassifiedLinkMutation"), "{refused}");
+    batch.links.clear();
+    Ok(false)
+}
+
+fn mark_the_action(stored: &Path, batch: &CommitBatch, label: &str) -> Result<(), Failure> {
+    let call = norn_kernel::ACTION_CALL_TYPE;
+    let mut written = batch.writes.iter().map(FactWriteRow::target);
+    let Some((_, key)) = written.find(|(object_type, _)| *object_type == call) else {
+        return Ok(());
+    };
+    let labels = || -> Result<BTreeSet<String>, Failure> {
+        let store = kept(stored)?;
+        let found = store
+            .read()
+            .fact_occurrence_markings(MAIN_WORLD, call, key, Some(1))?;
+        Ok(found.ok_or("the action is not saved")?)
+    };
+    let mut held = labels()?;
+    let first = i64::from(held.is_empty());
+    held.insert(label.to_owned());
+    let all = json!(held).to_string();
+    let engine = NativeEngine::open(stored, StoreOptions::default())?;
+    for (sql, value) in [
+        (
+            "INSERT OR IGNORE INTO _norn_marking_subject (world, object_type, id) SELECT world, object_type, id FROM _norn_marking_snapshot WHERE object_type=?1 AND id=?2 AND is_current=1 AND ?3<>''",
+            all.as_str().into(),
+        ),
+        (
+            "INSERT INTO _norn_marking_current (world, object_type, subject, property, version, markings) SELECT s.world, s.object_type, m.subject, '', s.version, ?3 FROM _norn_marking_snapshot AS s JOIN _norn_marking_subject AS m ON m.world=s.world AND m.object_type=s.object_type AND m.id=s.id WHERE s.object_type=?1 AND s.id=?2 AND s.is_current=1 ON CONFLICT (world, object_type, subject, property) DO UPDATE SET markings=excluded.markings",
+            all.as_str().into(),
+        ),
+        (
+            "INSERT INTO _norn_marking_version (world, object_type, subject, property, version, markings) SELECT s.world, s.object_type, m.subject, '', s.version, ?3 FROM _norn_marking_snapshot AS s JOIN _norn_marking_subject AS m ON m.world=s.world AND m.object_type=s.object_type AND m.id=s.id WHERE s.object_type=?1 AND s.id=?2 AND s.is_current=0 ON CONFLICT (world, object_type, subject, property, version) DO UPDATE SET markings=excluded.markings",
+            all.as_str().into(),
+        ),
+        (
+            "UPDATE _norn_marking_snapshot SET nonempty_slots=nonempty_slots+?3 WHERE object_type=?1 AND id=?2",
+            first.into(),
+        ),
+    ] {
+        engine.execute(sql, &[call.into(), key.into(), value])?;
+    }
+    assert_eq!(labels()?, held);
+    Ok(())
+}
+
+type Records = BTreeSet<(&'static str, &'static str)>;
+
+struct Lived {
+    open: Records,
+    removed: Records,
+    saved: Records,
+    plain: Records,
+    marked: Option<Place>,
+    beside: BTreeMap<u64, Beside>,
+}
+
+fn lived(stored: &Path, steps: &[(u64, Step)], labelled: bool) -> Result<Lived, Failure> {
+    drop(opened(stored, &with_gold(documents(None)?)?)?);
+    let mut time = DEFAULT_LOCAL_CLOCK_MS;
+    let (mut open, mut removed, mut marked) = (BTreeSet::new(), BTreeSet::new(), None);
+    let (mut saved, mut plain) = (BTreeSet::new(), BTreeSet::new());
+    let (mut joined, mut told) = (false, BTreeMap::new());
+    for (days, step) in steps {
+        time = time
+            .saturating_add(days.saturating_mul(DAY_MS))
+            .saturating_add(1);
+        let mut beside = Beside::default();
+        let commits: Vec<Vec<FactWriteRow>> = match step {
+            Step::Save(rows, by, others) => {
+                beside = *others;
+                let rows: BTreeMap<usize, FactWriteRow> = rows
+                    .iter()
+                    .filter(|(at, ..)| !removed.contains(&RECORDS[*at]))
+                    .map(|(at, label, cost)| (*at, row(*at, *label, *cost)))
+                    .collect();
+                let first = rows.keys().next().copied();
+                let mut rows: Vec<FactWriteRow> = rows.into_values().collect();
+                if let (Some(by), Some(first)) = (by, first) {
+                    rows.push(call(by, first, time)?);
+                }
+                vec![rows]
+            }
+            Step::Rewrite(at, _) if removed.contains(&RECORDS[*at]) => continue,
+            Step::Rewrite(at, times) => (0..*times)
+                .map(|time| vec![row(*at, u8::from(time % 2 == 0), Some(1))])
+                .collect(),
+            Step::Remove(at) if joined && [LINKED.0, LINKED.1].contains(&RECORDS[*at]) => continue,
+            Step::Remove(at) => {
+                let (object_type, id) = RECORDS[*at];
+                let store = kept(stored)?;
+                let found = store.read().object(MAIN_WORLD, object_type, id)?;
+                if found.is_none() {
+                    continue;
+                }
+                removed.insert(RECORDS[*at]);
+                vec![vec![FactWriteRow::Delete {
+                    object_type: object_type.to_owned(),
+                    key: id.to_owned(),
+                }]]
+            }
+            Step::Release(at) => {
+                if release(stored, *at)? {
+                    open.insert(RECORDS[*at]);
+                }
+                continue;
+            }
+            Step::Mark(_) if marked.is_some() => continue,
+            Step::Mark(place) => {
+                drop(opened(stored, &with_gold(documents(Some(*place))?)?)?);
+                time = time.saturating_add(5_000);
+                marked = Some(*place);
+                continue;
+            }
+        };
+        let mut store = kept(stored)?;
+        for rows in commits.into_iter().filter(|rows| !rows.is_empty()) {
+            open.retain(|record| rows.iter().all(|row| row.target() != *record));
+            beside.link &= [LINKED.0, LINKED.1]
+                .iter()
+                .all(|end| saved.contains(end) && !removed.contains(end));
+            let mut written = RECORDS.to_vec();
+            written.retain(|record| rows.iter().any(|row| row.target() == *record));
+            let unmarked = marked.is_none()
+                && written.iter().all(|record| {
+                    record.0 == NOTE && (plain.contains(record) || !saved.contains(record))
+                });
+            for record in written {
+                saved.insert(record);
+                if unmarked {
+                    plain.insert(record);
+                } else {
+                    plain.remove(&record);
+                }
+            }
+            time = time.saturating_add(1);
+            let mut batch = writes(demo_scope().key(), time, rows);
+            beside.link = beside.link && link_is_open(stored, &mut batch, !joined)?;
+            joined ^= beside.link;
+            told.insert(time, beside);
+            (store, _) = commit_owned(store, &batch)?;
+            if let Some(label) = beside.label.filter(|_label| labelled) {
+                mark_the_action(stored, &batch, label)?;
+            }
+        }
+    }
+    Ok(Lived {
+        open,
+        removed,
+        saved,
+        plain,
+        marked,
+        beside: told,
+    })
+}
+
+fn feeds_agree(steps: &[(u64, Step)], asked: &Asked) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("feed.sqlite");
+    let Lived {
+        open,
+        removed,
+        saved,
+        plain,
+        marked,
+        ..
+    } = lived(&stored, steps, true)?;
+    let runtime = opened(&stored, &[])?;
+    let within: String = ["from", "to"]
+        .iter()
+        .zip(asked.bounds)
+        .filter_map(|(name, at)| {
+            let at = DEFAULT_LOCAL_CLOCK_MS.saturating_add(at?);
+            Some(format!("&{name}={at}"))
+        })
+        .collect();
+    let shape = |entry: &Value| {
+        let named = ["day", "objectType", "id", "changedProperties"].map(|name| &entry[name]);
+        json!([named, entry.pointer("/change/commit")])
+    };
+    let mut whole = Vec::new();
+    for reader in READERS {
+        for only in [None, Some(CARD), Some(GOLD), Some(NOTE), Some(SCAN)] {
+            let mut single = Vec::new();
+            for (object_type, id) in RECORDS {
+                if only.is_none_or(|only| only == object_type) {
+                    let own = format!("{within}{}&objectType={object_type}&id={id}", asked.by);
+                    single.extend(each_page(&runtime, reader, &own, 100)?);
+                }
+            }
+            single.sort_by_cached_key(place_of);
+            if only.is_none() && asked.by.is_empty() && asked.bounds == [None; 2] {
+                let found: BTreeSet<(&str, &str)> = single
+                    .iter()
+                    .filter_map(|entry| {
+                        Some((entry["objectType"].as_str()?, entry["id"].as_str()?))
+                    })
+                    .collect();
+                assert!(found.iter().all(|(object_type, _id)| *object_type != SCAN));
+                if !matches!(marked, Some(Place::Type | Place::Interface)) {
+                    let mut wanted = plain.difference(&removed);
+                    assert!(
+                        wanted.all(|record| found.contains(record)),
+                        "{reader:?} {found:?}"
+                    );
+                }
+                if reader.0 == "reviewer" {
+                    let left = saved.difference(&removed).copied();
+                    assert_eq!(found, left.filter(|record| record.0 != SCAN).collect());
+                }
+            }
+            if reader.0 == "clerk" && marked.is_none() && only.is_none() {
+                for (object_type, id) in &open {
+                    let mut own = single
+                        .iter()
+                        .filter(|entry| entry["objectType"] == *object_type && entry["id"] == *id);
+                    assert!(own.all(|entry| entry["change"].is_object()));
+                }
+            }
+            let only = only.map_or_else(String::new, |only| format!("&objectType={only}"));
+            let feed = format!("{within}{}{only}", asked.by);
+            let joined = each_page(&runtime, reader, &feed, asked.limit)?;
+            assert_eq!(joined, single, "{reader:?}{feed}");
+            whole.push((reader, feed, joined));
+        }
+    }
+    if let Some(damaged) = asked.damaged.filter(|_damaged| asked.by.is_empty()) {
+        damage(&stored, damaged)?;
+        let (object_type, id) = RECORDS[damaged.0];
+        let hurt = |entry: &&Value| entry["objectType"] == object_type && entry["id"] == id;
+        for (reader, feed, before) in whole {
+            let after = each_page(&runtime, reader, &feed, asked.limit)?;
+            let others = |entries: &[Value]| -> Vec<Value> {
+                let others = entries.iter().filter(|entry| !hurt(entry));
+                others.map(shape).collect()
+            };
+            assert_eq!(others(&after), others(&before), "{reader:?}{feed}");
+            let known: Vec<Value> = before.iter().filter(hurt).map(shape).collect();
+            let mut left = after.iter().filter(hurt).map(shape);
+            assert!(left.all(|entry| known.contains(&entry)), "{reader:?}{feed}");
+        }
+    }
+    Ok(())
+}
+
+#[hegel::test(crate::hegel_cases(48))]
+fn the_feed_is_the_feeds_of_its_records_put_together(tc: hegel::TestCase) {
+    let steps: Vec<(u64, Step)> = (0..tc.draw(crate::ints(2_usize, 9)))
+        .map(|_| (tc.draw(crate::ints(0_u64, 1)), step(&tc)))
+        .collect();
+    let bounds = [(); 2].map(|()| {
+        let bounded = tc.draw(crate::ints(0_u8, 3)) == 0;
+        bounded.then(|| tc.draw(crate::ints(0_u64, DAY_MS.saturating_mul(6))))
+    });
+    let asked = Asked {
+        limit: tc.draw(crate::ints(1_usize, 5)),
+        bounds,
+        by: tc.draw(gs::sampled_from(vec![
+            "",
+            "",
+            "&actor=kim",
+            "&actionId=sample.lee",
+        ])),
+        damaged: tc.draw(gs::booleans()).then(|| {
+            let at = tc.draw(crate::ints(0_usize, RECORDS.len().saturating_sub(1)));
+            (at, tc.draw(crate::ints(1_u64, 4)))
+        }),
+    };
+    assert_eq!(
+        feeds_agree(&steps, &asked).map_err(|error| error.to_string()),
+        Ok(()),
+        "{steps:?}"
+    );
+}
+
+fn unnamed(entry: &Value, beside: &BTreeMap<u64, Beside>, reader: &str) -> Result<bool, Failure> {
+    let Some(at) = entry.pointer("/change/at").and_then(Value::as_u64) else {
+        return Ok(false);
+    };
+    let beside = beside.get(&at).ok_or("never saved")?;
+    let sees = match reader {
+        "reviewer" => beside.label.is_some(),
+        "holder" => beside.label == Some(FIRST),
+        _ => false,
+    };
+    let hidden = beside.label.is_some() && !sees;
+    Ok(hidden && (reader != "auditor" || beside.link))
+}
+
+fn only_hidden_names_are_missing(
+    (steps, opening): (&[(u64, Step)], bool),
+    limit: usize,
+) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let [plain, labelled] = ["plain", "labelled"].map(|name| directory.path().join(name));
+    let beside = lived(&plain, steps, false)?.beside;
+    let both = |save: &Beside| save.link && save.label.is_some();
+    assert!(!opening || beside.values().any(both), "no marked link");
+    drop(lived(&labelled, steps, true)?);
+    let (plain, labelled) = (opened(&plain, &[])?, opened(&labelled, &[])?);
+    for reader in READERS {
+        for by in ["", "&actor=kim", "&actionId=sample.lee"] {
+            let mut expected = Vec::new();
+            for mut entry in each_page(&plain, reader, by, limit)? {
+                if unnamed(&entry, &beside, reader.0)? {
+                    if !by.is_empty() {
+                        continue;
+                    }
+                    let change = &mut entry["change"];
+                    if change["attribution"] == "recorded" {
+                        change["attribution"] = json!("unclear");
+                        change["actions"] = json!([]);
+                    }
+                }
+                expected.push(entry);
+            }
+            let found = each_page(&labelled, reader, by, limit)?;
+            assert_eq!(found, expected, "{reader:?}{by}");
+        }
+    }
+    Ok(())
+}
+
+#[hegel::test(crate::hegel_cases(48))]
+fn a_marked_action_record_hides_only_its_name_from_those_it_is_closed_to(tc: hegel::TestCase) {
+    let mut steps = Vec::new();
+    let opening = tc.draw(crate::ints(0_u8, 3)) > 0;
+    if opening {
+        let end = |record: (&str, &str)| {
+            let at = RECORDS.iter().position(|known| *known == record);
+            (at.unwrap_or_default(), tc.draw(crate::ints(0_u8, 2)), None)
+        };
+        let beside = Beside {
+            label: Some(tc.draw(gs::sampled_from(vec![FIRST, SECOND]))),
+            link: true,
+        };
+        let by = tc.draw(gs::sampled_from(vec!["kim", "lee"]));
+        let ends = vec![end(LINKED.0), end(LINKED.1)];
+        steps.push((0, Step::Save(ends, None, Beside::default())));
+        steps.push((0, Step::Save(vec![end(LINKED.0)], Some(by), beside)));
+    }
+    for _ in 0..tc.draw(crate::ints(2_usize, 7)) {
+        steps.push((tc.draw(crate::ints(0_u64, 1)), step(&tc)));
+    }
+    let limit = tc.draw(crate::ints(1_usize, 5));
+    assert_eq!(
+        only_hidden_names_are_missing((&steps, opening), limit).map_err(|error| error.to_string()),
+        Ok(()),
+        "{limit} {steps:?}"
+    );
+}
+
+fn a_failed_read_closes_one_entry(steps: &[(u64, Step)]) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("feed.sqlite");
+    drop(lived(&stored, steps, true)?);
+    let reader = READERS[2];
+    let (whole, _) = listed(&opened(&stored, &[])?, reader, "&limit=100")?;
+    let mut closed = BTreeSet::new();
+    for step in 0..1_000 {
+        let (runtime, faults) = faulty(&stored)?;
+        faults.action_markings.set(Some(step));
+        let found = listed(&runtime, reader, "&limit=100");
+        if faults.action_markings.take().is_some() {
+            assert_eq!(found?.0, whole);
+            assert!(!closed.is_empty(), "no answer was closed");
+            return Ok(());
+        }
+        let Ok((found, _)) = found else { continue };
+        if found.is_empty() {
+            continue;
+        }
+        assert_eq!(found.len(), whole.len());
+        let mut changed = Vec::new();
+        for (at, (found, whole)) in found.iter().zip(&whole).enumerate() {
+            if found != whole {
+                let mut expected = whole.clone();
+                assert_eq!(expected["change"]["attribution"], "recorded");
+                expected["change"]["attribution"] = json!("unclear");
+                expected["change"]["actions"] = json!([]);
+                assert_eq!(*found, expected);
+                changed.push(at);
+            }
+        }
+        assert!(changed.len() < 2, "{step}: {changed:?}");
+        closed.extend(changed);
+    }
+    Err("more than 1,000 reads".into())
+}
+
+#[hegel::test(crate::hegel_cases(16))]
+fn a_failed_read_of_an_action_record_is_not_remembered(tc: hegel::TestCase) {
+    let steps: Vec<(u64, Step)> = (0..tc.draw(crate::ints(1_usize, 3)))
+        .map(|_| {
+            let first = tc.draw(crate::ints(0_usize, 4));
+            let more = tc.draw(crate::ints(1_usize, 2));
+            let rows = (first..=first.saturating_add(more))
+                .map(|at| (at, tc.draw(crate::ints(0_u8, 2)), Some(1)))
+                .collect();
+            let beside = Beside {
+                label: tc.draw(gs::sampled_from(vec![None, Some(FIRST), Some(SECOND)])),
+                link: false,
+            };
+            let by = tc.draw(gs::sampled_from(vec!["kim", "lee"]));
+            let days = tc.draw(crate::ints(0_u64, 1));
+            (days, Step::Save(rows, Some(by), beside))
+        })
+        .collect();
+    assert_eq!(
+        a_failed_read_closes_one_entry(&steps).map_err(|error| error.to_string()),
+        Ok(()),
+        "{steps:?}"
+    );
 }
