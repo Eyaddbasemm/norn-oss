@@ -13,6 +13,7 @@ use std::sync::Arc;
 use http::StatusCode;
 use norn_cell::engine::SqlEngine;
 use norn_cell::{CellError, InstalledDefinitionInput, InstalledDefinitionSet, Model};
+use norn_checker::v2_ext::value_flows::MarkedPlace;
 use norn_ir::{ArtifactEnvelope, RuntimeValue};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -40,6 +41,7 @@ pub mod codes {
     pub const MARKING_ON_SAVED_RECORDS: &str = "defs.marking_on_saved_records";
     pub const MARKING_DROPPED: &str = "defs.marking_dropped";
     pub const MARKING_ON_LINKED_RECORDS: &str = "defs.marking_on_linked_records";
+    pub const MARKING_ON_COPIED_VALUES: &str = "defs.marking_on_copied_values";
 }
 
 fn submitted_artifacts_schema() -> utoipa::openapi::schema::Array {
@@ -385,12 +387,192 @@ fn admission_diagnostics(accepted: &Accepted<'_>) -> Result<Vec<RefusalDiagnosti
     Ok(diagnostics)
 }
 
-fn marking_advice(changes: &norn_cell::MarkingChanges) -> Vec<RefusalDiagnostic> {
-    let warning = |code: &str, message: String| RefusalDiagnostic {
+fn warning(code: &str, message: String) -> RefusalDiagnostic {
+    RefusalDiagnostic {
         severity: "warning".to_owned(),
         span: None,
         ..RefusalDiagnostic::error(code, message, "")
+    }
+}
+
+type Reasons<'a, T> = BTreeMap<&'a str, BTreeSet<T>>;
+
+#[derive(Default)]
+struct ReachedType<'a> {
+    copied: Reasons<'a, String>,
+    allowed: Reasons<'a, &'a str>,
+}
+
+fn grouped<T: Ord + AsRef<str>>(fields: &Reasons<'_, T>) -> Vec<(String, String)> {
+    let mut groups: BTreeMap<&BTreeSet<T>, Vec<&str>> = BTreeMap::new();
+    for (field, reasons) in fields {
+        groups.entry(reasons).or_default().push(field);
+    }
+    groups
+        .into_iter()
+        .map(|(reasons, fields)| {
+            let reasons: Vec<&str> = reasons.iter().map(AsRef::as_ref).collect();
+            (fields.join(", "), reasons.join(", "))
+        })
+        .collect()
+}
+
+impl ReachedType<'_> {
+    fn told(&self, object_type: &str) -> String {
+        let copied: Vec<String> = grouped(&self.copied)
+            .into_iter()
+            .map(|(fields, sources)| format!("{fields} from {sources}"))
+            .collect();
+        let allowed: Vec<String> = grouped(&self.allowed)
+            .into_iter()
+            .map(|(fields, markings)| format!("{fields} ({markings})"))
+            .collect();
+        let mut told = Vec::new();
+        if !copied.is_empty() {
+            told.push(format!(
+                "{object_type} may hold values copied from, calculated from or compared with values this marks: {}. State the marking on these fields too if they need it",
+                copied.join("; ")
+            ));
+        }
+        if !allowed.is_empty() {
+            let these = if told.is_empty() {
+                format!("{object_type}: these")
+            } else {
+                "These".to_owned()
+            };
+            told.push(format!(
+                "{these} fields were saved only if a rule on the marked values allowed it, so they can still tell something about them: {}",
+                allowed.join("; ")
+            ));
+        }
+        told.join(". ")
+    }
+}
+
+fn field_of(place: &MarkedPlace) -> &str {
+    place.property.as_deref().unwrap_or("the whole record")
+}
+
+const MOST_RANGES_TOLD: usize = 20;
+
+fn version_ranges(versions: &BTreeSet<u64>) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for version in versions {
+        match ranges.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(*version) => *last = *version,
+            _ => ranges.push((*version, *version)),
+        }
+    }
+    ranges
+}
+
+fn told_versions(versions: &BTreeSet<u64>) -> Vec<String> {
+    let ranges = version_ranges(versions);
+    let mut told: Vec<String> = ranges
+        .iter()
+        .take(MOST_RANGES_TOLD)
+        .map(|(first, last)| {
+            if first == last {
+                format!("definitions version {first}")
+            } else {
+                format!("definitions versions {first} to {last}")
+            }
+        })
+        .collect();
+    if let Some((next, _)) = ranges.get(MOST_RANGES_TOLD) {
+        let more = versions.range(*next..).count();
+        let versions = if more == 1 { "version" } else { "versions" };
+        told.push(format!("{more} more definitions {versions}"));
+    }
+    told
+}
+
+fn copy_advice(copied: &norn_cell::CopiedMarkings) -> Vec<RefusalDiagnostic> {
+    let mut types: BTreeMap<&str, ReachedType<'_>> = BTreeMap::new();
+    let mut named = BTreeSet::new();
+    for found in &copied.fields.copied {
+        named.insert((&found.to, &found.marking));
+        let reached = types.entry(&found.to.object_type).or_default();
+        let sources = reached.copied.entry(field_of(&found.to)).or_default();
+        sources.insert(format!("{} ({})", found.from, found.marking.as_str()));
+    }
+    for found in &copied.fields.allowed {
+        if named.contains(&(&found.to, &found.marking)) {
+            continue;
+        }
+        let reached = types.entry(&found.to.object_type).or_default();
+        let markings = reached.allowed.entry(field_of(&found.to)).or_default();
+        markings.insert(found.marking.as_str());
+    }
+    let versions = told_versions(&copied.unread_versions);
+    let origin = copied
+        .unread_origin
+        .then(|| "the definitions the cell was created with".to_owned());
+    let unread: Vec<String> = copied
+        .unread
+        .iter()
+        .cloned()
+        .chain(versions)
+        .chain(origin)
+        .collect();
+    let mut told: Vec<String> = types
+        .iter()
+        .map(|(object_type, reached)| reached.told(object_type))
+        .collect();
+    if !told.is_empty() {
+        told.push(
+            "the list of fields that may hold or tell something about the values this marks comes from the actions installed now and earlier. It names fields only. It leaves out fields that a rule only read, conditions that only decided whether an action could run, and copies that a person typed, unless a rule compared them with a saved value, and copies that a connector made or that were written without an action"
+                .to_owned(),
+        );
+    }
+    if !unread.is_empty() {
+        told.push(format!(
+            "these could not be checked for copies of the values this marks: {}",
+            unread.join(", ")
+        ));
+    }
+    told.into_iter()
+        .map(|message| warning(codes::MARKING_ON_COPIED_VALUES, message))
+        .collect()
+}
+
+fn walked_flows<E: SqlEngine>(
+    host: &DevHost<E>,
+    active: u64,
+    without_markings: &[u64],
+) -> Result<norn_cell::FlowWalk, Refusal> {
+    let walk = host.cell()?.owner().flow_walk(active);
+    let mut walk = walk.map_err(preflight_refusal)?;
+    while let Some(version) = walk.next_version() {
+        host.let_waiting_requests_in();
+        let with_markings = without_markings.contains(&version);
+        let found = host.cell()?.owner().earlier_set(version, with_markings);
+        walk.add(version, found);
+    }
+    Ok(walk)
+}
+
+fn copied_values<E: SqlEngine>(
+    host: &DevHost<E>,
+    active: &InstalledDefinitionSet,
+    walked: Option<norn_cell::FlowWalk>,
+    (candidate, marked): (&Model, &norn_cell::NewlyMarked),
+) -> Result<norn_cell::CopiedMarkings, Refusal> {
+    let walk = match walked {
+        Some(walk) => walk,
+        None => walked_flows(host, active.version, &[])?,
     };
+    let copied = walk.answer(candidate, marked).map_err(preflight_refusal)?;
+    let cell = host.cell()?;
+    let store = cell.owner();
+    store
+        .check_active(active.version, active.commit_seq)
+        .and_then(|()| store.keep_flows(walk))
+        .map_err(preflight_refusal)?;
+    Ok(copied)
+}
+
+fn marking_advice(changes: &norn_cell::MarkingChanges) -> Vec<RefusalDiagnostic> {
     let mut found = Vec::new();
     if !changes.marked_after_saving.is_empty() {
         let types: Vec<&str> = changes
@@ -554,10 +736,21 @@ fn prepare_change<E: SqlEngine>(
     if let Some(at) = as_of {
         input.installed_at = at;
     }
-    read_earlier_definitions(host, accepted)?;
-    let (model, unchanged, new_object_types, next_version, checked_objects, disclosure_catalog) = {
+    let walked = read_earlier_definitions(host, accepted, active.version)?;
+    let (
+        model,
+        unchanged,
+        new_object_types,
+        next_version,
+        checked_objects,
+        disclosure_catalog,
+        marked,
+    ) = {
         let cell = host.cell()?;
         let store = cell.owner();
+        store
+            .check_active(active.version, active.commit_seq)
+            .map_err(preflight_refusal)?;
         let disclosure_catalog =
             disclosure::disclosure_catalog(store, &host.scope().as_scope_ref(), accepted, &same)?;
         kernel_set::check_retained_disclosure(store, disclosure_catalog.as_ref())?;
@@ -572,10 +765,15 @@ fn prepare_change<E: SqlEngine>(
         } else {
             preflight_version(store, &model, &input, active.version)?
         };
-        if !unchanged {
+        let marked = if unchanged {
+            None
+        } else {
             let changes = store.marking_changes(&model).map_err(preflight_refusal)?;
             diagnostics.extend(marking_advice(&changes));
-        }
+            store
+                .newly_marked(&model, &changes.marked_after_saving)
+                .map_err(preflight_refusal)?
+        };
         let new_object_types = unserved_object_types(store.model(), &model);
         (
             model,
@@ -584,9 +782,14 @@ fn prepare_change<E: SqlEngine>(
             next_version,
             checked,
             disclosure_catalog,
+            marked,
         )
     };
     check_upgrade(accepted, approval)?;
+    if let Some(marked) = &marked {
+        let copied = copied_values(host, &active, walked, (&model, marked))?;
+        diagnostics.extend(copy_advice(&copied));
+    }
     if let Some(approval) = approval {
         input.diff = serde_json::json!({
             "approvedLawChanges": approval.ids,
@@ -618,13 +821,14 @@ fn prepare_change<E: SqlEngine>(
 fn read_earlier_definitions<E: SqlEngine>(
     host: &DevHost<E>,
     accepted: &Accepted<'_>,
-) -> Result<(), Refusal> {
+    active: u64,
+) -> Result<Option<norn_cell::FlowWalk>, Refusal> {
     let served = {
         let cell = host.cell()?;
         accepted.served(serves_actions(cell.owner().model()))
     };
     let Ok(candidate) = served else {
-        return Ok(());
+        return Ok(None);
     };
     let mut goal = None;
     loop {
@@ -637,14 +841,22 @@ fn read_earlier_definitions<E: SqlEngine>(
     }
     let unread = host.cell()?.owner().unread_definitions(&candidate);
     let unread = unread.unwrap_or_default();
-    for version in unread {
+    let mut walked = None;
+    if !unread.is_empty() {
+        let marks = host.cell()?.owner().marks_saved_values(&candidate);
+        if marks.is_ok_and(|marks| marks) {
+            walked = Some(walked_flows(host, active, &unread)?);
+        }
+    }
+    let unread = host.cell()?.owner().unread_definitions(&candidate);
+    for version in unread.unwrap_or_default() {
         host.let_waiting_requests_in();
         let read = host.cell()?.owner().read_definitions_ahead(version);
         if !read.is_ok_and(|more| more) {
             break;
         }
     }
-    Ok(())
+    Ok(walked)
 }
 
 fn active_set<E: SqlEngine>(host: &DevHost<E>) -> Result<InstalledDefinitionSet, Refusal> {
@@ -866,7 +1078,12 @@ impl DefinitionInstall<'_> {
             self.model.clone(),
             self.input,
             expected,
-            |store| kernel_set::check_retained_disclosure(store, self.disclosure_catalog),
+            |store| {
+                store
+                    .check_active(active.version, active.commit_seq)
+                    .map_err(preflight_refusal)?;
+                kernel_set::check_retained_disclosure(store, self.disclosure_catalog)
+            },
             self.snapshot,
         )
         .map(Some)
@@ -951,6 +1168,69 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    #[test]
+    fn version_ranges_hold_each_version_once() {
+        use super::{MOST_RANGES_TOLD, told_versions, version_ranges};
+        use std::collections::BTreeSet;
+        for chosen in 0_u32..256 {
+            let versions: BTreeSet<u64> = (0_u32..8)
+                .filter(|version| chosen.wrapping_shr(*version) & 1 == 1)
+                .map(u64::from)
+                .collect();
+            let ranges = version_ranges(&versions);
+            let held = ranges.iter().flat_map(|(first, last)| *first..=*last);
+            assert!(held.eq(versions.iter().copied()), "{ranges:?}");
+            let apart = ranges
+                .windows(2)
+                .all(|pair| pair[0].1.saturating_add(1) < pair[1].0);
+            assert!(apart, "{ranges:?}");
+            assert_eq!(told_versions(&versions).len(), ranges.len());
+        }
+        let most = MOST_RANGES_TOLD.saturating_add(3);
+        let scattered: BTreeSet<u64> = (0..).step_by(2).take(most).collect();
+        let told = told_versions(&scattered);
+        let (last, shown) = told.split_last().expect("versions were told");
+        assert_eq!(shown.len(), MOST_RANGES_TOLD);
+        assert_eq!(last, "3 more definitions versions");
+    }
+
+    #[test]
+    fn each_marking_of_a_field_is_in_one_of_the_two_lists() {
+        use super::{ReachedType, copy_advice};
+        use norn_checker::v2_ext::value_flows::{CopiedMarking, MarkedPlace};
+        assert_eq!(ReachedType::default().told("demo.Count"), "");
+        let markings = ["demo.first", "demo.second"];
+        let choices: [&[&str]; 4] = [&[], &["demo.first"], &["demo.second"], &markings];
+        let reached = |chosen: &[&str]| -> Vec<CopiedMarking> {
+            chosen
+                .iter()
+                .map(|marking| CopiedMarking {
+                    to: MarkedPlace::field("demo.Count", "status"),
+                    from: MarkedPlace::field("demo.Stock", "held"),
+                    marking: norn_ir::MarkingId((*marking).to_owned()),
+                })
+                .collect()
+        };
+        for copied in choices {
+            for allowed in choices {
+                let mut given = norn_cell::CopiedMarkings::default();
+                given.fields.copied.extend(reached(copied));
+                given.fields.allowed.extend(reached(allowed));
+                let told = copy_advice(&given);
+                let text = told.first().map_or("", |found| found.message.as_str());
+                let (first, second) = text
+                    .split_once("fields were saved only")
+                    .unwrap_or((text, ""));
+                for marking in markings {
+                    let found = (first.contains(marking), second.contains(marking));
+                    let is_copied = copied.contains(&marking);
+                    let expected = (is_copied, !is_copied && allowed.contains(&marking));
+                    assert_eq!(found, expected, "{marking}: {text}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use norn_api::policy::LocalActor;
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::carried_markings::{Failure, filled, kept, opened};
 use crate::cell_fixture::{demo_scope, put_row, writes};
+use crate::later_markings::{Place, documents as marked_documents, without_target_marking};
 
 const RECORD: &str = r#"SELECT "hash", "record" FROM "_norn_export_journal""#;
 const SET: &str = r#"SELECT "version","receipt_sha256","canonical_set""#;
@@ -27,8 +28,15 @@ struct Reads {
     saved: usize,
 }
 
+struct Switch {
+    commit: i64,
+    stored: PathBuf,
+    sets: Vec<Vec<Value>>,
+}
+
 struct Counting {
     inner: NativeEngine,
+    switch: Rc<RefCell<Option<Switch>>>,
     reads: Rc<RefCell<Reads>>,
 }
 
@@ -44,6 +52,12 @@ impl SqlEngine for Counting {
         {
             let count = reads.records.entry(*commit).or_default();
             *count = count.saturating_add(1);
+            let mut switch = self.switch.borrow_mut();
+            let now = switch.take_if(|switch| switch.commit == *commit);
+            if let Some(switch) = now {
+                installed(&switch.stored, &switch.sets)
+                    .map_err(|error| CellError::Engine(error.to_string()))?;
+            }
         }
         if sql.starts_with(SET)
             && sql.contains(ONE)
@@ -66,9 +80,15 @@ impl SqlEngine for Counting {
 type Counted = (CellRuntime<Counting>, Rc<RefCell<Reads>>);
 
 fn counting(stored: &Path) -> Result<Counted, Failure> {
+    switching(stored, None)
+}
+
+fn switching(stored: &Path, switch: Option<Switch>) -> Result<Counted, Failure> {
     let reads = Rc::new(RefCell::new(Reads::default()));
+    let after_opening = Rc::new(RefCell::new(None));
     let engine = Counting {
         inner: NativeEngine::open(stored, StoreOptions::default())?,
+        switch: Rc::clone(&after_opening),
         reads: Rc::clone(&reads),
     };
     let packs = LocalCellPacks {
@@ -78,16 +98,16 @@ fn counting(stored: &Path) -> Result<Counted, Failure> {
     let runtime =
         CellRuntime::open_engine(engine, demo_scope(), DEFAULT_LOCAL_CLOCK_MS, &packs, None)
             .map_err(|error| format!("{error:?}"))?;
+    *after_opening.borrow_mut() = switch;
     Ok((runtime, reads))
 }
 
-fn asked(
-    (runtime, reads): &Counted,
+fn answered<E: SqlEngine>(
+    runtime: &CellRuntime<E>,
     verb: &str,
     artifacts: &[Value],
     version: Option<u64>,
-) -> Result<Reads, Failure> {
-    drop(reads.take());
+) -> (u16, String) {
     let request = HttpRequest {
         method: "POST".to_owned(),
         path: format!("/v1/cell/definitions:{verb}"),
@@ -97,10 +117,29 @@ fn asked(
     };
     let admin = LocalActor::new("admin@demo", vec!["admin".to_owned()]);
     let answer = runtime.dispatch(&request, Some(&admin));
-    if answer.status == 200 {
-        Ok(reads.take())
-    } else {
-        Err(format!("{verb} {}: {}", answer.status, answer.body).into())
+    (answer.status, answer.body)
+}
+
+fn asked(
+    cell: &Counted,
+    verb: &str,
+    artifacts: &[Value],
+    version: Option<u64>,
+) -> Result<Reads, Failure> {
+    let (reads, _body) = asked_and_told(cell, verb, artifacts, version)?;
+    Ok(reads)
+}
+
+fn asked_and_told(
+    cell: &Counted,
+    verb: &str,
+    artifacts: &[Value],
+    version: Option<u64>,
+) -> Result<(Reads, String), Failure> {
+    drop(cell.1.take());
+    match answered(&cell.0, verb, artifacts, version) {
+        (200, body) => Ok((cell.1.take(), body)),
+        (status, body) => Err(format!("{verb} {status}: {body}").into()),
     }
 }
 
@@ -320,5 +359,154 @@ fn a_plan_after_a_save_looks_at_the_new_records_only() -> Result<(), Failure> {
         looked_at.push(asked(&cell, "plan", &new, None)?.saved);
     }
     assert_eq!(looked_at, [7, 0, 1, 3]);
+    Ok(())
+}
+
+fn more(held: &[Value], number: usize) -> Result<Vec<Value>, Failure> {
+    let mut held = held.to_vec();
+    let carded = named(&held, "sample.Carded.entity")?;
+    let added = renamed(carded, "Carded", &format!("More{number}"))?;
+    held.push(added);
+    Ok(held)
+}
+
+fn commits(stored: &Path) -> Result<Vec<(i64, String)>, Failure> {
+    let store = kept(stored)?;
+    let versions = store.read().installed_definition_versions()?;
+    versions
+        .into_iter()
+        .map(|version| Ok((i64::try_from(version.commit_seq)?, version.canonical_set)))
+        .collect()
+}
+
+fn marking_after(versions: usize) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let mut held = documents()?;
+    without_target_marking(&mut held)?;
+    drop(opened(&stored, &held)?);
+    scans_saved(&stored, 10, 1)?;
+    let mut sets = Vec::new();
+    for number in 2..versions {
+        held = more(&held, number)?;
+        sets.push(held.clone());
+    }
+    installed(&stored, &sets)?;
+    let mut earlier = commits(&stored)?;
+    assert_eq!(earlier.len(), versions);
+    let _active = earlier.pop();
+
+    let mut marked = marked_documents(Some(Place::Field))?;
+    without_target_marking(&mut marked)?;
+    let unmarked = more(&held, versions)?;
+    let cell = counting(&stored)?;
+    let active = u64::try_from(versions)?;
+    let mut told = Vec::new();
+    for (verb, artifacts, version, expected) in [
+        ("plan", &unmarked, None, None),
+        ("plan", &marked, None, Some(1)),
+        ("plan", &marked, None, None),
+        ("apply", &marked, Some(active), None),
+        ("plan", &marked, None, None),
+    ] {
+        let (found, body) = asked_and_told(&cell, verb, artifacts, version)?;
+        for (commit, _) in &earlier {
+            let count = found.records.get(commit).copied();
+            assert_eq!(count, expected, "{versions} {verb} {commit}");
+        }
+        let body: Value = serde_json::from_str(&body)?;
+        told.push(body.get("diagnostics").cloned());
+    }
+    let first = told.get(1).ok_or("no first plan")?;
+    let text = json!(first).to_string();
+    let copied = "sample.Payment may hold values copied from, calculated from or compared with values this marks: allocated from sample.Scan.graph";
+    assert!(text.contains(copied), "{versions}: {text}");
+    assert_eq!(told.get(2), Some(first), "{versions}");
+    Ok(())
+}
+
+#[test]
+fn a_new_marking_reads_each_earlier_version_once() -> Result<(), Failure> {
+    for versions in [3, 10, 50] {
+        marking_after(versions)?;
+    }
+    Ok(())
+}
+
+fn changed_there_and_back(during_the_plan: bool, comes_back: bool) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let first = documents()?;
+    drop(opened(&stored, &first)?);
+    card_saved_and_removed(&stored)?;
+    scans_saved(&stored, 20, 1)?;
+    let other = if comes_back {
+        renamed(&first, r#""sample.Card""#, r#""sample.Note""#)?
+    } else {
+        more(&first, 1)?
+    };
+    installed(&stored, &[other.clone(), first.clone(), other.clone()])?;
+    let before = commits(&stored)?;
+    let marked = marked_documents(Some(Place::Field))?;
+    let (second, _) = before.get(1).ok_or("no second version")?;
+    let back = [first, other];
+    let (status, answer) = if during_the_plan {
+        let switch = Switch {
+            commit: *second,
+            stored: stored.clone(),
+            sets: back.to_vec(),
+        };
+        answered(&switching(&stored, Some(switch))?.0, "plan", &marked, None)
+    } else {
+        let _planned = asked(&counting(&stored)?, "plan", &marked, None)?;
+        installed(&stored, &back)?;
+        answered(&counting(&stored)?.0, "apply", &marked, Some(5))
+    };
+    let after = commits(&stored)?;
+    let given = format!("{during_the_plan} {comes_back}: {answer}");
+    assert_eq!(after.len(), 7, "{given}");
+    let active = |versions: &[(i64, String)]| versions.last().map(|(_, set)| set.clone());
+    assert_eq!(active(&after), active(&before), "{given}");
+    assert_eq!(status, 409, "{given}");
+    assert!(answer.contains("defs.stale"), "{given}");
+    Ok(())
+}
+
+#[test]
+fn definitions_changed_there_and_back_make_a_plan_stale() -> Result<(), Failure> {
+    for during_the_plan in [true, false] {
+        for comes_back in [true, false] {
+            changed_there_and_back(during_the_plan, comes_back)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_earlier_version_that_cannot_be_read_is_named() -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let first = documents()?;
+    drop(opened(&stored, &first)?);
+    scans_saved(&stored, 10, 1)?;
+    installed(&stored, &[more(&first, 1)?, more(&first, 2)?])?;
+    let versions = commits(&stored)?;
+    let (second, _) = versions.get(1).ok_or("no second version")?;
+    let marked = marked_documents(Some(Place::Field))?;
+    let runtime = opened(&stored, &[])?;
+    let text =
+        "these could not be checked for copies of the values this marks: definitions version 2";
+    for damaged in [false, true, true] {
+        if damaged {
+            let other = NativeEngine::open(&stored, StoreOptions::default())?;
+            other.execute(
+                r#"UPDATE "_norn_export_journal" SET "hash" = 'other' WHERE "commit_seq" = ?1"#,
+                &[SqlValue::Integer(*second)],
+            )?;
+        }
+        let (status, answer) = answered(&runtime, "plan", &marked, None);
+        assert_eq!(status, 200, "{damaged}: {answer}");
+        assert_eq!(answer.contains(text), damaged, "{damaged}: {answer}");
+    }
     Ok(())
 }
