@@ -229,7 +229,7 @@ pub fn unservable(detail: impl Into<String>) -> Refusal {
     }])
 }
 
-pub(crate) fn not_provisioned(error: CellError) -> Refusal {
+pub(crate) fn provisioning_refusal(error: CellError) -> Refusal {
     if matches!(error, CellError::SettingDatesUnreadable { .. }) {
         unservable(error.to_string())
     } else {
@@ -507,7 +507,7 @@ pub fn provision_cell<E: SqlEngine>(
             if matches!(error, CellError::IdempotencyConflict(_)) {
                 conflict()
             } else {
-                not_provisioned(error)
+                provisioning_refusal(error)
             }
         })?;
     let receipt = receipt(&store, base, ProvisionOutcome::Provisioned)?;

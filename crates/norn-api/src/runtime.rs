@@ -230,7 +230,7 @@ fn provision_fresh_store<E: SqlEngine>(
 ) -> Result<HostStore<E>, Refusal> {
     let (model, input) = prepare_base(seal, scope, base, clock_ms)?;
     HostStore::provision_definitions(engine, model, &input, &scope.key())
-        .map_err(crate::provision::not_provisioned)
+        .map_err(crate::provision::provisioning_refusal)
 }
 
 fn prepare_base(
