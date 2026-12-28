@@ -111,7 +111,7 @@ impl EarlierMarkings {
         };
     }
 
-    fn follow_file<E: SqlEngine>(&mut self, engine: &E) -> Result<(), CellError> {
+    pub(super) fn follow_file<E: SqlEngine>(&mut self, engine: &E) -> Result<(), CellError> {
         let file = engine.external_data_version()?;
         if self.file != file {
             self.forget(file);
@@ -268,13 +268,11 @@ pub(super) fn installed_in<E: SqlEngine>(
     Ok((commit_seq, install))
 }
 
-pub(super) fn keep_stated<E: SqlEngine>(
-    engine: &E,
+pub(super) fn keep_stated(
     (version, commit_seq): (u64, u64),
     install: &DefinitionInstallRecord,
     earlier: &RefCell<EarlierMarkings>,
 ) -> Result<(), CellError> {
-    earlier.borrow_mut().follow_file(engine)?;
     let known = {
         let earlier = earlier.borrow();
         earlier.full || earlier.versions.contains_key(&version)

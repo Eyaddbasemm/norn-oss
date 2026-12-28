@@ -222,10 +222,13 @@ impl<E: SqlEngine> HostStore<E> {
 
     pub fn earlier_set(&self, version: u64, with_markings: bool) -> Result<EarlierSet, CellError> {
         self.read().check_live()?;
+        if with_markings {
+            self.earlier_markings.borrow_mut().follow_file(&self.conn)?;
+        }
         let (commit_seq, install) = installed_in(&self.conn, version)?;
         if with_markings {
             let at = (version, commit_seq);
-            let _kept = keep_stated(&self.conn, at, &install, &self.earlier_markings);
+            let _kept = keep_stated(at, &install, &self.earlier_markings);
         }
         Ok(EarlierSet {
             commit_seq,
