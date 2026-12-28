@@ -99,7 +99,7 @@ impl<E: SqlEngine> HostReader<'_, E> {
                     continue;
                 }
                 let id: String = row.get(0)?;
-                let Some(record) = self.authoritative_object(world, object_type, &id)? else {
+                let Some(record) = self.object(world, object_type, &id)? else {
                     continue;
                 };
                 let of_type = crate::review_subjects::model_is_a(
