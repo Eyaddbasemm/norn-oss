@@ -1012,7 +1012,20 @@ where
             &mut pending,
             (&mut fact_writes, &mut events, &mut link_writes),
         )?;
-        policy.check_named(catalog, &pending)?;
+        policy.check_named(catalog, &pending, |key, id, value| {
+            let unwritten = written_props
+                .get(key)
+                .is_some_and(|props| !props.contains(id));
+            let stored = || {
+                bound
+                    .iter()
+                    .find(|row| row.key == *key)?
+                    .state
+                    .values
+                    .as_ref()
+            };
+            unwritten && stored().is_some_and(|stored| stored.get(id) == value)
+        })?;
         let deleted: BTreeSet<FactKey> = fact_writes
             .iter()
             .filter(|write| matches!(write.mutation, FactMutation::Delete))

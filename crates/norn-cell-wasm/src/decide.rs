@@ -322,7 +322,7 @@ fn run<H: CellHost + ?Sized>(
     let admitted = check_v2_commit_with_declassify(&plan, &grants).map_err(stop_to_stopped)?;
     guards(ctx.defs, action, &inputs, &rows, &trigger.key)?;
     let (preview, after) = project(ctx.defs, action, &rows, write_values)?;
-    check_named(ctx.defs, catalog, &after, &rows)?;
+    check_named((ctx.defs, action), catalog, &after, &rows)?;
     let write_laws = evaluate_write_laws(ctx, &clearance, &after, &rows)?;
     let final_admitted = if write_laws.is_empty() {
         admitted
@@ -561,13 +561,20 @@ fn evaluate_law(law: &LocalLaw, values: &RuntimeObject) -> Evaluated {
 }
 
 fn check_named(
-    defs: &Definitions,
+    (defs, action): (&Definitions, &Action),
     catalog: Option<&TypeCatalog<'_>>,
     after: &BTreeMap<&str, RuntimeObject>,
     rows: &BTreeMap<&str, &Bound>,
 ) -> Result<(), Box<RefusalV2>> {
     for (&binding, values) in after {
-        let name = &rows.get(binding).ok_or_else(internal)?.key.object_type;
+        let row = rows.get(binding).ok_or_else(internal)?;
+        let name = &row.key.object_type;
+        let kept = |id: &str| {
+            let mut writes = action.def.writes.iter();
+            let stored = row.state.values.as_ref();
+            !writes.any(|write| write.binding == binding && write.property.as_str() == id)
+                && stored.is_some_and(|stored| stored.get(id) == values.get(id))
+        };
         let declared = defs.core_references.get(name);
         let Some(catalog) = catalog else {
             if declared.is_none_or(|references| !references.is_empty()) {
@@ -580,7 +587,12 @@ fn check_named(
         };
         let lookup = |id: &str| defs.types.get(&(name.clone(), id.to_owned()));
         if (declared.is_none() && !catalog.contains(name))
-            || !catalog.named_fields_in_range(name, values, declared, declared.map(|_| &lookup))
+            || !catalog.named_fields_in_range(
+                name,
+                (values, &kept),
+                declared,
+                declared.map(|_| &lookup),
+            )
         {
             return Err(Box::new(fail(
                 "core.out_of_range",

@@ -9,9 +9,9 @@ use norn_cell::{
 use norn_ir::v2::ingress::V2_EXTENSION_SLOT;
 use norn_ir::{
     ActionRoot, ArtifactEnvelope, Invariant, ObjectTypeDef, ObjectTypeName, PropertyId,
-    RuntimeValue,
+    PropertyTypeDef, RuntimeValue,
 };
-use norn_kernel::action_commit::v2_exec::V2Policy;
+use norn_kernel::action_commit::{preflight_action, v2_exec::V2Policy};
 use norn_kernel::cell_host::JsonObject;
 use norn_kernel::{
     ActionAuthorizer, ActionAuthzRequest, ActionCall, ActionDenial, ActionOutcome,
@@ -132,9 +132,12 @@ fn model(documents: &[Value], extensions: Value) -> TestResult<Model> {
     let interfaces = members("/payload/interface")
         .map(from_value)
         .collect::<Result<Vec<_>, _>>()?;
+    let shared = members("/payload/propertyTypes")
+        .map(from_value::<Vec<PropertyTypeDef>>)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Model::from_definitions_with_interfaces(
         &types,
-        &[],
+        &shared.concat(),
         &interfaces,
     )?)
 }
@@ -163,14 +166,28 @@ fn put(cell: &mut Cell, id: &str, on_hand: i64) -> Result<(), String> {
     .map_err(|error| error.code().to_owned())
 }
 
+fn code(refused: &norn_kernel::ActionRefusal<CellError>) -> String {
+    if let norn_kernel::ActionRefusal::V2Domain { refusal, .. } = refused {
+        refusal.code.clone()
+    } else {
+        refused.code().to_owned()
+    }
+}
+
 fn pick(
     cell: &mut Cell,
     catalog: &TypeCatalog<'_>,
     (action, caller): (&ActionRoot, &Allow<'_>),
     (bin, qty): (&str, i64),
 ) -> TestResult<Result<ActionOutcome, String>> {
+    let request = picking(action, (bin, qty))?;
+    let picked = commit_action(cell, catalog, &request, caller);
+    Ok(picked.map_err(|refused| code(&refused)))
+}
+
+fn picking<'a>(action: &'a ActionRoot, (bin, qty): (&str, i64)) -> TestResult<ActionCall<'a>> {
     let input = from_value(json!({"ids": {"bin": bin}, "input": {"qty": qty}}))?;
-    let request = ActionCall {
+    Ok(ActionCall {
         action,
         action_artifact_id: "stock.pick.action",
         action_version: "1.0.0",
@@ -191,16 +208,7 @@ fn pick(
             consumes: None,
         },
         seen: norn_kernel::SeenRecords::NotGiven,
-    };
-    Ok(
-        commit_action(cell, catalog, &request, caller).map_err(|refused| {
-            if let norn_kernel::ActionRefusal::V2Domain { refusal, .. } = &refused {
-                refusal.code.clone()
-            } else {
-                refused.code().to_owned()
-            }
-        }),
-    )
+    })
 }
 
 #[test]
@@ -797,6 +805,197 @@ fn an_action_answers_the_same_wherever_its_rule_is_declared() -> TestResult {
             assert!(!notes.is_empty(), "{declared:?} {answers:?}");
             let first = first.get_or_insert_with(|| answers.clone());
             assert_eq!(answers, *first, "{declared:?}");
+        }
+    }
+    Ok(())
+}
+
+const AMOUNT: &str = "stock.amount";
+
+struct Limit {
+    before: Value,
+    after: Value,
+    inside: Value,
+    outside: Value,
+}
+
+fn limits() -> Vec<Limit> {
+    let whole = json!({"kind": "integer"});
+    let exact = json!({"kind": "decimal", "scale": 2});
+    let text = json!({"kind": "text"});
+    let one_of = |values: Value| json!({"kind": "enum", "values": values});
+    let part = |limits: Value| {
+        json!({"kind": "record",
+            "members": [{"id": "part", "type": {"kind": "integer"}, "constraints": limits}]})
+    };
+    let limit = |kind: &Value, constraints: Value, inside: Value, outside: Value| Limit {
+        before: json!({"name": AMOUNT, "type": kind}),
+        after: json!({"name": AMOUNT, "type": kind, "constraints": constraints}),
+        inside,
+        outside,
+    };
+    let retyped = |[before, after]: [Value; 2], inside: Value, outside: Value| Limit {
+        before: json!({"name": AMOUNT, "type": before}),
+        after: json!({"name": AMOUNT, "type": after}),
+        inside,
+        outside,
+    };
+    let (open, held) = (json!({"value": "open"}), json!({"value": "held"}));
+    vec![
+        limit(&whole, json!({"min": "0"}), json!(5), json!(-1)),
+        limit(&whole, json!({"max": "10"}), json!(5), json!(20)),
+        limit(
+            &exact,
+            json!({"min": "0.00"}),
+            json!("5.00"),
+            json!("-1.00"),
+        ),
+        limit(
+            &exact,
+            json!({"max": "10.00"}),
+            json!("5.00"),
+            json!("20.00"),
+        ),
+        limit(&text, json!({"minLength": 3}), json!("ABCD"), json!("A")),
+        limit(
+            &text,
+            json!({"pattern": "^[A-Z]+$"}),
+            json!("ABCD"),
+            json!("abcd"),
+        ),
+        retyped(
+            [one_of(json!([open, held])), one_of(json!([open]))],
+            json!("open"),
+            json!("held"),
+        ),
+        retyped(
+            [part(json!({})), part(json!({"min": "0"}))],
+            json!({"part": 5}),
+            json!({"part": -1}),
+        ),
+        retyped(
+            [part(json!({"nullable": true})), part(json!({}))],
+            json!({"part": 5}),
+            json!({"part": null}),
+        ),
+    ]
+}
+
+fn holding(shared: &Value) -> Vec<Value> {
+    entities(&[
+        json!({"entityVersion": "2.0", "markings": [{"id": RESTRICTED, "label": "Restricted",
+            "severity": "high", "category": "restricted", "mask": {"kind": "redacted"}}]}),
+        json!({"entityVersion": "2.0", "propertyTypes": [shared]}),
+        json!({"entityVersion": "2.0", "extensions": {V2_EXTENSION_SLOT: {"laws": []}},
+        "objectType": {"name": BIN, "properties": [
+            {"id": "held", "type": {"kind": "ref", "name": AMOUNT}, "markings": [RESTRICTED]},
+            {"id": "note", "type": {"kind": "integer"}}
+        ]}}),
+    ])
+}
+
+fn tightened(limit: &Limit, rows: &[(String, &Value)]) -> TestResult<(Cell, Vec<Value>)> {
+    let [before, after] = [&limit.before, &limit.after].map(holding);
+    let installing = |definitions: &[Value], at: u64| -> TestResult<_> {
+        let canonical = RuntimeValue::from_json(json!(definitions))?.canonical_json()?;
+        let set = String::from_utf8(canonical)?;
+        let input = install_input(set, format!("limits-{at}"), json!({}), at);
+        Ok((model(definitions, json!([]))?, input))
+    };
+    let (first, input) = installing(&before, 1)?;
+    let mut store = HostStore::open_in_memory(first.clone())?;
+    store.install_definitions(first, input, Some(0), SCOPE)?;
+    let rows = rows.iter().map(|(bin, held)| -> TestResult<_> {
+        let held = RuntimeValue::from_json((*held).clone())?;
+        let values = [("held", held), ("note", RuntimeValue::from(0_i64))];
+        let values = values.map(|(field, value)| (field.to_owned(), value));
+        Ok(put_row(BIN, bin.as_str(), BTreeMap::from(values)))
+    });
+    store.commit(&writes_batch(SCOPE, 2, rows.collect::<TestResult<_>>()?))?;
+    let (second, input) = installing(&after, 3)?;
+    store.install_definitions(second, input, Some(1), SCOPE)?;
+    let mut cell: Cell = SqliteCell::new(store, SCOPE, |_| JsonObject::new())?;
+    cell.advance_to(LogicalTime::from_millis(NOW_MS));
+    Ok((cell, after))
+}
+
+fn change(
+    (cell, definitions): (&mut Cell, &[Value]),
+    (field, cleared): (&str, bool),
+    asked: (&str, i64),
+) -> TestResult<[Result<String, String>; 2]> {
+    let (action, access) = setting_one_field(field, false)?;
+    let mut artifacts: Vec<ArtifactEnvelope> = from_value(json!(definitions))?;
+    artifacts.push(access);
+    let policy = V2Policy::from_artifacts(&artifacts)?;
+    let caller = Allow {
+        policy: &policy,
+        cleared,
+    };
+    let model = cell.owner().model().clone();
+    let catalog = model.action_catalog();
+    let request = picking(&action, asked)?;
+    let asked_first = preflight_action(cell, &catalog, &request, &caller);
+    let saved = commit_action(cell, &catalog, &request, &caller);
+    let version = cell.load(&FactKey::new(BIN, asked.0))?.version;
+    Ok([
+        asked_first
+            .map(|()| "allowed".to_owned())
+            .map_err(|refused| code(&refused)),
+        saved
+            .map(|_| format!("saved {version:?}"))
+            .map_err(|refused| code(&refused)),
+    ])
+}
+
+#[test]
+fn an_action_leaves_the_values_it_does_not_change_as_they_are() -> TestResult {
+    for limit in limits() {
+        let values = [("inside", &limit.inside), ("outside", &limit.outside)];
+        let rows: Vec<_> = [false, true]
+            .into_iter()
+            .flat_map(|cleared| values.map(|(name, held)| (format!("{name}-{cleared}"), held)))
+            .collect();
+        let (mut cell, definitions) = tightened(&limit, &rows)?;
+        for cleared in [false, true] {
+            for (name, _) in values {
+                let bin = format!("{name}-{cleared}");
+                let place = (&mut cell, definitions.as_slice());
+                let answers = change(place, ("note", cleared), (&bin, 1))?;
+                let expected = [
+                    Ok("allowed".to_owned()),
+                    Ok(format!("saved {:?}", FactVersion(2))),
+                ];
+                assert_eq!(answers, expected, "{bin} {}", limit.after);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_action_keeps_the_values_it_gives_within_their_shared_limits() -> TestResult {
+    let limit = limits()
+        .into_iter()
+        .find(|limit| limit.after.pointer("/constraints/max") == Some(&json!("10")))
+        .ok_or("no upper limit")?;
+    for given in [5, 20] {
+        for cleared in [false, true] {
+            let rows = [&limit.inside, &limit.outside].map(|held| (format!("bin-{held}"), held));
+            let (mut cell, definitions) = tightened(&limit, &rows)?;
+            for (bin, _) in &rows {
+                let place = (&mut cell, definitions.as_slice());
+                let answers = change(place, ("held", cleared), (bin, given))?;
+                let expected = if given == 5 {
+                    [
+                        Ok("allowed".to_owned()),
+                        Ok(format!("saved {:?}", FactVersion(2))),
+                    ]
+                } else {
+                    [(); 2].map(|()| Err("core.out_of_range".to_owned()))
+                };
+                assert_eq!(answers, expected, "{bin} {given} {cleared}");
+            }
         }
     }
     Ok(())

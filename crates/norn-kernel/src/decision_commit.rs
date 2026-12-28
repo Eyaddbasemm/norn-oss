@@ -360,7 +360,7 @@ impl<'a> TypeCatalog<'a> {
     pub fn named_fields_in_range<'t>(
         &self,
         object_type: &ObjectTypeName,
-        submitted: &JsonObject,
+        (submitted, kept): (&JsonObject, &dyn Fn(&str) -> bool),
         expected: Option<&BTreeMap<String, norn_ir::PropertyTypeName>>,
         refinement: Option<&impl Fn(&str) -> Option<&'t norn_ir::v2::ty::CoreType>>,
     ) -> bool {
@@ -386,26 +386,25 @@ impl<'a> TypeCatalog<'a> {
         if object.referenced_property_types.is_empty() {
             return true;
         }
-        let Ok(stored) = self.effective_object_values(object_type, submitted) else {
-            return false;
-        };
+        let value_limits = norn_ir::ResourceLimitProfile::norn_limits_v1().value_limits();
         object
             .properties
             .iter()
-            .filter(|field| field.named_type.is_some() && !field.is_computed())
+            .filter(|field| !field.is_computed() && !kept(field.id.as_str()))
             .all(|field| {
                 let id = field.id.as_str();
-                let Some(value) = stored.get(id) else {
+                let Ok(value) = effective_value(field, submitted.get(id), &value_limits) else {
                     return false;
                 };
-                field.check_runtime_value(value).is_ok()
-                    && refinement.is_none_or(|lookup| {
-                        lookup(id).is_some_and(|ty| {
-                            norn_core::persisted::core(ty, value).is_some_and(|v| {
-                                norn_core::Abs::of(ty).is_ok_and(|bounds| bounds.contains(&v))
+                field.named_type.is_none()
+                    || field.check_runtime_value(&value).is_ok()
+                        && refinement.is_none_or(|lookup| {
+                            lookup(id).is_some_and(|ty| {
+                                norn_core::persisted::core(ty, &value).is_some_and(|v| {
+                                    norn_core::Abs::of(ty).is_ok_and(|bounds| bounds.contains(&v))
+                                })
                             })
                         })
-                    })
             })
     }
 
@@ -424,26 +423,7 @@ impl<'a> TypeCatalog<'a> {
                 continue;
             }
             let name = property.id.as_str();
-            let value = match submitted.get(name) {
-                Some(value) => value.clone(),
-                None => property
-                    .default()
-                    .map(|default| property.runtime_default_literal(&default.0))
-                    .transpose()?
-                    .unwrap_or(RuntimeValue::Null),
-            };
-            let kind = effective_property_kind(property);
-            let encoded = property_codec::encode(kind, &value)
-                .map_err(|error| property_codec_error(name, error))?;
-            let value = property_codec::decode(kind, &encoded)
-                .map_err(|error| property_codec_error(name, error))?;
-            let value = property.canonical_runtime_value(&value);
-            property
-                .check_value_bounds(&value, &value_limits)
-                .map_err(|error| EffectiveValuesError::ValueBound {
-                    property: name.to_owned(),
-                    reason: error.to_string(),
-                })?;
+            let value = effective_value(property, submitted.get(name), &value_limits)?;
             values.insert(name.to_owned(), value);
         }
         Ok(values)
@@ -849,6 +829,35 @@ fn effective_property_kind(property: &EffectiveProperty) -> PropertyKind {
         EffectiveKind::Base(property_type) => property_type.kind(),
         EffectiveKind::Registry(_) | EffectiveKind::Unresolved => PropertyKind::Ref,
     }
+}
+
+fn effective_value(
+    property: &EffectiveProperty,
+    submitted: Option<&RuntimeValue>,
+    limits: &norn_ir::ValueLimits,
+) -> Result<RuntimeValue, EffectiveValuesError> {
+    let name = property.id.as_str();
+    let value = match submitted {
+        Some(value) => value.clone(),
+        None => property
+            .default()
+            .map(|default| property.runtime_default_literal(&default.0))
+            .transpose()?
+            .unwrap_or(RuntimeValue::Null),
+    };
+    let kind = effective_property_kind(property);
+    let encoded =
+        property_codec::encode(kind, &value).map_err(|error| property_codec_error(name, error))?;
+    let value = property_codec::decode(kind, &encoded)
+        .map_err(|error| property_codec_error(name, error))?;
+    let value = property.canonical_runtime_value(&value);
+    property
+        .check_value_bounds(&value, limits)
+        .map_err(|error| EffectiveValuesError::ValueBound {
+            property: name.to_owned(),
+            reason: error.to_string(),
+        })?;
+    Ok(value)
 }
 
 fn property_codec_error(property: &str, error: PropertyCodecError) -> EffectiveValuesError {
