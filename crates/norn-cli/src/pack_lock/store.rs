@@ -7,7 +7,7 @@ pub(super) type Files = BTreeMap<String, Vec<u8>>;
 pub(super) type Hashes = BTreeMap<String, String>;
 
 pub(super) const LOCK_FILE: &str = "norn-packs.lock.json";
-const LOCK_FORMAT: &str = "norn-pack-lock/2";
+pub(super) const LOCK_FORMAT: &str = "norn-pack-lock/2";
 const FORBIDDEN: &[char] = &['\\', ':', '*', '?', '"', '<', '>', '|'];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +95,85 @@ pub(super) struct Entry {
 }
 
 pub(super) type Lock = BTreeMap<String, Entry>;
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CompatibleSourceBundle {
+    format: &'static str,
+    bundle_digest: String,
+    sources: Vec<PathBuf>,
+}
+
+impl CompatibleSourceBundle {
+    pub(super) fn verify(bytes: &[u8], expected_format: &str) -> Result<Self, String> {
+        if expected_format != LOCK_FORMAT {
+            return Err(format!(
+                "{LOCK_FILE}: expected format `{expected_format}`, active format is `{LOCK_FORMAT}`"
+            ));
+        }
+        let lock = parse_lock(bytes)?;
+        let mut sources = Vec::new();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"format\0");
+        payload.extend_from_slice(LOCK_FORMAT.as_bytes());
+        payload.push(b'\n');
+        for (name, entry) in &lock {
+            let hash = entry_digest(name, entry);
+            payload.extend_from_slice(b"pack\0");
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(hash.as_bytes());
+            payload.push(b'\n');
+            if entry.pack_kind == Some(PackKind::SourceV2) {
+                sources.push(PathBuf::from(&entry.target));
+            }
+        }
+        Ok(Self {
+            format: LOCK_FORMAT,
+            bundle_digest: digest(&payload),
+            sources,
+        })
+    }
+
+    pub(super) fn read_required(root: &Root, expected_format: &str) -> Result<Self, String> {
+        let bytes = root
+            .read(LOCK_FILE)?
+            .ok_or_else(|| format!("{LOCK_FILE} is missing"))?;
+        Self::verify(&bytes, expected_format)
+    }
+
+    pub(super) const fn format(&self) -> &'static str {
+        self.format
+    }
+
+    pub(super) fn bundle_digest(&self) -> &str {
+        &self.bundle_digest
+    }
+
+    pub(super) fn verify_receipt(
+        &self,
+        expected_format: &str,
+        expected_bundle_digest: &str,
+    ) -> Result<(), String> {
+        if self.format != expected_format {
+            return Err(format!(
+                "{LOCK_FILE}: format `{}` does not match receipt format `{expected_format}`",
+                self.format
+            ));
+        }
+        if self.bundle_digest != expected_bundle_digest {
+            return Err(format!(
+                "{LOCK_FILE}: bundle digest `{}` does not match receipt digest `{expected_bundle_digest}`",
+                self.bundle_digest
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_sources(self) -> Vec<PathBuf> {
+        self.sources
+    }
+}
 
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", norn_api::uploads::sha256_hex(bytes))

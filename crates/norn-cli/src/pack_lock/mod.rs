@@ -22,15 +22,11 @@ use upstream::Upstream;
 pub(crate) struct GitAccess(());
 
 const DEFAULT_REPOSITORY: &str = "Norn-cloud/norn-packs";
-const UPDATE_FORMAT: &str = "norn-pack-update/3";
+const UPDATE_FORMAT: &str = "norn-pack-update/4";
 
 pub(crate) fn project_sources(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
-    let lock = store::parse_lock(bytes)?;
-    Ok(lock
-        .values()
-        .filter(|entry| entry.pack_kind == Some(store::PackKind::SourceV2))
-        .map(|entry| PathBuf::from(&entry.target))
-        .collect())
+    store::CompatibleSourceBundle::verify(bytes, store::LOCK_FORMAT)
+        .map(store::CompatibleSourceBundle::into_sources)
 }
 
 #[derive(Debug, Args)]
@@ -504,9 +500,12 @@ fn stage_update(
         ));
     }
     root.write(&format!("{snapshot}/update.patch"), patch.as_bytes())?;
+    let bundle = store::CompatibleSourceBundle::read_required(root, store::LOCK_FORMAT)?;
     let pending = Pending {
         pack: pack.to_owned(),
         entry: entry_digest(pack, &sides.entry),
+        bundle_format: bundle.format().to_owned(),
+        bundle_digest: bundle.bundle_digest().to_owned(),
         commit: sides.commit.clone(),
         path: sides.path.clone(),
         reference: reference.unwrap_or(&sides.entry.reference).to_owned(),
@@ -553,6 +552,8 @@ fn stage_update(
 struct Pending {
     pack: String,
     entry: String,
+    bundle_format: String,
+    bundle_digest: String,
     commit: String,
     path: String,
     reference: String,
@@ -586,6 +587,8 @@ impl Pending {
         for field in [
             &self.pack,
             &self.entry,
+            &self.bundle_format,
+            &self.bundle_digest,
             &self.commit,
             &self.path,
             &self.reference,
@@ -608,6 +611,8 @@ impl Pending {
             "format": UPDATE_FORMAT,
             "pack": self.pack,
             "entrySha256": self.entry,
+            "bundleFormat": self.bundle_format,
+            "bundleSha256": self.bundle_digest,
             "commit": self.commit,
             "path": self.path,
             "ref": self.reference,
@@ -639,7 +644,9 @@ impl Pending {
                 .ok_or_else(|| format!("{where_} lacks {key}"))
         };
         if value.get("format").and_then(Value::as_str) != Some(UPDATE_FORMAT) {
-            return Err(format!("{where_} is not {UPDATE_FORMAT}"));
+            return Err(format!(
+                "{where_} is not {UPDATE_FORMAT}; run `norn pack update {pack}` again"
+            ));
         }
         let conflicts = value
             .get("conflicts")
@@ -662,6 +669,8 @@ impl Pending {
         let pending = Self {
             pack: text("pack")?,
             entry: text("entrySha256")?,
+            bundle_format: text("bundleFormat")?,
+            bundle_digest: text("bundleSha256")?,
             commit: text("commit")?,
             path: text("path")?,
             reference: text("ref")?,
@@ -708,6 +717,8 @@ fn apply_update(root: &Root, pack: &str) -> Result<String, String> {
     let _guard = root.lock()?;
     let entry = locked(root, pack)?;
     let pending = Pending::read(root, pack, &entry)?;
+    let current_bundle = store::CompatibleSourceBundle::read_required(root, store::LOCK_FORMAT)?;
+    current_bundle.verify_receipt(&pending.bundle_format, &pending.bundle_digest)?;
     let staged = pending.staged_tree(root)?;
     let local = root.read_tree(&entry.target)?;
     if digests(&local) != pending.local {
@@ -763,6 +774,8 @@ fn resume_update(
         .cloned()
         .ok_or_else(|| format!("pack `{pack}` is not in {}", store::LOCK_FILE))?;
     let pending = Pending::read(root, pack, &entry)?;
+    let current_bundle = store::CompatibleSourceBundle::read_required(root, store::LOCK_FORMAT)?;
+    current_bundle.verify_receipt(&pending.bundle_format, &pending.bundle_digest)?;
     let staged = pending.staged_tree(root)?;
     if pending.installed.as_deref() != Some(tree_digest(&pending.merged).as_str()) {
         return Err(format!(

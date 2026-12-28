@@ -642,3 +642,130 @@ fn git_runs_only_in_a_private_cache_with_no_inherited_config() {
         Ok(())
     });
 }
+
+fn add_pack(world: &World, root: &Root, pack: &str) {
+    let options = super::AddOptions {
+        pack: pack.to_owned(),
+        from: world.from(),
+        reference: "main".to_owned(),
+        to: None,
+        init: None,
+        org: None,
+        env: None,
+    };
+    super::add(root, &world.cache, &world.project, &options).unwrap();
+}
+
+#[test]
+fn compatible_source_bundle_invalidates_upgrade_and_drift() {
+    let world = world();
+    write(
+        &world.upstream,
+        "norn-packs.json",
+        r#"{"format":"norn-packs-index/1","packs":{"hr":{"path":"packs/hr","kind":"source-v2"}}}"#,
+    );
+    commit_all(&world.upstream, "source-v2 v1");
+    world.added();
+    let lock_path = world.project.join("norn-packs.lock.json");
+    let lock_v1 = std::fs::read(&lock_path).unwrap();
+    let bundle_v1 =
+        super::store::CompatibleSourceBundle::verify(&lock_v1, super::store::LOCK_FORMAT).unwrap();
+    assert_eq!(bundle_v1.format(), super::store::LOCK_FORMAT);
+    assert_eq!(bundle_v1.clone().into_sources(), [PathBuf::from("packs/hr")]);
+    bundle_v1
+        .verify_receipt(super::store::LOCK_FORMAT, bundle_v1.bundle_digest())
+        .unwrap();
+
+    let bad_format = super::store::CompatibleSourceBundle::verify(&lock_v1, "norn-pack-lock/3");
+    assert!(
+        bad_format.is_err(),
+        "upgraded pack lock format must be refused"
+    );
+    refuses(bad_format, "expected format");
+    let bad_receipt_format =
+        bundle_v1.verify_receipt("norn-pack-lock/3", bundle_v1.bundle_digest());
+    assert!(
+        bad_receipt_format.is_err(),
+        "mismatched receipt format must be refused"
+    );
+    refuses(bad_receipt_format, "does not match receipt format");
+
+    world.remote("hr.ts", "one\ntwo\nthree\nfour\nfive\nsix\n");
+    commit_all(&world.upstream, "source-v2 v2");
+    let root = world.root();
+    super::stage_update(&root, &world.cache, "hr", None).unwrap();
+    super::apply_update(&root, "hr").unwrap();
+    super::resume_update(&root, &world.cache, "hr", &[]).unwrap();
+    let lock_v2 = std::fs::read(&lock_path).unwrap();
+    let bundle_v2 =
+        super::store::CompatibleSourceBundle::verify(&lock_v2, super::store::LOCK_FORMAT).unwrap();
+    let drifted_bundle =
+        bundle_v2.verify_receipt(super::store::LOCK_FORMAT, bundle_v1.bundle_digest());
+    assert!(
+        drifted_bundle.is_err(),
+        "drifted pack lock bundle digest must be refused"
+    );
+    refuses(drifted_bundle, "does not match receipt digest");
+
+    write(
+        &world.upstream,
+        "norn-packs.json",
+        r#"{"format":"norn-packs-index/1","packs":{"hr":{"path":"packs/hr","kind":"source-v2"},"ops":{"path":"packs/ops","kind":"source-v2"}}}"#,
+    );
+    write(&world.upstream, "packs/ops/ops.ts", "ops\n");
+    world.remote("hr.ts", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    commit_all(&world.upstream, "add ops and update hr");
+    super::stage_update(&root, &world.cache, "hr", None).unwrap();
+    add_pack(&world, &root, "ops");
+    let stale_apply = super::apply_update(&root, "hr");
+    assert!(
+        stale_apply.is_err(),
+        "cross-pack lock drift must block apply before writing files"
+    );
+    refuses(stale_apply, "does not match receipt digest");
+    assert_eq!(world.copy("hr.ts"), "one\ntwo\nthree\nfour\nfive\nsix\n");
+
+    super::stage_update(&root, &world.cache, "hr", None).unwrap();
+    super::apply_update(&root, "hr").unwrap();
+    write(
+        &world.upstream,
+        "norn-packs.json",
+        r#"{"format":"norn-packs-index/1","packs":{"hr":{"path":"packs/hr","kind":"source-v2"},"ops":{"path":"packs/ops","kind":"source-v2"},"fin":{"path":"packs/fin","kind":"source-v2"}}}"#,
+    );
+    write(&world.upstream, "packs/fin/fin.ts", "fin\n");
+    commit_all(&world.upstream, "add fin");
+    add_pack(&world, &root, "fin");
+    let stale_resume = super::resume_update(&root, &world.cache, "hr", &[]);
+    assert!(
+        stale_resume.is_err(),
+        "cross-pack lock drift must block resume before updating lock"
+    );
+    refuses(stale_resume, "does not match receipt digest");
+}
+
+#[test]
+fn legacy_pending_update_format_is_refused_with_guidance() {
+    let world = world();
+    world.added();
+    world.remote("hr.ts", "one\ntwo\nthree\nfour\nfive\nsix\n");
+    commit_all(&world.upstream, "source-v2 v2");
+    let root = world.root();
+    super::stage_update(&root, &world.cache, "hr", None).unwrap();
+
+    let pending_path = world.project.join(".norn/pack-updates/hr/pending.json");
+    let pending_text = std::fs::read_to_string(&pending_path).unwrap();
+    std::fs::write(
+        &pending_path,
+        pending_text.replace("norn-pack-update/4", "norn-pack-update/3"),
+    )
+    .unwrap();
+    let legacy_pending = super::apply_update(&root, "hr");
+    assert!(
+        legacy_pending.is_err(),
+        "older pending update format must be refused with recovery guidance"
+    );
+    refuses(
+        legacy_pending,
+        "is not norn-pack-update/4; run `norn pack update hr` again",
+    );
+}
