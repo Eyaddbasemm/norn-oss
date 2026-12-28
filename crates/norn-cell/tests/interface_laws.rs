@@ -494,6 +494,14 @@ const RESTRICTED: &str = "stock.restricted";
 const ROW: &str = "stock.Row";
 const HALL: &str = "stock.Hall";
 const LIMIT: i64 = 10;
+const OVER: i64 = 11;
+const OUTSIDE_THE_TYPE: i64 = -1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Against {
+    Field,
+    Setting,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Declared {
@@ -522,7 +530,7 @@ impl Declared {
         }
     }
 
-    fn definitions(self) -> Vec<Value> {
+    fn definitions(self, against: Against) -> Vec<Value> {
         let field = |id: &str| json!({"id": id, "type": {"kind": "integer"}});
         let marked =
             |id: &str| json!({"id": id, "type": {"kind": "integer"}, "markings": [RESTRICTED]});
@@ -531,21 +539,21 @@ impl Declared {
                 "severity": "high", "category": "restricted", "mask": {"kind": "redacted"}}]}),
             json!({"entityVersion": "2.0", "interface": {"name": PLACE,
                 "properties": [field("on_hand"), field("limit")],
-                "invariants": self.laws(&Self::OnInterfaceOf, PLACE)}}),
+                "invariants": self.laws(&Self::OnInterfaceOf, (PLACE, against))}}),
         ];
         for (name, parent) in [(HALL, None), (ROW, Some(HALL)), (BIN, Some(ROW))] {
             let mut object = json!({"name": name, "properties": [],
-                "invariants": self.laws(&Self::OnType, name)});
+                "invariants": self.laws(&Self::OnType, (name, against))});
             if let Some(parent) = parent {
                 object["extends"] = json!(parent);
             } else {
-                object["properties"] = json!([marked("on_hand"), marked("limit")]);
+                object["properties"] = json!([marked("on_hand"), marked("limit"), field("note")]);
             }
             if self == Self::OnInterfaceOf(name) {
                 object["implements"] = json!([PLACE]);
             }
             let laws: Vec<Value> = self
-                .laws(&Self::InForm, name)
+                .laws(&Self::InForm, (name, against))
                 .into_iter()
                 .map(|mut law| law["rule"].take())
                 .collect();
@@ -555,16 +563,22 @@ impl Declared {
         entities(&payloads)
     }
 
-    fn laws(self, place: &dyn Fn(&'static str) -> Self, owner: &'static str) -> Vec<Value> {
+    fn laws(
+        self,
+        place: &dyn Fn(&'static str) -> Self,
+        (owner, against): (&'static str, Against),
+    ) -> Vec<Value> {
         let here = match self {
             Self::OnInterfaceOf(implementer) => owner == PLACE && self == place(implementer),
             Self::OnType(_) | Self::InForm(_) => self == place(owner),
         };
-        here.then(|| within_limit(owner)).into_iter().collect()
+        here.then(|| within_limit(owner, against))
+            .into_iter()
+            .collect()
     }
 }
 
-fn within_limit(owner: &str) -> Value {
+fn within_limit(owner: &str, against: Against) -> Value {
     let mut law = floor(owner);
     law["id"] = json!("within_limit");
     let rule = &mut law["rule"];
@@ -572,20 +586,37 @@ fn within_limit(owner: &str) -> Value {
     let lets = &mut rule["program"]["body"]["lets"];
     lets[1] = lets[0].clone();
     lets[1]["id"] = json!(1);
-    lets[1]["op"]["path"]["property"] = json!("limit");
+    match against {
+        Against::Field => lets[1]["op"]["path"]["property"] = json!("limit"),
+        Against::Setting => {
+            lets[1]["op"] = json!({"kind": "read-setting", "key": "stock.pick_limit"});
+        }
+    }
     lets[2]["op"]["fun"] = json!("le");
     law
 }
 
-fn setting_the_count(confidential: bool) -> TestResult<(ActionRoot, ArtifactEnvelope)> {
+fn stock_definition(id: &str) -> TestResult<Value> {
     let documents: Vec<Value> = serde_json::from_str(include_str!(
         "../../norn-checker/tests/fixtures/v2/stock.json"
     ))?;
-    let named = |id: &str| {
-        let found = documents.iter().find(|doc| doc["artifactId"] == json!(id));
-        found.cloned().ok_or("no such definition")
-    };
-    let mut action = named("stock.pick.action")?["payload"].take();
+    let mut documents = documents.into_iter();
+    let found = documents.find(|doc| doc["artifactId"] == json!(id));
+    Ok(found.ok_or("no such definition")?)
+}
+
+fn limit_setting() -> TestResult<ArtifactEnvelope> {
+    let mut setting = stock_definition("stock.pick_limit.setting")?;
+    setting["payload"]["effectiveFrom"] = json!("1969-01-01T00:00:00Z");
+    setting["payload"]["value"] = json!(LIMIT.to_string());
+    Ok(from_value(setting)?)
+}
+
+fn setting_one_field(
+    field: &str,
+    confidential: bool,
+) -> TestResult<(ActionRoot, ArtifactEnvelope)> {
+    let mut action = stock_definition("stock.pick.action")?["payload"].take();
     let form = &mut action["extensions"][V2_EXTENSION_SLOT];
     form["refusals"] = json!([]);
     form["quantityEffects"] = json!([]);
@@ -593,6 +624,8 @@ fn setting_the_count(confidential: bool) -> TestResult<(ActionRoot, ArtifactEnve
     stated["preconditions"] = json!([]);
     stated["refusals"] = json!([]);
     let mut write = stated["writes"][0].take();
+    write["property"] = json!(field);
+    write["rule"]["ruleId"] = json!(format!("stock.pick.write.bin.{field}"));
     write["rule"]["program"]["body"] = json!({"result": 0, "lets": [
         {"id": 0, "ty": {"kind": "int", "lo": 1, "hi": 1000}, "op": {"kind": "param", "param": 0}}
     ]});
@@ -602,7 +635,7 @@ fn setting_the_count(confidential: bool) -> TestResult<(ActionRoot, ArtifactEnve
     }
     Ok((
         from_value(action)?,
-        from_value(named("stock.floor.policy")?)?,
+        from_value(stock_definition("stock.floor.policy")?)?,
     ))
 }
 
@@ -617,11 +650,60 @@ fn told(answer: Result<ActionOutcome, String>, law: &str) -> String {
     told.replace(law, "the rule")
 }
 
-type Answers = Vec<(bool, bool, i64, String, FactVersion)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Case {
+    against: Against,
+    cleared: bool,
+    confidential: bool,
+    held: i64,
+    save: Save,
+}
 
-fn answers(declared: Declared) -> TestResult<Answers> {
-    let definitions = declared.definitions();
-    let artifacts: Vec<ArtifactEnvelope> = from_value(json!(definitions))?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Save {
+    Count(i64),
+    Note,
+}
+
+type Answers = Vec<(Case, String, FactVersion)>;
+
+fn cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for cleared in [false, true] {
+        for confidential in [false, true] {
+            for count in [LIMIT, OVER] {
+                cases.push(Case {
+                    against: Against::Field,
+                    cleared,
+                    confidential,
+                    held: 1,
+                    save: Save::Count(count),
+                });
+            }
+        }
+    }
+    for (against, cleared) in [
+        (Against::Field, false),
+        (Against::Field, true),
+        (Against::Setting, false),
+    ] {
+        for held in [LIMIT, OVER, OUTSIDE_THE_TYPE] {
+            cases.push(Case {
+                against,
+                cleared,
+                confidential: false,
+                held,
+                save: Save::Note,
+            });
+        }
+    }
+    cases
+}
+
+fn answers(declared: Declared, against: Against) -> TestResult<Answers> {
+    let definitions = declared.definitions(against);
+    let mut artifacts: Vec<ArtifactEnvelope> = from_value(json!(definitions))?;
+    artifacts.push(limit_setting()?);
     let model = model(&definitions, json!([]))?;
     let canonical = RuntimeValue::from_json(json!(definitions))?.canonical_json()?;
     let input = install_input(
@@ -632,17 +714,14 @@ fn answers(declared: Declared) -> TestResult<Answers> {
     );
     let mut store = HostStore::open_in_memory(model.clone())?;
     store.install_definitions(model, input, Some(0), SCOPE)?;
-    let mut cases = Vec::new();
-    for confidential in [false, true] {
-        for cleared in [false, true] {
-            for count in [LIMIT, LIMIT.saturating_add(1)] {
-                let bin = format!("bin-{}", cases.len());
-                cases.push((bin, confidential, cleared, count));
-            }
-        }
-    }
-    let rows = cases.iter().map(|(bin, ..)| {
-        let held = [("on_hand", 1_i64), ("limit", LIMIT)];
+    let cases: Vec<_> = cases()
+        .into_iter()
+        .filter(|case| case.against == against)
+        .enumerate()
+        .map(|(index, case)| (format!("bin-{index}"), case))
+        .collect();
+    let rows = cases.iter().map(|(bin, case)| {
+        let held = [("on_hand", case.held), ("limit", LIMIT), ("note", 0)];
         let values = held.map(|(field, value)| (field.to_owned(), RuntimeValue::from(value)));
         put_row(BIN, bin.as_str(), BTreeMap::from(values))
     });
@@ -652,48 +731,73 @@ fn answers(declared: Declared) -> TestResult<Answers> {
     let model = cell.owner().model().clone();
     let catalog = model.action_catalog();
     let mut answers = Answers::new();
-    for (bin, confidential, cleared, count) in cases {
-        let (action, access) = setting_the_count(confidential)?;
+    for (bin, case) in cases {
+        let (field, value) = match case.save {
+            Save::Count(count) => ("on_hand", count),
+            Save::Note => ("note", 1),
+        };
+        let (action, access) = setting_one_field(field, case.confidential)?;
         let mut artifacts = artifacts.clone();
         artifacts.push(access);
         let policy = V2Policy::from_artifacts(&artifacts)?;
         let caller = Allow {
             policy: &policy,
-            cleared,
+            cleared: case.cleared,
         };
-        let answer = pick(
-            &mut cell,
-            &catalog,
-            (&action, &caller),
-            (bin.as_str(), count),
-        )?;
+        let asked = (bin.as_str(), value);
+        let answer = pick(&mut cell, &catalog, (&action, &caller), asked)?;
         let answer = told(answer, &declared.law());
         let version = cell.load(&FactKey::new(BIN, bin))?.version;
-        answers.push((confidential, cleared, count, answer, version));
+        answers.push((case, answer, version));
     }
     Ok(answers)
 }
 
+fn expected(case: Case) -> (bool, &'static str) {
+    let kept = match case.save {
+        Save::Count(count) => count <= LIMIT,
+        Save::Note => true,
+    };
+    let decided = match case.save {
+        Save::Count(_) => true,
+        Save::Note => case.against == Against::Setting,
+    };
+    if decided && !case.cleared && !case.confidential {
+        (false, "ifc.v2.uncleared")
+    } else if kept {
+        (true, "saved ")
+    } else if case.cleared {
+        (false, "the rule")
+    } else {
+        (false, "saved ")
+    }
+}
+
 #[test]
 fn an_action_answers_the_same_wherever_its_rule_is_declared() -> TestResult {
-    let mut first: Option<Answers> = None;
-    for declared in DECLARED {
-        let answers = answers(declared)?;
-        for (confidential, cleared, count, answer, version) in &answers {
-            let saved = *count <= LIMIT && (*cleared || *confidential);
-            let expected = FactVersion(if saved { 2 } else { 1 });
-            assert_eq!(*version, expected, "{declared:?} {answers:?}");
-            let told = if saved || (*confidential && !*cleared) {
-                "saved "
-            } else if *cleared {
-                "the rule"
-            } else {
-                "ifc.v2.uncleared"
-            };
-            assert!(answer.starts_with(told), "{declared:?} {answers:?}");
+    for against in [Against::Field, Against::Setting] {
+        let mut first: Option<Answers> = None;
+        for declared in DECLARED {
+            let answers = answers(declared, against)?;
+            let mut notes: Vec<&(Case, String, FactVersion)> = Vec::new();
+            for answered in &answers {
+                let (case, answer, version) = answered;
+                let (saved, told) = expected(*case);
+                assert!(answer.starts_with(told), "{declared:?} {answers:?}");
+                let expected = FactVersion(if saved { 2 } else { 1 });
+                assert_eq!(*version, expected, "{declared:?} {answers:?}");
+                if case.save == Save::Note {
+                    let same = notes.iter().find(|(note, ..)| note.cleared == case.cleared);
+                    if let Some((_, other, _)) = same {
+                        assert_eq!(answer, other, "{declared:?} {case:?}");
+                    }
+                    notes.push(answered);
+                }
+            }
+            assert!(!notes.is_empty(), "{declared:?} {answers:?}");
+            let first = first.get_or_insert_with(|| answers.clone());
+            assert_eq!(answers, *first, "{declared:?}");
         }
-        let first = first.get_or_insert_with(|| answers.clone());
-        assert_eq!(answers, *first, "{declared:?}");
     }
     Ok(())
 }
