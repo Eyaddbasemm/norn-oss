@@ -100,7 +100,7 @@ pub(super) type Lock = BTreeMap<String, Entry>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CompatibleSourceBundle {
     format: &'static str,
-    bundle_digest: String,
+    entry_digests: BTreeMap<String, String>,
     sources: Vec<PathBuf>,
 }
 
@@ -113,24 +113,16 @@ impl CompatibleSourceBundle {
         }
         let lock = parse_lock(bytes)?;
         let mut sources = Vec::new();
-        let mut payload = Vec::new();
-        payload.extend_from_slice(b"format\0");
-        payload.extend_from_slice(LOCK_FORMAT.as_bytes());
-        payload.push(b'\n');
+        let mut entry_digests = BTreeMap::new();
         for (name, entry) in &lock {
-            let hash = entry_digest(name, entry);
-            payload.extend_from_slice(b"pack\0");
-            payload.extend_from_slice(name.as_bytes());
-            payload.push(0);
-            payload.extend_from_slice(hash.as_bytes());
-            payload.push(b'\n');
+            entry_digests.insert(name.clone(), entry_digest(name, entry));
             if entry.pack_kind == Some(PackKind::SourceV2) {
                 sources.push(PathBuf::from(&entry.target));
             }
         }
         Ok(Self {
             format: LOCK_FORMAT,
-            bundle_digest: digest(&payload),
+            entry_digests,
             sources,
         })
     }
@@ -146,14 +138,18 @@ impl CompatibleSourceBundle {
         self.format
     }
 
-    pub(super) fn bundle_digest(&self) -> &str {
-        &self.bundle_digest
+    pub(super) fn pack_digest(&self, pack: &str) -> Result<&str, String> {
+        self.entry_digests
+            .get(pack)
+            .map(String::as_str)
+            .ok_or_else(|| format!("pack `{pack}` is not in {LOCK_FILE}"))
     }
 
-    pub(super) fn verify_receipt(
+    pub(super) fn verify_pack_receipt(
         &self,
+        pack: &str,
         expected_format: &str,
-        expected_bundle_digest: &str,
+        expected_entry_digest: &str,
     ) -> Result<(), String> {
         if self.format != expected_format {
             return Err(format!(
@@ -161,10 +157,10 @@ impl CompatibleSourceBundle {
                 self.format
             ));
         }
-        if self.bundle_digest != expected_bundle_digest {
+        let actual = self.pack_digest(pack)?;
+        if actual != expected_entry_digest {
             return Err(format!(
-                "{LOCK_FILE}: bundle digest `{}` does not match receipt digest `{expected_bundle_digest}`",
-                self.bundle_digest
+                "{LOCK_FILE}: pack `{pack}` digest `{actual}` does not match receipt digest `{expected_entry_digest}`"
             ));
         }
         Ok(())

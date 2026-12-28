@@ -851,11 +851,13 @@ SUITES = {
     "search": (("-p", "norn-cell", "--lib"), "search::tests::", "crates/norn-cell/src/search/tests.rs"),
 }
 EVOLUTION_SUITES = {
+    "cell_engine_release": (("-p", "norn-cell", "--lib"), "engine_release::tests::", "crates/norn-cell/src/engine_release.rs"),
     "evolution_bounds": (("-p", "norn-kernel", "--lib"), "limits::tests::", "crates/norn-kernel/src/limits.rs"),
     "pack_lock": (("-p", "norn-cli", "--bin", "norn"), "pack_lock::tests::", "crates/norn-cli/src/pack_lock/tests.rs"),
 }
 SCORING = "crates/norn-cell/src/search/scoring.rs"
 SEGMENTS = "crates/norn-cell/src/search/store.rs"
+CELL_ENGINE_RELEASE = "crates/norn-cell/src/engine_release.rs"
 KERNEL_LIMITS = "crates/norn-kernel/src/limits.rs"
 PACK_LOCK_STORE = "crates/norn-cli/src/pack_lock/store.rs"
 PACK_LOCK_MOD = "crates/norn-cli/src/pack_lock/mod.rs"
@@ -899,81 +901,34 @@ ENGINE_RUNTIME = {
           "        if actual != expected_sha256 && bytes.is_empty() {\n            if let Err(_err)"),)),
 }
 EVOLUTION_RUNTIME = {
-    "evolution-skip-upgrade-revalidation": (
-        "evolution_bounds", "verified_release_receipt_invalidates_upgrade_and_drift",
-        "upgrade must invalidate stale source receipt",
+    "cell-engine-release-skip-downgrade-gate": (
+        "cell_engine_release", "engine_release_admit_and_export_delegate_to_verified_kernel_gate",
+        "export admit must refuse engine downgrade",
+        ((CELL_ENGINE_RELEASE,
+          "let admitted = AdmittedEngineRelease::order(cell, to_window(engine))",
+          "let effective = if cell > engine.reads_through { engine.storage } else { cell };\n"
+          "    let admitted = AdmittedEngineRelease::order(effective, to_window(engine))"),)),
+    "cell-engine-release-skip-stamp-format-gate": (
+        "cell_engine_release", "engine_release_admit_and_export_delegate_to_verified_kernel_gate",
+        "store open must refuse unknown stamp format",
+        ((CELL_ENGINE_RELEASE,
+          "format: &s.format,",
+          "format: STAMP_FORMAT,"),)),
+    "kernel-admitted-release-skip-downgrade-check": (
+        "evolution_bounds", "admitted_engine_release_agrees_with_window_order",
+        "engine downgrade must be refused",
         ((KERNEL_LIMITS,
-          "let admission = check_source_evidence_compatibility(&active.to_core(), &claim)\n"
-          "            .map_err(map_source_rejection)?;\n"
-          "        Ok(map_release_admission(admission))",
-          "let _ = (active, claim);\n        Ok(self.admission)"),)),
-    "evolution-skip-bundle-integrity-check": (
-        "evolution_bounds", "compatible_source_bundle_enforces_governance_and_integrity",
-        "untrusted dependency integrity must be refused",
+          "match order_engine_storage(cell, engine.to_core()) {",
+          "let effective = if cell > engine.reads_through { engine.storage } else { cell };\n"
+          "        match order_engine_storage(effective, engine.to_core()) {"),)),
+    "kernel-envelope-bytes-skip-core-bound": (
+        "evolution_bounds", "envelope_bytes_and_slice_meter_enforce_bounds_and_sticky_refusal",
+        "oversized envelope must be refused",
         ((KERNEL_LIMITS,
-          "let joined = integrity_join(dependency_integrity, bundle_integrity);\n"
-          "        if !integrity_flows_to(joined, IntegrityLevel::Trusted) {\n"
-          "            return Err(SourceEvidenceError::UntrustedSourceIntegrity);\n"
-          "        }\n"
-          "        let direct_write_permitted = direct_artifact_write_allowed(&kind, &lifecycle);",
-          "let _ = (dependency_integrity, bundle_integrity);\n"
-          "        let direct_write_permitted = direct_artifact_write_allowed(&kind, &lifecycle);"),)),
-    "evolution-skip-direct-write-check": (
-        "evolution_bounds", "compatible_source_bundle_enforces_governance_and_integrity",
-        "authority-bearing active artifact direct write must be refused",
-        ((KERNEL_LIMITS,
-          "if !direct_artifact_write_allowed(&kind, &lifecycle) {\n"
-          "            return Err(SourceEvidenceError::DirectWriteRefused { kind, lifecycle });\n"
-          "        }",
-          "let _ = (&kind, &lifecycle);"),)),
-    "evolution-allow-loosened-bounds": (
-        "evolution_bounds", "admitted_runtime_bounds_rejects_loosened_caps_and_incompatible_release",
-        "loosened fuel limit must be refused",
-        ((KERNEL_LIMITS,
-          "admit_execution_bounds(\n"
-          "            stored.to_core(),\n"
-          "            engine.to_core(),\n"
-          "            runtime_bounds,\n"
-          "            admitted_bounds,\n"
-          "        )",
-          "admit_execution_bounds(\n"
-          "            stored.to_core(),\n"
-          "            engine.to_core(),\n"
-          "            admitted_bounds,\n"
-          "            admitted_bounds,\n"
-          "        )"),)),
-    "evolution-ignore-turn-exhaustion": (
-        "evolution_bounds", "checked_execution_limits_refuses_cleanly_and_stays_exhausted",
-        "exhausted turn must refuse further slice admission",
-        ((KERNEL_LIMITS,
-          "if self.exhausted {\n"
-          "            return Err(ExecutionLimitExceeded::TurnAlreadyExhausted);\n"
-          "        }\n"
-          "        match self.slice.admit_record(canonical_bytes, relation_depth)",
-          "match self.slice.admit_record(canonical_bytes, relation_depth)"),)),
-    "evolution-allow-zero-cost-fuel": (
-        "evolution_bounds", "checked_execution_limits_refuses_cleanly_and_stays_exhausted",
-        "zero-cost arithmetic must be refused",
-        ((KERNEL_LIMITS,
-          "if units == 0 {\n"
-          "            self.exhausted = true;\n"
-          "            return Err(ExecutionLimitExceeded::ZeroFuelCost);\n"
-          "        }",
-          "if false {\n"
-          "            self.exhausted = true;\n"
-          "            return Err(ExecutionLimitExceeded::ZeroFuelCost);\n"
-          "        }"),)),
-    "evolution-ignore-arithmetic-trap-exhaustion": (
-        "evolution_bounds", "checked_execution_limits_refuses_cleanly_and_stays_exhausted",
-        "arithmetic trap must latch exhaustion and block envelope completion",
-        ((KERNEL_LIMITS,
-          "Err(trap) => {\n"
-          "                self.exhausted = true;\n"
-          "                Err(ExecutionLimitExceeded::ArithmeticTrap(trap))\n"
-          "            }",
-          "Err(trap) => Err(ExecutionLimitExceeded::ArithmeticTrap(trap)),"),)),
+          "match check_envelope_bound(limits.max_output_bytes, serialized_bytes) {",
+          "match check_envelope_bound(u64::MAX, serialized_bytes) {"),)),
     "pack-lock-skip-format-check": (
-        "pack_lock", "compatible_source_bundle_invalidates_upgrade_and_drift",
+        "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
         "upgraded pack lock format must be refused",
         ((PACK_LOCK_STORE,
           "if expected_format != LOCK_FORMAT {\n"
@@ -982,33 +937,32 @@ EVOLUTION_RUNTIME = {
           "            ));\n"
           "        }",
           "let _ = expected_format;"),)),
-    "pack-lock-skip-receipt-digest-check": (
-        "pack_lock", "compatible_source_bundle_invalidates_upgrade_and_drift",
-        "drifted pack lock bundle digest must be refused",
+    "pack-lock-skip-pack-receipt-digest-check": (
+        "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
+        "drifted pack entry digest must be refused",
         ((PACK_LOCK_STORE,
-          "if self.bundle_digest != expected_bundle_digest {\n"
+          "if actual != expected_entry_digest {\n"
           "            return Err(format!(\n"
-          "                \"{LOCK_FILE}: bundle digest `{}` does not match receipt digest `{expected_bundle_digest}`\",\n"
-          "                self.bundle_digest\n"
+          "                \"{LOCK_FILE}: pack `{pack}` digest `{actual}` does not match receipt digest `{expected_entry_digest}`\"\n"
           "            ));\n"
           "        }",
-          "let _ = expected_bundle_digest;"),)),
-    "pack-lock-skip-apply-bundle-revalidation": (
-        "pack_lock", "compatible_source_bundle_invalidates_upgrade_and_drift",
-        "cross-pack lock drift must block apply before writing files",
+          "let _ = (actual, expected_entry_digest);"),)),
+    "pack-lock-skip-apply-receipt-revalidation": (
+        "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
+        "apply must verify staged pack receipt format before writing files",
         ((PACK_LOCK_MOD,
           "let current_bundle = store::CompatibleSourceBundle::read_required(root, store::LOCK_FORMAT)?;\n"
-          "    current_bundle.verify_receipt(&pending.bundle_format, &pending.bundle_digest)?;\n"
+          "    current_bundle.verify_pack_receipt(pack, &pending.lock_format, &pending.entry)?;\n"
           "    let staged = pending.staged_tree(root)?;\n"
           "    let local = root.read_tree(&entry.target)?;",
           "let staged = pending.staged_tree(root)?;\n"
           "    let local = root.read_tree(&entry.target)?;"),)),
-    "pack-lock-skip-resume-bundle-revalidation": (
-        "pack_lock", "compatible_source_bundle_invalidates_upgrade_and_drift",
-        "cross-pack lock drift must block resume before updating lock",
+    "pack-lock-skip-resume-receipt-revalidation": (
+        "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
+        "resume must verify staged pack receipt format before updating lock",
         ((PACK_LOCK_MOD,
           "let current_bundle = store::CompatibleSourceBundle::read_required(root, store::LOCK_FORMAT)?;\n"
-          "    current_bundle.verify_receipt(&pending.bundle_format, &pending.bundle_digest)?;\n"
+          "    current_bundle.verify_pack_receipt(pack, &pending.lock_format, &pending.entry)?;\n"
           "    let staged = pending.staged_tree(root)?;\n"
           "    if pending.installed.as_deref()",
           "let staged = pending.staged_tree(root)?;\n"
@@ -1022,7 +976,7 @@ EVOLUTION_CLI_COMPILE_FAIL = (
      "fn _pack_lock_compatible_source_bundle_privacy_probe() -> store::CompatibleSourceBundle {\n"
      "    store::CompatibleSourceBundle {\n"
      "        format: store::LOCK_FORMAT,\n"
-     "        bundle_digest: String::new(),\n"
+     "        entry_digests: std::collections::BTreeMap::<String, String>::new(),\n"
      "        sources: Vec::<PathBuf>::new(),\n"
      "    }\n"
      "}\n"),
@@ -1030,15 +984,15 @@ EVOLUTION_CLI_COMPILE_FAIL = (
      "\n#[cfg(test)]\n"
      "fn _pack_lock_compatible_source_bundle_field_privacy_probe(\n"
      "    bundle: &store::CompatibleSourceBundle,\n"
-     ") -> &String {\n"
-     "    &bundle.bundle_digest\n"
+     ") -> usize {\n"
+     "    bundle.entry_digests.len()\n"
      "}\n"),
 )
 
 
 def evolution_compile_fail_examples():
     examples = re.findall(r"```compile_fail,(E\d+)\n(.*?)\n```", (ROOT / KERNEL_LIMITS).read_text(), re.S)
-    expected_codes = ["E0451", "E0616", "E0451", "E0451", "E0616", "E0451", "E0451", "E0616"]
+    expected_codes = ["E0451", "E0616", "E0451", "E0616"]
     if [code for code, _ in examples] != expected_codes:
         raise ValueError(f"incomplete evolution compile_fail controls: {[code for code, _ in examples]}")
     return examples
@@ -1597,7 +1551,7 @@ BRIDGES = {
         ("supplied digests are collision-free SHA-256 hashes of canonical active artifacts, pack lock entries and limit profiles",
          "caller supplies the running engine window and active schema version from the live host configuration"),
         ("prove canonical SHA-256 digest computation and JSON parsing for receipts and pack locks",
-         "connect host startup receipt loading to VerifiedReleaseReceipt and CompatibleSourceBundle across every entry point")),
+         "wire host startup source-receipt loading to check_source_evidence_compatibility across every entry point")),
     "evolution_execution": Bridge(
         EVOLUTION_TO_EXECUTION, "evolution->execution",
         (LIMITS_CORE, SCALED_QUOTIENT, EVOLUTION_TO_EXECUTION),

@@ -975,7 +975,7 @@ jobs:
                  (.runtime_mutations.rejected_mutants | length) == 8 and
                  (.match_runtime.rejected_mutants | length) == 6 and
                  (.batch_runtime.rejected_mutants | length) == 11 and
-                 (.evolution_runtime.rejected_mutants | length) == 21' "$RUNNER_TEMP/assessment.json"
+                 (.evolution_runtime.rejected_mutants | length) == 14' "$RUNNER_TEMP/assessment.json"
           jq -r '
             .progress as $p |
             "### End-to-end evidence",
@@ -1137,7 +1137,7 @@ jobs:
           jq -e '(.runtime.rejected_mutants | length) == 8 and
                  (.match_runtime.rejected_mutants | length) == 6 and
                  (.batch_runtime.rejected_mutants | length) == 11 and
-                 (.evolution_runtime.rejected_mutants | length) == 21' "$RUNNER_TEMP/runtime-controls.json"
+                 (.evolution_runtime.rejected_mutants | length) == 14' "$RUNNER_TEMP/runtime-controls.json"
       - id: digests
         run: |
           set -euo pipefail

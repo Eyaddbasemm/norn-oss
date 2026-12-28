@@ -657,7 +657,7 @@ fn add_pack(world: &World, root: &Root, pack: &str) {
 }
 
 #[test]
-fn compatible_source_bundle_invalidates_upgrade_and_drift() {
+fn compatible_source_bundle_enforces_format_and_pack_receipt() {
     let world = world();
     write(
         &world.upstream,
@@ -675,8 +675,9 @@ fn compatible_source_bundle_invalidates_upgrade_and_drift() {
         bundle_v1.clone().into_sources(),
         [PathBuf::from("packs/hr")]
     );
+    let hr_v1 = bundle_v1.pack_digest("hr").unwrap().to_owned();
     bundle_v1
-        .verify_receipt(super::store::LOCK_FORMAT, bundle_v1.bundle_digest())
+        .verify_pack_receipt("hr", super::store::LOCK_FORMAT, &hr_v1)
         .unwrap();
 
     let bad_format = super::store::CompatibleSourceBundle::verify(&lock_v1, "norn-pack-lock/3");
@@ -685,8 +686,7 @@ fn compatible_source_bundle_invalidates_upgrade_and_drift() {
         "upgraded pack lock format must be refused"
     );
     refuses(bad_format, "expected format");
-    let bad_receipt_format =
-        bundle_v1.verify_receipt("norn-pack-lock/3", bundle_v1.bundle_digest());
+    let bad_receipt_format = bundle_v1.verify_pack_receipt("hr", "norn-pack-lock/3", &hr_v1);
     assert!(
         bad_receipt_format.is_err(),
         "mismatched receipt format must be refused"
@@ -702,48 +702,103 @@ fn compatible_source_bundle_invalidates_upgrade_and_drift() {
     let lock_v2 = std::fs::read(&lock_path).unwrap();
     let bundle_v2 =
         super::store::CompatibleSourceBundle::verify(&lock_v2, super::store::LOCK_FORMAT).unwrap();
-    let drifted_bundle =
-        bundle_v2.verify_receipt(super::store::LOCK_FORMAT, bundle_v1.bundle_digest());
+    let drifted = bundle_v2.verify_pack_receipt("hr", super::store::LOCK_FORMAT, &hr_v1);
     assert!(
-        drifted_bundle.is_err(),
-        "drifted pack lock bundle digest must be refused"
+        drifted.is_err(),
+        "drifted pack entry digest must be refused"
     );
-    refuses(drifted_bundle, "does not match receipt digest");
+    refuses(drifted, "does not match receipt digest");
 
+    world.remote("hr.ts", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    commit_all(&world.upstream, "source-v2 v3");
+    super::stage_update(&root, &world.cache, "hr", None).unwrap();
+    let mut rebind =
+        super::Pending::read(&root, "hr", &super::locked(&root, "hr").unwrap()).unwrap();
+    rebind.lock_format = "norn-pack-lock/3".to_owned();
+    rebind.write(&root, ".norn/pack-updates/hr").unwrap();
+    let bad_apply_format = super::apply_update(&root, "hr");
+    assert!(
+        bad_apply_format.is_err(),
+        "apply must verify staged pack receipt format before writing files"
+    );
+    refuses(bad_apply_format, "does not match receipt format");
+    assert_eq!(world.copy("hr.ts"), "one\ntwo\nthree\nfour\nfive\nsix\n");
+
+    super::stage_update(&root, &world.cache, "hr", None).unwrap();
+    super::apply_update(&root, "hr").unwrap();
+    let mut rebind_resume =
+        super::Pending::read(&root, "hr", &super::locked(&root, "hr").unwrap()).unwrap();
+    rebind_resume.lock_format = "norn-pack-lock/3".to_owned();
+    rebind_resume.write(&root, ".norn/pack-updates/hr").unwrap();
+    let bad_resume_format = super::resume_update(&root, &world.cache, "hr", &[]);
+    assert!(
+        bad_resume_format.is_err(),
+        "resume must verify staged pack receipt format before updating lock"
+    );
+    refuses(bad_resume_format, "does not match receipt format");
+}
+
+#[test]
+fn multi_pack_staged_updates_and_conflict_continue_stay_independent() {
+    let world = world();
     write(
         &world.upstream,
         "norn-packs.json",
         r#"{"format":"norn-packs-index/1","packs":{"hr":{"path":"packs/hr","kind":"source-v2"},"ops":{"path":"packs/ops","kind":"source-v2"}}}"#,
     );
-    write(&world.upstream, "packs/ops/ops.ts", "ops\n");
-    world.remote("hr.ts", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
-    commit_all(&world.upstream, "add ops and update hr");
-    super::stage_update(&root, &world.cache, "hr", None).unwrap();
+    write(&world.upstream, "packs/ops/ops.ts", "ops-v1\n");
+    commit_all(&world.upstream, "v1 hr and ops");
+    world.added();
+    let root = world.root();
     add_pack(&world, &root, "ops");
-    let stale_apply = super::apply_update(&root, "hr");
-    assert!(
-        stale_apply.is_err(),
-        "cross-pack lock drift must block apply before writing files"
-    );
-    refuses(stale_apply, "does not match receipt digest");
+
+    world.remote("hr.ts", "one\ntwo\nthree\nfour\nfive\nsix\n");
+    write(&world.upstream, "packs/ops/ops.ts", "ops-v2\n");
+    commit_all(&world.upstream, "v2 hr and ops");
+
+    super::stage_update(&root, &world.cache, "hr", None).unwrap();
+    super::stage_update(&root, &world.cache, "ops", None).unwrap();
+    super::apply_update(&root, "hr").unwrap();
+    super::resume_update(&root, &world.cache, "hr", &[]).unwrap();
+    super::apply_update(&root, "ops").unwrap();
+    super::resume_update(&root, &world.cache, "ops", &[]).unwrap();
     assert_eq!(world.copy("hr.ts"), "one\ntwo\nthree\nfour\nfive\nsix\n");
+    assert_eq!(
+        std::fs::read_to_string(world.project.join("packs/ops/ops.ts")).unwrap(),
+        "ops-v2\n"
+    );
+
+    world.remote("hr.ts", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    write(&world.upstream, "packs/ops/ops.ts", "ops-upstream\n");
+    commit_all(&world.upstream, "v3 conflict in ops and clean update in hr");
+    write(&world.project, "packs/ops/ops.ts", "ops-local\n");
+
+    super::stage_update(&root, &world.cache, "ops", None).unwrap();
+    super::apply_update(&root, "ops").unwrap();
+    write(&world.project, "packs/ops/ops.ts", "ops-resolved\n");
 
     super::stage_update(&root, &world.cache, "hr", None).unwrap();
     super::apply_update(&root, "hr").unwrap();
-    write(
-        &world.upstream,
-        "norn-packs.json",
-        r#"{"format":"norn-packs-index/1","packs":{"hr":{"path":"packs/hr","kind":"source-v2"},"ops":{"path":"packs/ops","kind":"source-v2"},"fin":{"path":"packs/fin","kind":"source-v2"}}}"#,
+    super::resume_update(&root, &world.cache, "hr", &[]).unwrap();
+
+    super::resume_update(&root, &world.cache, "ops", &[]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(world.project.join("packs/ops/ops.ts")).unwrap(),
+        "ops-resolved\n"
     );
-    write(&world.upstream, "packs/fin/fin.ts", "fin\n");
-    commit_all(&world.upstream, "add fin");
-    add_pack(&world, &root, "fin");
-    let stale_resume = super::resume_update(&root, &world.cache, "hr", &[]);
+
+    write(&world.upstream, "packs/ops/ops.ts", "ops-v4\n");
+    commit_all(&world.upstream, "v4 ops");
+    super::stage_update(&root, &world.cache, "ops", None).unwrap();
+    let mut lock = read_lock(&root).unwrap();
+    lock.get_mut("ops").unwrap().commit = "0".repeat(40);
+    super::write_lock(&root, &lock).unwrap();
+    let tampered_ops = super::apply_update(&root, "ops");
     assert!(
-        stale_resume.is_err(),
-        "cross-pack lock drift must block resume before updating lock"
+        tampered_ops.is_err(),
+        "tampering with staged pack entry must block apply"
     );
-    refuses(stale_resume, "does not match receipt digest");
+    refuses(tampered_ops, "was staged against another lock state");
 }
 
 #[test]
