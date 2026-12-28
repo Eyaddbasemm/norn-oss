@@ -94,7 +94,12 @@ jobs:
           if [[ -n $FEATURES ]]; then target+=(--features "$FEATURES"); fi
           if [[ -n $CASES ]]; then export HEGEL_TEST_CASES="$CASES"; fi
           if [[ -n $SEED ]]; then export HEGEL_SEED="$SEED"; fi
-          if [[ $PACKAGE == norn-skeleton-guard ]]; then cd crates/norn-skeleton-guard; fi
+          if [[ $PACKAGE == norn-skeleton-guard ]]; then
+            cd crates/norn-skeleton-guard
+            rustup component add clippy rustfmt --toolchain "$RUSTUP_TOOLCHAIN"
+            cargo fmt --check
+            cargo clippy --locked --all-targets -- -D warnings
+          fi
           cargo test --locked -p "$PACKAGE" "${target[@]}" -- "$FILTER" 2>&1 | tee "$RUNNER_TEMP/log"
           grep -qE '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/log" || { echo "No test matches $FILTER"; exit 1; }
   trace:
