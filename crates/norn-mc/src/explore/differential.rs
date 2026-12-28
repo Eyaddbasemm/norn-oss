@@ -12,6 +12,7 @@ use crate::{
     Property, StepLabel, TransitionModel, Update, Write,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 mod generated;
 
 fn row() -> ClaimRef {

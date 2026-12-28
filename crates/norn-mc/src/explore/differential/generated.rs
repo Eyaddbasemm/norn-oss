@@ -1,14 +1,16 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use hegel::generators as gs;
 use norn_ir::v2::claims::ClaimRef;
 use norn_ir::v2::core::{BinOp, Block, CoreProgram, Let, Literal, Op, ReadPath, UnOp};
 use norn_ir::v2::idx::{Idx as _, IdxVec, ValueId};
 use norn_ir::v2::ty::{CoreType, IntRange};
 use norn_ir::{ConsumptionMode, ObjectTypeName, PropertyId, TransitionId};
+use norn_testkit::hegel::{self, generators as gs};
 
 use super::super::{
-    Compiled, Hop, McOutcome, McReport, McStats, StepError, check, reference_stuck, replay_compiled,
+    Compiled, Hop, McOutcome, McReport, McStats, Step, StepError, check, reference_stuck,
+    replay_compiled,
 };
 use crate::state::{McState, law_violation, law_violation_subset, settled, undischarged};
 use crate::trace::{CounterexampleTrace, Property, ViolationKind};
@@ -22,6 +24,23 @@ const STATES: &[&str] = &["s0", "s1", "s2", "s3"];
 const GEN_CASES: u64 = 96;
 const MAX_DEPTH: usize = 6;
 const MAX_STATES: usize = 64;
+
+const REQUIRED_COVERAGE: &[&str] = &[
+    "verified_4plus",
+    "violation_law_2plus",
+    "violation_claim_or_domain_2plus",
+    "violation_deadlock_2plus",
+    "violation_starvation_2plus",
+    "por_reduced",
+    "tick_taken",
+    "timer_taken",
+    "law_invariant_kept",
+    "law_invariant_broken",
+    "law_while_present_kept",
+    "law_while_present_broken",
+    "law_conservation_kept",
+    "law_conservation_broken",
+];
 
 #[derive(Clone)]
 struct FieldInfo {
@@ -40,6 +59,40 @@ struct ObjectInfo {
     manual_transitions: Vec<String>,
 }
 
+#[derive(Default)]
+struct DiffStats {
+    ticks_fired: u64,
+    timers_fired: u64,
+}
+
+#[derive(Default)]
+struct CoverageCounts {
+    counts: BTreeMap<&'static str, u64>,
+}
+
+impl CoverageCounts {
+    fn hit(&mut self, tc: &hegel::TestCase, label: &'static str) {
+        tc.event(label);
+        let slot = self.counts.entry(label).or_default();
+        *slot = slot.saturating_add(1);
+    }
+
+    fn assert_min(&self, required: &[&'static str], min_hits: u64) {
+        let missing: Vec<(&'static str, u64)> = required
+            .iter()
+            .copied()
+            .map(|label| (label, self.counts.get(label).copied().unwrap_or(0)))
+            .filter(|&(_, count)| count < min_hits)
+            .collect();
+        assert_eq!(
+            missing,
+            Vec::new(),
+            "coverage gap (min={min_hits}): {missing:?}; all={:?}",
+            self.counts
+        );
+    }
+}
+
 fn draw_usize(tc: &hegel::TestCase, lo: usize, hi: usize) -> usize {
     tc.draw(gs::integers::<usize>().min_value(lo).max_value(hi))
 }
@@ -53,6 +106,13 @@ fn read_path(alias: &str, property: &str) -> ReadPath {
         alias: alias.to_owned(),
         hops: Vec::new(),
         property: PropertyId(property.to_owned()),
+    }
+}
+
+fn claim_ref(idx: usize) -> ClaimRef {
+    ClaimRef {
+        object_type: ObjectTypeName(format!("gen.Obj{idx}")),
+        object_id: format!("id{idx}"),
     }
 }
 
@@ -80,6 +140,58 @@ fn admit_lets(lets: Vec<(CoreType, Op)>, aliases: &[&str]) -> Result<McProgram, 
         },
     };
     McProgram::admit(program, aliases)
+}
+
+fn bool_read(alias: &str, property: &str, negate: bool) -> Result<McProgram, McError> {
+    let mut lets = vec![(
+        CoreType::Bool,
+        Op::Read {
+            path: read_path(alias, property),
+        },
+    )];
+    if negate {
+        lets.push((
+            CoreType::Bool,
+            Op::Un {
+                fun: UnOp::Not,
+                arg: ValueId::from_raw(0),
+            },
+        ));
+    }
+    admit_lets(lets, &[alias])
+}
+
+fn int_cmp(
+    alias: &str,
+    property: &str,
+    domain: &FieldDomain,
+    fun: BinOp,
+    rhs: i64,
+    aliases: &[&str],
+) -> Result<McProgram, McError> {
+    let lets = vec![
+        (
+            core_type_for(domain),
+            Op::Read {
+                path: read_path(alias, property),
+            },
+        ),
+        (
+            CoreType::Int(IntRange { lo: rhs, hi: rhs }),
+            Op::Const {
+                value: Literal::Int(rhs),
+            },
+        ),
+        (
+            CoreType::Bool,
+            Op::Bin {
+                fun,
+                lhs: ValueId::from_raw(0),
+                rhs: ValueId::from_raw(1),
+            },
+        ),
+    ];
+    admit_lets(lets, aliases)
 }
 
 const fn core_type_for(domain: &FieldDomain) -> CoreType {
@@ -204,10 +316,7 @@ fn draw_objects(tc: &hegel::TestCase, model: &mut McModel) -> Vec<ObjectInfo> {
     let count = draw_usize(tc, 1, 3);
     let mut infos = Vec::with_capacity(count);
     for idx in 0..count {
-        let claim = ClaimRef {
-            object_type: ObjectTypeName(format!("gen.Obj{idx}")),
-            object_id: format!("id{idx}"),
-        };
+        let claim = claim_ref(idx);
         let consumption = match draw_u8(tc, 0, 2) {
             0 => ConsumptionMode::Unrestricted,
             1 => ConsumptionMode::Affine,
@@ -270,51 +379,6 @@ fn draw_objects(tc: &hegel::TestCase, model: &mut McModel) -> Vec<ObjectInfo> {
         });
     }
     infos
-}
-
-fn draw_int_predicate(
-    tc: &hegel::TestCase,
-    path: ReadPath,
-    field: &FieldInfo,
-    lo: i64,
-    hi: i64,
-    aliases: &[&str],
-) -> Result<McProgram, McError> {
-    let rhs = match draw_u8(tc, 0, 3) {
-        0 => lo,
-        1 => hi,
-        2 => match field.initial {
-            FieldValue::Int(v) => v,
-            FieldValue::Bool(_) | FieldValue::Enum(_) => lo,
-        },
-        _ => lo.saturating_add(1).min(hi),
-    };
-    let fun = match draw_u8(tc, 0, 5) {
-        0 => BinOp::Eq,
-        1 => BinOp::Ne,
-        2 => BinOp::Lt,
-        3 => BinOp::Le,
-        4 => BinOp::Gt,
-        _ => BinOp::Ge,
-    };
-    let lets = vec![
-        (core_type_for(&field.domain), Op::Read { path }),
-        (
-            CoreType::Int(IntRange { lo: rhs, hi: rhs }),
-            Op::Const {
-                value: Literal::Int(rhs),
-            },
-        ),
-        (
-            CoreType::Bool,
-            Op::Bin {
-                fun,
-                lhs: ValueId::from_raw(0),
-                rhs: ValueId::from_raw(1),
-            },
-        ),
-    ];
-    admit_lets(lets, aliases)
 }
 
 fn draw_enum_predicate(
@@ -398,7 +462,24 @@ fn draw_bool_program(
             admit_lets(lets, &aliases).map(Some)
         }
         FieldDomain::Int { lo, hi } => {
-            draw_int_predicate(tc, path, field, *lo, *hi, &aliases).map(Some)
+            let rhs = match draw_u8(tc, 0, 3) {
+                0 => *lo,
+                1 => *hi,
+                2 => match field.initial {
+                    FieldValue::Int(v) => v,
+                    FieldValue::Bool(_) | FieldValue::Enum(_) => *lo,
+                },
+                _ => lo.saturating_add(1).min(*hi),
+            };
+            let fun = match draw_u8(tc, 0, 5) {
+                0 => BinOp::Eq,
+                1 => BinOp::Ne,
+                2 => BinOp::Lt,
+                3 => BinOp::Le,
+                4 => BinOp::Gt,
+                _ => BinOp::Ge,
+            };
+            int_cmp(alias, &field.name, &field.domain, fun, rhs, &aliases).map(Some)
         }
         FieldDomain::Enum(values) => draw_enum_predicate(tc, path, values, &aliases).map(Some),
     }
@@ -571,7 +652,7 @@ fn draw_action(
         refusals,
         writes,
         claims,
-        store_gated: tc.draw(gs::booleans()),
+        store_gated: draw_u8(tc, 0, 3) != 0,
     })
 }
 
@@ -599,7 +680,11 @@ fn draw_laws(tc: &hegel::TestCase, objects: &[ObjectInfo]) -> Result<Vec<LawSpec
                     sum = sum.saturating_add(i128::from(*init));
                 }
             }
-            let offset = i128::from(tc.draw(gs::integers::<i8>().min_value(-1).max_value(1)));
+            let offset = if draw_u8(tc, 0, 3) == 0 {
+                i128::from(tc.draw(gs::integers::<i8>().min_value(-1).max_value(1)))
+            } else {
+                0
+            };
             let target = i64::try_from(sum.saturating_add(offset)).unwrap_or_else(|_err| {
                 if sum.is_negative() {
                     i64::MIN
@@ -641,7 +726,420 @@ fn draw_laws(tc: &hegel::TestCase, objects: &[ObjectInfo]) -> Result<Vec<LawSpec
     Ok(laws)
 }
 
-fn draw_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
+fn add_bool_toggle(
+    model: &mut McModel,
+    claim: &ClaimRef,
+    prefix: &str,
+    cycle: bool,
+) -> Result<(), McError> {
+    model.actions.push(ActionModel {
+        name: format!("{prefix}_on"),
+        bindings: BTreeMap::from([("a0".to_owned(), claim.clone())]),
+        guard: Some(bool_read("a0", "f0", true)?),
+        writes: vec![Write {
+            target: read_path("a0", "f0"),
+            update: Update::Set(FieldValue::Bool(true)),
+        }],
+        store_gated: true,
+        ..ActionModel::default()
+    });
+    if cycle {
+        model.actions.push(ActionModel {
+            name: format!("{prefix}_off"),
+            bindings: BTreeMap::from([("a0".to_owned(), claim.clone())]),
+            guard: Some(bool_read("a0", "f0", false)?),
+            writes: vec![Write {
+                target: read_path("a0", "f0"),
+                update: Update::Set(FieldValue::Bool(false)),
+            }],
+            store_gated: true,
+            ..ActionModel::default()
+        });
+    }
+    Ok(())
+}
+
+fn insert_simple_object(
+    model: &mut McModel,
+    claim: &ClaimRef,
+    consumption: ConsumptionMode,
+    fields: BTreeMap<PropertyId, FieldSpec>,
+    lifecycle: Option<LifecycleModel>,
+    present: bool,
+) {
+    model.types.insert(
+        claim.object_type.clone(),
+        ObjectTypeModel {
+            consumption,
+            lifecycle,
+            fields,
+        },
+    );
+    if present {
+        model.initial.insert(claim.clone(), BTreeMap::new());
+    }
+}
+
+fn draw_por_independent_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
+    let mut model = McModel::default();
+    let o0 = claim_ref(0);
+    let o1 = claim_ref(1);
+    let cycle_o0 = tc.draw(gs::booleans());
+    let fault_o1 = tc.draw(gs::booleans());
+    insert_simple_object(
+        &mut model,
+        &o0,
+        ConsumptionMode::Unrestricted,
+        BTreeMap::from([(
+            PropertyId("f0".into()),
+            FieldSpec {
+                domain: FieldDomain::Bool,
+                initial: FieldValue::Bool(false),
+            },
+        )]),
+        None,
+        true,
+    );
+    let (dom1, init1) = draw_int_domain(tc);
+    insert_simple_object(
+        &mut model,
+        &o1,
+        ConsumptionMode::Unrestricted,
+        BTreeMap::from([
+            (
+                PropertyId("f0".into()),
+                FieldSpec {
+                    domain: FieldDomain::Bool,
+                    initial: FieldValue::Bool(false),
+                },
+            ),
+            (
+                PropertyId("f1".into()),
+                FieldSpec {
+                    domain: dom1.clone(),
+                    initial: init1,
+                },
+            ),
+        ]),
+        None,
+        true,
+    );
+    add_bool_toggle(&mut model, &o0, "c0", cycle_o0)?;
+    add_bool_toggle(&mut model, &o1, "c1", false)?;
+    if fault_o1 {
+        let bad = match dom1 {
+            FieldDomain::Int { lo, hi } => hi.checked_add(1).or_else(|| lo.checked_sub(1)),
+            FieldDomain::Bool | FieldDomain::Enum(_) => None,
+        };
+        let update = match bad {
+            Some(out) => Update::Set(FieldValue::Int(out)),
+            None => Update::Set(FieldValue::Bool(true)),
+        };
+        model.actions.push(ActionModel {
+            name: "c1_step2".into(),
+            bindings: BTreeMap::from([("a0".to_owned(), o1.clone())]),
+            guard: Some(bool_read("a0", "f0", false)?),
+            writes: vec![Write {
+                target: read_path("a0", "f1"),
+                update,
+            }],
+            store_gated: true,
+            ..ActionModel::default()
+        });
+    } else {
+        let mut o2_fields = BTreeMap::new();
+        o2_fields.insert(
+            PropertyId("f0".into()),
+            FieldSpec {
+                domain: FieldDomain::Bool,
+                initial: FieldValue::Bool(false),
+            },
+        );
+        let o2 = claim_ref(2);
+        insert_simple_object(
+            &mut model,
+            &o2,
+            ConsumptionMode::Unrestricted,
+            o2_fields,
+            None,
+            true,
+        );
+        add_bool_toggle(&mut model, &o2, "c2", false)?;
+    }
+    Ok(model)
+}
+
+fn draw_law_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
+    let mut model = McModel::default();
+    let o0 = claim_ref(0);
+    let o1 = claim_ref(1);
+    let law_kind = draw_u8(tc, 0, 2);
+    let should_break = tc.draw(gs::booleans());
+    let domain = FieldDomain::Int { lo: 0, hi: 2 };
+    insert_simple_object(
+        &mut model,
+        &o0,
+        ConsumptionMode::Affine,
+        BTreeMap::from([
+            (
+                PropertyId("f0".into()),
+                FieldSpec {
+                    domain: FieldDomain::Bool,
+                    initial: FieldValue::Bool(false),
+                },
+            ),
+            (
+                PropertyId("f1".into()),
+                FieldSpec {
+                    domain: domain.clone(),
+                    initial: FieldValue::Int(1),
+                },
+            ),
+        ]),
+        None,
+        true,
+    );
+    insert_simple_object(
+        &mut model,
+        &o1,
+        ConsumptionMode::Unrestricted,
+        BTreeMap::from([(
+            PropertyId("f0".into()),
+            FieldSpec {
+                domain: domain.clone(),
+                initial: FieldValue::Int(1),
+            },
+        )]),
+        None,
+        true,
+    );
+    add_bool_toggle(&mut model, &o0, "arm", false)?;
+    let mut writes = vec![Write {
+        target: read_path("a0", "f1"),
+        update: if should_break || law_kind == 2 {
+            Update::Add(1)
+        } else {
+            Update::Set(FieldValue::Int(1))
+        },
+    }];
+    let mut bindings = BTreeMap::from([("a0".to_owned(), o0.clone())]);
+    if law_kind == 2 && !should_break {
+        bindings.insert("a1".to_owned(), o1.clone());
+        writes.push(Write {
+            target: read_path("a1", "f0"),
+            update: Update::Add(-1),
+        });
+    }
+    model.actions.push(ActionModel {
+        name: "mutate".into(),
+        bindings,
+        guard: Some(int_cmp("a0", "f1", &domain, BinOp::Lt, 2, &["a0"])?),
+        refusals: vec![bool_read("a0", "f0", true)?],
+        writes,
+        store_gated: true,
+        ..ActionModel::default()
+    });
+    let law = match law_kind {
+        0 => LawSpec::Invariant {
+            name: "inv0".into(),
+            aliases: BTreeMap::from([("r".to_owned(), o0)]),
+            program: Box::new(int_cmp("r", "f1", &domain, BinOp::Le, 1, &["r"])?),
+        },
+        1 => LawSpec::WhilePresent {
+            name: "wp0".into(),
+            aliases: BTreeMap::from([("r".to_owned(), o0)]),
+            program: Box::new(int_cmp("r", "f1", &domain, BinOp::Le, 1, &["r"])?),
+        },
+        _ => LawSpec::Conservation {
+            name: "cons0".into(),
+            terms: vec![(o0, PropertyId("f1".into())), (o1, PropertyId("f0".into()))],
+            total: 2,
+        },
+    };
+    model.laws.push(law);
+    Ok(model)
+}
+
+fn draw_claim_or_domain_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
+    let mut model = McModel::default();
+    let o0 = claim_ref(0);
+    let use_lifecycle = tc.draw(gs::booleans());
+    let states = BTreeSet::from(["s0".to_owned(), "s1".to_owned()]);
+    let lifecycle = use_lifecycle.then(|| LifecycleModel {
+        property: PropertyId("phase".into()),
+        initial: BTreeSet::from(["s0".to_owned()]),
+        terminal: BTreeSet::from(["s1".to_owned()]),
+        resting: BTreeSet::from(["s0".to_owned()]),
+        transitions: vec![TransitionModel {
+            id: TransitionId("move".into()),
+            from: BTreeSet::from(["s0".to_owned()]),
+            to: "s1".to_owned(),
+            timer_ticks: None,
+        }],
+    });
+    let (int_dom, int_init) = draw_int_domain(tc);
+    let mut fields = BTreeMap::from([
+        (
+            PropertyId("f0".into()),
+            FieldSpec {
+                domain: FieldDomain::Bool,
+                initial: FieldValue::Bool(false),
+            },
+        ),
+        (
+            PropertyId("n".into()),
+            FieldSpec {
+                domain: int_dom,
+                initial: int_init,
+            },
+        ),
+    ]);
+    if use_lifecycle {
+        fields.insert(
+            PropertyId("phase".into()),
+            FieldSpec {
+                domain: FieldDomain::Enum(states),
+                initial: FieldValue::Enum("s0".into()),
+            },
+        );
+    }
+    insert_simple_object(
+        &mut model,
+        &o0,
+        ConsumptionMode::Affine,
+        fields,
+        lifecycle,
+        true,
+    );
+    add_bool_toggle(&mut model, &o0, "prep", false)?;
+    let mut second = ActionModel {
+        name: "spend".into(),
+        bindings: BTreeMap::from([("a0".to_owned(), o0.clone())]),
+        guard: Some(bool_read("a0", "f0", false)?),
+        store_gated: true,
+        ..ActionModel::default()
+    };
+    second.claims.consume.insert("a0".into());
+    model.actions.push(second);
+    let mut third = ActionModel {
+        name: "after_spend".into(),
+        bindings: BTreeMap::from([("a0".to_owned(), o0)]),
+        guard: Some(bool_read("a0", "f0", false)?),
+        store_gated: use_lifecycle,
+        ..ActionModel::default()
+    };
+    if tc.draw(gs::booleans()) {
+        third.claims.consume.insert("a0".into());
+    } else {
+        third.writes.push(Write {
+            target: read_path("a0", "n"),
+            update: Update::Add(1),
+        });
+    }
+    model.actions.push(third);
+    Ok(model)
+}
+
+fn draw_timer_deadlock_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
+    let mut model = McModel::default();
+    let o0 = claim_ref(0);
+    let deadlock_end = tc.draw(gs::booleans());
+    let states = BTreeSet::from(["s0".to_owned(), "s1".to_owned(), "s2".to_owned()]);
+    let terminal = if deadlock_end {
+        BTreeSet::new()
+    } else {
+        BTreeSet::from(["s2".to_owned()])
+    };
+    let lifecycle = LifecycleModel {
+        property: PropertyId("phase".into()),
+        initial: BTreeSet::from(["s0".to_owned()]),
+        terminal,
+        resting: BTreeSet::new(),
+        transitions: vec![
+            TransitionModel {
+                id: TransitionId("manual_hop".into()),
+                from: BTreeSet::from(["s0".to_owned()]),
+                to: "s1".to_owned(),
+                timer_ticks: None,
+            },
+            TransitionModel {
+                id: TransitionId("timeout_s0".into()),
+                from: BTreeSet::from(["s0".to_owned()]),
+                to: "s2".to_owned(),
+                timer_ticks: Some(2),
+            },
+            TransitionModel {
+                id: TransitionId("timeout_s1".into()),
+                from: BTreeSet::from(["s1".to_owned()]),
+                to: "s2".to_owned(),
+                timer_ticks: Some(1),
+            },
+        ],
+    };
+    insert_simple_object(
+        &mut model,
+        &o0,
+        ConsumptionMode::Unrestricted,
+        BTreeMap::from([(
+            PropertyId("phase".into()),
+            FieldSpec {
+                domain: FieldDomain::Enum(states),
+                initial: FieldValue::Enum("s0".into()),
+            },
+        )]),
+        Some(lifecycle),
+        true,
+    );
+    model.actions.push(ActionModel {
+        name: "hop".into(),
+        bindings: BTreeMap::from([("a0".to_owned(), o0)]),
+        transition: Some(("a0".into(), TransitionId("manual_hop".into()))),
+        store_gated: true,
+        ..ActionModel::default()
+    });
+    Ok(model)
+}
+
+fn draw_starvation_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
+    let mut model = McModel::default();
+    let o0 = claim_ref(0);
+    let o1 = claim_ref(1);
+    insert_simple_object(
+        &mut model,
+        &o0,
+        ConsumptionMode::Unrestricted,
+        BTreeMap::from([(
+            PropertyId("f0".into()),
+            FieldSpec {
+                domain: FieldDomain::Bool,
+                initial: FieldValue::Bool(false),
+            },
+        )]),
+        None,
+        true,
+    );
+    insert_simple_object(
+        &mut model,
+        &o1,
+        ConsumptionMode::Linear,
+        BTreeMap::from([(
+            PropertyId("f0".into()),
+            FieldSpec {
+                domain: FieldDomain::Bool,
+                initial: FieldValue::Bool(false),
+            },
+        )]),
+        None,
+        true,
+    );
+    add_bool_toggle(&mut model, &o0, "spin", true)?;
+    if tc.draw(gs::booleans()) {
+        add_bool_toggle(&mut model, &o1, "work", false)?;
+    }
+    Ok(model)
+}
+
+fn draw_general_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
     let mut model = McModel::default();
     let objects = draw_objects(tc, &mut model);
     let action_count = draw_usize(tc, 1, 5);
@@ -652,8 +1150,20 @@ fn draw_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
     Ok(model)
 }
 
-fn differential_bounded(compiled: &Compiled<'_>, max_states: usize) -> Result<usize, McError> {
+fn draw_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
+    match draw_u8(tc, 0, 5) {
+        0 => draw_por_independent_model(tc),
+        1 => draw_law_model(tc),
+        2 => draw_claim_or_domain_model(tc),
+        3 => draw_timer_deadlock_model(tc),
+        4 => draw_starvation_model(tc),
+        _ => draw_general_model(tc),
+    }
+}
+
+fn differential_bounded(compiled: &Compiled<'_>, max_states: usize) -> Result<DiffStats, McError> {
     assert_eq!(compiled.laws_by_step.len(), compiled.steps.len());
+    let mut stats = DiffStats::default();
     let mut scratch = compiled.plan.scratch();
     let mut next = vec![0_u64; compiled.layout.words_per_state()];
     let mut seen = BTreeSet::new();
@@ -691,6 +1201,13 @@ fn differential_bounded(compiled: &Compiled<'_>, max_states: usize) -> Result<us
             let expected = compiled.fire(&state, step);
             assert_eq!(actual, expected);
             if let Ok(after) = expected {
+                match compiled.steps.get(step) {
+                    Some(Step::Tick(_)) => stats.ticks_fired = stats.ticks_fired.saturating_add(1),
+                    Some(Step::Timer(_)) => {
+                        stats.timers_fired = stats.timers_fired.saturating_add(1);
+                    }
+                    Some(Step::Action(_)) | None => {}
+                }
                 assert_eq!(next, compiled.layout.encode(&after)?);
                 assert_eq!(
                     compiled
@@ -704,7 +1221,7 @@ fn differential_bounded(compiled: &Compiled<'_>, max_states: usize) -> Result<us
             }
         }
     }
-    Ok(seen.len())
+    Ok(stats)
 }
 
 struct RefGraph {
@@ -965,11 +1482,7 @@ fn collect_reference_successors(
         let after = compiled
             .fire(current, step)
             .map_err(|fault| (step, fault))?;
-        let affected = compiled
-            .laws_by_step
-            .get(step)
-            .map_or(&[][..], Vec::as_slice);
-        let violation = law_violation_subset(&compiled.laws, affected.iter().copied(), &after);
+        let violation = law_violation(&compiled.laws, &after);
         successors.push((step, after, violation));
     }
     Ok(successors)
@@ -1089,9 +1602,7 @@ fn reference_check(compiled: &Compiled<'_>, config: &McConfig) -> Result<McRepor
     graph.parent.push(None);
     graph.depth.push(0);
     graph.edges.push(Vec::new());
-    if let Some(property) =
-        law_violation_subset(&compiled.laws, 0..compiled.laws.len(), &compiled.initial)
-    {
+    if let Some(property) = law_violation(&compiled.laws, &compiled.initial) {
         let trace = graph.build_trace(
             compiled,
             &[],
@@ -1140,10 +1651,88 @@ const fn hit_limit(outcome: &McOutcome) -> bool {
     )
 }
 
-fn check_generated_model(tc: &hegel::TestCase) -> Result<(), McError> {
+fn record_law_coverage(
+    tc: &hegel::TestCase,
+    cov: &mut CoverageCounts,
+    model: &McModel,
+    packed_full: &McReport,
+) {
+    let broken_name = match &packed_full.outcome {
+        McOutcome::Violation(trace) => match &trace.violated_property {
+            Property::Law { name } => Some(name.as_str()),
+            Property::Claim { .. }
+            | Property::Domain { .. }
+            | Property::Eval { .. }
+            | Property::DeadlockFreedom
+            | Property::Discharge { .. } => None,
+        },
+        McOutcome::VerifiedBounded { .. }
+        | McOutcome::BoundedExhausted { .. }
+        | McOutcome::BudgetExceeded { .. } => None,
+    };
+    for law in &model.laws {
+        let (kept_label, broken_label) = match law {
+            LawSpec::Invariant { .. } => ("law_invariant_kept", "law_invariant_broken"),
+            LawSpec::WhilePresent { .. } => ("law_while_present_kept", "law_while_present_broken"),
+            LawSpec::Conservation { .. } => ("law_conservation_kept", "law_conservation_broken"),
+        };
+        if broken_name == Some(law.name()) {
+            cov.hit(tc, broken_label);
+        } else if !matches!(packed_full.outcome, McOutcome::Violation(_))
+            && packed_full.stats.states_explored >= 2
+        {
+            cov.hit(tc, kept_label);
+        }
+    }
+}
+
+fn record_coverage(
+    tc: &hegel::TestCase,
+    cov: &mut CoverageCounts,
+    model: &McModel,
+    diff: &DiffStats,
+    packed_full: &McReport,
+    packed_por: &McReport,
+) {
+    if diff.ticks_fired > 0 {
+        cov.hit(tc, "tick_taken");
+    }
+    if diff.timers_fired > 0 {
+        cov.hit(tc, "timer_taken");
+    }
+    match &packed_full.outcome {
+        McOutcome::VerifiedBounded {
+            states_explored, ..
+        } if *states_explored >= 4 => cov.hit(tc, "verified_4plus"),
+        McOutcome::Violation(trace) if trace.steps.len() >= 2 => match &trace.violated_property {
+            Property::Law { .. } => cov.hit(tc, "violation_law_2plus"),
+            Property::Claim { .. } | Property::Domain { .. } => {
+                cov.hit(tc, "violation_claim_or_domain_2plus");
+            }
+            Property::DeadlockFreedom => cov.hit(tc, "violation_deadlock_2plus"),
+            Property::Discharge { .. } if trace.lasso_start.is_some() => {
+                cov.hit(tc, "violation_starvation_2plus");
+            }
+            Property::Discharge { .. } | Property::Eval { .. } => {}
+        },
+        McOutcome::VerifiedBounded { .. }
+        | McOutcome::BoundedExhausted { .. }
+        | McOutcome::BudgetExceeded { .. }
+        | McOutcome::Violation(_) => {}
+    }
+    if !hit_limit(&packed_full.outcome)
+        && !hit_limit(&packed_por.outcome)
+        && packed_por.stats.states_explored < packed_full.stats.states_explored
+    {
+        cov.hit(tc, "por_reduced");
+    }
+    record_law_coverage(tc, cov, model, packed_full);
+}
+
+fn check_generated_model(tc: &hegel::TestCase, cov: &mut CoverageCounts) -> Result<(), McError> {
     let model = draw_model(tc)?;
     let compiled = Compiled::new(&model)?;
-    differential_bounded(&compiled, MAX_STATES)?;
+    let diff = differential_bounded(&compiled, MAX_STATES)?;
     let full_cfg = McConfig {
         max_depth: MAX_DEPTH,
         max_states: MAX_STATES,
@@ -1170,19 +1759,23 @@ fn check_generated_model(tc: &hegel::TestCase) -> Result<(), McError> {
             matches!(packed_full.outcome, McOutcome::Violation(_))
         );
     }
+    record_coverage(tc, cov, &model, &diff, &packed_full, &packed_por);
     Ok(())
 }
 
 #[test]
 fn generated_models_agree_across_packed_reference_and_reduction() {
-    let settings = hegel::Settings::new()
-        .test_cases(GEN_CASES)
-        .derandomize(true)
-        .database(hegel::Database::Disabled)
-        .suppress_health_check([hegel::HealthCheck::TooSlow]);
+    let coverage = RefCell::new(CoverageCounts::default());
     hegel::Hegel::new(|tc| {
-        assert_eq!(check_generated_model(&tc), Ok(()));
+        let mut cov = coverage.borrow_mut();
+        assert_eq!(check_generated_model(&tc, &mut cov), Ok(()));
     })
-    .settings(settings)
+    .settings(norn_testkit::hegel_settings(GEN_CASES))
     .run();
+    let min_hits = if norn_testkit::effective_cases(GEN_CASES) >= 64 {
+        2
+    } else {
+        1
+    };
+    coverage.borrow().assert_min(REQUIRED_COVERAGE, min_hits);
 }
