@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write as _;
 
 use norn_ir::v2::claims::ClaimRef;
 use norn_ir::v2::core::{BinOp, Block, CoreProgram, Let, Literal, Op, ReadPath, UnOp};
@@ -21,7 +22,7 @@ use crate::{
 };
 
 const STATES: &[&str] = &["s0", "s1", "s2", "s3"];
-const GEN_CASES: u64 = 96;
+const GEN_CASES: u64 = 512;
 const MAX_DEPTH: usize = 6;
 const MAX_STATES: usize = 64;
 
@@ -75,6 +76,16 @@ impl CoverageCounts {
         tc.event(label);
         let slot = self.counts.entry(label).or_default();
         *slot = slot.saturating_add(1);
+    }
+
+    fn report(&self, required: &[&'static str], cases: u64, min_hits: u64) {
+        let mut err = std::io::stderr().lock();
+        assert!(write!(err, "mc_generated_coverage cases={cases} min={min_hits}").is_ok());
+        for &label in required {
+            let count = self.counts.get(label).copied().unwrap_or(0);
+            assert!(write!(err, " {label}={count}").is_ok());
+        }
+        assert!(writeln!(err).is_ok());
     }
 
     fn assert_min(&self, required: &[&'static str], min_hits: u64) {
@@ -656,55 +667,204 @@ fn draw_action(
     })
 }
 
-fn draw_laws(tc: &hegel::TestCase, objects: &[ObjectInfo]) -> Result<Vec<LawSpec>, McError> {
-    let count = draw_usize(tc, 0, 3);
-    let mut laws = Vec::with_capacity(count);
-    let mut int_terms: Vec<(ClaimRef, PropertyId, i64)> = Vec::new();
+struct IntTerm {
+    claim: ClaimRef,
+    property: PropertyId,
+    initial: i64,
+    stable: bool,
+}
+
+fn written_fields(
+    objects: &[ObjectInfo],
+    actions: &[ActionModel],
+) -> BTreeSet<(ClaimRef, PropertyId)> {
+    let mut written = BTreeSet::new();
     for info in objects {
         for field in &info.fields {
-            if let FieldValue::Int(v) = field.initial {
-                int_terms.push((info.claim.clone(), PropertyId(field.name.clone()), v));
+            if field.is_lifecycle {
+                written.insert((info.claim.clone(), PropertyId(field.name.clone())));
             }
         }
     }
+    for action in actions {
+        for write in &action.writes {
+            if let Some(claim) = action.bindings.get(&write.target.alias) {
+                written.insert((claim.clone(), write.target.property.clone()));
+            }
+        }
+    }
+    written
+}
+
+fn draw_kept_law_program(
+    tc: &hegel::TestCase,
+    info: &ObjectInfo,
+) -> Result<Option<McProgram>, McError> {
+    let Some(max) = info.fields.len().checked_sub(1) else {
+        return Ok(None);
+    };
+    let Some(field) = info.fields.get(draw_usize(tc, 0, max)) else {
+        return Ok(None);
+    };
+    let path = read_path("r", &field.name);
+    match &field.domain {
+        FieldDomain::Bool => {
+            admit_lets(vec![(CoreType::Bool, Op::Exists { path })], &["r"]).map(Some)
+        }
+        FieldDomain::Int { lo, hi } => {
+            let (fun, rhs) = if tc.draw(gs::booleans()) {
+                (BinOp::Ge, *lo)
+            } else {
+                (BinOp::Le, *hi)
+            };
+            int_cmp("r", &field.name, &field.domain, fun, rhs, &["r"]).map(Some)
+        }
+        FieldDomain::Enum(_) => {
+            let lets = vec![
+                (CoreType::Text { max_bytes: 64 }, Op::Read { path }),
+                (
+                    CoreType::Text { max_bytes: 64 },
+                    Op::Const {
+                        value: Literal::Text("__never__".into()),
+                    },
+                ),
+                (
+                    CoreType::Bool,
+                    Op::Bin {
+                        fun: BinOp::Ne,
+                        lhs: ValueId::from_raw(0),
+                        rhs: ValueId::from_raw(1),
+                    },
+                ),
+            ];
+            admit_lets(lets, &["r"]).map(Some)
+        }
+    }
+}
+
+fn draw_conservation_law(
+    tc: &hegel::TestCase,
+    idx: usize,
+    should_hold: bool,
+    int_terms: &[IntTerm],
+) -> Option<LawSpec> {
+    let pool: Vec<&IntTerm> = if should_hold {
+        int_terms.iter().filter(|term| term.stable).collect()
+    } else {
+        int_terms.iter().collect()
+    };
+    let max_idx = pool.len().checked_sub(1)?;
+    let term_count = draw_usize(tc, 1, pool.len().min(2));
+    let mut terms = Vec::with_capacity(term_count);
+    let mut sum: i128 = 0;
+    let mut first_init: i64 = 0;
+    let mut any_written = false;
+    for pos in 0..term_count {
+        if let Some(term) = pool.get(draw_usize(tc, 0, max_idx)) {
+            if pos == 0 {
+                first_init = term.initial;
+            }
+            terms.push((term.claim.clone(), term.property.clone()));
+            sum = sum.saturating_add(i128::from(term.initial));
+            any_written |= !term.stable;
+        }
+    }
+    let total = if should_hold {
+        if let Ok(exact) = i64::try_from(sum) {
+            exact
+        } else {
+            terms.truncate(1);
+            first_init
+        }
+    } else {
+        let offset = if any_written && tc.draw(gs::booleans()) {
+            0_i128
+        } else if tc.draw(gs::booleans()) {
+            1_i128
+        } else {
+            -1_i128
+        };
+        i64::try_from(sum.saturating_add(offset)).unwrap_or_else(|_err| {
+            if sum.is_negative() {
+                i64::MIN.saturating_add(1)
+            } else {
+                i64::MAX.saturating_sub(1)
+            }
+        })
+    };
+    Some(LawSpec::Conservation {
+        name: format!("law{idx}"),
+        terms,
+        total,
+    })
+}
+
+fn draw_laws(
+    tc: &hegel::TestCase,
+    objects: &[ObjectInfo],
+    actions: &[ActionModel],
+) -> Result<Vec<LawSpec>, McError> {
+    let count = draw_usize(tc, 0, 3);
+    let mut laws = Vec::with_capacity(count);
+    let written = written_fields(objects, actions);
+    let mut int_terms = Vec::new();
+    for info in objects {
+        for field in &info.fields {
+            if let FieldValue::Int(initial) = field.initial {
+                let property = PropertyId(field.name.clone());
+                let stable = info.present_initially
+                    && !written.contains(&(info.claim.clone(), property.clone()));
+                int_terms.push(IntTerm {
+                    claim: info.claim.clone(),
+                    property,
+                    initial,
+                    stable,
+                });
+            }
+        }
+    }
+    let present_with_fields: Vec<&ObjectInfo> = objects
+        .iter()
+        .filter(|info| info.present_initially && !info.fields.is_empty())
+        .collect();
+    let any_with_fields: Vec<&ObjectInfo> = objects
+        .iter()
+        .filter(|info| !info.fields.is_empty())
+        .collect();
     for idx in 0..count {
         let kind = draw_u8(tc, 0, 2);
-        if kind == 2 && !int_terms.is_empty() {
-            let term_count = draw_usize(tc, 1, int_terms.len().min(2));
-            let mut terms = Vec::with_capacity(term_count);
-            let mut sum: i128 = 0;
-            for _ in 0..term_count {
-                let pick = draw_usize(tc, 0, int_terms.len().saturating_sub(1));
-                if let Some((claim, prop, init)) = int_terms.get(pick) {
-                    terms.push((claim.clone(), prop.clone()));
-                    sum = sum.saturating_add(i128::from(*init));
-                }
-            }
-            let offset = if draw_u8(tc, 0, 3) == 0 {
-                i128::from(tc.draw(gs::integers::<i8>().min_value(-1).max_value(1)))
-            } else {
-                0
-            };
-            let target = i64::try_from(sum.saturating_add(offset)).unwrap_or_else(|_err| {
-                if sum.is_negative() {
-                    i64::MIN
-                } else {
-                    i64::MAX
-                }
-            });
-            laws.push(LawSpec::Conservation {
-                name: format!("law{idx}"),
-                terms,
-                total: target,
-            });
+        let should_hold = tc.draw(gs::booleans());
+        if kind == 2
+            && let Some(law) = draw_conservation_law(tc, idx, should_hold, &int_terms)
+        {
+            laws.push(law);
             continue;
         }
-        let obj_idx = draw_usize(tc, 0, objects.len().saturating_sub(1));
-        let Some(info) = objects.get(obj_idx) else {
+        let info = if should_hold && kind == 0 {
+            present_with_fields
+                .len()
+                .checked_sub(1)
+                .and_then(|max| present_with_fields.get(draw_usize(tc, 0, max)).copied())
+        } else if should_hold {
+            any_with_fields
+                .len()
+                .checked_sub(1)
+                .and_then(|max| any_with_fields.get(draw_usize(tc, 0, max)).copied())
+        } else {
+            objects
+                .len()
+                .checked_sub(1)
+                .and_then(|max| objects.get(draw_usize(tc, 0, max)))
+        };
+        let Some(info) = info else {
             continue;
         };
-        let bound = [("r", info)];
-        let Some(program) = draw_bool_program(tc, &bound)? else {
+        let program = if should_hold {
+            draw_kept_law_program(tc, info)?
+        } else {
+            draw_bool_program(tc, &[("r", info)])?
+        };
+        let Some(program) = program else {
             continue;
         };
         let aliases = BTreeMap::from([("r".to_owned(), info.claim.clone())]);
@@ -1146,17 +1306,17 @@ fn draw_general_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
     for idx in 0..action_count {
         model.actions.push(draw_action(tc, idx, &objects)?);
     }
-    model.laws = draw_laws(tc, &objects)?;
+    model.laws = draw_laws(tc, &objects, &model.actions)?;
     Ok(model)
 }
 
 fn draw_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
-    match draw_u8(tc, 0, 9) {
+    match draw_u8(tc, 0, 11) {
         0 => draw_por_independent_model(tc),
-        1 => draw_law_model(tc),
-        2 => draw_claim_or_domain_model(tc),
-        3 => Ok(draw_timer_deadlock_model(tc)),
-        4 => draw_starvation_model(tc),
+        1 | 2 => draw_law_model(tc),
+        3 => draw_claim_or_domain_model(tc),
+        4 => Ok(draw_timer_deadlock_model(tc)),
+        5 => draw_starvation_model(tc),
         _ => draw_general_model(tc),
     }
 }
@@ -1772,10 +1932,9 @@ fn generated_models_agree_across_packed_reference_and_reduction() {
     })
     .settings(norn_testkit::hegel_settings(GEN_CASES))
     .run();
-    let min_hits = if norn_testkit::effective_cases(GEN_CASES) >= 64 {
-        2
-    } else {
-        1
-    };
-    coverage.borrow().assert_min(REQUIRED_COVERAGE, min_hits);
+    let cases = norn_testkit::effective_cases(GEN_CASES);
+    let min_hits = if cases >= 64 { 2 } else { 1 };
+    let counts = coverage.borrow();
+    counts.assert_min(REQUIRED_COVERAGE, min_hits);
+    counts.report(REQUIRED_COVERAGE, cases, min_hits);
 }
