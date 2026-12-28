@@ -64,6 +64,54 @@ impl<E: SqlEngine> HostReader<'_, E> {
         })
     }
 
+    pub fn any_stored(
+        &self,
+        world: &str,
+        object_type: &str,
+        (property, text): (&str, &str),
+    ) -> Result<bool, CellError> {
+        self.check_live()?;
+        let Some(held) = self
+            .model()
+            .columns(object_type)?
+            .into_iter()
+            .find(|held| held.column.property.as_str() == property)
+        else {
+            return Ok(false);
+        };
+        let column = held
+            .column
+            .column
+            .as_deref()
+            .ok_or(CellError::OutOfRange("a lookup needs a physical column"))?;
+        let id = quote_identifier(ID_COLUMN);
+        let sql = format!(
+            "SELECT {id} FROM {} WHERE {}=?1 AND {}=?2 ORDER BY {id}",
+            quote_identifier(&held.table.table),
+            quote_identifier(WORLD_COLUMN),
+            quote_identifier(column),
+        );
+        self.conn.read_snapshot(|| {
+            for row in self.conn.query(&sql, params![world, text])? {
+                let id: String = SqlRow(row).get(0)?;
+                let Some((stored_as, _scope, _version)) = self.root_row(world, object_type, &id)?
+                else {
+                    return Ok(true);
+                };
+                if !self.model().has_type(&stored_as)
+                    || crate::review_subjects::model_is_a(
+                        self.model().chain(&stored_as)?,
+                        &self.model().interface_aliases(&stored_as),
+                        object_type,
+                    )
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     pub fn any_of_type(
         &self,
         world: &str,

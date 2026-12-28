@@ -345,6 +345,87 @@ fn only_a_record_in_force_opens_the_workspace() -> Result<(), Failure> {
     Ok(())
 }
 
+fn narrower_members() -> Result<Vec<Value>, Failure> {
+    let mut documents = documents()?;
+    for document in &mut documents {
+        if document["kind"] == "membership" || document["name"] == "Member" {
+            document["scope"] = json!({"orgId": "org_demo"});
+        }
+        if document["name"] == "Scan" {
+            document["payload"]["objectType"]["extends"] = json!(MEMBER);
+            document["payload"]["extensions"]["norn.v2/1.0.0"]["object"]["extends"] = json!(MEMBER);
+        }
+    }
+    let rules = rules_of(&mut documents)?;
+    let mut read = rules
+        .iter()
+        .find(|rule| rule["resourceType"] == "sample.Card")
+        .ok_or("no rule for cards")?
+        .clone();
+    read["resourceType"] = json!(MEMBER);
+    read["ruleId"] = json!("read_members");
+    rules.push(read);
+    Ok(documents)
+}
+
+#[test]
+fn an_account_with_a_record_of_its_own_never_follows_its_responsible_person() -> Result<(), Failure>
+{
+    let directory = tempfile::tempdir()?;
+    let documents = narrower_members()?;
+    let (declared, undeclared) = documents.split_last().ok_or("no declaration")?;
+    let mut rows = vec![keeper("kept")];
+    let mut accounts = vec![(key("without-a-record", Some("kept")), true)];
+    for (kind, object_type) in [("member", MEMBER), ("scan", "sample.Scan")] {
+        for (state, held) in [("active", Held::ACTIVE), ("ended", Held::SUSPENDED)] {
+            let name = format!("{kind}-{state}");
+            let mut row = held.row(&name, &format!("service:{name}"))?;
+            if let FactWriteRow::Put {
+                object_type: stored_as,
+                values,
+                ..
+            } = &mut row
+                && object_type != MEMBER
+            {
+                object_type.clone_into(stored_as);
+                let _none = values.insert("graph".to_owned(), "one".into());
+            }
+            rows.push(row);
+            let allowed = object_type == MEMBER && held.counts();
+            accounts.push((key(&name, Some("kept")), allowed));
+        }
+    }
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+    let members = writes(demo_scope().key(), time, rows);
+    let with = directory.path().join("with.sqlite");
+    let without = directory.path().join("without.sqlite");
+    filled(&with, &documents, &members)?;
+    filled(&without, undeclared, &members)?;
+    let (installed, planning) = (opened(&with, &[])?, opened(&without, &[])?);
+    for (account, allowed) in &accounts {
+        let who = &account.user_id;
+        let told = asked(
+            &installed,
+            Some(account),
+            ("GET", "/v1/objects/sample.Card"),
+        );
+        let wanted = if *allowed {
+            (200, Value::Null)
+        } else {
+            (403, json!("authz.no_active_access"))
+        };
+        assert_eq!(told, wanted, "{who}");
+        let (status, plan) = planned(&planning, account, std::slice::from_ref(declared));
+        let wanted = if *allowed {
+            (200, Value::Null)
+        } else {
+            (409, json!("membership.installer_without_access"))
+        };
+        assert_eq!((status, plan["code"].clone()), wanted, "{who} {plan}");
+    }
+    Ok(())
+}
+
 fn copied(stored: &Path) -> Result<Vec<(&'static str, PathBuf)>, Failure> {
     let beside = |name: &str| stored.with_file_name(name);
     let copies = ["file", "cell", "export", "fork"].map(|name| (name, beside(name)));

@@ -496,6 +496,12 @@ unit = "crates/norn-cell/src/review_subjects.rs"
 law = "classification-version"
 guard = "crate::review_subjects::model_is_a"
 
+[mediation."crates/norn-cell/src/read/holders.rs::HostReader::any_stored -> query"]
+layer = "durable"
+unit = "crates/norn-cell/src/review_subjects.rs"
+law = "classification-version"
+guard = "crate::review_subjects::model_is_a"
+
 [mediation."crates/norn-cell/src/read/holders.rs::HostReader::texts_held -> query"]
 layer = "durable"
 unit = "crates/norn-cell/src/history_selection.rs"

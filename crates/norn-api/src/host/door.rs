@@ -400,8 +400,10 @@ fn has_access<E: SqlEngine>(
         return Ok(true);
     }
     if let Some(person) = caller.responsible.as_deref() {
-        return Ok(!any(id, &|record| root.is_of(&record.values, id))?
-            && (root.needs_no_record(person) || in_force(person)?));
+        let own_record = reader
+            .any_stored(MAIN_WORLD, object_type, (root.subject.as_str(), id))
+            .map_err(Refusal::host)?;
+        return Ok(!own_record && (root.needs_no_record(person) || in_force(person)?));
     }
     Ok(caller.has_any(&["owner"])
         && !reader
