@@ -2,18 +2,19 @@ use crate::hegel_support::{TestCase, assert_hegel, draw};
 use std::collections::{BTreeMap, BTreeSet};
 
 use norn_cell::engine::{SqlEngine as _, SqlValue};
+use norn_cell::export::ExportInitialModel;
 use norn_cell::model::{ModelDefinitionSnapshot, StatedMarkings};
 use norn_cell::system::MARKING_OCCURRENCE;
 use norn_cell::test_door::TestCommit as _;
 use norn_cell::{
-    CellError, CommitOutcome, DroppedMarking, HostStore, InstalledDefinitionInput, LinkChange,
-    MAIN_WORLD, Model, StoreOptions,
+    CellError, CommitOutcome, CopiedMarkings, DroppedMarking, HostStore, InstalledDefinitionInput,
+    LinkChange, MAIN_WORLD, Model, StoreOptions,
 };
 use norn_ir::v2::ingress::V2_EXTENSION_SLOT;
 use norn_ir::{ArtifactEnvelope, InterfaceDef, ObjectTypeDef, RuntimeValue};
 use serde_json::{Value as Json, json};
 
-use crate::store::EarlierMarkings;
+use crate::store::{EarlierMarkings, SavesGoal};
 
 use super::builders::{
     delete_row, install_input, put_row, world_writes_batch, writes_batch, writes_links_batch,
@@ -796,7 +797,7 @@ fn entities_alone_state_the_same_markings() {
     });
 }
 
-fn returned_after(change: Option<&str>) -> Outcome<()> {
+fn returned_after(change: Option<&str>, ahead: Ahead) -> Outcome<()> {
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("cell.sqlite");
     let unmarked = Edition::UNMARKED;
@@ -823,14 +824,19 @@ fn returned_after(change: Option<&str>) -> Outcome<()> {
     gone.install(&mut store, 6)?;
     let versions = store.read().installed_definition_versions()?;
     let damaged = versions.iter().rev().nth(1).ok_or("no earlier version")?;
+    let candidate = marked.model()?;
+    let _unread = ahead.read(&store, &candidate)?;
     if let Some(change) = change {
         let raw = rusqlite::Connection::open(&path)?;
         let changed = raw.execute(change, [i64::try_from(damaged.version)?])?;
         assert_eq!(changed, 1, "{change}");
     }
-    let candidate = marked.model()?;
     let unread = store.unread_definitions(&candidate)?;
-    assert!(unread.contains(&damaged.version), "{unread:?}");
+    assert_eq!(
+        unread.contains(&damaged.version),
+        change.is_some() || ahead == Ahead::Nothing,
+        "{unread:?}"
+    );
     let live = store.read().active_definitions_version()?;
     let found = store.marking_changes(&candidate);
     let planned = store.check_definitions(&candidate, &marked.input(7)?, live);
@@ -863,8 +869,88 @@ fn a_type_returns_only_when_every_earlier_version_verifies() {
                 (SELECT "commit_seq" FROM "_norn_definition_version" WHERE "version" = ?1)"#,
         ),
     ] {
-        let returned = returned_after(change).map_err(|error| error.to_string());
-        assert_eq!(returned, Ok(()), "{change:?}");
+        for ahead in [Ahead::Nothing, Ahead::Everything] {
+            let returned = returned_after(change, ahead).map_err(|error| error.to_string());
+            assert_eq!(returned, Ok(()), "{change:?} {ahead:?}");
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum First {
+    Whole,
+    WithoutModel,
+    Missing,
+}
+
+fn returned_after_the_first(first: First, ahead: Ahead) -> Outcome<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let gone = Edition {
+        boxes: Boxes::Gone,
+        ..unmarked
+    };
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    let label = BTreeMap::from([("label".to_owned(), RuntimeValue::from("one"))]);
+    for (row, time) in [put_row(BOX, BOX, label), delete_row(BOX, BOX)]
+        .into_iter()
+        .zip(1..)
+    {
+        let written = store.commit(&writes_batch(SCOPE, time, vec![row]))?;
+        assert!(matches!(written, CommitOutcome::Committed(_)));
+    }
+    gone.install(&mut store, 3)?;
+    let candidate = unmarked.model()?;
+    let _unread = ahead.read(&store, &candidate)?;
+    let raw = rusqlite::Connection::open(&path)?;
+    let changed = match first {
+        First::Whole => 1,
+        First::WithoutModel => {
+            let mut record = store.export_record(1)?.ok_or("no first record")?;
+            assert!(!record.initial_model.is_none());
+            record.initial_model = ExportInitialModel::None;
+            raw.execute(
+                r#"UPDATE "_norn_export_journal" SET "record" = ?1, "hash" = ?2
+                    WHERE "commit_seq" = 1"#,
+                [String::from_utf8(record.bytes()?)?, record.hash()?],
+            )?
+        }
+        First::Missing => raw.execute(
+            r#"DELETE FROM "_norn_export_journal" WHERE "commit_seq" = 1"#,
+            [],
+        )?,
+    };
+    assert_eq!(changed, 1);
+    let live = store.read().active_definitions_version()?;
+    let found = store.marking_changes(&candidate);
+    let planned = store.check_definitions(&candidate, &unmarked.input(4)?, live);
+    let installed = unmarked.install(&mut store, 4);
+    if first == First::Whole {
+        let _found = found?;
+        let _planned = planned?;
+        return installed;
+    }
+    let installed = installed.err().ok_or("installed without the first model")?;
+    let installed = installed.downcast::<CellError>()?;
+    for refused in [found.err(), planned.err(), Some(*installed)] {
+        assert!(
+            matches!(&refused, Some(CellError::LedgerCorrupt { seq: 1, reason })
+                if reason == "first export record has no typed initial model"),
+            "{refused:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_type_returns_only_with_the_model_of_the_first_record() {
+    for first in [First::Whole, First::WithoutModel, First::Missing] {
+        for ahead in [Ahead::Nothing, Ahead::Everything] {
+            let returned = returned_after_the_first(first, ahead);
+            let returned = returned.map_err(|error| error.to_string());
+            assert_eq!(returned, Ok(()), "{first:?} {ahead:?}");
+        }
     }
 }
 
@@ -919,8 +1005,8 @@ fn looked_at_in_steps(step: usize, pause: usize) -> Outcome<usize> {
     store.earlier_markings.borrow_mut().step = step;
 
     let candidate = joined.model()?;
-    let look = |store: &HostStore| -> Outcome<bool> {
-        let more = store.read_saves_ahead(&candidate)?;
+    let look = |store: &HostStore, goal: Option<SavesGoal>, still: bool| -> Outcome<_> {
+        let more = store.read_saves_ahead(&candidate, goal)?;
         let (known, all) = (remembered(store), searched(store)?);
         for (name, first) in &known {
             assert!(
@@ -928,19 +1014,26 @@ fn looked_at_in_steps(step: usize, pause: usize) -> Outcome<usize> {
                 "{step} {pause}: {known:?} {all:?}"
             );
         }
-        assert!(more || known == all, "{step} {pause}: {known:?} {all:?}");
+        assert!(
+            more.is_some() || !still || known == all,
+            "{step} {pause}: {known:?} {all:?}"
+        );
         Ok(more)
     };
     let mut steps = 0_usize;
-    let mut more = true;
-    while more {
+    let mut goal = None;
+    let mut still = true;
+    while steps == 0 || goal.is_some() {
         if steps == pause {
+            still = steps == 0;
             saved_in(&mut store, ELSEWHERE, 5, &[CRATE, BOX])?;
             saved_in(&mut store, MAIN_WORLD, 6, &[CRATE])?;
         }
-        more = look(&store)?;
+        goal = look(&store, goal, still)?;
         steps = steps.saturating_add(1);
     }
+    let _unread = store.unread_definitions(&candidate)?;
+    assert_eq!(remembered(&store), searched(&store)?, "{step} {pause}");
 
     let stop = r#"CREATE TRIGGER stop BEFORE INSERT ON "_norn_definition_version"
         BEGIN SELECT RAISE(ABORT, 'stopped'); END"#;
@@ -961,7 +1054,10 @@ fn looked_at_in_steps(step: usize, pause: usize) -> Outcome<usize> {
     ] {
         store.conn.execute(change, &[SqlValue::from(last)])?;
     }
-    while look(&store)? {}
+    let mut goal = look(&store, None, true)?;
+    while goal.is_some() {
+        goal = look(&store, goal, true)?;
+    }
     let first = remembered(&store).get(TIN).copied();
     assert_eq!(first, Some(u64::try_from(last)?), "{step} {pause}");
     Ok(steps)
@@ -975,4 +1071,159 @@ fn saved_types_read_in_steps_match_one_complete_search() {
             assert!(steps.is_ok(), "{step} {pause}: {steps:?}");
         }
     }
+}
+
+fn read_while_saving(step: usize) -> Outcome<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let joined = Edition {
+        boxes: Boxes::Joined,
+        ..unmarked
+    };
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    unmarked.install(&mut store, 2)?;
+    saved_in(&mut store, MAIN_WORLD, 3, &[BOX, BOX, BOX])?;
+    saved_in(&mut store, ELSEWHERE, 4, &[BOX, BOX])?;
+    store.earlier_markings.borrow_mut().step = step;
+
+    let candidate = joined.model()?;
+    let mut goal = store.read_saves_ahead(&candidate, None)?;
+    for time in 5..15_u64 {
+        let world = if time.is_multiple_of(2) {
+            ELSEWHERE
+        } else {
+            MAIN_WORLD
+        };
+        saved_in(&mut store, world, time, &[CRATE, BOX, BOX])?;
+        if goal.is_some() {
+            goal = store.read_saves_ahead(&candidate, goal)?;
+        }
+    }
+    assert_eq!(goal, None, "{step}");
+    let _unread = store.unread_definitions(&candidate)?;
+    assert_eq!(remembered(&store), searched(&store)?, "{step}");
+
+    let last = i64::try_from(store.read().head_commit_seq()?)?;
+    let raw = rusqlite::Connection::open(&path)?;
+    let change = r#"UPDATE "_norn_fact_values" SET "object_type" = ?1 WHERE "commit_seq" = ?2"#;
+    assert_eq!(raw.execute(change, rusqlite::params![TIN, last])?, 3);
+    let _unread = store.unread_definitions(&candidate)?;
+    let known = remembered(&store);
+    assert_eq!(known, searched(&store)?, "{step}");
+    assert_eq!(known.get(TIN).copied(), Some(u64::try_from(last)?));
+
+    store.earlier_markings.borrow_mut().step = 1;
+    saved_in(&mut store, MAIN_WORLD, 15, &[BOX, BOX])?;
+    let goal = store.read_saves_ahead(&candidate, None)?;
+    assert!(goal.is_some(), "{step}");
+    assert_eq!(raw.execute(change, rusqlite::params![BOX, last])?, 3);
+    assert_eq!(store.read_saves_ahead(&candidate, goal)?, None, "{step}");
+    let _unread = store.unread_definitions(&candidate)?;
+    assert_eq!(remembered(&store), searched(&store)?, "{step}");
+    Ok(())
+}
+
+#[test]
+fn reading_saved_types_ahead_ends_while_saves_go_on() {
+    for step in 1..=9 {
+        let read = read_while_saving(step).map_err(|error| error.to_string());
+        assert_eq!(read, Ok(()), "{step}");
+    }
+}
+
+fn walked(store: &HostStore) -> Outcome<(usize, CopiedMarkings)> {
+    let marked = Edition {
+        marks: [true, false, false, false],
+        ..Edition::UNMARKED
+    };
+    let marked = marked.model()?;
+    let added = store.newly_marked(&marked, &BTreeSet::from([BOX.to_owned()]))?;
+    let added = added.ok_or("nothing is newly marked")?;
+    let active = store.read().active_definitions_version()?;
+    let mut walk = store.flow_walk(active.ok_or("no definitions")?)?;
+    let mut read = Vec::new();
+    while let Some(version) = walk.next_version() {
+        walk.add(version, store.earlier_set(version, false));
+        read.push(version);
+    }
+    let answer = walk.answer(&marked, &added)?;
+    store.keep_flows(walk)?;
+    Ok((read.len(), answer))
+}
+
+fn flows_kept(most: Option<usize>, expected: [usize; 5]) -> Outcome<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let joined = Edition {
+        boxes: Boxes::Joined,
+        ..unmarked
+    };
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    for (edition, time) in [(unmarked, 2), (joined, 3), (unmarked, 4)] {
+        edition.install(&mut store, time)?;
+    }
+    if let Some(most) = most {
+        store.earlier_markings.borrow_mut().most_flows = most;
+    }
+    let (first, answer) = walked(&store)?;
+    let (second, again) = walked(&store)?;
+    joined.install(&mut store, 5)?;
+    let (third, later) = walked(&store)?;
+    let mut outside = HostStore::open(&path, joined.model()?, StoreOptions::default())?;
+    let before = store.conn.external_data_version()?;
+    unmarked.install(&mut outside, 6)?;
+    let after = store.conn.external_data_version()?;
+    assert_ne!(before, after, "{most:?}");
+    let (fourth, installed) = walked(&store)?;
+    let kept = || store.earlier_markings.borrow().flows.versions().len();
+    assert_eq!(kept(), if most.is_some() { 0 } else { 5 });
+    let raw = rusqlite::Connection::open(&path)?;
+    let change = r#"UPDATE "_norn_definition_version" SET "installed_at" = "installed_at" + 1"#;
+    assert_eq!(raw.execute(change, [])?, 5);
+    assert_ne!(store.conn.external_data_version()?, after, "{most:?}");
+    let (fifth, changed) = walked(&store)?;
+    let read = [first, second, third, fourth, fifth];
+    assert_eq!(read, expected, "{most:?}");
+    assert_eq!(answer.unread_versions, BTreeSet::new(), "{most:?}");
+    for other in [again, later, installed] {
+        assert_eq!(other, answer, "{most:?}");
+    }
+    let unread = CopiedMarkings {
+        unread_versions: (1..=5).collect(),
+        ..CopiedMarkings::default()
+    };
+    assert_eq!(changed, unread, "{most:?}");
+    assert_eq!(kept(), 0, "{most:?}");
+    Ok(())
+}
+
+#[test]
+fn earlier_flows_are_kept_up_to_a_limit_and_answered_in_full() -> Outcome<()> {
+    flows_kept(None, [3, 0, 1, 5, 5])?;
+    flows_kept(Some(1), [3, 3, 4, 5, 5])
+}
+
+#[test]
+fn a_changed_commit_or_version_is_no_longer_active() -> Outcome<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let unmarked = Edition::UNMARKED;
+    let mut store = HostStore::open(&path, unmarked.model()?, StoreOptions::default())?;
+    unmarked.install(&mut store, 2)?;
+    let versions = store.read().installed_definition_versions()?;
+    let active = versions.last().ok_or("no definitions")?;
+    let (version, commit) = (active.version, active.commit_seq);
+    for (at, seq) in [
+        (version, commit),
+        (version, commit.saturating_add(1)),
+        (version.saturating_add(1), commit),
+    ] {
+        let told = store.check_active(at, seq);
+        let same = (at, seq) == (version, commit);
+        let changed = matches!(told, Err(CellError::DefinitionVersionConflict { .. }));
+        assert_eq!((told.is_ok(), changed), (same, !same), "{at} {seq}");
+    }
+    Ok(())
 }

@@ -17,11 +17,11 @@ import {
   readFileText,
   readdirSync,
   repoRootFromScript,
+  runAsyncCapture,
   runCapture,
   runCaptureBytes,
   runChecked,
   runMain,
-  spawn,
   writeLine,
 } from "./lib/runtime.ts"
 import { scanWorkspaceTests } from "./test-tiers.ts"
@@ -607,7 +607,7 @@ export function parseCargoTreeFeatures(
   for (const rawLine of stdout.split(/\r?\n/)) {
     const stripped = rawLine.trim().replace(/\s+\(\*\)$/, "")
     if (stripped.length === 0) continue
-    const sep = stripped.indexOf("|")
+    const sep = stripped.lastIndexOf("|")
     if (sep <= 0) {
       return Effect.fail(new ScriptError({ message: `unexpected cargo tree line: ${stripped}`, exitCode: 1 }))
     }
@@ -660,46 +660,13 @@ function buildCargoTreeCommand(opts?: {
   return cmd
 }
 
-function runCaptureAsync(
-  command: readonly [string, ...string[]],
-  cwd: string,
-): Effect.Effect<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }, ScriptError> {
-  return Effect.callback(resume => {
-    const child = spawn(command[0], command.slice(1), {
-      cwd,
-      env: currentEnv(),
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    let settled = false
-    child.stdout?.setEncoding("utf8")
-    child.stderr?.setEncoding("utf8")
-    child.stdout?.on("data", chunk => { stdout += String(chunk) })
-    child.stderr?.on("data", chunk => { stderr += String(chunk) })
-    child.on("error", err => {
-      if (settled) return
-      settled = true
-      resume(Effect.fail(new ScriptError({ message: `failed to spawn ${command[0]}: ${String(err)}`, exitCode: 1 })))
-    })
-    child.on("close", code => {
-      if (settled) return
-      settled = true
-      resume(Effect.succeed({ stdout, stderr, exitCode: code ?? 1 }))
-    })
-    return Effect.sync(() => {
-      if (!settled) child.kill()
-    })
-  })
-}
-
 export function cargoTreeFeatures(
   root: string = REPO,
   opts?: { readonly includeDev?: boolean; readonly scopeArgs?: readonly string[]; readonly async?: boolean },
 ): Effect.Effect<ReadonlyMap<string, readonly string[]>, AppError> {
   return Effect.gen(function* () {
     const cmd = buildCargoTreeCommand(opts)
-    const res = opts?.async ? yield* runCaptureAsync(cmd, root) : yield* runCapture(cmd, { cwd: root })
+    const res = opts?.async ? yield* runAsyncCapture(cmd, { cwd: root }) : yield* runCapture(cmd, { cwd: root })
     if (res.exitCode !== 0) {
       const detail = (res.stderr.trim() || res.stdout.trim()).split(/\r?\n/).slice(0, 8).join(" | ")
       return yield* Effect.fail(

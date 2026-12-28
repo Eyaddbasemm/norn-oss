@@ -29,7 +29,7 @@ const FIELDS: [(&str, &str, &str, &str); 2] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
+pub(crate) enum Place {
     Field,
     Form,
     Type,
@@ -48,7 +48,7 @@ const PLACES: [Place; 5] = [
 type Answers = BTreeMap<String, (u16, Value)>;
 type Recorded = Vec<BTreeSet<String>>;
 
-fn documents(place: Option<Place>) -> Result<Vec<Value>, Failure> {
+pub(crate) fn documents(place: Option<Place>) -> Result<Vec<Value>, Failure> {
     let mut documents: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/later_markings.json"))?;
     for (object, interface, field, kind) in FIELDS {
@@ -403,6 +403,74 @@ fn a_type_comes_back_with_its_markings(tc: hegel::TestCase) {
         returned(place, cost, used).map_err(|error| error.to_string()),
         Ok(()),
         "{place:?} {cost} {used}"
+    );
+}
+
+pub(crate) fn without_target_marking(documents: &mut [Value]) -> Result<(), Failure> {
+    let payment = documents
+        .iter_mut()
+        .find(|document| document["artifactId"] == "sample.Payment.entity")
+        .ok_or("no payment")?;
+    for path in [
+        "/payload/objectType/properties/0",
+        "/payload/extensions/norn.v2~11.0.0/object/properties/allocated",
+    ] {
+        let _markings = payment
+            .pointer_mut(path)
+            .and_then(Value::as_object_mut)
+            .ok_or("no field")?
+            .remove("markings");
+    }
+    Ok(())
+}
+
+fn copied(place: Place, saved: bool, stated: bool) -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let (mut first, mut marked) = (documents(None)?, documents(Some(place))?);
+    if !stated {
+        without_target_marking(&mut first)?;
+        without_target_marking(&mut marked)?;
+    }
+    let mut batch = card(1, 10);
+    if saved {
+        let scan = [("graph", evidence(20_000).into())];
+        batch.writes.push(put_row("sample.Scan", "e1", scan));
+    }
+    filled(&stored, &first, &batch)?;
+    let runtime = opened(&stored, &[])?;
+    let change = json!({ "artifacts": marked });
+    let path = "/v1/cell/definitions:plan";
+    let (status, answer) = told(&runtime, "admin", path, Some(&change));
+    assert_eq!(status, 200, "{answer}");
+    let whole = matches!(place, Place::Type | Place::Interface);
+    let from = if whole { "" } else { ".graph" };
+    let named = settled(json!(format!(
+        "sample.Payment may hold values copied from, calculated from or compared with values this marks: allocated from sample.Scan{from} ({SECOND}). State the marking on these fields too if they need it"
+    )));
+    let code = settled(json!("defs.marking_on_copied_values"));
+    let found: Vec<&Value> = answer["diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|found| found["code"] == code)
+        .map(|found| &found["message"])
+        .collect();
+    let expected = if saved && !stated { 2 } else { 0 };
+    assert_eq!(found.len(), expected, "{answer}");
+    assert_eq!(found.first().copied(), (expected > 0).then_some(&named));
+    Ok(())
+}
+
+#[hegel::test(crate::hegel_cases(16))]
+fn a_plan_names_the_fields_that_may_hold_marked_values(tc: hegel::TestCase) {
+    let place = tc.draw(gs::sampled_from(PLACES.to_vec()));
+    let saved = tc.draw(gs::booleans());
+    let stated = tc.draw(gs::booleans());
+    assert_eq!(
+        copied(place, saved, stated).map_err(|error| error.to_string()),
+        Ok(()),
+        "{place:?} {saved} {stated}"
     );
 }
 
