@@ -12,6 +12,8 @@ use crate::{
     Property, StepLabel, TransitionModel, Update, Write,
 };
 
+mod generated;
+
 fn row() -> ClaimRef {
     ClaimRef {
         object_type: ObjectTypeName("test.Row".into()),
@@ -656,28 +658,5 @@ fn fairness_requires_the_continuously_enabled_discharge() -> Result<(), McError>
             );
         }
     }
-    Ok(())
-}
-
-#[test]
-fn every_claim_status_including_absence_agrees_on_faults_and_end_states() -> Result<(), McError> {
-    let mut m = model(&[("flag", FieldDomain::Bool, FieldValue::Bool(false))]);
-    m.initial.clear();
-    let mut create = action("create", Vec::new());
-    create.claims.produce.insert("r".into());
-    let mut pin = action("pin", Vec::new());
-    pin.claims.pin.insert("r".into());
-    let mut release = action("release", Vec::new());
-    release.claims.release.insert("r".into());
-    let mut consume = action("consume", Vec::new());
-    consume.claims.consume.insert("r".into());
-    let set = action("set", vec![("flag", Update::Set(FieldValue::Bool(true)))]);
-    for mut step in [create, pin, release, consume, set] {
-        m.actions.push(step.clone());
-        step.store_gated = true;
-        step.name.push_str("_gated");
-        m.actions.push(step);
-    }
-    assert_eq!(differential(&m)?, 7);
     Ok(())
 }

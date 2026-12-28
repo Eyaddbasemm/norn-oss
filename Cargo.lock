@@ -3506,6 +3506,7 @@ dependencies = [
 name = "norn-mc"
 version = "0.1.0"
 dependencies = [
+ "hegeltest",
  "norn-core",
  "norn-ir",
  "serde",

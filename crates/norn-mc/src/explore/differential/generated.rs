@@ -1,0 +1,1188 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use hegel::generators as gs;
+use norn_ir::v2::claims::ClaimRef;
+use norn_ir::v2::core::{BinOp, Block, CoreProgram, Let, Literal, Op, ReadPath, UnOp};
+use norn_ir::v2::idx::{Idx as _, IdxVec, ValueId};
+use norn_ir::v2::ty::{CoreType, IntRange};
+use norn_ir::{ConsumptionMode, ObjectTypeName, PropertyId, TransitionId};
+
+use super::super::{
+    Compiled, Hop, McOutcome, McReport, McStats, StepError, check, reference_stuck, replay_compiled,
+};
+use crate::state::{McState, law_violation, law_violation_subset, settled, undischarged};
+use crate::trace::{CounterexampleTrace, Property, ViolationKind};
+use crate::{
+    ActionModel, ClaimFrame, FairnessMode, FieldDomain, FieldSpec, FieldValue, LawSpec,
+    LifecycleModel, McConfig, McError, McModel, McProgram, ObjectTypeModel, TransitionModel,
+    Update, Write,
+};
+
+const STATES: &[&str] = &["s0", "s1", "s2", "s3"];
+const GEN_CASES: u64 = 96;
+const MAX_DEPTH: usize = 6;
+const MAX_STATES: usize = 64;
+
+#[derive(Clone)]
+struct FieldInfo {
+    name: String,
+    domain: FieldDomain,
+    initial: FieldValue,
+    is_lifecycle: bool,
+}
+
+#[derive(Clone)]
+struct ObjectInfo {
+    claim: ClaimRef,
+    consumption: ConsumptionMode,
+    present_initially: bool,
+    fields: Vec<FieldInfo>,
+    manual_transitions: Vec<String>,
+}
+
+fn draw_usize(tc: &hegel::TestCase, lo: usize, hi: usize) -> usize {
+    tc.draw(gs::integers::<usize>().min_value(lo).max_value(hi))
+}
+
+fn draw_u8(tc: &hegel::TestCase, lo: u8, hi: u8) -> u8 {
+    tc.draw(gs::integers::<u8>().min_value(lo).max_value(hi))
+}
+
+fn read_path(alias: &str, property: &str) -> ReadPath {
+    ReadPath {
+        alias: alias.to_owned(),
+        hops: Vec::new(),
+        property: PropertyId(property.to_owned()),
+    }
+}
+
+fn admit_lets(lets: Vec<(CoreType, Op)>, aliases: &[&str]) -> Result<McProgram, McError> {
+    let last = u32::try_from(lets.len())
+        .map_err(|_err| McError::Invalid("too many lets".into()))?
+        .checked_sub(1)
+        .ok_or_else(|| McError::Invalid("empty program".into()))?;
+    let mut nodes = Vec::with_capacity(lets.len());
+    for (index, (ty, op)) in lets.into_iter().enumerate() {
+        let raw =
+            u32::try_from(index).map_err(|_err| McError::Invalid("let index overflow".into()))?;
+        nodes.push(Let {
+            id: ValueId::from_raw(raw),
+            ty,
+            op,
+        });
+    }
+    let program = CoreProgram {
+        params: IdxVec::new(),
+        tables: IdxVec::new(),
+        body: Block {
+            lets: nodes,
+            result: ValueId::from_raw(last),
+        },
+    };
+    McProgram::admit(program, aliases)
+}
+
+const fn core_type_for(domain: &FieldDomain) -> CoreType {
+    match domain {
+        FieldDomain::Bool => CoreType::Bool,
+        FieldDomain::Int { lo, hi } => CoreType::Int(IntRange { lo: *lo, hi: *hi }),
+        FieldDomain::Enum(_) => CoreType::Text { max_bytes: 64 },
+    }
+}
+
+fn draw_int_domain(tc: &hegel::TestCase) -> (FieldDomain, FieldValue) {
+    match draw_u8(tc, 0, 4) {
+        0 => {
+            let init = tc.draw(gs::integers::<i64>().min_value(0).max_value(2));
+            (FieldDomain::Int { lo: 0, hi: 2 }, FieldValue::Int(init))
+        }
+        1 => {
+            let init = tc.draw(gs::integers::<i64>().min_value(-1).max_value(1));
+            (FieldDomain::Int { lo: -1, hi: 1 }, FieldValue::Int(init))
+        }
+        2 => {
+            let lo = i64::MIN;
+            let hi = i64::MIN.saturating_add(2);
+            let init = tc.draw(gs::integers::<i64>().min_value(lo).max_value(hi));
+            (FieldDomain::Int { lo, hi }, FieldValue::Int(init))
+        }
+        3 => {
+            let lo = i64::MAX.saturating_sub(2);
+            let hi = i64::MAX;
+            let init = tc.draw(gs::integers::<i64>().min_value(lo).max_value(hi));
+            (FieldDomain::Int { lo, hi }, FieldValue::Int(init))
+        }
+        _ => {
+            let choices = [i64::MIN, -1, 0, 1, i64::MAX];
+            let idx = draw_usize(tc, 0, choices.len().saturating_sub(1));
+            let init = choices.get(idx).copied().unwrap_or(0);
+            (
+                FieldDomain::Int {
+                    lo: i64::MIN,
+                    hi: i64::MAX,
+                },
+                FieldValue::Int(init),
+            )
+        }
+    }
+}
+
+fn draw_field_domain(tc: &hegel::TestCase) -> (FieldDomain, FieldValue) {
+    match draw_u8(tc, 0, 2) {
+        0 => (FieldDomain::Bool, FieldValue::Bool(tc.draw(gs::booleans()))),
+        1 => draw_int_domain(tc),
+        _ => {
+            let count = draw_usize(tc, 2, STATES.len());
+            let mut values = BTreeSet::new();
+            for state in STATES.iter().take(count) {
+                values.insert((*state).to_owned());
+            }
+            let init_idx = draw_usize(tc, 0, count.saturating_sub(1));
+            let init = STATES.get(init_idx).copied().unwrap_or("s0").to_owned();
+            (FieldDomain::Enum(values), FieldValue::Enum(init))
+        }
+    }
+}
+
+fn draw_lifecycle(tc: &hegel::TestCase, field: &FieldInfo) -> (LifecycleModel, Vec<String>) {
+    let states: Vec<String> = match &field.domain {
+        FieldDomain::Enum(values) => values.iter().cloned().collect(),
+        FieldDomain::Bool | FieldDomain::Int { .. } => Vec::new(),
+    };
+    let mut initial = BTreeSet::new();
+    if let FieldValue::Enum(start) = &field.initial {
+        initial.insert(start.clone());
+    }
+    let mut terminal = BTreeSet::new();
+    let mut resting = BTreeSet::new();
+    for state in &states {
+        match draw_u8(tc, 0, 3) {
+            0 => {
+                terminal.insert(state.clone());
+            }
+            1 => {
+                resting.insert(state.clone());
+            }
+            _ => {}
+        }
+    }
+    let edge_count = draw_usize(tc, 1, 3);
+    let mut transitions = Vec::with_capacity(edge_count);
+    let mut manual = Vec::new();
+    for idx in 0..edge_count {
+        let from_idx = draw_usize(tc, 0, states.len().saturating_sub(1));
+        let to_idx = draw_usize(tc, 0, states.len().saturating_sub(1));
+        let from = states.get(from_idx).cloned().unwrap_or_default();
+        let to = states.get(to_idx).cloned().unwrap_or_default();
+        let timer_ticks = if tc.draw(gs::booleans()) {
+            Some(u32::from(draw_u8(tc, 1, 2)))
+        } else {
+            None
+        };
+        let id = format!("tr{idx}");
+        if timer_ticks.is_none() {
+            manual.push(id.clone());
+        }
+        transitions.push(TransitionModel {
+            id: TransitionId(id),
+            from: BTreeSet::from([from]),
+            to,
+            timer_ticks,
+        });
+    }
+    let lifecycle = LifecycleModel {
+        property: PropertyId(field.name.clone()),
+        initial,
+        terminal,
+        resting,
+        transitions,
+    };
+    (lifecycle, manual)
+}
+
+fn draw_objects(tc: &hegel::TestCase, model: &mut McModel) -> Vec<ObjectInfo> {
+    let count = draw_usize(tc, 1, 3);
+    let mut infos = Vec::with_capacity(count);
+    for idx in 0..count {
+        let claim = ClaimRef {
+            object_type: ObjectTypeName(format!("gen.Obj{idx}")),
+            object_id: format!("id{idx}"),
+        };
+        let consumption = match draw_u8(tc, 0, 2) {
+            0 => ConsumptionMode::Unrestricted,
+            1 => ConsumptionMode::Affine,
+            _ => ConsumptionMode::Linear,
+        };
+        let present_initially = tc.draw(gs::booleans()) || idx == 0;
+        let field_count = draw_usize(tc, 0, 3);
+        let mut fields = Vec::with_capacity(field_count);
+        for f_idx in 0..field_count {
+            let (domain, initial) = draw_field_domain(tc);
+            fields.push(FieldInfo {
+                name: format!("f{f_idx}"),
+                domain,
+                initial,
+                is_lifecycle: false,
+            });
+        }
+        let mut lifecycle = None;
+        let mut manual_transitions = Vec::new();
+        if let Some(enum_idx) = fields
+            .iter()
+            .position(|field| matches!(field.domain, FieldDomain::Enum(_)))
+            && tc.draw(gs::booleans())
+            && let Some(field) = fields.get_mut(enum_idx)
+        {
+            field.is_lifecycle = true;
+            let (lc, manual) = draw_lifecycle(tc, field);
+            lifecycle = Some(lc);
+            manual_transitions = manual;
+        }
+        let field_map: BTreeMap<PropertyId, FieldSpec> = fields
+            .iter()
+            .map(|field| {
+                (
+                    PropertyId(field.name.clone()),
+                    FieldSpec {
+                        domain: field.domain.clone(),
+                        initial: field.initial.clone(),
+                    },
+                )
+            })
+            .collect();
+        model.types.insert(
+            claim.object_type.clone(),
+            ObjectTypeModel {
+                consumption,
+                lifecycle,
+                fields: field_map,
+            },
+        );
+        if present_initially {
+            model.initial.insert(claim.clone(), BTreeMap::new());
+        }
+        infos.push(ObjectInfo {
+            claim,
+            consumption,
+            present_initially,
+            fields,
+            manual_transitions,
+        });
+    }
+    infos
+}
+
+fn draw_int_predicate(
+    tc: &hegel::TestCase,
+    path: ReadPath,
+    field: &FieldInfo,
+    lo: i64,
+    hi: i64,
+    aliases: &[&str],
+) -> Result<McProgram, McError> {
+    let rhs = match draw_u8(tc, 0, 3) {
+        0 => lo,
+        1 => hi,
+        2 => match field.initial {
+            FieldValue::Int(v) => v,
+            FieldValue::Bool(_) | FieldValue::Enum(_) => lo,
+        },
+        _ => lo.saturating_add(1).min(hi),
+    };
+    let fun = match draw_u8(tc, 0, 5) {
+        0 => BinOp::Eq,
+        1 => BinOp::Ne,
+        2 => BinOp::Lt,
+        3 => BinOp::Le,
+        4 => BinOp::Gt,
+        _ => BinOp::Ge,
+    };
+    let lets = vec![
+        (core_type_for(&field.domain), Op::Read { path }),
+        (
+            CoreType::Int(IntRange { lo: rhs, hi: rhs }),
+            Op::Const {
+                value: Literal::Int(rhs),
+            },
+        ),
+        (
+            CoreType::Bool,
+            Op::Bin {
+                fun,
+                lhs: ValueId::from_raw(0),
+                rhs: ValueId::from_raw(1),
+            },
+        ),
+    ];
+    admit_lets(lets, aliases)
+}
+
+fn draw_enum_predicate(
+    tc: &hegel::TestCase,
+    path: ReadPath,
+    values: &BTreeSet<String>,
+    aliases: &[&str],
+) -> Result<McProgram, McError> {
+    let list: Vec<&String> = values.iter().collect();
+    let pick = draw_usize(tc, 0, list.len().saturating_sub(1));
+    let text = list.get(pick).map_or_else(String::new, |s| (*s).clone());
+    let fun = if tc.draw(gs::booleans()) {
+        BinOp::Eq
+    } else {
+        BinOp::Ne
+    };
+    let lets = vec![
+        (CoreType::Text { max_bytes: 64 }, Op::Read { path }),
+        (
+            CoreType::Text { max_bytes: 64 },
+            Op::Const {
+                value: Literal::Text(text),
+            },
+        ),
+        (
+            CoreType::Bool,
+            Op::Bin {
+                fun,
+                lhs: ValueId::from_raw(0),
+                rhs: ValueId::from_raw(1),
+            },
+        ),
+    ];
+    admit_lets(lets, aliases)
+}
+
+fn draw_bool_program(
+    tc: &hegel::TestCase,
+    bound: &[(&str, &ObjectInfo)],
+) -> Result<Option<McProgram>, McError> {
+    let mut candidates: Vec<(&str, &FieldInfo)> = Vec::new();
+    for &(alias, info) in bound {
+        for field in &info.fields {
+            candidates.push((alias, field));
+        }
+    }
+    let Some(&(alias, field)) = candidates
+        .len()
+        .checked_sub(1)
+        .and_then(|max| candidates.get(draw_usize(tc, 0, max)))
+    else {
+        return Ok(None);
+    };
+    let aliases: Vec<&str> = bound.iter().map(|&(a, _)| a).collect();
+    let path = read_path(alias, &field.name);
+    if draw_u8(tc, 0, 5) == 0 {
+        let mut lets = vec![(CoreType::Bool, Op::Exists { path })];
+        if tc.draw(gs::booleans()) {
+            lets.push((
+                CoreType::Bool,
+                Op::Un {
+                    fun: UnOp::Not,
+                    arg: ValueId::from_raw(0),
+                },
+            ));
+        }
+        return admit_lets(lets, &aliases).map(Some);
+    }
+    match &field.domain {
+        FieldDomain::Bool => {
+            let mut lets = vec![(CoreType::Bool, Op::Read { path })];
+            if tc.draw(gs::booleans()) {
+                lets.push((
+                    CoreType::Bool,
+                    Op::Un {
+                        fun: UnOp::Not,
+                        arg: ValueId::from_raw(0),
+                    },
+                ));
+            }
+            admit_lets(lets, &aliases).map(Some)
+        }
+        FieldDomain::Int { lo, hi } => {
+            draw_int_predicate(tc, path, field, *lo, *hi, &aliases).map(Some)
+        }
+        FieldDomain::Enum(values) => draw_enum_predicate(tc, path, values, &aliases).map(Some),
+    }
+}
+
+fn draw_set_value(tc: &hegel::TestCase, domain: &FieldDomain) -> FieldValue {
+    match domain {
+        FieldDomain::Bool => FieldValue::Bool(tc.draw(gs::booleans())),
+        FieldDomain::Int { lo, hi } => {
+            if draw_u8(tc, 0, 7) == 0 {
+                let bad = hi.checked_add(1).or_else(|| lo.checked_sub(1));
+                if let Some(out) = bad {
+                    return FieldValue::Int(out);
+                }
+            }
+            let choices = [*lo, *hi, lo.saturating_add(1).min(*hi)];
+            let pick = draw_usize(tc, 0, choices.len().saturating_sub(1));
+            FieldValue::Int(choices.get(pick).copied().unwrap_or(*lo))
+        }
+        FieldDomain::Enum(values) => {
+            if draw_u8(tc, 0, 7) == 0 {
+                return FieldValue::Enum("unknown".into());
+            }
+            let list: Vec<&String> = values.iter().collect();
+            let pick = draw_usize(tc, 0, list.len().saturating_sub(1));
+            FieldValue::Enum(list.get(pick).map_or_else(String::new, |s| (*s).clone()))
+        }
+    }
+}
+
+const fn same_domain_kind(a: &FieldDomain, b: &FieldDomain) -> bool {
+    matches!(
+        (a, b),
+        (FieldDomain::Bool, FieldDomain::Bool)
+            | (FieldDomain::Int { .. }, FieldDomain::Int { .. })
+            | (FieldDomain::Enum(_), FieldDomain::Enum(_))
+    )
+}
+
+fn draw_writes(tc: &hegel::TestCase, bound: &[(&str, &ObjectInfo)]) -> Result<Vec<Write>, McError> {
+    let mut targets: Vec<(&str, &FieldInfo)> = Vec::new();
+    let mut sources: Vec<(&str, &FieldInfo)> = Vec::new();
+    for &(alias, info) in bound {
+        for field in &info.fields {
+            sources.push((alias, field));
+            if !field.is_lifecycle {
+                targets.push((alias, field));
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let aliases: Vec<&str> = bound.iter().map(|&(a, _)| a).collect();
+    let count = draw_usize(tc, 0, 3);
+    let mut writes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let pick = draw_usize(tc, 0, targets.len().saturating_sub(1));
+        let Some(&(alias, field)) = targets.get(pick) else {
+            continue;
+        };
+        let target = read_path(alias, &field.name);
+        let update = match draw_u8(tc, 0, 2) {
+            0 => Update::Set(draw_set_value(tc, &field.domain)),
+            1 if matches!(field.domain, FieldDomain::Int { .. }) => {
+                let deltas = [-2_i64, -1, 0, 1, 2];
+                let d_idx = draw_usize(tc, 0, deltas.len().saturating_sub(1));
+                Update::Add(deltas.get(d_idx).copied().unwrap_or(1))
+            }
+            _ => {
+                let matching: Vec<(&str, &FieldInfo)> = sources
+                    .iter()
+                    .copied()
+                    .filter(|(_, src)| same_domain_kind(&field.domain, &src.domain))
+                    .collect();
+                if let Some(max) = matching.len().checked_sub(1)
+                    && let Some(&(src_alias, src_field)) = matching.get(draw_usize(tc, 0, max))
+                {
+                    let prog = McProgram::admit(
+                        CoreProgram::direct_read(
+                            src_alias,
+                            &src_field.name,
+                            core_type_for(&src_field.domain),
+                        ),
+                        &aliases,
+                    )?;
+                    Update::Core(Box::new(prog))
+                } else {
+                    Update::Set(draw_set_value(tc, &field.domain))
+                }
+            }
+        };
+        writes.push(Write { target, update });
+    }
+    Ok(writes)
+}
+
+fn draw_action(
+    tc: &hegel::TestCase,
+    index: usize,
+    objects: &[ObjectInfo],
+) -> Result<ActionModel, McError> {
+    let first = draw_usize(tc, 0, objects.len().saturating_sub(1));
+    let mut picked = vec![first];
+    if objects.len() > 1 && tc.draw(gs::booleans()) {
+        let second = draw_usize(tc, 0, objects.len().saturating_sub(1));
+        if second != first {
+            picked.push(second);
+        }
+    }
+    let slot_names = ["a0", "a1"];
+    let mut bindings = BTreeMap::new();
+    let mut bound: Vec<(&str, &ObjectInfo)> = Vec::new();
+    let mut claims = ClaimFrame::default();
+    let mut transition = None;
+    for (pos, &obj_idx) in picked.iter().enumerate() {
+        let Some(&slot) = slot_names.get(pos) else {
+            break;
+        };
+        let Some(info) = objects.get(obj_idx) else {
+            continue;
+        };
+        bindings.insert(slot.to_owned(), info.claim.clone());
+        bound.push((slot, info));
+        let kind = if info.consumption.is_unrestricted() {
+            u8::from(!info.present_initially && tc.draw(gs::booleans()))
+        } else {
+            draw_u8(tc, 0, 4)
+        };
+        match kind {
+            1 => {
+                claims.produce.insert(slot.to_owned());
+            }
+            2 => {
+                claims.consume.insert(slot.to_owned());
+            }
+            3 => {
+                claims.pin.insert(slot.to_owned());
+            }
+            4 => {
+                claims.release.insert(slot.to_owned());
+            }
+            _ => {}
+        }
+        if transition.is_none() && !info.manual_transitions.is_empty() && tc.draw(gs::booleans()) {
+            let t_idx = draw_usize(tc, 0, info.manual_transitions.len().saturating_sub(1));
+            if let Some(tr_id) = info.manual_transitions.get(t_idx) {
+                transition = Some((slot.to_owned(), TransitionId(tr_id.clone())));
+            }
+        }
+    }
+    let guard = if tc.draw(gs::booleans()) {
+        draw_bool_program(tc, &bound)?
+    } else {
+        None
+    };
+    let refusal_count = draw_usize(tc, 0, 2);
+    let mut refusals = Vec::with_capacity(refusal_count);
+    for _ in 0..refusal_count {
+        if let Some(prog) = draw_bool_program(tc, &bound)? {
+            refusals.push(prog);
+        }
+    }
+    let writes = draw_writes(tc, &bound)?;
+    Ok(ActionModel {
+        name: format!("act{index}"),
+        bindings,
+        transition,
+        guard,
+        refusals,
+        writes,
+        claims,
+        store_gated: tc.draw(gs::booleans()),
+    })
+}
+
+fn draw_laws(tc: &hegel::TestCase, objects: &[ObjectInfo]) -> Result<Vec<LawSpec>, McError> {
+    let count = draw_usize(tc, 0, 3);
+    let mut laws = Vec::with_capacity(count);
+    let mut int_terms: Vec<(ClaimRef, PropertyId, i64)> = Vec::new();
+    for info in objects {
+        for field in &info.fields {
+            if let FieldValue::Int(v) = field.initial {
+                int_terms.push((info.claim.clone(), PropertyId(field.name.clone()), v));
+            }
+        }
+    }
+    for idx in 0..count {
+        let kind = draw_u8(tc, 0, 2);
+        if kind == 2 && !int_terms.is_empty() {
+            let term_count = draw_usize(tc, 1, int_terms.len().min(2));
+            let mut terms = Vec::with_capacity(term_count);
+            let mut sum: i128 = 0;
+            for _ in 0..term_count {
+                let pick = draw_usize(tc, 0, int_terms.len().saturating_sub(1));
+                if let Some((claim, prop, init)) = int_terms.get(pick) {
+                    terms.push((claim.clone(), prop.clone()));
+                    sum = sum.saturating_add(i128::from(*init));
+                }
+            }
+            let offset = i128::from(tc.draw(gs::integers::<i8>().min_value(-1).max_value(1)));
+            let target = i64::try_from(sum.saturating_add(offset)).unwrap_or_else(|_err| {
+                if sum.is_negative() {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }
+            });
+            laws.push(LawSpec::Conservation {
+                name: format!("law{idx}"),
+                terms,
+                total: target,
+            });
+            continue;
+        }
+        let obj_idx = draw_usize(tc, 0, objects.len().saturating_sub(1));
+        let Some(info) = objects.get(obj_idx) else {
+            continue;
+        };
+        let bound = [("r", info)];
+        let Some(program) = draw_bool_program(tc, &bound)? else {
+            continue;
+        };
+        let aliases = BTreeMap::from([("r".to_owned(), info.claim.clone())]);
+        let law = if kind == 0 {
+            LawSpec::Invariant {
+                name: format!("law{idx}"),
+                aliases,
+                program: Box::new(program),
+            }
+        } else {
+            LawSpec::WhilePresent {
+                name: format!("law{idx}"),
+                aliases,
+                program: Box::new(program),
+            }
+        };
+        laws.push(law);
+    }
+    Ok(laws)
+}
+
+fn draw_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
+    let mut model = McModel::default();
+    let objects = draw_objects(tc, &mut model);
+    let action_count = draw_usize(tc, 1, 5);
+    for idx in 0..action_count {
+        model.actions.push(draw_action(tc, idx, &objects)?);
+    }
+    model.laws = draw_laws(tc, &objects)?;
+    Ok(model)
+}
+
+fn differential_bounded(compiled: &Compiled<'_>, max_states: usize) -> Result<usize, McError> {
+    assert_eq!(compiled.laws_by_step.len(), compiled.steps.len());
+    let mut scratch = compiled.plan.scratch();
+    let mut next = vec![0_u64; compiled.layout.words_per_state()];
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    seen.insert(compiled.initial.clone());
+    queue.push_back(compiled.initial.clone());
+    while let Some(state) = queue.pop_front() {
+        let words = compiled.layout.encode(&state)?;
+        assert_eq!(compiled.layout.decode(&words)?, state);
+        assert_eq!(
+            compiled.plan.settled(&words),
+            settled(compiled.model, &state)
+        );
+        assert_eq!(
+            compiled
+                .plan
+                .violation(0..compiled.laws.len(), &words, &mut scratch),
+            law_violation(&compiled.laws, &state)
+        );
+        for (step, affected) in compiled.laws_by_step.iter().enumerate() {
+            let expected_enabled = compiled.enabled(&state, step);
+            assert_eq!(
+                compiled.plan.enabled(step, &words, &mut scratch),
+                expected_enabled
+            );
+            if expected_enabled != Ok(true) {
+                continue;
+            }
+            next.fill(u64::MAX);
+            let actual = match compiled.plan.fire(step, &words, &mut next, &mut scratch) {
+                Ok(()) => Ok(compiled.layout.decode(&next)?),
+                Err(StepError::Refused(fault)) => Err(fault),
+                Err(StepError::Encoding(error)) => return Err(error),
+            };
+            let expected = compiled.fire(&state, step);
+            assert_eq!(actual, expected);
+            if let Ok(after) = expected {
+                assert_eq!(next, compiled.layout.encode(&after)?);
+                assert_eq!(
+                    compiled
+                        .plan
+                        .violation(affected.iter().copied(), &next, &mut scratch),
+                    law_violation_subset(&compiled.laws, affected.iter().copied(), &after)
+                );
+                if seen.len() < max_states && seen.insert(after.clone()) {
+                    queue.push_back(after);
+                }
+            }
+        }
+    }
+    Ok(seen.len())
+}
+
+struct RefGraph {
+    states: Vec<McState>,
+    parent: Vec<Option<Hop>>,
+    depth: Vec<usize>,
+    edges: Vec<Vec<(usize, usize)>>,
+    edge_count: usize,
+}
+
+struct TraceMeta {
+    kind: ViolationKind,
+    violated_property: Property,
+    refused: Option<usize>,
+    lasso_start: Option<usize>,
+}
+
+impl RefGraph {
+    fn path_to(&self, mut node: usize) -> Vec<Hop> {
+        let mut hops = Vec::new();
+        while let Some(Some(hop)) = self.parent.get(node) {
+            hops.push(*hop);
+            node = hop.from;
+        }
+        hops.reverse();
+        hops
+    }
+
+    fn build_trace(
+        &self,
+        compiled: &Compiled<'_>,
+        hops: &[Hop],
+        meta: TraceMeta,
+    ) -> Result<CounterexampleTrace, McError> {
+        let mut steps = Vec::with_capacity(
+            hops.len()
+                .saturating_add(usize::from(meta.refused.is_some())),
+        );
+        for hop in hops {
+            let after = self
+                .states
+                .get(hop.to)
+                .cloned()
+                .ok_or_else(|| McError::Invalid("missing reference state".into()))?;
+            steps.push(compiled.trace_step(hop.step, Some(after)));
+        }
+        if let Some(step) = meta.refused {
+            steps.push(compiled.trace_step(step, None));
+        }
+        Ok(CounterexampleTrace {
+            kind: meta.kind,
+            violated_property: meta.violated_property,
+            initial: compiled.initial.clone(),
+            steps,
+            lasso_start: meta.lasso_start,
+        })
+    }
+}
+
+fn tarjan_first_cyclic_scc(
+    edges: &[Vec<(usize, usize)>],
+    subset: &BTreeSet<usize>,
+) -> Option<Vec<usize>> {
+    let mut index_map: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut low_map: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut on_stack: BTreeSet<usize> = BTreeSet::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut work: Vec<(usize, usize)> = Vec::new();
+    let mut next_id = 0_usize;
+    let mut sccs: Vec<(usize, Vec<usize>)> = Vec::new();
+
+    for &root in subset {
+        if index_map.contains_key(&root) {
+            continue;
+        }
+        index_map.insert(root, next_id);
+        low_map.insert(root, next_id);
+        next_id = next_id.saturating_add(1);
+        on_stack.insert(root);
+        stack.push(root);
+        work.push((root, 0));
+        while let Some(&(node, pos)) = work.last() {
+            let adj = edges.get(node).map_or(&[][..], Vec::as_slice);
+            if let Some(&(_, target)) = adj.get(pos) {
+                if let Some(top) = work.last_mut() {
+                    top.1 = pos.saturating_add(1);
+                }
+                if !subset.contains(&target) {
+                    continue;
+                }
+                if let Some(&seen) = index_map.get(&target) {
+                    if on_stack.contains(&target)
+                        && let Some(slot) = low_map.get_mut(&node)
+                    {
+                        *slot = (*slot).min(seen);
+                    }
+                } else {
+                    index_map.insert(target, next_id);
+                    low_map.insert(target, next_id);
+                    next_id = next_id.saturating_add(1);
+                    on_stack.insert(target);
+                    stack.push(target);
+                    work.push((target, 0));
+                }
+            } else {
+                work.pop();
+                let low = low_map.get(&node).copied().unwrap_or(usize::MAX);
+                if let Some(&(parent, _)) = work.last()
+                    && let Some(slot) = low_map.get_mut(&parent)
+                {
+                    *slot = (*slot).min(low);
+                }
+                if index_map.get(&node).copied() == Some(low) {
+                    let mut members = Vec::new();
+                    let mut min_node = usize::MAX;
+                    while let Some(top) = stack.pop() {
+                        on_stack.remove(&top);
+                        min_node = min_node.min(top);
+                        members.push(top);
+                        if top == node {
+                            break;
+                        }
+                    }
+                    sccs.push((min_node, members));
+                }
+            }
+        }
+    }
+    sccs.sort_by_key(|(min_node, _)| *min_node);
+    for (_, members) in sccs {
+        let member_set: BTreeSet<usize> = members.iter().copied().collect();
+        let cyclic = members.len() > 1
+            || members.iter().any(|&u| {
+                edges
+                    .get(u)
+                    .is_some_and(|adj| adj.iter().any(|&(_, to)| member_set.contains(&to)))
+            });
+        if cyclic {
+            return Some(members);
+        }
+    }
+    None
+}
+
+fn reference_cycle(
+    edges: &[Vec<(usize, usize)>],
+    members: &BTreeSet<usize>,
+    entry: usize,
+) -> Option<Vec<Hop>> {
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    let mut parent: BTreeMap<usize, Hop> = BTreeMap::new();
+    let mut queue = VecDeque::from([entry]);
+    while let Some(node) = queue.pop_front() {
+        for &(step, target) in edges.get(node).map_or(&[][..], Vec::as_slice) {
+            if !members.contains(&target) || !seen.insert(target) {
+                continue;
+            }
+            parent.insert(
+                target,
+                Hop {
+                    from: node,
+                    step,
+                    to: target,
+                },
+            );
+            if target == entry {
+                let mut hops = Vec::new();
+                let mut at = entry;
+                while let Some(&hop) = parent.get(&at) {
+                    hops.push(hop);
+                    at = hop.from;
+                    if at == entry {
+                        break;
+                    }
+                }
+                hops.reverse();
+                return Some(hops);
+            }
+            queue.push_back(target);
+        }
+    }
+    None
+}
+
+fn reference_starvation(
+    compiled: &Compiled<'_>,
+    graph: &RefGraph,
+) -> Result<Option<CounterexampleTrace>, McError> {
+    for claim in &compiled.linear {
+        let subset: BTreeSet<usize> = graph
+            .states
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| undischarged(state, claim))
+            .map(|(node, _)| node)
+            .collect();
+        let Some(members) = tarjan_first_cyclic_scc(&graph.edges, &subset) else {
+            continue;
+        };
+        let entry = members
+            .iter()
+            .copied()
+            .min_by_key(|&n| (graph.depth.get(n).copied().unwrap_or(usize::MAX), n))
+            .ok_or_else(|| McError::Invalid("empty cyclic scc".into()))?;
+        let member_set: BTreeSet<usize> = members.into_iter().collect();
+        let cycle = reference_cycle(&graph.edges, &member_set, entry)
+            .ok_or_else(|| McError::Invalid("missing reference cycle".into()))?;
+        let mut hops = graph.path_to(entry);
+        let start = hops.len();
+        hops.extend(cycle);
+        return graph
+            .build_trace(
+                compiled,
+                &hops,
+                TraceMeta {
+                    kind: ViolationKind::Liveness,
+                    violated_property: Property::Discharge {
+                        claim: claim.clone(),
+                    },
+                    refused: None,
+                    lasso_start: Some(start),
+                },
+            )
+            .map(Some);
+    }
+    Ok(None)
+}
+
+fn reference_report(graph: &RefGraph, depth_truncated: bool, outcome: McOutcome) -> McReport {
+    McReport {
+        outcome,
+        stats: McStats {
+            states_explored: graph.states.len(),
+            edges_explored: graph.edge_count,
+            max_depth_reached: graph.depth.iter().copied().max().unwrap_or_default(),
+            por_applied: false,
+            depth_truncated,
+        },
+    }
+}
+
+enum RefStep {
+    Continue { truncated: bool },
+    Stop(McOutcome),
+}
+
+fn collect_reference_successors(
+    compiled: &Compiled<'_>,
+    current: &McState,
+) -> Result<Vec<(usize, McState, Option<Property>)>, (usize, Property)> {
+    let mut successors = Vec::new();
+    for step in 0..compiled.steps.len() {
+        match compiled.enabled(current, step) {
+            Err(fault) => return Err((step, fault)),
+            Ok(false) => continue,
+            Ok(true) => {}
+        }
+        let after = compiled
+            .fire(current, step)
+            .map_err(|fault| (step, fault))?;
+        let affected = compiled
+            .laws_by_step
+            .get(step)
+            .map_or(&[][..], Vec::as_slice);
+        let violation = law_violation_subset(&compiled.laws, affected.iter().copied(), &after);
+        successors.push((step, after, violation));
+    }
+    Ok(successors)
+}
+
+fn expand_reference_node(
+    compiled: &Compiled<'_>,
+    config: &McConfig,
+    graph: &mut RefGraph,
+    seen: &mut BTreeMap<McState, usize>,
+    node: usize,
+) -> Result<RefStep, McError> {
+    let Some(current) = graph.states.get(node).cloned() else {
+        return Ok(RefStep::Continue { truncated: false });
+    };
+    let depth = graph.depth.get(node).copied().unwrap_or(0);
+    let successors = match collect_reference_successors(compiled, &current) {
+        Ok(list) => list,
+        Err((step, fault)) => {
+            let trace = graph.build_trace(
+                compiled,
+                &graph.path_to(node),
+                TraceMeta {
+                    kind: ViolationKind::Safety,
+                    violated_property: fault,
+                    refused: Some(step),
+                    lasso_start: None,
+                },
+            )?;
+            return Ok(RefStep::Stop(McOutcome::Violation(Box::new(trace))));
+        }
+    };
+    if successors.is_empty()
+        && let Some((kind, property)) = reference_stuck(compiled, &current)
+    {
+        let trace = graph.build_trace(
+            compiled,
+            &graph.path_to(node),
+            TraceMeta {
+                kind,
+                violated_property: property,
+                refused: None,
+                lasso_start: None,
+            },
+        )?;
+        return Ok(RefStep::Stop(McOutcome::Violation(Box::new(trace))));
+    }
+    if depth >= config.max_depth {
+        return Ok(RefStep::Continue {
+            truncated: !successors.is_empty(),
+        });
+    }
+    for (step, after, violation) in successors {
+        let target = if let Some(&existing) = seen.get(&after) {
+            existing
+        } else {
+            if graph.states.len() >= config.max_states {
+                return Ok(RefStep::Stop(McOutcome::BudgetExceeded {
+                    states_explored: graph.states.len(),
+                    max_states: config.max_states,
+                }));
+            }
+            let slot = graph.states.len();
+            seen.insert(after.clone(), slot);
+            graph.states.push(after);
+            graph.parent.push(Some(Hop {
+                from: node,
+                step,
+                to: slot,
+            }));
+            graph.depth.push(depth.saturating_add(1));
+            graph.edges.push(Vec::new());
+            if let Some(property) = violation {
+                let trace = graph.build_trace(
+                    compiled,
+                    &graph.path_to(slot),
+                    TraceMeta {
+                        kind: ViolationKind::Safety,
+                        violated_property: property,
+                        refused: None,
+                        lasso_start: None,
+                    },
+                )?;
+                return Ok(RefStep::Stop(McOutcome::Violation(Box::new(trace))));
+            }
+            slot
+        };
+        graph.edge_count = graph.edge_count.saturating_add(1);
+        if let Some(adj) = graph.edges.get_mut(node) {
+            adj.push((step, target));
+        }
+    }
+    Ok(RefStep::Continue { truncated: false })
+}
+
+fn reference_check(compiled: &Compiled<'_>, config: &McConfig) -> Result<McReport, McError> {
+    let mut graph = RefGraph {
+        states: Vec::new(),
+        parent: Vec::new(),
+        depth: Vec::new(),
+        edges: Vec::new(),
+        edge_count: 0,
+    };
+    if config.max_states == 0 {
+        return Ok(reference_report(
+            &graph,
+            false,
+            McOutcome::BudgetExceeded {
+                states_explored: 0,
+                max_states: 0,
+            },
+        ));
+    }
+    let mut seen: BTreeMap<McState, usize> = BTreeMap::new();
+    seen.insert(compiled.initial.clone(), 0);
+    graph.states.push(compiled.initial.clone());
+    graph.parent.push(None);
+    graph.depth.push(0);
+    graph.edges.push(Vec::new());
+    if let Some(property) =
+        law_violation_subset(&compiled.laws, 0..compiled.laws.len(), &compiled.initial)
+    {
+        let trace = graph.build_trace(
+            compiled,
+            &[],
+            TraceMeta {
+                kind: ViolationKind::Safety,
+                violated_property: property,
+                refused: None,
+                lasso_start: None,
+            },
+        )?;
+        return Ok(reference_report(
+            &graph,
+            false,
+            McOutcome::Violation(Box::new(trace)),
+        ));
+    }
+    let mut depth_truncated = false;
+    let mut node = 0_usize;
+    while node < graph.states.len() {
+        match expand_reference_node(compiled, config, &mut graph, &mut seen, node)? {
+            RefStep::Continue { truncated } => depth_truncated |= truncated,
+            RefStep::Stop(outcome) => {
+                return Ok(reference_report(&graph, depth_truncated, outcome));
+            }
+        }
+        node = node.saturating_add(1);
+    }
+    let outcome = match reference_starvation(compiled, &graph)? {
+        Some(trace) => McOutcome::Violation(Box::new(trace)),
+        None if !depth_truncated => McOutcome::VerifiedBounded {
+            states_explored: graph.states.len(),
+            max_depth: graph.depth.iter().copied().max().unwrap_or_default(),
+        },
+        None => McOutcome::BoundedExhausted {
+            states_explored: graph.states.len(),
+            max_depth: graph.depth.iter().copied().max().unwrap_or_default(),
+        },
+    };
+    Ok(reference_report(&graph, depth_truncated, outcome))
+}
+
+const fn hit_limit(outcome: &McOutcome) -> bool {
+    matches!(
+        outcome,
+        McOutcome::BudgetExceeded { .. } | McOutcome::BoundedExhausted { .. }
+    )
+}
+
+fn check_generated_model(tc: &hegel::TestCase) -> Result<(), McError> {
+    let model = draw_model(tc)?;
+    let compiled = Compiled::new(&model)?;
+    differential_bounded(&compiled, MAX_STATES)?;
+    let full_cfg = McConfig {
+        max_depth: MAX_DEPTH,
+        max_states: MAX_STATES,
+        enable_por: false,
+        fairness: FairnessMode::None,
+    };
+    let por_cfg = McConfig {
+        enable_por: true,
+        ..full_cfg
+    };
+    let packed_full = check(&model, &full_cfg)?;
+    let ref_full = reference_check(&compiled, &full_cfg)?;
+    assert_eq!(packed_full, ref_full);
+    if let McOutcome::Violation(ref trace) = packed_full.outcome {
+        replay_compiled(&compiled, trace, true)?;
+    }
+    let packed_por = check(&model, &por_cfg)?;
+    if let McOutcome::Violation(ref trace) = packed_por.outcome {
+        replay_compiled(&compiled, trace, true)?;
+    }
+    if !hit_limit(&packed_full.outcome) && !hit_limit(&packed_por.outcome) {
+        assert_eq!(
+            matches!(packed_por.outcome, McOutcome::Violation(_)),
+            matches!(packed_full.outcome, McOutcome::Violation(_))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_models_agree_across_packed_reference_and_reduction() {
+    let settings = hegel::Settings::new()
+        .test_cases(GEN_CASES)
+        .derandomize(true)
+        .database(hegel::Database::Disabled)
+        .suppress_health_check([hegel::HealthCheck::TooSlow]);
+    hegel::Hegel::new(|tc| {
+        assert_eq!(check_generated_model(&tc), Ok(()));
+    })
+    .settings(settings)
+    .run();
+}

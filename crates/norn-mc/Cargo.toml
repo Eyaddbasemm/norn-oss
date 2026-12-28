@@ -16,5 +16,8 @@ norn-core = { path = "../norn-core" }
 norn-ir = { path = "../norn-ir" }
 serde = { version = "1.0.228", features = ["derive"] }
 
+[dev-dependencies]
+hegeltest = { version = "0.54.3", features = ["serde_json", "static-engine"] }
+
 [lints]
 workspace = true
