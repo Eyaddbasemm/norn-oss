@@ -477,8 +477,9 @@ mod tests {
             }
             let dates = [(); 2].map(|()| {
                 let at = tc.draw(crate::ints::<u64>(0, 4_102_444_800_000));
-                let dates = DefinitionSnapshot::law_dates(&after, at).unwrap();
-                assert!(step > 0 || !dates.is_empty());
+                let dates =
+                    DefinitionSnapshot::law_dates(&after, at).map_err(Refusal::from_compute);
+                assert!(step > 0 || dates.as_ref().is_ok_and(|dates| !dates.is_empty()));
                 (at, dates)
             });
             let again = sets.admit(&installed, &added).unwrap();
@@ -499,7 +500,7 @@ mod tests {
                     assert_eq!(&accepted.upgrade(approved).unwrap(), upgrade);
                 }
                 for (at, expected) in &dates {
-                    assert_eq!(&accepted.law_dates(*at).unwrap(), expected);
+                    assert_eq!(&accepted.law_dates(*at), expected);
                 }
             }
         }
