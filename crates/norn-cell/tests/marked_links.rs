@@ -1152,7 +1152,7 @@ fn walked(store: &HostStore) -> Outcome<(usize, CopiedMarkings)> {
     Ok((read.len(), answer))
 }
 
-fn flows_kept(most: Option<usize>, expected: [usize; 4]) -> Outcome<()> {
+fn flows_kept(most: Option<usize>, expected: [usize; 5]) -> Outcome<()> {
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("cell.sqlite");
     let unmarked = Edition::UNMARKED;
@@ -1171,24 +1171,32 @@ fn flows_kept(most: Option<usize>, expected: [usize; 4]) -> Outcome<()> {
     let (second, again) = walked(&store)?;
     joined.install(&mut store, 5)?;
     let (third, later) = walked(&store)?;
+    let mut outside = HostStore::open(&path, joined.model()?, StoreOptions::default())?;
+    let before = store.conn.external_data_version()?;
+    unmarked.install(&mut outside, 6)?;
+    let after = store.conn.external_data_version()?;
+    assert_ne!(before, after, "{most:?}");
+    let (fourth, installed) = walked(&store)?;
     let raw = rusqlite::Connection::open(&path)?;
-    let change = r#"UPDATE "_norn_definition_version" SET "installed_at" = "installed_at""#;
-    assert_eq!(raw.execute(change, [])?, 4);
-    let (fourth, changed) = walked(&store)?;
-    assert_eq!([first, second, third, fourth], expected, "{most:?}");
+    let change = r#"UPDATE "_norn_definition_version" SET "installed_at" = "installed_at" + 1"#;
+    assert_eq!(raw.execute(change, [])?, 5);
+    assert_ne!(store.conn.external_data_version()?, after, "{most:?}");
+    let (fifth, changed) = walked(&store)?;
+    let read = [first, second, third, fourth, fifth];
+    assert_eq!(read, expected, "{most:?}");
     assert_eq!(answer.unread_versions, BTreeSet::new(), "{most:?}");
-    for other in [again, later, changed] {
+    for other in [again, later, installed, changed] {
         assert_eq!(other, answer, "{most:?}");
     }
     let kept = store.earlier_markings.borrow().flows.versions().len();
-    assert_eq!(kept, if most.is_some() { 0 } else { 4 });
+    assert_eq!(kept, if most.is_some() { 0 } else { 5 });
     Ok(())
 }
 
 #[test]
 fn earlier_flows_are_kept_up_to_a_limit_and_answered_in_full() -> Outcome<()> {
-    flows_kept(None, [3, 0, 1, 4])?;
-    flows_kept(Some(1), [3, 3, 4, 4])
+    flows_kept(None, [3, 0, 1, 5, 5])?;
+    flows_kept(Some(1), [3, 3, 4, 5, 5])
 }
 
 #[test]
