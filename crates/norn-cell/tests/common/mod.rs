@@ -197,6 +197,8 @@ pub async fn restore_with_source_identity(
             source.bindings.get(key).expect("binding").clone(),
         )
     }));
+    let provision = source.bindings.get_key_value("provision");
+    expected.extend(provision.map(|(key, value)| (key.clone(), value.clone())));
     norn_cell::HostStore::restore_from(
         exporter,
         target,

@@ -593,8 +593,8 @@ mod tests {
         let mut payload = json!({"settingVersion": "0.1", "settingKey": format!("demo.{name}"),
             "valueType": "boolean", "value": true, "effectiveFrom": from,
             "review": {"state": "active"}, "scopeRequired": []});
-        if let Some(to) = to {
-            payload["effectiveTo"] = json!(to);
+        if let (Some(to), Some(fields)) = (to, payload.as_object_mut()) {
+            fields.insert("effectiveTo".to_owned(), json!(to));
         }
         artifact(
             &format!("demo.{name}.setting"),
