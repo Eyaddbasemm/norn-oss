@@ -1876,11 +1876,10 @@ def run_formal(work):
 
 def run_runtime(work):
     failures = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         match_job = pool.submit(check_match, work / "match")
         engine = pool.submit(check_runtime, work / "runtime")
         batch = pool.submit(check_batch_runtime, work / "batch")
-        evolution = pool.submit(check_evolution_runtime, work / "evolution")
         try:
             match_results = match_job.result()
         except Exception:
@@ -1893,15 +1892,20 @@ def run_runtime(work):
             batch_results = batch.result()
         except Exception:
             failures.append(("checked batch runtime", traceback.format_exc()))
-        try:
-            evolution_results = evolution.result()
-        except Exception:
-            failures.append(("evolution runtime", traceback.format_exc()))
     if failures:
         raise ControlFailures(failures)
     return {"scope": "sampled runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
             "match_runtime": match_results, "batch_runtime": batch_results,
-            "runtime": runtime, "evolution_runtime": evolution_results}
+            "runtime": runtime}
+
+
+def run_evolution_runtime(work):
+    try:
+        evolution_results = check_evolution_runtime(work / "evolution")
+    except Exception:
+        raise ControlFailures([("evolution runtime", traceback.format_exc())])
+    return {"scope": "sampled evolution runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
+            "evolution_runtime": evolution_results}
 
 
 def run(work, mode):
@@ -1909,6 +1913,8 @@ def run(work, mode):
         return run_formal(work)
     if mode == "runtime":
         return run_runtime(work)
+    if mode == "evolution-runtime":
+        return run_evolution_runtime(work)
     raise ValueError(f"unsupported controls mode: {mode}")
 
 
@@ -1917,7 +1923,9 @@ def parse_mode(argv):
         return "formal"
     if argv == ["--runtime"]:
         return "runtime"
-    raise ValueError("usage: controls.py <--formal|--runtime>")
+    if argv == ["--evolution-runtime"]:
+        return "evolution-runtime"
+    raise ValueError("usage: controls.py <--formal|--runtime|--evolution-runtime>")
 
 
 def main(argv=None):

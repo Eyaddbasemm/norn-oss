@@ -81,30 +81,30 @@ pub(crate) struct EnvelopeBoundRefusal {
 verus! {
     #[verifier::verify]
     impl SliceMeterCore {
-        pub(crate) open spec fn wf(self) -> bool {
+        pub open(crate) spec fn wf(self) -> bool {
             self.records <= self.max_records && self.bytes <= self.max_bytes
         }
 
-        pub(crate) open spec fn admits(self, canonical_bytes: u64, depth: u32) -> bool {
+        pub open(crate) spec fn admits(self, canonical_bytes: u64, depth: u32) -> bool {
             self.refused is None
                 && depth <= self.max_depth
                 && self.records as int + 1 <= self.max_records as int
                 && self.bytes as int + canonical_bytes as int <= self.max_bytes as int
         }
 
-        pub(crate) open spec fn keeps_refusal(self, next: Self, result: Result<(), SliceRefusal>) -> bool {
+        pub open(crate) spec fn keeps_refusal(self, next: Self, result: Result<(), SliceRefusal>) -> bool {
             self.refused matches Some(first) ==> result == Err(first)
                 && next.refused == self.refused
         }
     }
 
-    pub(crate) open spec fn engine_window_valid(engine: EngineWindow) -> bool {
+    pub open(crate) spec fn engine_window_valid(engine: EngineWindow) -> bool {
         engine.upgrades_from > 0_u32
             && engine.upgrades_from <= engine.storage
             && engine.storage <= engine.reads_through
     }
 
-    pub(crate) open spec fn storage_order_spec(
+    pub open(crate) spec fn storage_order_spec(
         cell: u32,
         engine: EngineWindow,
     ) -> Result<ReleaseAdmission, ReleaseRejection> {
@@ -129,7 +129,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn admit_release_spec(
+    pub open(crate) spec fn admit_release_spec(
         stored: StoredStamp,
         engine: EngineWindow,
     ) -> Result<ReleaseAdmission, ReleaseRejection> {
@@ -150,7 +150,7 @@ verus! {
         }
     }
 
-    pub(crate) open spec fn envelope_bound_admits(
+    pub open spec fn envelope_bound_admits(
         max_output_bytes: u64,
         serialized_bytes: u64,
     ) -> bool {

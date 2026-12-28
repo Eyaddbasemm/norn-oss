@@ -75,7 +75,16 @@ class ParseModeTests(unittest.TestCase):
     def test_accepts_known_modes_and_rejects_unknown_flags(self):
         self.assertEqual(parse_mode(["--formal"]), "formal")
         self.assertEqual(parse_mode(["--runtime"]), "runtime")
-        for invalid in ([], ["--all"], ["--unknown"], ["--formal", "--runtime"], ["formal"]):
+        self.assertEqual(parse_mode(["--evolution-runtime"]), "evolution-runtime")
+        for invalid in (
+            [],
+            ["--all"],
+            ["--unknown"],
+            ["--formal", "--runtime"],
+            ["--runtime", "--evolution-runtime"],
+            ["formal"],
+            ["evolution-runtime"],
+        ):
             with self.assertRaises(ValueError):
                 parse_mode(invalid)
 

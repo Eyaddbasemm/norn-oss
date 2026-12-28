@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 
@@ -1181,29 +1182,49 @@ def rekeyed_admission(replay, scopes, backend, unit_id, admission):
     return {**replay, "units": updated_units, "key": aggregate}, updated_scopes
 
 
-RUNTIME_CONTROL_KEYS = ("match_runtime", "batch_runtime", "runtime", "evolution_runtime")
+RUNTIME_CONTROL_KEYS = ("match_runtime", "batch_runtime", "runtime")
+EVOLUTION_RUNTIME_CONTROL_KEYS = ("evolution_runtime",)
 
 
-def merge_runtime_controls(controls, runtime_controls):
+def merge_runtime_controls(controls, runtime_controls, evolution_runtime_controls):
     require(runtime_controls.get("policy_sha256") == controls.get("policy_sha256"),
             "mismatched runtime control policy")
-    require(not any(key in controls for key in RUNTIME_CONTROL_KEYS),
+    require(evolution_runtime_controls.get("policy_sha256") == controls.get("policy_sha256"),
+            "mismatched evolution runtime control policy")
+    all_keys = RUNTIME_CONTROL_KEYS + EVOLUTION_RUNTIME_CONTROL_KEYS
+    require(not any(key in controls for key in all_keys),
             "duplicate runtime control entries")
+    require(not any(key in runtime_controls for key in EVOLUTION_RUNTIME_CONTROL_KEYS),
+            "duplicate evolution runtime control entries")
+    require(not any(key in evolution_runtime_controls for key in RUNTIME_CONTROL_KEYS),
+            "unexpected runtime control entries in evolution report")
     require(all(key in runtime_controls for key in RUNTIME_CONTROL_KEYS),
             "incomplete runtime control entries")
-    return {**controls, **{key: runtime_controls[key] for key in RUNTIME_CONTROL_KEYS}}
+    require(all(key in evolution_runtime_controls for key in EVOLUTION_RUNTIME_CONTROL_KEYS),
+            "incomplete evolution runtime control entries")
+    return {
+        **controls,
+        **{key: runtime_controls[key] for key in RUNTIME_CONTROL_KEYS},
+        **{key: evolution_runtime_controls[key] for key in EVOLUTION_RUNTIME_CONTROL_KEYS},
+    }
 
 
 def combine(folder, revision, base, expected):
     names = ("engine", "lean", "verus", "spock", "controls")
     require("runtime_controls" in expected, "missing runtime controls digest")
+    require("evolution_runtime_controls" in expected, "missing evolution runtime controls digest")
     files = {name: folder / (name + ".json") for name in names}
     files["runtime_controls"] = folder / "runtime-controls.json"
+    files["evolution_runtime_controls"] = folder / "evolution-runtime-controls.json"
     digests = {name: digest(file) for name, file in files.items()}
     for name, pinned in expected.items():
         require(digests[name] == pinned, f"wrong job output for {name}")
     engine, lean, verus, spock, controls = [read(files[name]) for name in names]
-    controls = merge_runtime_controls(controls, read(files["runtime_controls"]))
+    controls = merge_runtime_controls(
+        controls,
+        read(files["runtime_controls"]),
+        read(files["evolution_runtime_controls"]),
+    )
     check_binding(engine, revision)
     policy = read(POLICY)
     require(policy == engine["review"]["policy"], "policy differs across tools")
@@ -1597,17 +1618,60 @@ class ReportTest(unittest.TestCase):
         reject(lambda: check_lean({**synthetic_lean, "modules": {}}, policy), "missing modules")
         formal = {"policy_sha256": "abc", "controls": {}}
         runtime = {"policy_sha256": "abc", "match_runtime": {"a": 1}, "batch_runtime": {"b": 2},
-                   "runtime": {"c": 3}, "evolution_runtime": {"d": 4}}
-        merged = merge_runtime_controls(formal, runtime)
+                   "runtime": {"c": 3}}
+        evolution = {"policy_sha256": "abc", "evolution_runtime": {"d": 4}}
+        merged = merge_runtime_controls(formal, runtime, evolution)
         self.assertEqual(merged["runtime"], {"c": 3})
         self.assertEqual(merged["evolution_runtime"], {"d": 4})
-        reject(lambda: merge_runtime_controls(formal, {**runtime, "policy_sha256": "def"}), "policy mismatch")
-        reject(lambda: merge_runtime_controls({**formal, "runtime": {}}, runtime), "duplicate runtime")
-        reject(lambda: merge_runtime_controls({**formal, "evolution_runtime": {}}, runtime),
+        reject(lambda: merge_runtime_controls(formal, {**runtime, "policy_sha256": "def"}, evolution),
+               "policy mismatch")
+        reject(lambda: merge_runtime_controls(formal, runtime, {**evolution, "policy_sha256": "def"}),
+               "evolution policy mismatch")
+        reject(lambda: merge_runtime_controls({**formal, "runtime": {}}, runtime, evolution),
+               "duplicate runtime")
+        reject(lambda: merge_runtime_controls({**formal, "evolution_runtime": {}}, runtime, evolution),
                "duplicate evolution runtime")
-        reject(lambda: merge_runtime_controls(formal, {"policy_sha256": "abc", "match_runtime": {}}), "missing runtime")
-        without_evo = {k: v for k, v in runtime.items() if k != "evolution_runtime"}
-        reject(lambda: merge_runtime_controls(formal, without_evo), "missing evolution runtime")
+        reject(lambda: merge_runtime_controls(formal, {**runtime, "evolution_runtime": {}}, evolution),
+               "duplicate evolution in runtime")
+        reject(lambda: merge_runtime_controls(formal, runtime, {**evolution, "runtime": {}}),
+               "unexpected runtime in evolution")
+        reject(lambda: merge_runtime_controls(formal, {"policy_sha256": "abc", "match_runtime": {}}, evolution),
+               "missing runtime")
+        reject(lambda: merge_runtime_controls(formal, runtime, {"policy_sha256": "abc"}),
+               "missing evolution runtime")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            payloads = {
+                "engine.json": json.dumps({"binding": {"revision": "deadbeef"}}),
+                "lean.json": "{}",
+                "verus.json": "{}",
+                "spock.json": "{}",
+                "controls.json": json.dumps(formal),
+                "runtime-controls.json": json.dumps(runtime),
+                "evolution-runtime-controls.json": json.dumps(evolution),
+            }
+            for filename, content in payloads.items():
+                (folder / filename).write_text(content)
+            expected = {
+                "verus": digest(folder / "verus.json"),
+                "spock": digest(folder / "spock.json"),
+                "controls": digest(folder / "controls.json"),
+                "runtime_controls": digest(folder / "runtime-controls.json"),
+                "evolution_runtime_controls": digest(folder / "evolution-runtime-controls.json"),
+            }
+            with self.assertRaisesRegex(ValueError, "missing evolution runtime controls digest"):
+                combine(folder, "deadbeef", "base",
+                        {k: v for k, v in expected.items() if k != "evolution_runtime_controls"})
+            with self.assertRaisesRegex(ValueError, "wrong job output for evolution_runtime_controls"):
+                combine(folder, "deadbeef", "base",
+                        {**expected, "evolution_runtime_controls": "0" * 64})
+            (folder / "evolution-runtime-controls.json").write_text("{corrupt")
+            with self.assertRaises(json.JSONDecodeError):
+                combine(folder, "deadbeef", "base",
+                        {**expected, "evolution_runtime_controls": digest(folder / "evolution-runtime-controls.json")})
+            (folder / "evolution-runtime-controls.json").unlink()
+            with self.assertRaises(FileNotFoundError):
+                combine(folder, "deadbeef", "base", expected)
 
 
 class TestSpockPins(unittest.TestCase):
@@ -1682,14 +1746,27 @@ class TestSpockPins(unittest.TestCase):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if len(args) != 7:
-        raise SystemExit("usage: report.py FOLDER REVISION BASE VERUS SPOCK CONTROLS RUNTIME_CONTROLS")
-    folder, revision, base, verus, spock, controls, runtime_controls = args
+    if len(args) != 8:
+        raise SystemExit(
+            "usage: report.py FOLDER REVISION BASE VERUS SPOCK CONTROLS "
+            "RUNTIME_CONTROLS EVOLUTION_RUNTIME_CONTROLS"
+        )
+    (
+        folder,
+        revision,
+        base,
+        verus,
+        spock,
+        controls,
+        runtime_controls,
+        evolution_runtime_controls,
+    ) = args
     expected = {
         "verus": verus,
         "spock": spock,
         "controls": controls,
         "runtime_controls": runtime_controls,
+        "evolution_runtime_controls": evolution_runtime_controls,
     }
     report = combine(Path(folder), revision, base, expected)
     print(json.dumps(report, indent=2, sort_keys=True))

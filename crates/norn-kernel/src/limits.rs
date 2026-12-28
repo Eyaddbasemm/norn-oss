@@ -399,6 +399,7 @@ mod tests {
                 "engine downgrade must be refused"
             );
         })
+        .settings(norn_testkit::hegel_settings(128))
         .run();
     }
 
@@ -471,6 +472,7 @@ mod tests {
                 assert_eq!(meter.refused().is_some(), latched);
             }
         })
+        .settings(norn_testkit::hegel_settings(128))
         .run();
     }
 }
