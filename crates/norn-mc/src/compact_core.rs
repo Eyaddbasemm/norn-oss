@@ -1826,7 +1826,7 @@ pub(crate) fn read_bits(words: &[u64], span: Span) -> u64 {
         forall |at: int| 0 <= at < 64 * words@.len() && !covers(span, at)
             ==> #[trigger] bit(result@, at) == bit(words@, at),
 ))]
-fn write_bits(words: Vec<u64>, span: Span, code: u64) -> Vec<u64> {
+pub(crate) fn write_bits(words: Vec<u64>, span: Span, code: u64) -> Vec<u64> {
     if span.width == 0 {
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -1949,7 +1949,7 @@ fn write_bits(words: Vec<u64>, span: Span, code: u64) -> Vec<u64> {
         None => !admits(*domain, raw_value(value)),
     },
 ))]
-fn encode_value(domain: &Domain, value: Raw<'_>) -> Option<u64> {
+pub(crate) fn encode_value(domain: &Domain, value: Raw<'_>) -> Option<u64> {
     match (domain, value) {
         (Domain::Bool, Raw::Bool(false)) => Some(0),
         (Domain::Bool, Raw::Bool(true)) => Some(1),
@@ -1988,7 +1988,7 @@ fn encode_value(domain: &Domain, value: Raw<'_>) -> Option<u64> {
         None => value_at(*domain, code as nat).is_none(),
     },
 ))]
-fn decode_value(domain: &Domain, code: u64) -> Option<Raw<'_>> {
+pub(crate) fn decode_value(domain: &Domain, code: u64) -> Option<Raw<'_>> {
     #[cfg(verus_keep_ghost)]
     proof! {
         if let Domain::Enum { values } = domain {

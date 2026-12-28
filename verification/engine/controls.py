@@ -824,21 +824,20 @@ SUITES = {
     "packed": (("-p", "norn-tests-core", "--test", "suites"), "norn_mc::", "crates/norn-mc/tests/suites.rs"),
     "search": (("-p", "norn-cell", "--lib"), "search::tests::", "crates/norn-cell/src/search/tests.rs"),
 }
+ACTION = "crates/norn-mc/src/compact/plan/action.rs"
 SCORING = "crates/norn-cell/src/search/scoring.rs"
 SEGMENTS = "crates/norn-cell/src/search/store.rs"
 ENGINE_RUNTIME = {
     "write-fields-in-sequence": (
         "packed", "packed_swap_reads_the_old_state", "a write read an earlier write of the same step",
-        (("crates/norn-mc/src/state.rs", "values.push(compute(action.action, write, &next)?);",
-          "let value = compute(action.action, write, &next)?;\n"
-          "        if let Some(instance) = next.instance_mut(write.object) {\n"
-          "            instance.fields.insert(write.property.clone(), value.clone());\n"
-          "        }\n"
-          "        values.push(value);"),)),
+        ((ACTION, ".push(write.compute(self.name, next, &mut scratch.eval)?);",
+          ".push(write.compute(self.name, next, &mut scratch.eval)?);\n"
+          "            if let (Some(field), Some(&Some(value))) = (&write.field, scratch.values.last()) {\n"
+          "                field.put(next, value)?;\n"
+          "            }"),)),
     "unencodable-successor": (
-        "packed", "packed_swap_reads_the_old_state", 'Invalid("one is outside its state layout")',
-        (("crates/norn-mc/src/state.rs", "Some(instance) if write.domain.admits(&value) => {",
-          "Some(instance) if write.domain.admits(&value) => { instance.clock = u32::MAX;"),)),
+        "packed", "packed_swap_reads_the_old_state", 'Invalid("packed write outside the state layout")',
+        ((ACTION, "field.put(next, value)?;", "next.clear(); field.put(next, value)?;"),)),
     "drop-frontier-at-budget": (
         "packed", "packed_budget_keeps_the_frontier", "a frontier state was dropped",
         (("crates/norn-mc/src/explore.rs", "return Ok(Some(Explored::Budget));", "continue;"),)),

@@ -3,9 +3,37 @@ use std::collections::BTreeMap;
 use norn_ir::PropertyId;
 use norn_ir::v2::claims::ClaimRef;
 
-use crate::compact_core::{Domain, Frame, Image, Raw, Shape, pack, plan, read_bits, unpack};
+use crate::compact_core::{
+    Domain, Frame, Image, Raw, Shape, Slot, decode_value, encode_value, pack, read_bits, unpack,
+};
 use crate::model::{FieldDomain, FieldValue, McError, McModel};
 use crate::state::{ClaimStatus, Instance, McState};
+
+mod plan;
+pub(crate) use plan::{Plan, Scratch, StepError};
+
+const ABSENT: u64 = 0;
+const LIVE: u64 = 1;
+const PINNED: u64 = 2;
+const CONSUMED: u64 = 3;
+
+impl Slot {
+    fn enum_code(&self, text: &str) -> Option<u64> {
+        encode_value(&self.domain, Raw::Enum(text))
+    }
+
+    fn encode(&self, value: &FieldValue) -> Option<u64> {
+        encode_value(&self.domain, raw(value))
+    }
+
+    fn raw(&self, words: &[u64]) -> u64 {
+        read_bits(words, self.span)
+    }
+
+    fn read(&self, words: &[u64]) -> Option<FieldValue> {
+        decode_value(&self.domain, self.raw(words)).map(owned)
+    }
+}
 
 #[derive(Debug, Clone)]
 struct PackedObject {
@@ -23,17 +51,17 @@ pub(crate) struct CompactLayout {
 
 const fn claim_tag(claim: ClaimStatus) -> u64 {
     match claim {
-        ClaimStatus::Live => 1,
-        ClaimStatus::Pinned => 2,
-        ClaimStatus::Consumed => 3,
+        ClaimStatus::Live => LIVE,
+        ClaimStatus::Pinned => PINNED,
+        ClaimStatus::Consumed => CONSUMED,
     }
 }
 
 const fn claim_status(tag: u64) -> Option<ClaimStatus> {
     match tag {
-        1 => Some(ClaimStatus::Live),
-        2 => Some(ClaimStatus::Pinned),
-        3 => Some(ClaimStatus::Consumed),
+        LIVE => Some(ClaimStatus::Live),
+        PINNED => Some(ClaimStatus::Pinned),
+        CONSUMED => Some(ClaimStatus::Consumed),
         _ => None,
     }
 }
@@ -73,6 +101,21 @@ impl PackedObject {
 }
 
 impl CompactLayout {
+    fn frame(&self, claim: &ClaimRef) -> Option<&Frame> {
+        self.frames.get(self.object_id(claim)?)
+    }
+
+    fn field(&self, claim: &ClaimRef, property: &PropertyId) -> Option<&Slot> {
+        let index = self.object_id(claim)?;
+        let slot = self
+            .objects
+            .get(index)?
+            .properties
+            .binary_search(property)
+            .ok()?;
+        self.frames.get(index)?.slots.get(slot)
+    }
+
     pub(crate) fn new(model: &McModel, universe: &[ClaimRef]) -> Result<Self, McError> {
         let mut objects = Vec::with_capacity(universe.len());
         let mut shapes = Vec::with_capacity(universe.len());
@@ -105,8 +148,8 @@ impl CompactLayout {
             shapes.push(Shape { max_clock, domains });
         }
 
-        let (frames, words_per_state) =
-            plan(shapes).ok_or_else(|| McError::Invalid("state layout".into()))?;
+        let (frames, words_per_state) = crate::compact_core::plan(shapes)
+            .ok_or_else(|| McError::Invalid("state layout".into()))?;
         Ok(Self {
             objects,
             frames,
@@ -195,7 +238,7 @@ impl CompactLayout {
             return false;
         };
         let tag = read_bits(words, frame.claim);
-        tag == 1 || tag == 2
+        matches!(tag, LIVE | PINNED)
     }
 }
 

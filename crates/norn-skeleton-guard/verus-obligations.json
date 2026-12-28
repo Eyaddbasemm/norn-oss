@@ -529,7 +529,7 @@
     "reserve_expansion": "result => ensures\n    result.is_some() == (used < limit),\n    result matches Some(next) ==> next as int == used as int + 1 && next <= limit,\n    forall|events: Events, slots: nat, nodes: Seq<Node>|\n        used <= limit && events(0) == Event::Expand ==>\n        #[trigger] run(events, 0, (limit - used) as nat, slots, nodes) == match result {\n            Some(next) => run(events, 1, (limit - next) as nat, slots, nodes),\n            None => Err(()),\n        },"
   },
   "crates/norn-mc/src/compact_core.rs": {
-    "@specification": "aeef3665afd7bf303b3bf0a577db86d577c0e27b14ae3a9f8373a637e5b5b4a7",
+    "@specification": "ad7b296159cc6ccbe59d8175a020c1e47d9ea5228a6ed946b41c402cf0fcbf62",
     "all_distinct": "result => ensures\n    result == forall |i: int, j: int| 0 <= i && i < j && j < values@.len()\n        ==> #[trigger] values@[i]@ != #[trigger] values@[j]@,",
     "bits_for_span": "result => ensures\n    result <= 64,\n    (span as nat) < pow2(result as nat),",
     "decode_value": "result => ensures\n    match result {\n        Some(raw) => value_at(*domain, code as nat) == Some(raw_value(raw)),\n        None => value_at(*domain, code as nat).is_none(),\n    },",

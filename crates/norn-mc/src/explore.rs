@@ -5,7 +5,7 @@ use norn_ir::v2::claims::{ClaimDelta, ClaimRef};
 use norn_ir::{ConsumptionMode, PropertyId};
 
 use crate::bitset::BitSet;
-use crate::compact::{CompactLayout, hash_words};
+use crate::compact::{CompactLayout, Plan, Scratch, StepError, hash_words};
 use crate::compact_core::{reserve_state, same_state};
 use crate::liveness;
 use crate::model::{
@@ -40,6 +40,7 @@ pub(crate) struct Compiled<'m> {
     pub(crate) linear: BTreeSet<ClaimRef>,
     pub(crate) linear_obj_ids: Vec<(usize, ClaimRef)>,
     pub(crate) layout: CompactLayout,
+    plan: Plan<'m>,
     pub(crate) initial: McState,
 }
 
@@ -91,6 +92,7 @@ impl<'m> Compiled<'m> {
                 }));
             }
         }
+        let plan = Plan::new(&layout, model, &steps)?;
         let linear: BTreeSet<ClaimRef> = universe_vec
             .iter()
             .filter(|object| {
@@ -135,6 +137,7 @@ impl<'m> Compiled<'m> {
             linear,
             linear_obj_ids,
             layout,
+            plan,
             initial,
         })
     }
@@ -532,15 +535,10 @@ enum Explored {
     Done { complete: bool },
 }
 
-enum StepError {
-    Refused(usize, Property),
-    Encoding(McError),
-}
-
 struct Successor {
     step: usize,
     violation: Option<Property>,
-    words: Vec<u64>,
+    offset: usize,
     hash: u64,
     existing: Option<usize>,
 }
@@ -555,11 +553,13 @@ struct Search<'c, 'm> {
     depth_truncated: bool,
     graph: Graph,
     index: StateIndex,
-    scratch_writes: Vec<FieldValue>,
+    scratch: Scratch,
     scratch_successors: Vec<Successor>,
+    scratch_words: Vec<u64>,
+    pending: Vec<u64>,
 }
 
-fn stuck(compiled: &Compiled<'_>, state: &McState) -> Option<(ViolationKind, Property)> {
+fn reference_stuck(compiled: &Compiled<'_>, state: &McState) -> Option<(ViolationKind, Property)> {
     if let Some(claim) = compiled
         .linear
         .iter()
@@ -574,6 +574,33 @@ fn stuck(compiled: &Compiled<'_>, state: &McState) -> Option<(ViolationKind, Pro
     }
     (!settled(compiled.model, state))
         .then_some((ViolationKind::Deadlock, Property::DeadlockFreedom))
+}
+
+fn stuck(
+    compiled: &Compiled<'_>,
+    words: &[u64],
+) -> Result<Option<(ViolationKind, Property)>, McError> {
+    let fault = compiled
+        .linear_obj_ids
+        .iter()
+        .find(|(id, _)| compiled.layout.is_undischarged(words, *id))
+        .map(|(_, claim)| {
+            (
+                ViolationKind::Liveness,
+                Property::Discharge {
+                    claim: claim.clone(),
+                },
+            )
+        })
+        .or_else(|| {
+            (!compiled.plan.settled(words))
+                .then_some((ViolationKind::Deadlock, Property::DeadlockFreedom))
+        });
+    debug_assert_eq!(
+        fault,
+        reference_stuck(compiled, &compiled.layout.decode(words)?)
+    );
+    Ok(fault)
 }
 
 fn build_violation(
@@ -601,100 +628,79 @@ fn build_violation(
 
 impl Search<'_, '_> {
     fn track_enabled(&self) -> bool {
-        self.config.fairness != FairnessMode::None
+        self.graph.track_edges && self.config.fairness != FairnessMode::None
     }
 
-    fn fire_step(&mut self, state: &McState, step: usize) -> Result<Option<Successor>, StepError> {
-        let refused = |fault| StepError::Refused(step, fault);
-        if !self.compiled.enabled(state, step).map_err(refused)? {
+    fn successor(&mut self, node: usize, step: usize) -> Result<Option<Successor>, StepError> {
+        let compiled = self.compiled;
+        let before = self.graph.words(node);
+        if !compiled.plan.enabled(step, before, &mut self.scratch)? {
             return Ok(None);
         }
-        let next = self
-            .compiled
-            .fire_with_scratch(state, step, &mut self.scratch_writes)
-            .map_err(refused)?;
-        let affected = self
-            .compiled
+        let words = &mut self.scratch_words;
+        compiled.plan.fire(step, before, words, &mut self.scratch)?;
+        let affected = compiled
             .laws_by_step
             .get(step)
             .map_or(&[][..], Vec::as_slice);
-        let check = |constraints: bool| {
+        let mut check = |constraints: bool| {
             let indices = affected
                 .iter()
                 .copied()
-                .filter(|&i| self.compiled.constraint_laws.has(i) == constraints);
-            law_violation_subset(&self.compiled.laws, indices, &next)
+                .filter(|&i| compiled.constraint_laws.has(i) == constraints);
+            compiled.plan.violation(indices, words, &mut self.scratch)
         };
         let mut violation = check(false);
-        if violation.is_none() && !self.compiled.constraint_laws.is_empty() {
+        if violation.is_none() && !compiled.constraint_laws.is_empty() {
             violation = check(true);
             if matches!(violation, Some(Property::Law { .. })) {
                 return Ok(None);
             }
         }
-        let words = self
-            .compiled
-            .layout
-            .encode(&next)
-            .map_err(StepError::Encoding)?;
-        let hash = hash_words(&words);
+        let hash = hash_words(words);
         let existing = self
             .index
-            .get(&self.graph.arena, self.graph.words_per_state, &words, hash);
+            .get(&self.graph.arena, self.graph.words_per_state, words, hash);
+        let offset = self.pending.len();
+        if existing.is_none() && self.graph.depth(node) < self.config.max_depth {
+            self.pending.extend_from_slice(words);
+        }
         Ok(Some(Successor {
             step,
             violation,
-            words,
+            offset,
             hash,
             existing,
         }))
     }
 
-    fn collect_all_successors(&mut self, state: &McState) -> Result<(), StepError> {
+    fn collect(&mut self, node: usize, reduce: bool) -> Result<(), (usize, StepError)> {
         self.scratch_successors.clear();
-        for step in 0..self.compiled.steps.len() {
-            if let Some(succ) = self.fire_step(state, step)? {
-                self.scratch_successors.push(succ);
-            }
-        }
-        Ok(())
-    }
-
-    fn collect_por_successors(&mut self, state: &McState) -> Result<(), StepError> {
-        self.scratch_successors.clear();
-        let comp_count = self.compiled.steps_by_component.len();
-        for comp in 0..comp_count {
-            let start_idx = self.scratch_successors.len();
-            let mut reducible = true;
-            let step_count = self
-                .compiled
-                .steps_by_component
-                .get(comp)
-                .map_or(0, Vec::len);
-            for pos in 0..step_count {
-                let Some(&step) = self
-                    .compiled
-                    .steps_by_component
-                    .get(comp)
-                    .and_then(|steps| steps.get(pos))
-                else {
-                    continue;
-                };
-                if let Some(succ) = self.fire_step(state, step)? {
-                    if succ.violation.is_some() {
-                        self.scratch_successors.push(succ);
-                        return Ok(());
-                    }
-                    if succ.existing.is_some() || self.compiled.visible.has(step) {
-                        reducible = false;
-                    }
+        self.pending.clear();
+        if !reduce {
+            for step in 0..self.compiled.steps.len() {
+                if let Some(succ) = self.successor(node, step).map_err(|fault| (step, fault))? {
                     self.scratch_successors.push(succ);
                 }
             }
-            if self.scratch_successors.len() > start_idx && reducible {
-                if start_idx > 0 {
-                    self.scratch_successors.drain(..start_idx);
+            return Ok(());
+        }
+        let compiled = self.compiled;
+        for steps in &compiled.steps_by_component {
+            let start = self.scratch_successors.len();
+            let mut reducible = true;
+            for &step in steps {
+                if let Some(succ) = self.successor(node, step).map_err(|fault| (step, fault))? {
+                    let failed = succ.violation.is_some();
+                    reducible &= succ.existing.is_none() && !self.compiled.visible.has(step);
+                    self.scratch_successors.push(succ);
+                    if failed {
+                        return Ok(());
+                    }
                 }
+            }
+            if self.scratch_successors.len() > start && reducible {
+                self.scratch_successors.drain(..start);
                 return Ok(());
             }
         }
@@ -702,18 +708,11 @@ impl Search<'_, '_> {
     }
 
     fn expand(&mut self, node: usize) -> Result<Option<Explored>, McError> {
-        let state = self.compiled.layout.decode(self.graph.words(node))?;
         let depth = self.graph.depth(node);
-        let use_lazy_por = self.por && depth < self.config.max_depth;
-        let collected = if use_lazy_por {
-            self.collect_por_successors(&state)
-        } else {
-            self.collect_all_successors(&state)
-        };
-        if let Err(error) = collected {
-            let (step, fault) = match error {
+        if let Err((step, error)) = self.collect(node, self.por && depth < self.config.max_depth) {
+            let fault = match error {
                 StepError::Encoding(error) => return Err(error),
-                StepError::Refused(step, fault) => (step, fault),
+                StepError::Refused(fault) => fault,
             };
             return build_violation(
                 self.compiled,
@@ -727,7 +726,7 @@ impl Search<'_, '_> {
             .map(Some);
         }
         if self.scratch_successors.is_empty()
-            && let Some((kind, property)) = stuck(self.compiled, &state)
+            && let Some((kind, property)) = stuck(self.compiled, self.graph.words(node))?
         {
             if self.safety_before_stuck {
                 if self.first_stuck.is_none() {
@@ -757,17 +756,19 @@ impl Search<'_, '_> {
             return Ok(has_more.then_some(Explored::Done { complete: false }));
         }
         let track_enabled = self.track_enabled();
-        let mut drained = Vec::new();
-        std::mem::swap(&mut drained, &mut self.scratch_successors);
-        for succ in drained {
-            let target = if let Some(target) = succ.existing.or_else(|| {
-                self.index.get(
-                    &self.graph.arena,
-                    self.graph.words_per_state,
-                    &succ.words,
-                    succ.hash,
-                )
-            }) {
+        for succ in self.scratch_successors.drain(..) {
+            if let Some(target) = succ.existing {
+                self.graph.push_edge(node, succ.step, target);
+                continue;
+            }
+            let (_, tail) = self.pending.split_at(succ.offset);
+            let (words, _) = tail.split_at(self.graph.words_per_state);
+            let target = if let Some(target) = self.index.get(
+                &self.graph.arena,
+                self.graph.words_per_state,
+                words,
+                succ.hash,
+            ) {
                 target
             } else {
                 let Some(slot) = reserve_state(self.graph.len(), self.config.max_states) else {
@@ -779,12 +780,8 @@ impl Search<'_, '_> {
                     to: slot,
                 };
                 self.index.insert(succ.hash, hop.to);
-                self.graph.push(
-                    &succ.words,
-                    Some(hop),
-                    depth.saturating_add(1),
-                    track_enabled,
-                );
+                self.graph
+                    .push(words, Some(hop), depth.saturating_add(1), track_enabled);
                 if let Some(property) = succ.violation {
                     return build_violation(
                         self.compiled,
@@ -808,11 +805,27 @@ impl Search<'_, '_> {
         let Some(root) = reserve_state(self.graph.len(), self.config.max_states) else {
             return Ok(Explored::Budget);
         };
-        let words = self.compiled.layout.encode(&self.initial)?;
-        self.index.insert(hash_words(&words), root);
-        let law = law_violation(&self.compiled.laws, &self.initial);
+        self.scratch_words = self.compiled.layout.encode(&self.initial)?;
+        debug_assert_eq!(
+            self.compiled.layout.decode(&self.scratch_words)?,
+            self.initial
+        );
+        self.index.insert(hash_words(&self.scratch_words), root);
+        let law = self.compiled.plan.violation(
+            0..self.compiled.laws.len(),
+            &self.scratch_words,
+            &mut self.scratch,
+        );
+        debug_assert_eq!(
+            law,
+            law_violation_subset(
+                &self.compiled.laws,
+                0..self.compiled.laws.len(),
+                &self.initial
+            )
+        );
         let track_enabled = self.track_enabled();
-        self.graph.push(&words, None, 0, track_enabled);
+        self.graph.push(&self.scratch_words, None, 0, track_enabled);
         if let Some(property) = law {
             return build_violation(
                 self.compiled,
@@ -870,8 +883,10 @@ fn run_compiled(
         depth_truncated: false,
         graph: Graph::new(words_per_state, track_edges),
         index: StateIndex::new(),
-        scratch_writes: Vec::new(),
-        scratch_successors: Vec::new(),
+        scratch: compiled.plan.scratch(),
+        scratch_successors: Vec::with_capacity(compiled.steps.len()),
+        scratch_words: Vec::new(),
+        pending: Vec::with_capacity(words_per_state),
     };
     let explored = search.run()?;
     let graph = search.graph;
@@ -911,3 +926,6 @@ pub fn check(model: &McModel, config: &McConfig) -> Result<McReport, McError> {
     let initial = compiled.initial.clone();
     run_compiled(&compiled, initial, config, false)
 }
+
+#[cfg(test)]
+mod differential;
