@@ -1,0 +1,107 @@
+name: Branch run
+run-name: proofs ${{ inputs.parts }} ${{ inputs.sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full pushed commit to check
+        type: string
+        required: true
+      parts:
+        description: Proof files or handoff names, separated by commas
+        type: string
+        required: true
+      mistakes:
+        description: Also try the deliberate mistakes of these parts
+        type: boolean
+        default: true
+permissions: {}
+concurrency:
+  group: proofs-${{ inputs.sha }}-${{ inputs.parts }}-${{ inputs.mistakes }}
+  cancel-in-progress: true
+jobs:
+  proofs:
+    name: proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read # Check out the commit.
+    env:
+      SHA: ${{ inputs.sha }}
+      PARTS: ${{ inputs.parts }}
+      MISTAKES: ${{ inputs.mistakes }}
+      RUSTUP_TOOLCHAIN: 1.100.0-x86_64-unknown-linux-gnu
+      VERUS_USE_RUSTUP: "1"
+    steps:
+      - name: Check the request
+        run: |
+          set -euo pipefail
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]]
+          [[ $PARTS =~ ^[A-Za-z0-9_./,-]+$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Install checksum-pinned Verus
+        run: |
+          set -euo pipefail
+          version=$(grep -oE 'version=0\.[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9a-f]+' .github/workflows/ci.yml | sort -u)
+          digest=$(grep -A1 -F "$version" .github/workflows/ci.yml | grep -oE 'digest=[0-9a-f]{64}' | sort -u)
+          version=${version#version=} digest=${digest#digest=}
+          asset="verus-$version-x86-linux.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/verus-lang/verus/releases/download/release/$version/$asset" \
+            -o "$RUNNER_TEMP/$asset"
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/$asset" | sha256sum --check --status
+          mkdir -p "$RUNNER_TEMP/verus"
+          unzip -q "$RUNNER_TEMP/$asset" -d "$RUNNER_TEMP/verus"
+          echo "$RUNNER_TEMP/verus/verus-x86-linux" >> "$GITHUB_PATH"
+          echo "VERUS_Z3_PATH=$RUNNER_TEMP/verus/verus-x86-linux/z3" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Prove the chosen parts
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os, sys, tempfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          sys.path.insert(0, "verification/engine")
+          import controls
+
+          parts = os.environ["PARTS"].split(",")
+          mistakes = os.environ["MISTAKES"] == "true"
+          cases = {}
+          for name, law, unit, function, before, after in controls.CONTROLS:
+              cases.setdefault(unit, []).append((name, law, function, before, after))
+          unknown = [part for part in parts if part not in controls.COMPOSITIONS and part not in cases]
+          if unknown or len(set(parts)) != len(parts):
+              sys.exit(f"unknown or repeated parts: {unknown or parts}")
+
+          def check(job):
+              index, part = job
+              try:
+                  if part in controls.COMPOSITIONS:
+                      if not mistakes:
+                          file = controls.ROOT / controls.COMPOSITIONS[part].path
+                          status, summaries, output = controls.verify(file, work)
+                          if status or len(summaries) != 1 or not int(summaries[0][0]) or int(summaries[0][1]):
+                              raise ValueError(output)
+                          return part, None, f"{summaries[0][0]} verified, mistakes not tried"
+                      material = controls.check_bridge(work / str(index), part)
+                      return part, None, f"{len(material['queries'])} queries, {len(material['rejected_mutants'])} mistakes rejected"
+                  _, rejected = controls.check_module(work / str(index), part, cases[part] if mistakes else [])
+                  return part, None, f"proved, {len(rejected)} mistakes rejected"
+              except Exception as error:
+                  return part, str(error), None
+
+          with tempfile.TemporaryDirectory() as folder:
+              work = Path(folder)
+              with ThreadPoolExecutor(max_workers=4) as pool:
+                  results = list(pool.map(check, enumerate(parts)))
+          for part, error, done in results:
+              print(f"RESULT {part}: {'FAILED' if error else done}")
+          for part, error, _ in results:
+              if error:
+                  print(f"\n===== {part}\n{error}")
+          sys.exit(any(error for _, error, _ in results))
+          PY
