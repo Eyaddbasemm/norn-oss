@@ -1151,7 +1151,7 @@ fn draw_general_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
 }
 
 fn draw_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
-    match draw_u8(tc, 0, 5) {
+    match draw_u8(tc, 0, 9) {
         0 => draw_por_independent_model(tc),
         1 => draw_law_model(tc),
         2 => draw_claim_or_domain_model(tc),
