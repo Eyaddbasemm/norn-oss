@@ -15,8 +15,8 @@ import impact
 import replay_keys
 
 from controls import (BRIDGES, CAS, COMPOSITIONS, CONTROLS, COUNTER, HISTORY, LOCAL_COMPOSITIONS, POLICY, REPLAY,
-                      RESOLUTION, ROOT, batch_material, bridge_material, check_bridge_queries, match_material, mutate,
-                      runtime_material, sha)
+                      RESOLUTION, ROOT, batch_material, bridge_material, check_bridge_queries,
+                      evolution_runtime_material, match_material, mutate, runtime_material, sha)
 
 sys.path.insert(0, str(ROOT / "verification/assurance"))
 import modules
@@ -834,10 +834,13 @@ def check_lean(lean, policy):
 def check_controls(controls, units):
     require(controls.get("match_runtime") == match_material()[0], "missing or stale match runtime controls")
     require(controls.get("batch_runtime") == batch_material()[0], "missing or stale batch runtime controls")
+    require(controls.get("evolution_runtime") == evolution_runtime_material()[0],
+            "missing or stale evolution runtime controls")
     require(controls["policy_sha256"] == digest(POLICY), "stale negative controls")
     require(controls.get("runtime") == runtime_material()[0], "missing or stale runtime mutations")
-    require(set(BRIDGES) == {"grid", "fields", "search", "versions"} and controls["handoffs"] == {
-        key: bridge_material(key)[0] for key in BRIDGES}, "missing or stale handoff proof")
+    require(set(BRIDGES) == {"grid", "fields", "search", "versions", "evolution_source", "evolution_execution"}
+            and controls["handoffs"] == {key: bridge_material(key)[0] for key in BRIDGES},
+            "missing or stale handoff proof")
     require(set(LOCAL_COMPOSITIONS) == {"catalogue", "overflow", "booking", "checked_batch", "noninterference"} and controls.get("local_compositions") == {
         key: bridge_material(key)[0] for key in LOCAL_COMPOSITIONS}, "missing or stale domain composition")
     require(controls["modules"].keys() == {item[2] for item in CONTROLS}, "unbound mutation input")
@@ -922,6 +925,16 @@ def check_controls(controls, units):
                  "booking_nonvacuous_fair_expiry"}
             <= resolution["theorem_statements"].keys(),
             "unbound reservation decision or booking conservation theorem")
+    evolution = units["crates/norn-kernel/src/limits_core.rs"]
+    require({"SliceMeterCore::new", "SliceMeterCore::admit_record",
+             "is_nonzero_digest", "same_digest", "order_engine_storage",
+             "admit_engine_release", "check_source_evidence_compatibility",
+             "check_bounds_not_loosened", "admit_execution_bounds",
+             "check_envelope_bound", "check_envelope_counts"}
+            <= evolution["executable_contracts"].keys()
+            and {"upgrade_invalidates_stale_source_evidence", "bounds_tightening_is_transitive"}
+            <= evolution["theorem_statements"].keys(),
+            "unbound evolution release or execution bounds theorem")
     for name, law, module, function, before, after in CONTROLS:
         source = (ROOT / module).read_bytes()
         mutant, _ = mutate(source.decode(), function, before, after)
@@ -1135,10 +1148,12 @@ def progress(engine, units, controls):
         "faults": {
             "rejected": len(controls["controls"]) + len(controls["match_runtime"]["rejected_mutants"])
                         + len(controls["batch_runtime"]["rejected_mutants"])
+                        + len(controls["evolution_runtime"]["rejected_mutants"])
                         + len(controls["runtime"]["rejected_mutants"]) + sum(len(item["rejected_mutants"])
                        for group in ("handoffs", "local_compositions") for item in controls[group].values()),
             "required": len(CONTROLS) + len(match_material()[0]["rejected_mutants"])
                         + len(batch_material()[0]["rejected_mutants"])
+                        + len(evolution_runtime_material()[0]["rejected_mutants"])
                         + len(runtime_material()[0]["rejected_mutants"]) + sum(len(faults) for bridge in COMPOSITIONS.values()
                                            for _, faults in bridge.queries.values()),
             "evidence": "sampled",
@@ -1170,7 +1185,7 @@ def rekeyed_admission(replay, scopes, backend, unit_id, admission):
     return {**replay, "units": updated_units, "key": aggregate}, updated_scopes
 
 
-RUNTIME_CONTROL_KEYS = ("match_runtime", "batch_runtime", "runtime")
+RUNTIME_CONTROL_KEYS = ("match_runtime", "batch_runtime", "runtime", "evolution_runtime")
 
 
 def merge_runtime_controls(controls, runtime_controls):
@@ -1379,6 +1394,7 @@ def combine(folder, revision, base, expected):
     reject(lambda: check_controls({**controls, "match_runtime": {}}, units), "missing match runtime controls")
     reject(lambda: check_controls({**controls, "runtime": {}}, units), "missing runtime mutations")
     reject(lambda: check_controls({**controls, "batch_runtime": {}}, units), "missing batch controls")
+    reject(lambda: check_controls({**controls, "evolution_runtime": {}}, units), "missing evolution runtime controls")
     first_unit = CONTROLS[0][2]
     first_check = scopes[first_unit]["check"]
     first_pins = read(ROOT / impact.OBLIGATIONS)[first_unit]
@@ -1471,7 +1487,7 @@ def combine(folder, revision, base, expected):
         "negative_model_theorems": {name: row["counterexample"] for name, row in lean["required_laws"].items()},
         "partial_handoff_checks": handoffs, "local_compositions": local_compositions, "progress": totals,
         "runtime_mutations": controls["runtime"], "match_runtime": controls["match_runtime"],
-        "batch_runtime": controls["batch_runtime"],
+        "batch_runtime": controls["batch_runtime"], "evolution_runtime": controls["evolution_runtime"],
         "open_providers": open_providers,
         "source_versions": source_versions,
         "marking_storage": {
@@ -1584,12 +1600,18 @@ class ReportTest(unittest.TestCase):
         reject(lambda: check_lean({**synthetic_lean, "checked_declarations": ["unrelated"]}, policy), "irrelevant")
         reject(lambda: check_lean({**synthetic_lean, "modules": {}}, policy), "missing modules")
         formal = {"policy_sha256": "abc", "controls": {}}
-        runtime = {"policy_sha256": "abc", "match_runtime": {"a": 1}, "batch_runtime": {"b": 2}, "runtime": {"c": 3}}
+        runtime = {"policy_sha256": "abc", "match_runtime": {"a": 1}, "batch_runtime": {"b": 2},
+                   "runtime": {"c": 3}, "evolution_runtime": {"d": 4}}
         merged = merge_runtime_controls(formal, runtime)
         self.assertEqual(merged["runtime"], {"c": 3})
+        self.assertEqual(merged["evolution_runtime"], {"d": 4})
         reject(lambda: merge_runtime_controls(formal, {**runtime, "policy_sha256": "def"}), "policy mismatch")
         reject(lambda: merge_runtime_controls({**formal, "runtime": {}}, runtime), "duplicate runtime")
+        reject(lambda: merge_runtime_controls({**formal, "evolution_runtime": {}}, runtime),
+               "duplicate evolution runtime")
         reject(lambda: merge_runtime_controls(formal, {"policy_sha256": "abc", "match_runtime": {}}), "missing runtime")
+        without_evo = {k: v for k, v in runtime.items() if k != "evolution_runtime"}
+        reject(lambda: merge_runtime_controls(formal, without_evo), "missing evolution runtime")
 
 
 class TestSpockPins(unittest.TestCase):

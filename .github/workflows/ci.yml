@@ -966,9 +966,14 @@ jobs:
               "$VERUS_SHA" "$SPOCK_SHA" "$CONTROLS_SHA" "$RUNTIME_CONTROLS_SHA" > "$RUNNER_TEMP/assessment.json"
           jq -e '(.local_compositions.noninterference.queries | length) == 7 and
                  (.local_compositions.noninterference.rejected_mutants | length) == 2 and
+                 (.partial_handoff_checks.evolution_source.queries | length) == 10 and
+                 (.partial_handoff_checks.evolution_source.rejected_mutants | length) == 9 and
+                 (.partial_handoff_checks.evolution_execution.queries | length) == 9 and
+                 (.partial_handoff_checks.evolution_execution.rejected_mutants | length) == 14 and
                  (.runtime_mutations.rejected_mutants | length) == 8 and
                  (.match_runtime.rejected_mutants | length) == 6 and
-                 (.batch_runtime.rejected_mutants | length) == 11' "$RUNNER_TEMP/assessment.json"
+                 (.batch_runtime.rejected_mutants | length) == 11 and
+                 (.evolution_runtime.rejected_mutants | length) == 21' "$RUNNER_TEMP/assessment.json"
           jq -r '
             .progress as $p |
             "### End-to-end evidence",
@@ -1073,8 +1078,12 @@ jobs:
           python3 -B verification/engine/controls.py --formal > "$RUNNER_TEMP/controls.json"
           jq -e '(.local_compositions.noninterference.queries | length) == 7 and
                  (.local_compositions.noninterference.rejected_mutants | length) == 2 and
-                 (.controls | length) == 250 and
-                 (.modules | length) == 23' "$RUNNER_TEMP/controls.json"
+                 (.handoffs.evolution_source.queries | length) == 10 and
+                 (.handoffs.evolution_source.rejected_mutants | length) == 9 and
+                 (.handoffs.evolution_execution.queries | length) == 9 and
+                 (.handoffs.evolution_execution.rejected_mutants | length) == 14 and
+                 (.controls | length) == 260 and
+                 (.modules | length) == 24' "$RUNNER_TEMP/controls.json"
       - id: digests
         run: |
           set -euo pipefail
@@ -1125,7 +1134,8 @@ jobs:
           python3 -B verification/engine/controls.py --runtime > "$RUNNER_TEMP/runtime-controls.json"
           jq -e '(.runtime.rejected_mutants | length) == 8 and
                  (.match_runtime.rejected_mutants | length) == 6 and
-                 (.batch_runtime.rejected_mutants | length) == 11' "$RUNNER_TEMP/runtime-controls.json"
+                 (.batch_runtime.rejected_mutants | length) == 11 and
+                 (.evolution_runtime.rejected_mutants | length) == 21' "$RUNNER_TEMP/runtime-controls.json"
       - id: digests
         run: |
           set -euo pipefail
