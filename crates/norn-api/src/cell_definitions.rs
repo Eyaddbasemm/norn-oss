@@ -395,30 +395,37 @@ fn warning(code: &str, message: String) -> RefusalDiagnostic {
     }
 }
 
+type Reasons<'a, T> = BTreeMap<&'a str, BTreeSet<T>>;
+
 #[derive(Default)]
 struct ReachedType<'a> {
-    copied: BTreeMap<&'a str, BTreeSet<String>>,
-    allowed: BTreeSet<&'a str>,
+    copied: Reasons<'a, String>,
+    allowed: Reasons<'a, &'a str>,
+}
+
+fn grouped<T: Ord + AsRef<str>>(fields: &Reasons<'_, T>) -> Vec<(String, String)> {
+    let mut groups: BTreeMap<&BTreeSet<T>, Vec<&str>> = BTreeMap::new();
+    for (field, reasons) in fields {
+        groups.entry(reasons).or_default().push(field);
+    }
+    groups
+        .into_iter()
+        .map(|(reasons, fields)| {
+            let reasons: Vec<&str> = reasons.iter().map(AsRef::as_ref).collect();
+            (fields.join(", "), reasons.join(", "))
+        })
+        .collect()
 }
 
 impl ReachedType<'_> {
     fn told(&self, object_type: &str) -> String {
-        let mut by_source: BTreeMap<&BTreeSet<String>, Vec<&str>> = BTreeMap::new();
-        for (field, sources) in &self.copied {
-            by_source.entry(sources).or_default().push(field);
-        }
-        let copied: Vec<String> = by_source
+        let copied: Vec<String> = grouped(&self.copied)
             .into_iter()
-            .map(|(sources, fields)| {
-                let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
-                format!("{} from {}", fields.join(", "), sources.join(", "))
-            })
+            .map(|(fields, sources)| format!("{fields} from {sources}"))
             .collect();
-        let allowed: Vec<&str> = self
-            .allowed
-            .iter()
-            .copied()
-            .filter(|field| !self.copied.contains_key(field))
+        let allowed: Vec<String> = grouped(&self.allowed)
+            .into_iter()
+            .map(|(fields, markings)| format!("{fields} ({markings})"))
             .collect();
         let mut told = Vec::new();
         if !copied.is_empty() {
@@ -435,7 +442,7 @@ impl ReachedType<'_> {
             };
             told.push(format!(
                 "{these} fields were saved only if a rule on the marked values allowed it, so they can still tell something about them: {}",
-                allowed.join(", ")
+                allowed.join("; ")
             ));
         }
         told.join(". ")
@@ -448,14 +455,20 @@ fn field_of(place: &MarkedPlace) -> &str {
 
 fn copy_advice(copied: &norn_cell::CopiedMarkings) -> Vec<RefusalDiagnostic> {
     let mut types: BTreeMap<&str, ReachedType<'_>> = BTreeMap::new();
+    let mut named = BTreeSet::new();
     for found in &copied.fields.copied {
+        named.insert((&found.to, &found.marking));
         let reached = types.entry(&found.to.object_type).or_default();
         let sources = reached.copied.entry(field_of(&found.to)).or_default();
         sources.insert(format!("{} ({})", found.from, found.marking.as_str()));
     }
     for found in &copied.fields.allowed {
+        if named.contains(&(&found.to, &found.marking)) {
+            continue;
+        }
         let reached = types.entry(&found.to.object_type).or_default();
-        reached.allowed.insert(field_of(&found.to));
+        let markings = reached.allowed.entry(field_of(&found.to)).or_default();
+        markings.insert(found.marking.as_str());
     }
     let versions = copied.unread_versions.iter();
     let versions = versions.map(|version| format!("definitions version {version}"));
@@ -475,7 +488,7 @@ fn copy_advice(copied: &norn_cell::CopiedMarkings) -> Vec<RefusalDiagnostic> {
         .collect();
     if !told.is_empty() {
         told.push(
-            "the list of fields that may hold or tell something about the values this marks comes from the actions installed now and earlier. It names fields only. It leaves out conditions that only decided whether an action could run, and copies that a person typed, that a connector made or that were written without an action"
+            "the list of fields that may hold or tell something about the values this marks comes from the actions installed now and earlier. It names fields only. It leaves out conditions that only decided whether an action could run, and copies that a person typed, unless a rule compared them with a saved value, and copies that a connector made or that were written without an action"
                 .to_owned(),
         );
     }
@@ -1099,6 +1112,43 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    #[test]
+    fn each_marking_of_a_field_is_in_one_of_the_two_lists() {
+        use super::{ReachedType, copy_advice};
+        use norn_checker::v2_ext::value_flows::{CopiedMarking, MarkedPlace};
+        assert_eq!(ReachedType::default().told("demo.Count"), "");
+        let markings = ["demo.first", "demo.second"];
+        let choices: [&[&str]; 4] = [&[], &["demo.first"], &["demo.second"], &markings];
+        let reached = |chosen: &[&str]| -> Vec<CopiedMarking> {
+            chosen
+                .iter()
+                .map(|marking| CopiedMarking {
+                    to: MarkedPlace::field("demo.Count", "status"),
+                    from: MarkedPlace::field("demo.Stock", "held"),
+                    marking: norn_ir::MarkingId((*marking).to_owned()),
+                })
+                .collect()
+        };
+        for copied in choices {
+            for allowed in choices {
+                let mut given = norn_cell::CopiedMarkings::default();
+                given.fields.copied.extend(reached(copied));
+                given.fields.allowed.extend(reached(allowed));
+                let told = copy_advice(&given);
+                let text = told.first().map_or("", |found| found.message.as_str());
+                let (first, second) = text
+                    .split_once("fields were saved only")
+                    .unwrap_or((text, ""));
+                for marking in markings {
+                    let found = (first.contains(marking), second.contains(marking));
+                    let is_copied = copied.contains(&marking);
+                    let expected = (is_copied, !is_copied && allowed.contains(&marking));
+                    assert_eq!(found, expected, "{marking}: {text}");
+                }
+            }
+        }
     }
 
     #[test]

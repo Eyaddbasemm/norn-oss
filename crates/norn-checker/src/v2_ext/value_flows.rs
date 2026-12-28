@@ -3,10 +3,10 @@ use norn_ir::{ActionEffectProgram, ActionInputDerivation, ActionRoot, ObjectType
 
 use super::law_flow::{self, canonical_declassify_rule};
 use super::{
-    ActionFlows, ArtifactEnvelope, Audit, BTreeMap, BTreeSet, CoreProgram, EXT, LabelExpr,
-    LabelSet, MarkingId, ObjectTypeName, Op, ProgramFacts, PropertyId, ReadPath, Sink, Value,
-    World, WriteTarget, admit_rule_cached, aliases, approved, at, each_op, extensions, member,
-    programs, snapshot_env, strings,
+    ActionFlows, ArtifactEnvelope, Audit, BTreeMap, BTreeSet, CoreProgram, EXT, GoverningLaw,
+    LabelExpr, LabelSet, MarkingId, ObjectTypeName, Op, ProgramFacts, PropertyId, ReadPath, Sink,
+    Value, World, WriteTarget, admit_rule_cached, aliases, approved, at, each_op, extensions,
+    member, programs, snapshot_env, strings,
 };
 use crate::ifc::flow_core::covers;
 
@@ -76,12 +76,15 @@ pub struct ValueFlows {
 struct Written {
     target: Field,
     sources: Option<Sources>,
+    compared: Sources,
     allowed: Sources,
+    inputs: BTreeSet<String>,
 }
 
-struct Deciding {
+struct Comparing {
     sources: Sources,
-    compared: BTreeSet<Field>,
+    fields: BTreeSet<Field>,
+    decides: bool,
 }
 
 struct FlowFrom<'a> {
@@ -204,19 +207,23 @@ impl World {
                 sources.extend(reviewed(action, facts));
                 Some(sources)
             });
+            let inputs = facts.map(|(_, facts)| typed_inputs(facts.admitted().program()));
+            let inputs = inputs.unwrap_or_default();
             let key = (binding.clone(), property.clone());
             match found.get_mut(&key) {
                 None => {
                     let target = (object_type.clone(), property.clone());
-                    let allowed = Sources::new();
                     let written = Written {
                         target,
                         sources,
-                        allowed,
+                        compared: Sources::new(),
+                        allowed: Sources::new(),
+                        inputs,
                     };
                     found.insert(key, written);
                 }
                 Some(written) => {
+                    written.inputs.extend(inputs);
                     written.sources = written.sources.take().zip(sources).map(|(held, more)| {
                         let both = held.into_iter().chain(more);
                         both.collect()
@@ -225,57 +232,74 @@ impl World {
             }
         }
         let writes = self.writes(&programs, &admitted, &aliases, &audit);
-        let Some(deciding) = self.deciding_sources((action, derived), &writes, &found) else {
+        let Some(mut laws) = self.comparing((action, derived), &writes, &found) else {
             for written in found.values_mut() {
                 written.sources = None;
             }
             return found.into_values().collect();
         };
-        for law in deciding {
-            for (field, written) in &mut found {
-                if !law.compared.contains(field) {
-                    written.allowed.extend(law.sources.iter().cloned());
-                } else if let Some(sources) = &mut written.sources {
-                    sources.extend(law.sources.iter().cloned());
-                }
+        while pass_on(&mut laws, &mut found) {}
+        for written in found.values_mut() {
+            for law in laws.iter().filter(|law| law.decides) {
+                written.allowed.extend(law.sources.iter().cloned());
+            }
+            if let Some(sources) = &mut written.sources {
+                sources.append(&mut written.compared);
+                written.allowed.retain(|source| !sources.contains(source));
             }
         }
         found.into_values().collect()
     }
 
-    fn deciding_sources(
+    fn comparing(
         &self,
         (action, derived): (&Value, &[DerivedField]),
         writes: &law_flow::Writes,
         found: &BTreeMap<Field, Written>,
-    ) -> Option<Vec<Deciding>> {
-        let mut deciding = Vec::new();
-        for (binding, object_type, law) in self.deciding_laws(action, writes) {
+    ) -> Option<Vec<Comparing>> {
+        let mut comparing = Vec::new();
+        for governing in self.governing_laws(action, writes) {
+            let GoverningLaw {
+                binding,
+                object_type,
+                law,
+                decides,
+            } = governing;
             let mut paths = BTreeSet::new();
             each_op(&law.payload.program, &mut |op| {
                 if let Op::Read { path } | Op::Exists { path } = op {
                     paths.insert(path.clone());
                 }
             });
-            let (mut sources, mut compared) = (Sources::new(), BTreeSet::new());
+            let (mut sources, mut fields) = (Sources::new(), BTreeSet::new());
             for path in paths {
                 if law.reads_written(&path, binding, writes).is_some() {
                     let key = (binding.to_owned(), path.property.as_str().to_owned());
-                    sources.extend(found.get(&key)?.sources.clone()?);
-                    sources.insert(Source {
-                        place: MarkedPlace::whole(object_type),
-                        released: None,
-                    });
-                    compared.insert(key);
-                } else {
-                    let read = self.places(&law.slice_aliases, &path)?.pop()?;
-                    compared.extend(self.written_into(&read, derived, found));
+                    if decides {
+                        sources.extend(found.get(&key)?.sources.clone()?);
+                        sources.insert(Source {
+                            place: MarkedPlace::whole(object_type),
+                            released: None,
+                        });
+                    }
+                    fields.insert(key);
+                    continue;
+                }
+                let read = self.places(&law.slice_aliases, &path);
+                if let Some(read) = read.and_then(|mut places| places.pop()) {
+                    fields.extend(self.written_into(&read, derived, found));
+                }
+                if decides {
                     sources.extend(self.sources(&law.slice_aliases, [(path, None)])?);
                 }
             }
-            deciding.push(Deciding { sources, compared });
+            comparing.push(Comparing {
+                sources,
+                fields,
+                decides,
+            });
         }
-        Some(deciding)
+        Some(comparing)
     }
 
     fn written_into(
@@ -322,6 +346,55 @@ impl World {
         }
         narrower
     }
+}
+
+fn typed_inputs(core: &CoreProgram) -> BTreeSet<String> {
+    let mut inputs = BTreeSet::new();
+    each_op(core, &mut |op| {
+        if let Op::Param { param } = op {
+            inputs.extend(core.params.get(*param).map(|param| param.name.clone()));
+        }
+    });
+    inputs
+}
+
+fn extend(held: &mut Sources, more: &Sources) -> bool {
+    let known = held.len();
+    held.extend(more.iter().cloned());
+    held.len() != known
+}
+
+fn pass_on(laws: &mut [Comparing], found: &mut BTreeMap<Field, Written>) -> bool {
+    let mut changed = false;
+    for law in laws {
+        for field in &law.fields {
+            if let Some(written) = found.get(field) {
+                changed |= extend(&mut law.sources, &written.compared);
+            }
+        }
+        for field in &law.fields {
+            if let Some(written) = found.get_mut(field) {
+                changed |= extend(&mut written.compared, &law.sources);
+            }
+        }
+    }
+    let mut by_input: BTreeMap<String, Sources> = BTreeMap::new();
+    for written in found.values() {
+        for input in &written.inputs {
+            let held = by_input.entry(input.clone()).or_default();
+            held.extend(written.compared.iter().cloned());
+        }
+    }
+    for written in found.values_mut() {
+        for sources in written
+            .inputs
+            .iter()
+            .filter_map(|input| by_input.get(input))
+        {
+            changed |= extend(&mut written.compared, sources);
+        }
+    }
+    changed
 }
 
 fn reviewed(action: &Value, facts: &ProgramFacts) -> Sources {
@@ -432,7 +505,7 @@ fn saves_the_input_only(action: &ActionRoot) -> bool {
         effect_program,
         quantity_effect,
         create_links: _create_links,
-        writes: _writes,
+        writes,
         compensation: _compensation,
         access: _access,
         slice_read_policy: _slice_read_policy,
@@ -459,7 +532,8 @@ fn saves_the_input_only(action: &ActionRoot) -> bool {
             accept_receipt,
             set_fields: _set_fields,
         }) => accept_receipt.is_none(),
-        Some(ActionEffectProgram::MutateParentWithRows { .. }) | None => false,
+        Some(ActionEffectProgram::MutateParentWithRows { .. }) => false,
+        None => writes.is_empty(),
     };
     effect
         && synchronous_rule.is_none()

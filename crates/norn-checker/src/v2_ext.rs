@@ -291,6 +291,13 @@ impl DecodedGovernedLaw {
     }
 }
 
+struct GoverningLaw<'a> {
+    binding: &'a str,
+    object_type: &'a str,
+    law: &'a DecodedGovernedLaw,
+    decides: bool,
+}
+
 struct World {
     catalog: LabelCatalog,
     every: LabelSet,
@@ -477,7 +484,16 @@ impl World {
         writes: &law_flow::Writes,
     ) -> (Vec<ImplicitRead>, Vec<(String, LabelSet)>) {
         let (mut out, mut laws) = (Vec::new(), BTreeMap::<String, LabelSet>::new());
-        for (binding, object_type, law) in self.deciding_laws(action, writes) {
+        for governing in self.governing_laws(action, writes) {
+            if !governing.decides {
+                continue;
+            }
+            let GoverningLaw {
+                binding,
+                object_type,
+                law,
+                ..
+            } = governing;
             let mut read = LabelSet::default();
             each_op(&law.payload.program, &mut |op| {
                 if let Op::Read { path } | Op::Exists { path } = op {
@@ -506,13 +522,13 @@ impl World {
         (out, laws.into_iter().collect())
     }
 
-    fn deciding_laws<'a>(
+    fn governing_laws<'a>(
         &'a self,
         action: &'a Value,
         writes: &law_flow::Writes,
-    ) -> Vec<(&'a str, &'a str, &'a DecodedGovernedLaw)> {
+    ) -> Vec<GoverningLaw<'a>> {
         let shape = law_flow::Bindings::of_action(action, &self.objects);
-        let mut deciding = Vec::new();
+        let mut governing = Vec::new();
         for (binding, object_type) in law_flow::written(action) {
             for law in self.governed.get(object_type).into_iter().flatten() {
                 let Some(law) = law.decoded.as_ref() else {
@@ -520,14 +536,17 @@ impl World {
                 };
                 let core = &law.payload.program;
                 let governs = (law.trigger.as_str(), binding);
-                if !(law_flow::framed(core, governs, writes, &shape)
-                    || law_flow::holds(core, governs, writes, &shape) && law.is_total())
-                {
-                    deciding.push((binding, object_type, law));
-                }
+                let decides = !(law_flow::framed(core, governs, writes, &shape)
+                    || law_flow::holds(core, governs, writes, &shape) && law.is_total());
+                governing.push(GoverningLaw {
+                    binding,
+                    object_type,
+                    law,
+                    decides,
+                });
             }
         }
-        deciding
+        governing
     }
 
     fn writes(
