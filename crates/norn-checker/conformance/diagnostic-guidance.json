@@ -2873,7 +2873,11 @@
   },
   {
     "code": "setting.dates.overlap",
-    "fix": "End the earlier version on the day the later one starts. effectiveTo is the first day the version no longer applies."
+    "fix": "End the earlier version on the day the later one starts, or remove one of them if both start on the same day. effectiveTo is the first day the version no longer applies."
+  },
+  {
+    "code": "setting.dates.unreadable",
+    "fix": "Write the date as a day such as 2026-01-31 or as a full time such as 2026-01-31T00:00:00Z."
   },
   {
     "code": "setting.validation.invalid_payload",

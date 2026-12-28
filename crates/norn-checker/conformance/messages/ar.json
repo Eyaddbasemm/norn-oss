@@ -2877,6 +2877,10 @@
       "message": "نسختان من الإعداد ساريتان في اليوم نفسه، لذلك سترفض أي قاعدة تقرأ هذا الإعداد: {$detail}",
       "review": "needs_review"
     },
+    "setting.dates.unreadable": {
+      "message": "تعذّرت قراءة تاريخ أحد الإعدادات، لذلك سيُرفض تثبيت هذا التغيير: {$detail}",
+      "review": "needs_review"
+    },
     "setting.validation.invalid_payload": {
       "message": "حمولة SettingIR غير صالحة عند {$path}: {$detail}",
       "review": "needs_review"

@@ -5,9 +5,13 @@ use norn_core::{SettingVersion, Settings, Value as CoreValue, utc_day};
 use norn_ir::{ArtifactEnvelope, ArtifactPayload, SettingRoot};
 use serde_json::{Value, json};
 
+const SHOWN_CHARACTERS: usize = 64;
+const CONSEQUENCE: &str = "Dates are compared by whole UTC day, and effectiveTo is the first day the version no longer applies. Any rule that reads this setting will refuse until this is corrected";
+
 pub mod codes {
     pub const NEVER_IN_FORCE: &str = "setting.dates.never_in_force";
     pub const OVERLAP: &str = "setting.dates.overlap";
+    pub const UNREADABLE: &str = "setting.dates.unreadable";
 }
 
 fn setting(artifact: &ArtifactEnvelope) -> Option<SettingRoot> {
@@ -17,23 +21,45 @@ fn setting(artifact: &ArtifactEnvelope) -> Option<SettingRoot> {
     payload.to_json_value().decode().ok()
 }
 
+struct Unreadable<'a> {
+    artifact: &'a ArtifactEnvelope,
+    field: &'static str,
+    detail: String,
+}
+
+fn unreadable_in(artifact: &ArtifactEnvelope) -> Vec<Unreadable<'_>> {
+    let Some(root) = setting(artifact) else {
+        return Vec::new();
+    };
+    [
+        ("effectiveFrom", Some(&root.effective_from)),
+        ("effectiveTo", root.effective_to.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(field, text)| text.map(|text| (field, text)))
+    .filter(|(_, text)| utc_day(text).is_none())
+    .map(|(field, text)| Unreadable {
+        artifact,
+        field,
+        detail: format!("{} ({field} {:?})", root.setting_key, shortened(text)),
+    })
+    .collect()
+}
+
+fn shortened(text: &str) -> String {
+    let mut short: String = text.chars().take(SHOWN_CHARACTERS).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    short
+}
+
 #[must_use]
 pub fn unreadable(artifacts: &[ArtifactEnvelope]) -> Vec<String> {
     artifacts
         .iter()
-        .filter_map(setting)
-        .flat_map(|root| {
-            let key = root.setting_key;
-            [
-                ("effectiveFrom", Some(root.effective_from)),
-                ("effectiveTo", root.effective_to),
-            ]
-            .into_iter()
-            .filter_map(|(field, text)| text.map(|text| (field, text)))
-            .filter(|(_, text)| utc_day(text).is_none())
-            .map(|(field, text)| format!("{key} ({field} {text:?})"))
-            .collect::<Vec<_>>()
-        })
+        .flat_map(unreadable_in)
+        .map(|found| found.detail)
         .collect()
 }
 
@@ -87,20 +113,34 @@ fn refused<'a, 'b: 'a>(versions: impl IntoIterator<Item = &'a Dated<'b>>) -> boo
 }
 
 pub(crate) fn findings<A: Borrow<ArtifactEnvelope>>(pool: &[A]) -> Vec<Value> {
-    let mut seen = BTreeMap::new();
-    for artifact in pool.iter().map(Borrow::borrow) {
-        if let Some(dated) = Dated::read(artifact) {
-            seen.insert(dated.artifact_id, dated);
-        }
-    }
+    let seen: BTreeMap<_, _> = pool
+        .iter()
+        .map(Borrow::borrow)
+        .map(|artifact: &ArtifactEnvelope| (&artifact.artifact_id, artifact))
+        .collect();
+    let mut found: Vec<_> = seen
+        .values()
+        .copied()
+        .flat_map(unreadable_in)
+        .map(|unreadable| {
+            finding(
+                codes::UNREADABLE,
+                &unreadable.artifact.artifact_id,
+                unreadable.field,
+                &format!(
+                    "a setting's date can't be read, so installing this change will be refused: {}",
+                    unreadable.detail
+                ),
+            )
+        })
+        .collect();
     let mut by_key: BTreeMap<String, Vec<Dated<'_>>> = BTreeMap::new();
-    for dated in seen.into_values() {
+    for dated in seen.into_values().filter_map(Dated::read) {
         by_key
             .entry(dated.root.setting_key.clone())
             .or_default()
             .push(dated);
     }
-    let mut found = Vec::new();
     for (key, mut versions) in by_key {
         if !refused(&versions) {
             continue;
@@ -111,9 +151,10 @@ pub(crate) fn findings<A: Borrow<ArtifactEnvelope>>(pool: &[A]) -> Vec<Value> {
         found.extend(never.iter().map(|dated| {
             finding(
                 codes::NEVER_IN_FORCE,
-                dated,
+                dated.artifact_id,
+                "effectiveTo",
                 &format!(
-                    "setting {key}: effectiveTo {} is not after effectiveFrom {}",
+                    "setting {key}: effectiveTo {} is not after effectiveFrom {}. {CONSEQUENCE}",
                     dated.root.effective_to.as_deref().unwrap_or_default(),
                     dated.root.effective_from
                 ),
@@ -126,9 +167,14 @@ pub(crate) fn findings<A: Borrow<ArtifactEnvelope>>(pool: &[A]) -> Vec<Value> {
             refused([earlier, later]).then(|| {
                 finding(
                     codes::OVERLAP,
-                    later,
+                    earlier.artifact_id,
+                    if earlier.version.to.is_some() {
+                        "effectiveTo"
+                    } else {
+                        "effectiveFrom"
+                    },
                     &format!(
-                        "setting {key}: {} and {} overlap",
+                        "setting {key}: {} and {} overlap. {CONSEQUENCE}",
                         earlier.period(),
                         later.period()
                     ),
@@ -139,24 +185,27 @@ pub(crate) fn findings<A: Borrow<ArtifactEnvelope>>(pool: &[A]) -> Vec<Value> {
     found
 }
 
-fn finding(code: &str, dated: &Dated<'_>, fault: &str) -> Value {
+fn finding(code: &str, artifact_id: &str, field: &str, message: &str) -> Value {
     json!({
         "severity": "warning",
         "code": code,
-        "artifactId": dated.artifact_id,
-        "pointer": "/payload/effectiveFrom",
-        "message": format!("{fault}. Dates are compared by whole UTC day, and effectiveTo is the first day the version no longer applies. Any rule that reads this setting will refuse until this is corrected"),
+        "artifactId": artifact_id,
+        "pointer": format!("/payload/{field}"),
+        "message": message,
     })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "every drawn artifact is well formed")]
 mod tests {
-    use super::{Dated, findings, refused, unreadable};
+    use super::{Dated, codes, findings, refused, unreadable};
+    use crate::EntityArtifactSetContext;
+    use crate::receipt::{DiagnosticsDigest, ReceiptSources, check_artifact_set_with_receipt};
     use norn_core::utc_day;
-    use norn_ir::ArtifactEnvelope;
+    use norn_ir::{ArtifactEnvelope, ResourceLimitProfile};
     use norn_testkit::hegel::{TestCase, generators as gs};
     use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
 
     const TEXTS: [&str; 10] = [
         "2026-01-01",
@@ -189,31 +238,74 @@ mod tests {
         .unwrap()
     }
 
+    fn receipt_diagnostics(set: &[ArtifactEnvelope]) -> DiagnosticsDigest {
+        let sources =
+            ReceiptSources::from_decoded(set.to_vec(), Vec::new(), BTreeMap::new()).unwrap();
+        let context = EntityArtifactSetContext {
+            registry: &BTreeSet::new(),
+            base: sources.base(),
+            tenant: None,
+        };
+        let limits = ResourceLimitProfile::norn_limits_v1();
+        let checked = check_artifact_set_with_receipt(&sources, &context, &limits).unwrap();
+        assert!(checked.receipt.admitted);
+        checked.receipt.diagnostics
+    }
+
     #[test]
     fn a_setting_is_reported_exactly_when_its_rules_would_refuse() {
+        let mut met =
+            [codes::NEVER_IN_FORCE, codes::OVERLAP, codes::UNREADABLE].map(|c| (c, 0_u64));
         crate::hegel(256, |tc: TestCase| {
             let count = tc.draw(gs::integers::<usize>().max_value(12));
             let set: Vec<_> = (0..count).map(|at| drawn(&tc, at)).collect();
             let found = findings(&set);
+            for (code, cases) in &mut met {
+                let here = found.iter().any(|row| row["code"] == *code);
+                *cases = cases.saturating_add(u64::from(here));
+            }
             for key in ["demo.rate", "demo.limit"] {
                 let dated: Vec<_> = set
                     .iter()
                     .filter_map(Dated::read)
                     .filter(|dated| dated.root.setting_key == key)
                     .collect();
-                let named = |row: &&Value| {
+                let named = |row: &Value| {
                     row["message"]
                         .as_str()
                         .is_some_and(|message| message.starts_with(&format!("setting {key}:")))
                 };
-                assert_eq!(found.iter().any(|row| named(&row)), refused(&dated));
+                assert_eq!(found.iter().any(named), refused(&dated));
             }
-            let texts = set.iter().flat_map(|artifact| {
-                let root = super::setting(artifact).unwrap();
-                [Some(root.effective_from), root.effective_to]
-            });
-            let wrong = texts.flatten().filter(|text| utc_day(text).is_none());
-            assert_eq!(unreadable(&set).len(), wrong.count());
+            let mut wrong = Vec::new();
+            let mut even = Vec::new();
+            for artifact in &set {
+                let mut artifact = serde_json::to_value(artifact).unwrap();
+                for field in ["effectiveFrom", "effectiveTo"] {
+                    let Some(text) = artifact["payload"].get(field) else {
+                        continue;
+                    };
+                    if utc_day(text.as_str().unwrap()).is_none() {
+                        wrong.push((artifact["artifactId"].clone(), format!("/payload/{field}")));
+                    }
+                    artifact["payload"][field] = json!("2026-01-01");
+                }
+                even.push(serde_json::from_value(artifact).unwrap());
+            }
+            let named: Vec<_> = found
+                .iter()
+                .filter(|row| row["code"] == codes::UNREADABLE)
+                .map(|row| {
+                    let pointer = row["pointer"].as_str().unwrap();
+                    (row["artifactId"].clone(), pointer.to_owned())
+                })
+                .collect();
+            wrong.sort_by_key(|(id, _)| id.to_string());
+            assert_eq!(named, wrong);
+            assert_eq!(unreadable(&set).len(), wrong.len());
+            assert_eq!(receipt_diagnostics(&set), receipt_diagnostics(&even));
         });
+        let least = norn_testkit::effective_cases(256) / 8;
+        assert!(met.iter().all(|(_, cases)| *cases >= least), "{met:?}");
     }
 }

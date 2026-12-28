@@ -2159,6 +2159,9 @@
     "setting.dates.overlap": {
       "message": "two versions of a setting are in force on the same day, so any rule that reads the setting will refuse: {$detail}"
     },
+    "setting.dates.unreadable": {
+      "message": "a setting's date can't be read, so installing this change will be refused: {$detail}"
+    },
     "setting.validation.invalid_payload": {
       "message": "SettingIR payload is invalid at {$path}: {$detail}"
     },
