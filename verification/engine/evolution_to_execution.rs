@@ -1,15 +1,14 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
-#[path = "../../crates/norn-core/src/scaled_quotient.rs"]
-mod scaled_quotient;
 #[path = "../../crates/norn-kernel/src/limits_core.rs"]
 mod limits_core;
+#[path = "../../crates/norn-core/src/scaled_quotient.rs"]
+mod scaled_quotient;
 
 use limits_core::{
     EngineWindow, EnvelopeCountCaps, EnvelopeCounts, ExecutionBounds, ReleaseAdmission,
-    SliceMeterCore, StoredStamp, admit_execution_bounds, admit_release_spec,
-    bounds_no_looser_spec, check_envelope_bound, check_envelope_counts, envelope_bound_admits,
-    envelope_counts_admit,
+    SliceMeterCore, StoredStamp, admit_execution_bounds, admit_release_spec, bounds_no_looser_spec,
+    check_envelope_bound, check_envelope_counts, envelope_bound_admits, envelope_counts_admit,
 };
 use scaled_quotient::{
     QuotientRefusal, Rounding, project, quantize, quantize_exact_integral, rounded_quotient,

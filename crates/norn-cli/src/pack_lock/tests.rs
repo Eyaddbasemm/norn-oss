@@ -671,7 +671,10 @@ fn compatible_source_bundle_invalidates_upgrade_and_drift() {
     let bundle_v1 =
         super::store::CompatibleSourceBundle::verify(&lock_v1, super::store::LOCK_FORMAT).unwrap();
     assert_eq!(bundle_v1.format(), super::store::LOCK_FORMAT);
-    assert_eq!(bundle_v1.clone().into_sources(), [PathBuf::from("packs/hr")]);
+    assert_eq!(
+        bundle_v1.clone().into_sources(),
+        [PathBuf::from("packs/hr")]
+    );
     bundle_v1
         .verify_receipt(super::store::LOCK_FORMAT, bundle_v1.bundle_digest())
         .unwrap();

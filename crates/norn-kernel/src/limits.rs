@@ -1174,7 +1174,7 @@ mod tests {
         let bounds = AdmittedRuntimeBounds::admit(stamp, v14_window(), &tighter, &admitted)
             .expect("tighter runtime caps must admit");
         let mut turn = bounds.begin_turn();
-        turn.admit_slice_record(100, 1).expect("first slice record");
+        turn.admit_slice_record(100, 1).expect("slice record");
         turn.charge_fuel(50).expect("first fuel charge");
         let quotient = turn
             .eval_scaled_quotient(10, Rounding::Refuse, 10, 2)
@@ -1187,7 +1187,7 @@ mod tests {
         assert_eq!(output.serialized_bytes(), 64);
 
         let mut zero_cost_turn = bounds.begin_turn();
-        zero_cost_turn.charge_fuel(10).expect("initial fuel charge");
+        zero_cost_turn.charge_fuel(10).expect("initial charge");
         assert!(
             matches!(
                 zero_cost_turn.eval_scaled_quotient(0, Rounding::Refuse, 10, 2),
