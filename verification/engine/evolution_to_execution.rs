@@ -6,15 +6,74 @@ mod limits_core;
 mod scaled_quotient;
 
 use limits_core::{
-    EngineWindow, EnvelopeCountCaps, EnvelopeCounts, ExecutionBounds, ReleaseAdmission,
-    SliceMeterCore, StoredStamp, admit_execution_bounds, admit_release_spec, bounds_no_looser_spec,
-    check_envelope_bound, check_envelope_counts, envelope_bound_admits, envelope_counts_admit,
+    EngineWindow, ReleaseAdmission, ReleaseRejection, SliceMeterCore, StoredStamp,
+    admit_engine_release, admit_release_spec, check_envelope_bound, envelope_bound_admits,
 };
 use scaled_quotient::{
     QuotientRefusal, Rounding, project, quantize, quantize_exact_integral, rounded_quotient,
     rounds_to,
 };
 use vstd::prelude::*;
+
+#[derive(Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct ExecutionBounds {
+    pub(crate) fuel_limit: u64,
+    pub(crate) max_slice_records: u32,
+    pub(crate) max_slice_bytes: u64,
+    pub(crate) max_slice_depth: u32,
+    pub(crate) max_output_bytes: u64,
+    pub(crate) max_events: u32,
+    pub(crate) max_commands: u32,
+    pub(crate) max_timers: u32,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum BoundsRejection {
+    InvalidEngineWindow,
+    IncompatibleEngine(ReleaseRejection),
+    LoosenedFuelLimit { runtime: u64, admitted: u64 },
+    LoosenedSliceRecords { runtime: u32, admitted: u32 },
+    LoosenedSliceBytes { runtime: u64, admitted: u64 },
+    LoosenedSliceDepth { runtime: u32, admitted: u32 },
+    LoosenedOutputBytes { runtime: u64, admitted: u64 },
+    LoosenedMaxEvents { runtime: u32, admitted: u32 },
+    LoosenedMaxCommands { runtime: u32, admitted: u32 },
+    LoosenedMaxTimers { runtime: u32, admitted: u32 },
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum EnvelopeCountKind {
+    Events,
+    Commands,
+    Timers,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct EnvelopeCountCaps {
+    pub(crate) max_events: u32,
+    pub(crate) max_commands: u32,
+    pub(crate) max_timers: u32,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct EnvelopeCounts {
+    pub(crate) events: u32,
+    pub(crate) commands: u32,
+    pub(crate) timers: u32,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct EnvelopeCountRefusal {
+    pub(crate) kind: EnvelopeCountKind,
+    pub(crate) limit: u32,
+    pub(crate) actual: u32,
+}
 
 #[derive(Clone, Copy)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -56,6 +115,149 @@ pub(crate) struct ExecutionTurnState {
 }
 
 verus! {
+    spec fn bounds_no_looser_spec(
+        runtime: ExecutionBounds,
+        admitted: ExecutionBounds,
+    ) -> bool {
+        runtime.fuel_limit <= admitted.fuel_limit
+            && runtime.max_slice_records <= admitted.max_slice_records
+            && runtime.max_slice_bytes <= admitted.max_slice_bytes
+            && runtime.max_slice_depth <= admitted.max_slice_depth
+            && runtime.max_output_bytes <= admitted.max_output_bytes
+            && runtime.max_events <= admitted.max_events
+            && runtime.max_commands <= admitted.max_commands
+            && runtime.max_timers <= admitted.max_timers
+    }
+
+    spec fn envelope_counts_admit(
+        caps: EnvelopeCountCaps,
+        counts: EnvelopeCounts,
+    ) -> bool {
+        counts.events <= caps.max_events
+            && counts.commands <= caps.max_commands
+            && counts.timers <= caps.max_timers
+    }
+
+    #[verifier::verify]
+    fn check_bounds_not_loosened(
+        runtime: ExecutionBounds,
+        admitted: ExecutionBounds,
+    ) -> (r: Result<(), BoundsRejection>)
+        ensures
+            (r is Ok) == bounds_no_looser_spec(runtime, admitted),
+    {
+        if runtime.fuel_limit > admitted.fuel_limit {
+            return Err(BoundsRejection::LoosenedFuelLimit {
+                runtime: runtime.fuel_limit,
+                admitted: admitted.fuel_limit,
+            });
+        }
+        if runtime.max_slice_records > admitted.max_slice_records {
+            return Err(BoundsRejection::LoosenedSliceRecords {
+                runtime: runtime.max_slice_records,
+                admitted: admitted.max_slice_records,
+            });
+        }
+        if runtime.max_slice_bytes > admitted.max_slice_bytes {
+            return Err(BoundsRejection::LoosenedSliceBytes {
+                runtime: runtime.max_slice_bytes,
+                admitted: admitted.max_slice_bytes,
+            });
+        }
+        if runtime.max_slice_depth > admitted.max_slice_depth {
+            return Err(BoundsRejection::LoosenedSliceDepth {
+                runtime: runtime.max_slice_depth,
+                admitted: admitted.max_slice_depth,
+            });
+        }
+        if runtime.max_output_bytes > admitted.max_output_bytes {
+            return Err(BoundsRejection::LoosenedOutputBytes {
+                runtime: runtime.max_output_bytes,
+                admitted: admitted.max_output_bytes,
+            });
+        }
+        if runtime.max_events > admitted.max_events {
+            return Err(BoundsRejection::LoosenedMaxEvents {
+                runtime: runtime.max_events,
+                admitted: admitted.max_events,
+            });
+        }
+        if runtime.max_commands > admitted.max_commands {
+            return Err(BoundsRejection::LoosenedMaxCommands {
+                runtime: runtime.max_commands,
+                admitted: admitted.max_commands,
+            });
+        }
+        if runtime.max_timers > admitted.max_timers {
+            return Err(BoundsRejection::LoosenedMaxTimers {
+                runtime: runtime.max_timers,
+                admitted: admitted.max_timers,
+            });
+        }
+        Ok(())
+    }
+
+    #[verifier::verify]
+    fn admit_execution_bounds(
+        stored: StoredStamp<'_>,
+        engine: EngineWindow,
+        runtime: ExecutionBounds,
+        admitted: ExecutionBounds,
+    ) -> (r: Result<ReleaseAdmission, BoundsRejection>)
+        ensures
+            (r is Ok) == ((admit_release_spec(stored, engine) is Ok)
+                && bounds_no_looser_spec(runtime, admitted)),
+            r matches Ok(admission) ==> Ok(admission) == admit_release_spec(stored, engine),
+    {
+        if engine.upgrades_from == 0_u32
+            || engine.upgrades_from > engine.storage
+            || engine.storage > engine.reads_through
+        {
+            return Err(BoundsRejection::InvalidEngineWindow);
+        }
+        let admission = match admit_engine_release(stored, engine) {
+            Ok(admission) => admission,
+            Err(reason) => return Err(BoundsRejection::IncompatibleEngine(reason)),
+        };
+        match check_bounds_not_loosened(runtime, admitted) {
+            Ok(()) => Ok(admission),
+            Err(reason) => Err(reason),
+        }
+    }
+
+    #[verifier::verify]
+    fn check_envelope_counts(
+        caps: EnvelopeCountCaps,
+        counts: EnvelopeCounts,
+    ) -> (r: Result<(), EnvelopeCountRefusal>)
+        ensures
+            (r is Ok) == envelope_counts_admit(caps, counts),
+            r matches Err(refused) ==> refused.actual > refused.limit,
+    {
+        if counts.events > caps.max_events {
+            return Err(EnvelopeCountRefusal {
+                kind: EnvelopeCountKind::Events,
+                limit: caps.max_events,
+                actual: counts.events,
+            });
+        }
+        if counts.commands > caps.max_commands {
+            return Err(EnvelopeCountRefusal {
+                kind: EnvelopeCountKind::Commands,
+                limit: caps.max_commands,
+                actual: counts.commands,
+            });
+        }
+        if counts.timers > caps.max_timers {
+            return Err(EnvelopeCountRefusal {
+                kind: EnvelopeCountKind::Timers,
+                limit: caps.max_timers,
+                actual: counts.timers,
+            });
+        }
+        Ok(())
+    }
+
     struct TurnProjection {
         records: u32,
         bytes: u64,

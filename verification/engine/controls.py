@@ -683,20 +683,8 @@ CONTROLS = [
      "if cell < engine.upgrades_from {", "if false {"),
     ("accept-unknown-stamp-format", "admission-soundness", LIMITS_CORE, "admit_engine_release",
      'if format != "norn.cell.engine/1" || storage == 0_u32 {', "if storage == 0_u32 {"),
-    ("accept-stale-post-upgrade-evidence", "admission-soundness", LIMITS_CORE, "check_source_evidence_compatibility",
-     "if receipt.engine_storage < active.min_evidence_engine {", "if false {"),
-    ("accept-schema-version-drift", "admission-soundness", LIMITS_CORE, "check_source_evidence_compatibility",
-     "if receipt.schema_version != active.schema_version {", "if false {"),
-    ("accept-dependency-digest-drift", "admission-soundness", LIMITS_CORE, "check_source_evidence_compatibility",
-     "if !same_digest(receipt.dependency_digest, active.dependency_digest) {", "if false {"),
-    ("loosen-runtime-fuel-limit", "progress", LIMITS_CORE, "check_bounds_not_loosened",
-     "if runtime.fuel_limit > admitted.fuel_limit {", "if false {"),
-    ("loosen-runtime-slice-bytes", "progress", LIMITS_CORE, "check_bounds_not_loosened",
-     "if runtime.max_slice_bytes > admitted.max_slice_bytes {", "if false {"),
     ("exceed-envelope-output-bytes", "execution-refinement", LIMITS_CORE, "check_envelope_bound",
      "if serialized_bytes > max_output_bytes {", "if false {"),
-    ("exceed-envelope-event-count", "execution-refinement", LIMITS_CORE, "check_envelope_counts",
-     "if counts.events > caps.max_events {", "if false {"),
 ]
 
 

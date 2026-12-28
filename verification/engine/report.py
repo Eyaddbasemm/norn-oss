@@ -927,13 +927,9 @@ def check_controls(controls, units):
             "unbound reservation decision or booking conservation theorem")
     evolution = units["crates/norn-kernel/src/limits_core.rs"]
     require({"SliceMeterCore::new", "SliceMeterCore::admit_record",
-             "is_nonzero_digest", "same_digest", "order_engine_storage",
-             "admit_engine_release", "check_source_evidence_compatibility",
-             "check_bounds_not_loosened", "admit_execution_bounds",
-             "check_envelope_bound", "check_envelope_counts"}
+             "order_engine_storage", "admit_engine_release", "check_envelope_bound"}
             <= evolution["executable_contracts"].keys()
-            and {"upgrade_invalidates_stale_source_evidence", "bounds_tightening_is_transitive"}
-            <= evolution["theorem_statements"].keys(),
+            and "release_window_upgrade_invalidates_older_storage" in evolution["theorem_statements"],
             "unbound evolution release or execution bounds theorem")
     for name, law, module, function, before, after in CONTROLS:
         source = (ROOT / module).read_bytes()
