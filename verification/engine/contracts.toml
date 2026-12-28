@@ -273,6 +273,9 @@ gap = "Cross-version compatibility, total resources, timing and shared-resource 
 [layers.evolution.callers]
 "crates/norn-kernel/src/limits_core.rs#SliceMeterCore::admit_record" = ["crates/norn-kernel/src/limits.rs::SliceMeter::admit_record"]
 "crates/norn-kernel/src/limits_core.rs#SliceMeterCore::new" = ["crates/norn-kernel/src/limits.rs::SliceMeter::new"]
+"crates/norn-kernel/src/limits_core.rs#admit_engine_release" = ["crates/norn-kernel/src/limits.rs::AdmittedEngineRelease::admit"]
+"crates/norn-kernel/src/limits_core.rs#check_envelope_bound" = ["crates/norn-kernel/src/limits.rs::check_envelope_bytes"]
+"crates/norn-kernel/src/limits_core.rs#order_engine_storage" = ["crates/norn-kernel/src/limits.rs::AdmittedEngineRelease::order"]
 
 [mediation."crates/norn-api/src/guest/proposals.rs::Review::definitions -> serde_json::to_string"]
 layer = "authority"

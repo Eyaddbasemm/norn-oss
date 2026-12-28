@@ -25,6 +25,12 @@ durable = [
   "verification/engine/marking_to_grid.rs",
   "verification/engine/marking_to_search.rs",
 ]
+"evolution->source" = [
+  "verification/engine/evolution_to_source.rs",
+]
+"evolution->execution" = [
+  "verification/engine/evolution_to_execution.rs",
+]
 
 [owners]
 "crates/norn-api/foundation.rs" = "source"

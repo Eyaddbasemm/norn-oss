@@ -447,9 +447,13 @@
     "walk_ancestry": "result =>\n    requires\n        exists |catalog: Map<Seq<char>, (Seq<char>, Option<Seq<char>>)>|\n            #[trigger] catalog_lookup(catalog, limit, lookup),\n    ensures\n        forall |catalog: Map<Seq<char>, (Seq<char>, Option<Seq<char>>)>|\n            #[trigger] catalog_lookup(catalog, limit, lookup) ==> (\n                (result.is_some() <==> has_catalog_path(catalog, leaf@))\n                && (result.is_some() ==> projected_catalog_path(catalog, lookup, leaf@, result.unwrap()@))\n            ),"
   },
   "crates/norn-kernel/src/limits_core.rs": {
-    "@specification": "bde9aa92ad9d8e661297e8599d6f67c3875ab94022f715f8c3fbb6ef066077af",
+    "@specification": "ceebebb77b3268880f37129b95b776a46b3d4693f2e37c2f623d104da8efac07",
     "SliceMeterCore::admit_record": "r =>\n        requires old(self).wf(),\n        ensures\n            final(self).wf(),\n            final(self).max_records == old(self).max_records,\n            final(self).max_bytes == old(self).max_bytes,\n            final(self).max_depth == old(self).max_depth,\n            (r is Ok) == old(self).admits(canonical_bytes, depth),\n            r is Ok ==> final(self).records as int == old(self).records as int + 1\n                && final(self).bytes as int == old(self).bytes as int + canonical_bytes as int\n                && final(self).refused is None,\n            r matches Err(refused) ==> final(self).records == old(self).records\n                && final(self).bytes == old(self).bytes && final(self).refused == Some(refused),\n            old(self).keeps_refusal(*final(self), r),",
-    "SliceMeterCore::new": "r => ensures\n        r.wf(), r.max_records == max_records, r.max_bytes == max_bytes, r.max_depth == max_depth,\n        r.records == 0, r.bytes == 0, r.refused is None,"
+    "SliceMeterCore::new": "r => ensures\n        r.wf(), r.max_records == max_records, r.max_bytes == max_bytes, r.max_depth == max_depth,\n        r.records == 0, r.bytes == 0, r.refused is None,",
+    "admit_engine_release": "r => ensures\n    r == admit_release_spec(stored, engine),",
+    "check_envelope_bound": "r => ensures\n    (r is Ok) == envelope_bound_admits(max_output_bytes, serialized_bytes),\n    r matches Err(refused) ==> refused.limit == max_output_bytes && refused.actual == serialized_bytes\n        && serialized_bytes > max_output_bytes,",
+    "order_engine_storage": "r => ensures\n    r == storage_order_spec(cell, engine),",
+    "proof:release_window_upgrade_invalidates_older_storage": "proof fn release_window_upgrade_invalidates_older_storage(\n        before: EngineWindow,\n        after: EngineWindow,\n        cell: u32,\n    )\n        requires\n            storage_order_spec(cell, before) is Ok,\n            after.upgrades_from > cell || after.reads_through < cell,\n        ensures\n            storage_order_spec(cell, after) is Err,"
   },
   "crates/norn-kernel/src/quantity/resolution_core.rs": {
     "@specification": "fb65a845bf67009085ee87d3b0f89bf2e87ced7b8dbaebe8e6fd67647daf5386",
