@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use norn_checker::carried_markings::MarkingContracts;
 use norn_ir::v2::core::RulePayloadV3;
 use norn_ir::{
-    ArtifactEnvelope, ArtifactKind, InterfaceDef, InterfaceName, JsonValue, MarkingId,
+    ArtifactEnvelope, ArtifactKind, InterfaceDef, InterfaceName, Invariant, JsonValue, MarkingId,
     ObjectTypeName,
 };
 use serde::Deserialize;
@@ -30,6 +30,8 @@ struct Named {
     extends: Option<ObjectTypeName>,
     #[serde(default)]
     implements: Vec<InterfaceName>,
+    #[serde(default)]
+    invariants: Vec<Invariant>,
 }
 
 #[derive(Deserialize)]
@@ -63,11 +65,29 @@ type LawsByType = BTreeMap<ObjectTypeName, Vec<RulePayloadV3>>;
 struct Hierarchy {
     parents: Parents,
     inheritable: LawsByType,
+    invariants: BTreeMap<ObjectTypeName, Vec<Invariant>>,
     implements: BTreeMap<ObjectTypeName, Vec<InterfaceName>>,
     interfaces: BTreeMap<InterfaceName, InterfaceDef>,
 }
 
 impl Hierarchy {
+    fn parent_invariants(&self) -> Result<LawsByType, String> {
+        let mut laws = LawsByType::new();
+        for child in self.parents.keys() {
+            for ancestor in ancestor_chain(&self.parents, child).into_iter().rev() {
+                for invariant in self.invariants.get(ancestor).into_iter().flatten() {
+                    let rule = invariant
+                        .integrity_on(ancestor.as_str(), child)
+                        .map_err(|e| format!("{}: {e}", ancestor.as_str()))?;
+                    if let Some(rule) = rule {
+                        laws.entry(child.clone()).or_default().push(rule);
+                    }
+                }
+            }
+        }
+        Ok(laws)
+    }
+
     fn interface_laws(&self) -> Result<LawsByType, String> {
         let mut laws = LawsByType::new();
         for name in self.implements.keys() {
@@ -146,7 +166,8 @@ pub(super) fn resolve(
             inherit_metadata(&mut policy, &own, child, &chain);
         }
     }
-    for (name, laws) in hierarchy.interface_laws()? {
+    let inherited = hierarchy.parent_invariants()?.into_iter();
+    for (name, laws) in inherited.chain(hierarchy.interface_laws()?) {
         policy.laws.entry(name).or_default().extend(laws);
     }
     Ok(policy)
@@ -259,6 +280,11 @@ fn parse_hierarchy(artifacts: &[ArtifactEnvelope]) -> Result<Hierarchy, String> 
             .entry(object.name.clone())
             .or_default()
             .extend(object.implements);
+        hierarchy
+            .invariants
+            .entry(object.name.clone())
+            .or_default()
+            .extend(object.invariants);
         if let Some(parent) = extends {
             hierarchy.parents.insert(object.name, parent);
         }

@@ -16,7 +16,8 @@ use norn_kernel::cell_host::JsonObject;
 use norn_kernel::{
     ActionAuthorizer, ActionAuthzRequest, ActionCall, ActionDenial, ActionOutcome,
     ActionReadAuthzRequest, ActionReadTypeAuthzRequest, CellCommit, CellHost as _, DecisionTurn,
-    FactEvent, FactKey, FactMutation, FactVersion, FactWrite, LogicalTime, World, commit_action,
+    FactEvent, FactKey, FactMutation, FactVersion, FactWrite, LogicalTime, TypeCatalog, World,
+    commit_action,
 };
 use serde_json::{Value, from_value, json};
 use tempfile::TempDir;
@@ -37,11 +38,22 @@ const GOVERNED: [(&str, &str); 2] = [
 const SCOPE: &str = "org_demo/dev";
 const NOW_MS: u64 = 10_000;
 
-struct Allow<'a>(&'a V2Policy);
+struct Allow<'a> {
+    policy: &'a V2Policy,
+    cleared: bool,
+}
 
 impl ActionAuthorizer for Allow<'_> {
     fn v2_policy(&self) -> Option<&V2Policy> {
-        Some(self.0)
+        Some(self.policy)
+    }
+
+    fn reveals_marking(&self, _: &str, _: &str) -> bool {
+        self.cleared
+    }
+
+    fn opens_outcome(&self) -> bool {
+        self.cleared
     }
 
     fn authorize(&self, _: &ActionAuthzRequest<'_>) -> Result<(), ActionDenial> {
@@ -153,11 +165,11 @@ fn put(cell: &mut Cell, id: &str, on_hand: i64) -> Result<(), String> {
 
 fn pick(
     cell: &mut Cell,
-    model: &Model,
-    (action, policy): (&ActionRoot, &V2Policy),
-    qty: i64,
+    catalog: &TypeCatalog<'_>,
+    (action, caller): (&ActionRoot, &Allow<'_>),
+    (bin, qty): (&str, i64),
 ) -> TestResult<Result<ActionOutcome, String>> {
-    let input = from_value(json!({"ids": {"bin": "b1"}, "input": {"qty": qty}}))?;
+    let input = from_value(json!({"ids": {"bin": bin}, "input": {"qty": qty}}))?;
     let request = ActionCall {
         action,
         action_artifact_id: "stock.pick.action",
@@ -169,11 +181,11 @@ fn pick(
         actor: "user:picker".to_owned(),
         approved_intent: None,
         input,
-        idempotency_key: format!("pick-{qty}"),
+        idempotency_key: format!("pick-{bin}-{qty}"),
         object_type: None,
         trace: None,
         turn: DecisionTurn {
-            id: format!("turn-{qty}"),
+            id: format!("turn-{bin}-{qty}"),
             now: LogicalTime::from_millis(NOW_MS),
             world: World::Main,
             consumes: None,
@@ -181,7 +193,7 @@ fn pick(
         seen: norn_kernel::SeenRecords::NotGiven,
     };
     Ok(
-        commit_action(cell, &model.type_catalog(), &request, &Allow(policy)).map_err(|refused| {
+        commit_action(cell, catalog, &request, caller).map_err(|refused| {
             if let norn_kernel::ActionRefusal::V2Domain { refusal, .. } = &refused {
                 refusal.code.clone()
             } else {
@@ -232,11 +244,16 @@ fn an_action_commits_only_what_its_interfaces_allow() -> TestResult {
             Err("commit.invariant_violation".to_owned())
         );
         put(&mut cell, "b1", 10)?;
-        let refused = pick(&mut cell, &model, (&action, &policy), 6)?;
+        let caller = Allow {
+            policy: &policy,
+            cleared: false,
+        };
+        let catalog = model.type_catalog();
+        let refused = pick(&mut cell, &catalog, (&action, &caller), ("b1", 6))?;
         assert_eq!(refused.err().as_deref(), Some(law));
         let key = FactKey::new(BIN, "b1");
         assert_eq!(cell.load(&key)?.version, FactVersion(1));
-        let picked = pick(&mut cell, &model, (&action, &policy), 5)?;
+        let picked = pick(&mut cell, &catalog, (&action, &caller), ("b1", 5))?;
         assert!(
             matches!(picked, Ok(ActionOutcome::Committed { .. })),
             "{picked:?}"
@@ -320,6 +337,10 @@ fn shelf_set(object: &Value, form: &Value) -> Value {
         json!({"entityVersion": "2.0", "objectType": {"name": PLAIN_PARENT, "properties": kept}}),
         json!({"entityVersion": "2.0", "objectType": object, "extensions": {V2_EXTENSION_SLOT: {"object": form}}}),
     ];
+    entities(&payloads).into()
+}
+
+fn entities(payloads: &[Value]) -> Vec<Value> {
     let artifacts = payloads.iter().enumerate().map(|(index, payload)| {
         json!({"irVersion": "0.1", "artifactId": format!("stock.part{index}.entity"),
             "kind": "entity", "namespace": "stock", "name": format!("part{index}"),
@@ -466,5 +487,213 @@ fn a_commit_holds_a_record_to_the_interfaces_an_action_would() -> TestResult {
         }
     }
     assert!(refused && accepted, "{refused} {accepted}");
+    Ok(())
+}
+
+const RESTRICTED: &str = "stock.restricted";
+const ROW: &str = "stock.Row";
+const HALL: &str = "stock.Hall";
+const LIMIT: i64 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Declared {
+    OnType(&'static str),
+    InForm(&'static str),
+    OnInterfaceOf(&'static str),
+}
+
+const DECLARED: [Declared; 8] = [
+    Declared::OnType(BIN),
+    Declared::InForm(BIN),
+    Declared::OnType(ROW),
+    Declared::InForm(ROW),
+    Declared::OnType(HALL),
+    Declared::InForm(HALL),
+    Declared::OnInterfaceOf(BIN),
+    Declared::OnInterfaceOf(HALL),
+];
+
+impl Declared {
+    fn law(self) -> String {
+        match self {
+            Self::OnType(owner) => Invariant::law_id(owner, "within_limit"),
+            Self::InForm(_) => "within_limit".to_owned(),
+            Self::OnInterfaceOf(_) => Invariant::law_id(PLACE, "within_limit"),
+        }
+    }
+
+    fn definitions(self) -> Vec<Value> {
+        let field = |id: &str| json!({"id": id, "type": {"kind": "integer"}});
+        let marked =
+            |id: &str| json!({"id": id, "type": {"kind": "integer"}, "markings": [RESTRICTED]});
+        let mut payloads = vec![
+            json!({"entityVersion": "2.0", "markings": [{"id": RESTRICTED, "label": "Restricted",
+                "severity": "high", "category": "restricted", "mask": {"kind": "redacted"}}]}),
+            json!({"entityVersion": "2.0", "interface": {"name": PLACE,
+                "properties": [field("on_hand"), field("limit")],
+                "invariants": self.laws(&Self::OnInterfaceOf, PLACE)}}),
+        ];
+        for (name, parent) in [(HALL, None), (ROW, Some(HALL)), (BIN, Some(ROW))] {
+            let mut object = json!({"name": name, "properties": [],
+                "invariants": self.laws(&Self::OnType, name)});
+            if let Some(parent) = parent {
+                object["extends"] = json!(parent);
+            } else {
+                object["properties"] = json!([marked("on_hand"), marked("limit")]);
+            }
+            if self == Self::OnInterfaceOf(name) {
+                object["implements"] = json!([PLACE]);
+            }
+            let laws: Vec<Value> = self
+                .laws(&Self::InForm, name)
+                .into_iter()
+                .map(|mut law| law["rule"].take())
+                .collect();
+            payloads.push(json!({"entityVersion": "2.0", "objectType": object,
+                "extensions": {V2_EXTENSION_SLOT: {"laws": laws}}}));
+        }
+        entities(&payloads)
+    }
+
+    fn laws(self, place: &dyn Fn(&'static str) -> Self, owner: &'static str) -> Vec<Value> {
+        let here = match self {
+            Self::OnInterfaceOf(implementer) => owner == PLACE && self == place(implementer),
+            Self::OnType(_) | Self::InForm(_) => self == place(owner),
+        };
+        here.then(|| within_limit(owner)).into_iter().collect()
+    }
+}
+
+fn within_limit(owner: &str) -> Value {
+    let mut law = floor(owner);
+    law["id"] = json!("within_limit");
+    let rule = &mut law["rule"];
+    rule["ruleId"] = json!("within_limit");
+    let lets = &mut rule["program"]["body"]["lets"];
+    lets[1] = lets[0].clone();
+    lets[1]["id"] = json!(1);
+    lets[1]["op"]["path"]["property"] = json!("limit");
+    lets[2]["op"]["fun"] = json!("le");
+    law
+}
+
+fn setting_the_count(confidential: bool) -> TestResult<(ActionRoot, ArtifactEnvelope)> {
+    let documents: Vec<Value> = serde_json::from_str(include_str!(
+        "../../norn-checker/tests/fixtures/v2/stock.json"
+    ))?;
+    let named = |id: &str| {
+        let found = documents.iter().find(|doc| doc["artifactId"] == json!(id));
+        found.cloned().ok_or("no such definition")
+    };
+    let mut action = named("stock.pick.action")?["payload"].take();
+    let form = &mut action["extensions"][V2_EXTENSION_SLOT];
+    form["refusals"] = json!([]);
+    form["quantityEffects"] = json!([]);
+    let stated = &mut form["action"];
+    stated["preconditions"] = json!([]);
+    stated["refusals"] = json!([]);
+    let mut write = stated["writes"][0].take();
+    write["rule"]["program"]["body"] = json!({"result": 0, "lets": [
+        {"id": 0, "ty": {"kind": "int", "lo": 1, "hi": 1000}, "op": {"kind": "param", "param": 0}}
+    ]});
+    stated["writes"] = json!([write]);
+    if confidential {
+        stated["confidentialOutcome"] = json!([RESTRICTED]);
+    }
+    Ok((
+        from_value(action)?,
+        from_value(named("stock.floor.policy")?)?,
+    ))
+}
+
+fn told(answer: Result<ActionOutcome, String>, law: &str) -> String {
+    let told = match answer {
+        Err(code) => code,
+        Ok(ActionOutcome::Committed { record, .. }) => {
+            format!("saved {:?} {}", record.effect_kind(), record.transition)
+        }
+        Ok(ActionOutcome::Replayed { record }) => format!("known {}", record.transition),
+    };
+    told.replace(law, "the rule")
+}
+
+type Answers = Vec<(bool, bool, i64, String, FactVersion)>;
+
+fn answers(declared: Declared) -> TestResult<Answers> {
+    let definitions = declared.definitions();
+    let artifacts: Vec<ArtifactEnvelope> = from_value(json!(definitions))?;
+    let model = model(&definitions, json!([]))?;
+    let canonical = RuntimeValue::from_json(json!(definitions))?.canonical_json()?;
+    let input = install_input(
+        String::from_utf8(canonical)?,
+        "one-rule".to_owned(),
+        json!({}),
+        1,
+    );
+    let mut store = HostStore::open_in_memory(model.clone())?;
+    store.install_definitions(model, input, Some(0), SCOPE)?;
+    let mut cases = Vec::new();
+    for confidential in [false, true] {
+        for cleared in [false, true] {
+            for count in [LIMIT, LIMIT.saturating_add(1)] {
+                let bin = format!("bin-{}", cases.len());
+                cases.push((bin, confidential, cleared, count));
+            }
+        }
+    }
+    let rows = cases.iter().map(|(bin, ..)| {
+        let held = [("on_hand", 1_i64), ("limit", LIMIT)];
+        let values = held.map(|(field, value)| (field.to_owned(), RuntimeValue::from(value)));
+        put_row(BIN, bin.as_str(), BTreeMap::from(values))
+    });
+    store.commit(&writes_batch(SCOPE, 2, rows.collect()))?;
+    let mut cell: Cell = SqliteCell::new(store, SCOPE, |_| JsonObject::new())?;
+    cell.advance_to(LogicalTime::from_millis(NOW_MS));
+    let model = cell.owner().model().clone();
+    let catalog = model.action_catalog();
+    let mut answers = Answers::new();
+    for (bin, confidential, cleared, count) in cases {
+        let (action, access) = setting_the_count(confidential)?;
+        let mut artifacts = artifacts.clone();
+        artifacts.push(access);
+        let policy = V2Policy::from_artifacts(&artifacts)?;
+        let caller = Allow {
+            policy: &policy,
+            cleared,
+        };
+        let answer = pick(
+            &mut cell,
+            &catalog,
+            (&action, &caller),
+            (bin.as_str(), count),
+        )?;
+        let answer = told(answer, &declared.law());
+        let version = cell.load(&FactKey::new(BIN, bin))?.version;
+        answers.push((confidential, cleared, count, answer, version));
+    }
+    Ok(answers)
+}
+
+#[test]
+fn an_action_answers_the_same_wherever_its_rule_is_declared() -> TestResult {
+    let mut first: Option<Answers> = None;
+    for declared in DECLARED {
+        let answers = answers(declared)?;
+        for (confidential, cleared, count, answer, version) in &answers {
+            let saved = *count <= LIMIT && (*cleared || *confidential);
+            let expected = FactVersion(if saved { 2 } else { 1 });
+            assert_eq!(*version, expected, "{declared:?} {answers:?}");
+            let told = if saved || (*confidential && !*cleared) {
+                "saved "
+            } else if *cleared {
+                "the rule"
+            } else {
+                "ifc.v2.uncleared"
+            };
+            assert!(answer.starts_with(told), "{declared:?} {answers:?}");
+        }
+        let first = first.get_or_insert_with(|| answers.clone());
+        assert_eq!(answers, *first, "{declared:?}");
+    }
     Ok(())
 }

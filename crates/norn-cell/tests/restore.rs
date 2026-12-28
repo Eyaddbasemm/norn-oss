@@ -322,16 +322,38 @@ fn reserve_law((owner, id): (&str, &str), floor: &serde_json::Value) -> serde_js
 #[test]
 fn restore_replays_a_retained_install_over_rows_a_live_install_refuses()
 -> Result<(), Box<dyn std::error::Error>> {
+    let reserve = |owner: &str| json!([reserve_law((owner, "keeps_a_reserve"), &five())]);
+    let none = json!([]);
+    let (shared, own) = (reserve("restore.Stocked"), reserve("restore.Shelf"));
+    for (laws, law) in [
+        ((&shared, &none, &none), "restore.stocked.keeps_a_reserve"),
+        ((&none, &own, &none), "restore.shelf.keeps_a_reserve"),
+    ] {
+        for kind in KINDS {
+            check_retained_install(laws, law, kind)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_retained_install(
+    laws: (&serde_json::Value, &serde_json::Value, &serde_json::Value),
+    law: &str,
+    kind: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let scope = "org_demo/dev";
-    let law = json!([reserve_law(("restore.Stocked", "keeps_a_reserve"), &five())]);
     let (first, first_input) = shelf_definitions((&json!([]), &json!([]), &json!([])), 1)?;
-    let (second, second_input) = shelf_definitions((&law, &json!([]), &json!([])), 3)?;
-    let mut store = HostStore::open_in_memory(first.clone())?;
+    let (second, second_input) = shelf_definitions(laws, 3)?;
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source.sqlite");
+    let mut store = HostStore::open(&source, first.clone(), StoreOptions::default())?;
     store.bind("scope", scope)?;
     store.install_definitions(first, first_input, Some(0), scope)?;
-    let on_hand = BTreeMap::from([("on_hand".to_owned(), Value::from(4_i64))]);
-    let row = put_row("restore.Shelf", "low", on_hand);
-    store.commit(&writes_batch(scope, 2, vec![row]))?;
+    let row = |id: &str, on_hand: i64| {
+        let values = BTreeMap::from([("on_hand".to_owned(), Value::from(on_hand))]);
+        put_row(kind, id, values)
+    };
+    store.commit(&writes_batch(scope, 2, vec![row("low", 4)]))?;
     let live = store.install_definitions(second.clone(), second_input.clone(), Some(1), scope);
     let Err(CellError::DefinitionLawRefused {
         findings,
@@ -342,39 +364,61 @@ fn restore_replays_a_retained_install_over_rows_a_live_install_refuses()
     };
     let named: Vec<_> = findings
         .iter()
-        .map(|finding| (finding.id.as_str(), finding.law.as_deref()))
+        .map(|finding| {
+            let found = (finding.object_type.as_str(), finding.id.as_str());
+            (found, finding.law.as_deref())
+        })
         .collect();
-    assert_eq!(named, [("low", Some("restore.stocked.keeps_a_reserve"))]);
+    assert_eq!(named, [((kind, "low"), Some(law))]);
     with_earlier_install_checks(|| {
         store.install_definitions(second.clone(), second_input, Some(1), scope)
     })?;
+    drop(store);
+    let mut store = HostStore::open(&source, second.clone(), StoreOptions::default())?;
+    store.commit(&writes_batch(scope, 4, vec![row("full", 5)]))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        let dir = tempfile::tempdir()?;
+    let targets = ["from-export", "from-cell"].map(|name| dir.path().join(name));
+    let [from_export, from_cell] = &targets;
+    let exported = runtime.block_on(async {
         let mut exporter = Exporter::local(&dir.path().join("export"))?;
         export_all(&store, &mut exporter).await;
-        let target = dir.path().join("restored.sqlite");
-        let report = super::common::restore_with_source_identity(
+        super::common::restore_with_source_identity(
             &mut exporter,
-            &target,
+            from_export,
             second.clone(),
             scope,
         )
-        .await?;
-        assert_eq!(report.ledger_head, store.read().verify_ledger()?);
-        let restored = HostStore::open(&target, second, StoreOptions::default())?;
+        .await
+    })?;
+    let head = store.read().verify_ledger()?;
+    let installed = store.read().installed_definitions(None)?;
+    drop(store);
+    let copied = HostStore::restore_proven_prefix_sync(
+        &source,
+        from_cell,
+        &dir.path().join("staging"),
+        None,
+        StoreOptions::default(),
+        None,
+    )?;
+    assert_eq!(exported.ledger_head, head);
+    assert_eq!(copied.report.ledger_head, head);
+    for target in &targets {
+        let restored = HostStore::open(target, second.clone(), StoreOptions::default())?;
         let active = restored.read().installed_definitions(None)?;
         assert_eq!(active.as_ref().map(|set| set.version), Some(2));
-        assert_eq!(active, store.read().installed_definitions(None)?);
-        let kept = restored
-            .read()
-            .object_at_version("main", "restore.Shelf", "low", 1)?
-            .ok_or("the stored row is restored")?;
-        assert_eq!(kept.values.get("on_hand"), Some(&Value::from(4_i64)));
-        Ok(())
-    })
+        assert_eq!(active, installed);
+        for (id, on_hand) in [("low", 4_i64), ("full", 5)] {
+            let kept = restored
+                .read()
+                .object_at_version("main", kind, id, 1)?
+                .ok_or("the stored row is restored")?;
+            assert_eq!(kept.values.get("on_hand"), Some(&Value::from(on_hand)));
+        }
+    }
+    Ok(())
 }
 
 const STOCKS: &[Option<i64>] = &[None, Some(4), Some(5)];
