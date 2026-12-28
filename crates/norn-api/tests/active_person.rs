@@ -11,10 +11,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hegel::generators as gs;
+use norn_api::authz::ReadCapability;
 use norn_api::cell_restore::{ExportSights, backup_cell, restore_cell, restore_export};
 use norn_api::live::{CHANGES_PROTOCOL, LiveReads, LiveSession, Outgoing};
 use norn_api::object_query::ObjectQueryParams;
-use norn_api::object_routes::{ObjectAccess, ReadCapability, get_object_query, get_queried_object};
+use norn_api::object_routes::{ObjectAccess, get_object_query, get_queried_object};
 use norn_api::policy::{LocalActor, PolicyObjectAccess, with_actor};
 use norn_api::refusal::Refusal;
 use norn_api::route_table::{ROUTE_TABLE, is_public_health};
