@@ -453,6 +453,40 @@ fn field_of(place: &MarkedPlace) -> &str {
     place.property.as_deref().unwrap_or("the whole record")
 }
 
+const MOST_RANGES_TOLD: usize = 20;
+
+fn version_ranges(versions: &BTreeSet<u64>) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for version in versions {
+        match ranges.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(*version) => *last = *version,
+            _ => ranges.push((*version, *version)),
+        }
+    }
+    ranges
+}
+
+fn told_versions(versions: &BTreeSet<u64>) -> Vec<String> {
+    let ranges = version_ranges(versions);
+    let mut told: Vec<String> = ranges
+        .iter()
+        .take(MOST_RANGES_TOLD)
+        .map(|(first, last)| {
+            if first == last {
+                format!("definitions version {first}")
+            } else {
+                format!("definitions versions {first} to {last}")
+            }
+        })
+        .collect();
+    if let Some((next, _)) = ranges.get(MOST_RANGES_TOLD) {
+        let more = versions.range(*next..).count();
+        let versions = if more == 1 { "version" } else { "versions" };
+        told.push(format!("{more} more definitions {versions}"));
+    }
+    told
+}
+
 fn copy_advice(copied: &norn_cell::CopiedMarkings) -> Vec<RefusalDiagnostic> {
     let mut types: BTreeMap<&str, ReachedType<'_>> = BTreeMap::new();
     let mut named = BTreeSet::new();
@@ -470,8 +504,7 @@ fn copy_advice(copied: &norn_cell::CopiedMarkings) -> Vec<RefusalDiagnostic> {
         let markings = reached.allowed.entry(field_of(&found.to)).or_default();
         markings.insert(found.marking.as_str());
     }
-    let versions = copied.unread_versions.iter();
-    let versions = versions.map(|version| format!("definitions version {version}"));
+    let versions = told_versions(&copied.unread_versions);
     let origin = copied
         .unread_origin
         .then(|| "the definitions the cell was created with".to_owned());
@@ -488,7 +521,7 @@ fn copy_advice(copied: &norn_cell::CopiedMarkings) -> Vec<RefusalDiagnostic> {
         .collect();
     if !told.is_empty() {
         told.push(
-            "the list of fields that may hold or tell something about the values this marks comes from the actions installed now and earlier. It names fields only. It leaves out conditions that only decided whether an action could run, and copies that a person typed, unless a rule compared them with a saved value, and copies that a connector made or that were written without an action"
+            "the list of fields that may hold or tell something about the values this marks comes from the actions installed now and earlier. It names fields only. It leaves out fields that a rule only read, conditions that only decided whether an action could run, and copies that a person typed, unless a rule compared them with a saved value, and copies that a connector made or that were written without an action"
                 .to_owned(),
         );
     }
@@ -1135,6 +1168,32 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    #[test]
+    fn version_ranges_hold_each_version_once() {
+        use super::{MOST_RANGES_TOLD, told_versions, version_ranges};
+        use std::collections::BTreeSet;
+        for chosen in 0_u32..256 {
+            let versions: BTreeSet<u64> = (0_u32..8)
+                .filter(|version| chosen.wrapping_shr(*version) & 1 == 1)
+                .map(u64::from)
+                .collect();
+            let ranges = version_ranges(&versions);
+            let held = ranges.iter().flat_map(|(first, last)| *first..=*last);
+            assert!(held.eq(versions.iter().copied()), "{ranges:?}");
+            let apart = ranges
+                .windows(2)
+                .all(|pair| pair[0].1.saturating_add(1) < pair[1].0);
+            assert!(apart, "{ranges:?}");
+            assert_eq!(told_versions(&versions).len(), ranges.len());
+        }
+        let most = MOST_RANGES_TOLD.saturating_add(3);
+        let scattered: BTreeSet<u64> = (0..).step_by(2).take(most).collect();
+        let told = told_versions(&scattered);
+        let (last, shown) = told.split_last().expect("versions were told");
+        assert_eq!(shown.len(), MOST_RANGES_TOLD);
+        assert_eq!(last, "3 more definitions versions");
     }
 
     #[test]
