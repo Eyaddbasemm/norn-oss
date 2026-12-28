@@ -22,7 +22,7 @@ use crate::{
 };
 
 const STATES: &[&str] = &["s0", "s1", "s2", "s3"];
-const GEN_CASES: u64 = 512;
+const GEN_CASES: u64 = 2_000;
 const MAX_DEPTH: usize = 6;
 const MAX_STATES: usize = 64;
 
