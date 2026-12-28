@@ -500,23 +500,27 @@ impl Kept {
     }
 
     fn rows(self, ended: &[Held]) -> Result<Vec<FactWriteRow>, Failure> {
-        let mut rows = vec![keeper("kept")];
-        for (at, held) in ended.iter().enumerate() {
-            rows.push(held.row(&format!("m{at}"), "user:reader")?);
-        }
-        if self.current != Current::Nothing {
-            let mut row = Held::ACTIVE.row(self.key(), "user:reader")?;
+        let row = |held: Held, key: &str, narrower: bool| {
+            let mut row = held.row(key, "user:reader")?;
             if let FactWriteRow::Put {
                 object_type,
                 values,
                 ..
             } = &mut row
-                && self.current == Current::SetAside
+                && narrower
             {
                 "sample.Scan".clone_into(object_type);
                 let _none = values.insert("graph".to_owned(), "one".into());
             }
-            rows.push(row);
+            Ok::<_, Failure>(row)
+        };
+        let mut rows = vec![keeper("kept")];
+        for (at, held) in ended.iter().enumerate() {
+            rows.push(row(*held, &format!("m{at}"), at % 2 == 1)?);
+        }
+        if self.current != Current::Nothing {
+            let narrower = self.current == Current::SetAside;
+            rows.push(row(Held::ACTIVE, self.key(), narrower)?);
         }
         Ok(rows)
     }
@@ -555,45 +559,35 @@ impl Kept {
     }
 }
 
-#[hegel::test(crate::hegel_cases(16))]
-fn ended_records_change_neither_the_answer_nor_the_number_of_queries(tc: hegel::TestCase) {
-    let kept = Kept {
-        split: tc.draw(gs::booleans()),
-        current: tc.draw(gs::sampled_from(vec![
-            Current::Nothing,
-            Current::InForce,
-            Current::SetAside,
-            Current::Damaged,
-        ])),
-        first: tc.draw(gs::booleans()),
-    };
-    let ended: Vec<Held> = Held::every()
-        .into_iter()
-        .filter(|held| !held.counts())
-        .collect();
-    let records = || -> Vec<Held> {
-        let count = tc.draw(crate::ints(1_usize, 24));
-        (0..count)
-            .map(|_| tc.draw(gs::sampled_from(ended.clone())))
-            .collect()
-    };
-    let (some, others) = (records(), records());
-    let told = |ended: &[Held]| kept.told(ended).map_err(|error| error.to_string());
-    let answer = match kept.current {
-        Current::InForce => (200, Value::Null),
-        Current::Damaged if kept.split => (500, json!("host.error")),
-        Current::Nothing | Current::SetAside | Current::Damaged => {
-            (403, json!("authz.no_active_access"))
+#[test]
+fn ended_records_change_neither_the_answer_nor_the_number_of_queries() -> Result<(), Failure> {
+    let mut ended = Held::every();
+    ended.retain(|held| !held.counts());
+    let closed = (403, json!("authz.no_active_access"));
+    let situations = [
+        (Current::Nothing, closed.clone(), closed.clone()),
+        (Current::InForce, (200, Value::Null), (200, Value::Null)),
+        (Current::SetAside, closed.clone(), closed.clone()),
+        (Current::Damaged, closed, (500, json!("host.error"))),
+    ];
+    for (current, together, apart) in situations {
+        for (split, answer) in [(false, &together), (true, &apart)] {
+            for first in [false, true] {
+                let kept = Kept {
+                    split,
+                    current,
+                    first,
+                };
+                let alone = kept.told(&[])?;
+                assert_eq!(&alone.0, answer, "{kept:?}");
+                for count in [1, ended.len()] {
+                    let some = ended.get(..count).ok_or("too few records")?;
+                    assert_eq!(kept.told(some)?, alone, "{kept:?} {count}");
+                }
+            }
         }
-    };
-    let alone = told(&[]);
-    assert_eq!(
-        alone.as_ref().map(|(told, _)| told),
-        Ok(&answer),
-        "{kept:?}"
-    );
-    assert_eq!(told(&some), alone, "{kept:?} {some:?}");
-    assert_eq!(told(&others), alone, "{kept:?} {others:?}");
+    }
+    Ok(())
 }
 
 struct EndedDuring {
