@@ -481,6 +481,8 @@ describe("SelectionCorrectness", () => {
               "norn-ir v0.1.0 (/repo/crates/norn-ir)|counters",
               "norn-checker v0.1.0 (/repo/crates/norn-checker)|",
               "norn-cell v0.1.0 (/repo/crates/norn-cell)|native,extra",
+              "norn-pipe v0.1.0 (/tmp/pipe|path/a|b/crates/norn-pipe)|alpha,beta",
+              "norn-pipe-empty v0.1.0 (/tmp/pipe|path/crates/norn-pipe-empty)|",
               "",
             ].join("\n"),
           )
@@ -489,6 +491,8 @@ describe("SelectionCorrectness", () => {
           assert.deepEqual(parsed.get("norn-cli"), ["default"])
           assert.deepEqual(parsed.get("norn-ir"), ["counters"])
           assert.deepEqual(parsed.get("norn-checker"), [])
+          assert.deepEqual(parsed.get("norn-pipe"), ["alpha", "beta"])
+          assert.deepEqual(parsed.get("norn-pipe-empty"), [])
 
           for (const bad of ["norn-api v0.1.0 without-pipe", "|only-features", "   |missing-pkg"]) {
             const badRes = yield* Effect.result(parseCargoTreeFeatures(bad))
@@ -567,24 +571,64 @@ describe("SelectionCorrectness", () => {
           assert.equal(badFlag.failure.exitCode, 2)
 
           const seenIncludeDev: boolean[] = []
-          const cliDevCode = yield* runAffected(["cargo-args"], {
-            root,
-            env: { NORN_CI_CRATES: "norn-ir" },
-            resolveFeatures: (_r, includeDev) => {
-              seenIncludeDev.push(includeDev)
-              return Effect.succeed(includeDev ? devMap : noDevMap)
-            },
-          })
-          assert.equal(cliDevCode, 0)
-          const cliNoDevCode = yield* runAffected(["cargo-args", "--no-dev"], {
-            root,
-            env: { NORN_CI_CRATES: "norn-ir" },
-            resolveFeatures: (_r, includeDev) => {
-              seenIncludeDev.push(includeDev)
-              return Effect.succeed(includeDev ? devMap : noDevMap)
-            },
-          })
-          assert.equal(cliNoDevCode, 0)
+          const captureStdout = <A, E>(eff: Effect.Effect<A, E>) =>
+            Effect.gen(function* () {
+              let out = ""
+              const origWrite = process.stdout.write.bind(process.stdout)
+              process.stdout.write = ((chunk: string | Uint8Array) => {
+                out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8")
+                return true
+              }) as typeof process.stdout.write
+              const value = yield* Effect.ensuring(
+                eff,
+                Effect.sync(() => {
+                  process.stdout.write = origWrite
+                }),
+              )
+              return { value, stdout: out }
+            })
+          const cliDev = yield* captureStdout(
+            runAffected(["cargo-args"], {
+              root,
+              env: { NORN_CI_CRATES: "norn-ir" },
+              resolveFeatures: (_r, includeDev) => {
+                seenIncludeDev.push(includeDev)
+                return Effect.succeed(includeDev ? devMap : noDevMap)
+              },
+            }),
+          )
+          assert.equal(cliDev.value, 0)
+          assert.deepEqual(cliDev.stdout.trim().split("\n"), [
+            "--workspace",
+            "--exclude",
+            "norn-api",
+            "--exclude",
+            "norn-cell",
+            "--exclude",
+            "norn-cli",
+            "--features",
+            "norn-ir/counters",
+          ])
+          const cliNoDev = yield* captureStdout(
+            runAffected(["cargo-args", "--no-dev"], {
+              root,
+              env: { NORN_CI_CRATES: "norn-ir" },
+              resolveFeatures: (_r, includeDev) => {
+                seenIncludeDev.push(includeDev)
+                return Effect.succeed(includeDev ? devMap : noDevMap)
+              },
+            }),
+          )
+          assert.equal(cliNoDev.value, 0)
+          assert.deepEqual(cliNoDev.stdout.trim().split("\n"), [
+            "--workspace",
+            "--exclude",
+            "norn-api",
+            "--exclude",
+            "norn-cell",
+            "--exclude",
+            "norn-cli",
+          ])
           assert.deepEqual(seenIncludeDev, [true, false])
 
           const expectedParityMap = new Map<string, readonly string[]>([

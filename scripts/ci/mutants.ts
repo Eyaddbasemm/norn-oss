@@ -3,9 +3,11 @@ import { appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readdirSy
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { VERUS_VERSION } from "./local-fast-loop.ts"
+import { buildTestCodeExcludeRegexes } from "./lib/rust-cfg-test.ts"
 import {
   type AppError,
   Effect,
+  Result,
   ScriptError,
   currentEnv,
   currentProcess,
@@ -24,6 +26,8 @@ export const DEFAULT_TIMEOUT_MULTIPLIER = 3
 export const DEFAULT_MINIMUM_TEST_TIMEOUT_SECONDS = 20
 export const DEFAULT_BUILD_TIMEOUT_SECONDS = 600
 export const DEFAULT_DEADLINE_MINUTES = 68
+export const DEFAULT_LIST_TIMEOUT_SECONDS = 120
+export const DEFAULT_VERIFY_DEADLINE_MINUTES = 10
 export const NEXTEST_TEST_RUN_FAILED_CODE = 100
 export const CARGO_COMPILE_FAILED_CODE = 101
 export const LET_CHAIN_OR_ERROR_MESSAGE = "`||` operators are not supported in let chain conditions"
@@ -64,6 +68,7 @@ export const PUBLIC_SLICE_ERROR_CODES = [
   "zero_caught",
   "slice_exited_nonzero",
   "count_invariant_failed",
+  "subprocess_cleanup_failed",
 ] as const
 export type PublicSliceErrorCode = (typeof PUBLIC_SLICE_ERROR_CODES)[number]
 const PUBLIC_SLICE_ERROR_CODE_SET: ReadonlySet<string> = new Set(PUBLIC_SLICE_ERROR_CODES)
@@ -942,6 +947,22 @@ export interface TargetCoverageSummary {
   readonly ok: boolean
 }
 
+export interface RunBucketResult {
+  readonly bucket: number
+  readonly shardIndices: readonly number[]
+  readonly shardsPresent: readonly number[]
+  readonly assignedTotal: number
+  readonly checkedTotal: number
+  readonly caught: number
+  readonly missed: number
+  readonly timeout: number
+  readonly unviable: number
+  readonly infraErrors: number
+  readonly untested: number
+  readonly fullyTested: boolean
+  readonly passed: boolean
+}
+
 export interface RunCoverageManifest {
   readonly schemaVersion: typeof PUBLIC_MANIFEST_SCHEMA_VERSION
   readonly expectedCommitSha: string | null
@@ -954,6 +975,7 @@ export interface RunCoverageManifest {
   readonly commitShas: readonly string[]
   readonly generatedAt: string
   readonly totalRawFileMutants: number
+  readonly totalExcludedTestCodeMutants: number
   readonly totalEquivalentMutants: number
   readonly totalEquivalentVerified: number
   readonly totalDiscovered: number
@@ -971,6 +993,7 @@ export interface RunCoverageManifest {
   readonly shardsPresent: readonly string[]
   readonly shardsDeferred: readonly string[]
   readonly historyStatus: HistoryStatus
+  readonly bucketResults?: readonly RunBucketResult[]
   readonly bucketCoverage: readonly BucketCoverageStatus[]
   readonly equivalentSummary: EquivalentMutantSummary
   readonly targets: readonly TargetCoverageSummary[]
@@ -1050,14 +1073,24 @@ export function uniqueMutatedFiles(
 export function filterTargetMutants(
   rawFileMutants: readonly string[],
   target: Pick<MutantTargetSpec, "examineRegex" | "excludeRegexes">,
+  extraExcludeRegexes: readonly string[] = [],
 ): readonly string[] {
   const examine = target.examineRegex ? new RegExp(target.examineRegex) : null
-  const excludes = target.excludeRegexes.map(pattern => new RegExp(pattern))
+  const excludes = [...target.excludeRegexes, ...extraExcludeRegexes].map(pattern => new RegExp(pattern))
   return rawFileMutants.filter(name => {
     if (examine && !examine.test(name)) return false
     if (excludes.some(regex => regex.test(name))) return false
     return true
   })
+}
+
+export function filterTestCodeMutants(
+  rawFileMutants: readonly string[],
+  testCodeExcludeRegexes: readonly string[],
+): readonly string[] {
+  if (testCodeExcludeRegexes.length === 0) return []
+  const excludes = testCodeExcludeRegexes.map(pattern => new RegExp(pattern))
+  return rawFileMutants.filter(name => excludes.some(regex => regex.test(name)))
 }
 
 export function deriveTestTimeoutSeconds(
@@ -1624,6 +1657,7 @@ export function buildRawFileListArgs(pkg: string, file: string): readonly [strin
 export function buildListMutantsArgs(
   target: MutantTargetSpec,
   slice?: ShardSliceRef,
+  extraExcludeRegexes: readonly string[] = [],
 ): readonly [string, ...string[]] {
   const args: [string, ...string[]] = [
     "cargo",
@@ -1639,7 +1673,7 @@ export function buildListMutantsArgs(
   if (target.examineRegex) {
     args.push("--re", target.examineRegex)
   }
-  for (const exclude of target.excludeRegexes) {
+  for (const exclude of [...target.excludeRegexes, ...extraExcludeRegexes]) {
     args.push("--exclude-re", exclude)
   }
   if (slice && slice.shardCount > 1) {
@@ -1709,6 +1743,7 @@ export function buildRunMutantsArgs(
   outputDir: string,
   derivedTestTimeoutSeconds: number,
   configPath: string,
+  extraExcludeRegexes: readonly string[] = [],
 ): readonly [string, ...string[]] {
   const args: [string, ...string[]] = [
     "cargo",
@@ -1743,7 +1778,7 @@ export function buildRunMutantsArgs(
   if (target.examineRegex) {
     args.push("--re", target.examineRegex)
   }
-  for (const exclude of target.excludeRegexes) {
+  for (const exclude of [...target.excludeRegexes, ...extraExcludeRegexes]) {
     args.push("--exclude-re", exclude)
   }
   if (slice.shardCount > 1) {
@@ -2691,11 +2726,19 @@ interface SpawnOutcome {
   readonly exitCode: number
   readonly durationSeconds: number
   readonly timedOut: boolean
+  readonly cleanupFailed: boolean
 }
 
-interface CapturedSpawnOutcome extends SpawnOutcome {
+export interface CapturedSpawnOutcome extends SpawnOutcome {
   readonly stdout: string
   readonly stderr: string
+}
+
+export interface DeadlineSubprocessLike {
+  readonly stdout: ReadableStream<Uint8Array> | null
+  readonly stderr: ReadableStream<Uint8Array> | null
+  readonly exited: Promise<number>
+  readonly kill: (signal: NodeJS.Signals) => void
 }
 
 export function runCaptureExact(
@@ -2719,7 +2762,7 @@ export function runCaptureExact(
         proc.exited,
       ])
       const durationSeconds = (performance.now() - start) / 1000
-      return { exitCode, durationSeconds, timedOut: false, stdout, stderr }
+      return { exitCode, durationSeconds, timedOut: false, stdout, stderr, cleanupFailed: false }
     },
     catch: () => new ScriptError({ message: "subprocess execution failed", exitCode: 1 }),
   })
@@ -2735,42 +2778,188 @@ function runCommandToFileWithDeadline(
 ): Effect.Effect<SpawnOutcome, AppError> {
   return Effect.tryPromise({
     try: async () => {
-      const remaining = deadlineMs - Date.now()
-      if (remaining <= 0) {
-        return { exitCode: 124, durationSeconds: 0, timedOut: true }
-      }
       const fd = openSync(logFilePath, append ? "a" : "w", 0o600)
       try {
-        const start = performance.now()
-        const proc = Bun.spawn([...command], {
-          cwd,
-          env,
-          stdin: "ignore",
-          stdout: fd,
-          stderr: fd,
-        })
-        let timedOut = false
-        const timer = setTimeout(() => {
-          timedOut = true
-          proc.kill("SIGTERM")
-          setTimeout(() => {
-            try {
-              proc.kill("SIGKILL")
-            } catch {
-              return
+        const result = await runSubprocessWithDeadline(
+          () => {
+            const proc = Bun.spawn([...command], {
+              cwd,
+              env,
+              stdin: "ignore",
+              stdout: fd,
+              stderr: fd,
+            })
+            return {
+              stdout: null,
+              stderr: null,
+              exited: proc.exited,
+              kill: sig => proc.kill(sig),
             }
-          }, 10_000).unref()
-        }, remaining)
-        const exitCode = await proc.exited
-        clearTimeout(timer)
-        const durationSeconds = (performance.now() - start) / 1000
-        return { exitCode, durationSeconds, timedOut }
+          },
+          deadlineMs,
+          { termGraceMs: 10_000, killConfirmMs: 2_000 },
+        )
+        return {
+          exitCode: result.exitCode,
+          durationSeconds: result.durationSeconds,
+          timedOut: result.timedOut,
+          cleanupFailed: result.cleanupFailed,
+        }
       } finally {
         closeSync(fd)
       }
     },
     catch: () => new ScriptError({ message: "subprocess execution failed", exitCode: 1 }),
   })
+}
+
+function createCancellableStreamReader(stream: ReadableStream<Uint8Array> | null): {
+  readonly promise: Promise<string>
+  readonly cancel: () => Promise<void>
+} {
+  if (!stream) {
+    return { promise: Promise.resolve(""), cancel: async () => undefined }
+  }
+  const reader = stream.getReader()
+  let cancelled = false
+  const chunks: Uint8Array[] = []
+  const promise = (async () => {
+    try {
+      while (!cancelled) {
+        const next = await reader.read()
+        if (next.done) break
+        if (next.value) chunks.push(next.value)
+      }
+      return cancelled ? "" : Buffer.concat(chunks).toString("utf8")
+    } catch {
+      return ""
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {
+        void 0
+      }
+    }
+  })()
+  const cancel = async () => {
+    cancelled = true
+    try {
+      await reader.cancel()
+    } catch {
+      void 0
+    }
+  }
+  return { promise, cancel }
+}
+
+export async function runSubprocessWithDeadline(
+  spawnProc: () => DeadlineSubprocessLike,
+  deadlineMs: number,
+  options?: { readonly termGraceMs?: number; readonly killConfirmMs?: number },
+): Promise<CapturedSpawnOutcome> {
+  const remaining = deadlineMs - Date.now()
+  if (remaining <= 0) {
+    return { exitCode: 124, durationSeconds: 0, timedOut: true, stdout: "", stderr: "", cleanupFailed: false }
+  }
+  const termGraceMs = options?.termGraceMs ?? 500
+  const killConfirmMs = options?.killConfirmMs ?? 2_000
+  const start = performance.now()
+  const proc = spawnProc()
+  const stdoutReader = createCancellableStreamReader(proc.stdout)
+  const stderrReader = createCancellableStreamReader(proc.stderr)
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+  const deadlinePromise = new Promise<{ readonly kind: "timeout" }>(resolve => {
+    deadlineTimer = setTimeout(() => {
+      resolve({ kind: "timeout" })
+    }, remaining)
+  })
+  let exited = false
+  const exitPromise = proc.exited.then(code => {
+    exited = true
+    return code
+  })
+  const completedPromise = Promise.all([exitPromise, stdoutReader.promise, stderrReader.promise]).then(
+    ([exitCode, stdout, stderr]) => ({ kind: "done" as const, exitCode, stdout, stderr }),
+  )
+  const outcome = await Promise.race([completedPromise, deadlinePromise])
+  if (deadlineTimer) clearTimeout(deadlineTimer)
+  if (outcome.kind === "timeout") {
+    let cancelSettled = false
+    const cancelPromise = Promise.all([stdoutReader.cancel(), stderrReader.cancel()]).then(
+      () => {
+        cancelSettled = true
+        return true
+      },
+      () => {
+        cancelSettled = true
+        return true
+      },
+    )
+    const waitForExit = async (ms: number): Promise<boolean> => {
+      if (exited) return true
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const settled = await Promise.race([
+        exitPromise.then(
+          () => true,
+          () => true,
+        ),
+        new Promise<boolean>(resolve => {
+          timer = setTimeout(() => resolve(false), ms)
+          timer.unref()
+        }),
+      ])
+      if (timer) clearTimeout(timer)
+      return exited || settled
+    }
+    if (!exited) {
+      try {
+        proc.kill("SIGTERM")
+      } catch {
+        void 0
+      }
+      await waitForExit(termGraceMs)
+    }
+    let cleanupFailed = false
+    if (!exited) {
+      let killThrew = false
+      try {
+        proc.kill("SIGKILL")
+      } catch {
+        killThrew = true
+      }
+      const confirmed = await waitForExit(killConfirmMs)
+      if (!confirmed) {
+        cleanupFailed = true
+      } else if (killThrew && !exited) {
+        cleanupFailed = true
+      }
+    }
+    if (!cancelSettled) {
+      let cancelTimer: ReturnType<typeof setTimeout> | undefined
+      const cancelBounded = await Promise.race([
+        cancelPromise,
+        new Promise<boolean>(resolve => {
+          cancelTimer = setTimeout(() => resolve(false), Math.min(250, killConfirmMs))
+          cancelTimer.unref()
+        }),
+      ])
+      if (cancelTimer) clearTimeout(cancelTimer)
+      if (!cancelBounded && !cancelSettled) {
+        cleanupFailed = true
+      }
+    }
+    const durationSeconds = (performance.now() - start) / 1000
+    return { exitCode: 124, durationSeconds, timedOut: true, stdout: "", stderr: "", cleanupFailed }
+  }
+  const durationSeconds = (performance.now() - start) / 1000
+  return {
+    exitCode: outcome.exitCode,
+    durationSeconds,
+    timedOut: false,
+    stdout: outcome.stdout,
+    stderr: outcome.stderr,
+    cleanupFailed: false,
+  }
 }
 
 function runCaptureWithDeadline(
@@ -2780,40 +2969,18 @@ function runCaptureWithDeadline(
   deadlineMs: number,
 ): Effect.Effect<CapturedSpawnOutcome, AppError> {
   return Effect.tryPromise({
-    try: async () => {
-      const remaining = deadlineMs - Date.now()
-      if (remaining <= 0) {
-        return { exitCode: 124, durationSeconds: 0, timedOut: true, stdout: "", stderr: "" }
-      }
-      const start = performance.now()
-      const proc = Bun.spawn([...command], {
-        cwd,
-        env,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-      })
-      let timedOut = false
-      const timer = setTimeout(() => {
-        timedOut = true
-        proc.kill("SIGTERM")
-        setTimeout(() => {
-          try {
-            proc.kill("SIGKILL")
-          } catch {
-            return
-          }
-        }, 5_000).unref()
-      }, remaining)
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ])
-      clearTimeout(timer)
-      const durationSeconds = (performance.now() - start) / 1000
-      return { exitCode, durationSeconds, timedOut, stdout, stderr }
-    },
+    try: () =>
+      runSubprocessWithDeadline(
+        () =>
+          Bun.spawn([...command], {
+            cwd,
+            env,
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
+          }),
+        deadlineMs,
+      ),
     catch: () => new ScriptError({ message: "subprocess execution failed", exitCode: 1 }),
   })
 }
@@ -2931,80 +3098,290 @@ function writeEncryptedShardOutputs(
   })
 }
 
-interface DiscoveredSlicePlan {
+export interface DiscoveredSlicePlan {
   readonly rawEntries: readonly MutantJsonEntry[]
   readonly discoveredIds: readonly string[]
   readonly assignedIds: readonly string[]
+  readonly testCodeExcludeRegexes: readonly string[]
   readonly publicErrorCodes: readonly PublicSliceErrorCode[]
   readonly privateErrors: readonly string[]
+  readonly deadlineExceeded: boolean
 }
 
-function discoverSlicePlan(
+export function discoverTestCodeExcludeRegexes(
+  cwd: string,
+  targets: readonly MutantTargetSpec[],
+): Effect.Effect<Record<string, readonly string[]>, AppError> {
+  return Effect.gen(function* () {
+    const byFile: Record<string, readonly string[]> = {}
+    for (const { file } of uniqueMutatedFiles(targets)) {
+      const sourcePath = join(cwd, file)
+      if (!isRegularFile(sourcePath)) {
+        return yield* Effect.fail(
+          new ScriptError({
+            message: "target Rust source file is missing; cannot derive test-code exclusions",
+            exitCode: 1,
+          }),
+        )
+      }
+      const readRes = yield* Effect.exit(readFileText(sourcePath))
+      if (readRes._tag !== "Success") {
+        return yield* Effect.fail(
+          new ScriptError({
+            message: "failed to read target Rust source file for test-code exclusions",
+            exitCode: 1,
+          }),
+        )
+      }
+      byFile[file] = buildTestCodeExcludeRegexes(file, readRes.value)
+    }
+    return byFile
+  })
+}
+
+function parseNonEmptyMutantEntries(parsed: unknown): readonly MutantJsonEntry[] | null {
+  if (!Array.isArray(parsed) || parsed.length === 0) return null
+  const entries = extractMutantEntries(parsed)
+  if (entries.length !== parsed.length) return null
+  if (entries.some(entry => typeof entry.name !== "string" || entry.name.trim().length === 0)) return null
+  return entries
+}
+
+export function discoverSlicePlan(
   cwd: string,
   env: Record<string, string>,
   sliceRef: ShardSliceRef,
+  deadlineMs: number,
+  listTimeoutSeconds: number = DEFAULT_LIST_TIMEOUT_SECONDS,
 ): Effect.Effect<DiscoveredSlicePlan, AppError> {
   return Effect.gen(function* () {
     const target = targetById(sliceRef.targetId)
     const cargoMutantsEnv = sanitizeCargoMutantsEnv(env)
     const publicErrorCodes: PublicSliceErrorCode[] = []
     const privateErrors: string[] = []
+    let deadlineExceeded = false
+    const perCallMs = Math.max(1, Math.floor(listTimeoutSeconds * 1000))
+    const computeCallDeadline = (): { readonly callDeadline: number; readonly cappedByShard: boolean } => {
+      const perCallDeadline = Date.now() + perCallMs
+      if (deadlineMs <= perCallDeadline) {
+        return { callDeadline: deadlineMs, cappedByShard: true }
+      }
+      return { callDeadline: perCallDeadline, cappedByShard: false }
+    }
+    const recordListTimeout = (label: string, durationSeconds: number, cappedByShard: boolean, cleanupFailed: boolean) => {
+      publicErrorCodes.push("discovery_failed")
+      if (cappedByShard || Date.now() >= deadlineMs) {
+        deadlineExceeded = true
+        publicErrorCodes.push("deadline_exceeded")
+      }
+      if (cleanupFailed) {
+        publicErrorCodes.push("subprocess_cleanup_failed")
+        privateErrors.push(`${target.id}: ${label} subprocess did not terminate after SIGKILL`)
+      }
+      privateErrors.push(`${target.id}: ${label} timed out after ${durationSeconds.toFixed(1)}s`)
+    }
+    const sourcePath = join(cwd, target.file)
+    let testCodeExcludeRegexes: readonly string[] = []
+    if (!isRegularFile(sourcePath)) {
+      publicErrorCodes.push("discovery_failed")
+      privateErrors.push(`${target.id}: target source file missing for test-code exclusion analysis`)
+      return {
+        rawEntries: [],
+        discoveredIds: [],
+        assignedIds: [],
+        testCodeExcludeRegexes: [],
+        publicErrorCodes,
+        privateErrors,
+        deadlineExceeded,
+      }
+    }
+    const sourceRead = yield* Effect.exit(readFileText(sourcePath))
+    if (sourceRead._tag !== "Success") {
+      publicErrorCodes.push("discovery_failed")
+      privateErrors.push(`${target.id}: failed to read target source file for test-code exclusion analysis`)
+      return {
+        rawEntries: [],
+        discoveredIds: [],
+        assignedIds: [],
+        testCodeExcludeRegexes: [],
+        publicErrorCodes,
+        privateErrors,
+        deadlineExceeded,
+      }
+    }
+    testCodeExcludeRegexes = buildTestCodeExcludeRegexes(target.file, sourceRead.value)
     if (target.mode === "verus") {
-      const listRaw = yield* runCaptureExact(buildRawFileListArgs(target.package, target.file), cwd, cargoMutantsEnv)
+      const { callDeadline, cappedByShard } = computeCallDeadline()
+      const listRaw = yield* runCaptureWithDeadline(
+        buildRawFileListArgs(target.package, target.file),
+        cwd,
+        cargoMutantsEnv,
+        callDeadline,
+      )
       let rawEntries: readonly MutantJsonEntry[] = []
       let discoveredIds: readonly string[] = []
-      if (listRaw.exitCode !== 0) {
+      if (listRaw.timedOut) {
+        recordListTimeout("cargo mutants --list --json", listRaw.durationSeconds, cappedByShard, listRaw.cleanupFailed)
+      } else if (listRaw.exitCode !== 0) {
         publicErrorCodes.push("discovery_failed")
         privateErrors.push(`${target.id}: cargo mutants --list --json exited ${listRaw.exitCode}: ${listRaw.stderr.trim()}`)
       } else {
         const parsedRaw = safeParseJson<unknown>(listRaw.stdout)
-        if (parsedRaw === null) {
+        const validRaw = parseNonEmptyMutantEntries(parsedRaw)
+        if (validRaw === null) {
           publicErrorCodes.push("discovery_failed")
-          privateErrors.push(`${target.id}: cargo mutants --list --json produced invalid JSON`)
+          privateErrors.push(`${target.id}: cargo mutants --list --json produced malformed or empty JSON`)
         } else {
-          rawEntries = extractMutantEntries(parsedRaw)
+          rawEntries = validRaw
           discoveredIds = filterTargetMutants(
             rawEntries.map(entry => entry.name!),
             target,
+            testCodeExcludeRegexes,
           )
+          if (discoveredIds.length === 0) {
+            publicErrorCodes.push("discovery_failed")
+            privateErrors.push(`${target.id}: cargo mutants --list --json matched 0 target mutants`)
+          }
         }
       }
       const assignedIds = selectShardIds(discoveredIds, sliceRef.shardIndex, sliceRef.shardCount)
-      return { rawEntries, discoveredIds, assignedIds, publicErrorCodes, privateErrors }
+      return {
+        rawEntries,
+        discoveredIds,
+        assignedIds,
+        testCodeExcludeRegexes,
+        publicErrorCodes,
+        privateErrors,
+        deadlineExceeded,
+      }
     }
 
-    const listAll = yield* runCaptureExact(buildListMutantsArgs(target), cwd, cargoMutantsEnv)
+    const first = computeCallDeadline()
+    const listAll = yield* runCaptureWithDeadline(
+      buildListMutantsArgs(target, undefined, testCodeExcludeRegexes),
+      cwd,
+      cargoMutantsEnv,
+      first.callDeadline,
+    )
     let discoveredIds: readonly string[] = []
-    if (listAll.exitCode !== 0) {
+    if (listAll.timedOut) {
+      recordListTimeout("cargo mutants --list --json", listAll.durationSeconds, first.cappedByShard, listAll.cleanupFailed)
+      return {
+        rawEntries: [],
+        discoveredIds: [],
+        assignedIds: [],
+        testCodeExcludeRegexes,
+        publicErrorCodes,
+        privateErrors,
+        deadlineExceeded,
+      }
+    } else if (listAll.exitCode !== 0) {
       publicErrorCodes.push("discovery_failed")
       privateErrors.push(`${target.id}: cargo mutants --list --json exited ${listAll.exitCode}: ${listAll.stderr.trim()}`)
     } else {
       const parsedAll = safeParseJson<unknown>(listAll.stdout)
-      if (parsedAll === null) {
+      const validAll = parseNonEmptyMutantEntries(parsedAll)
+      if (validAll === null) {
         publicErrorCodes.push("discovery_failed")
-        privateErrors.push(`${target.id}: cargo mutants --list --json produced invalid JSON`)
+        privateErrors.push(`${target.id}: cargo mutants --list --json produced malformed or empty JSON`)
       } else {
-        discoveredIds = extractMutantNames(parsedAll)
+        discoveredIds = validAll.map(entry => entry.name!)
       }
     }
 
     let assignedIds: readonly string[] = selectShardIds(discoveredIds, sliceRef.shardIndex, sliceRef.shardCount)
     if (sliceRef.shardCount > 1 && discoveredIds.length > 0) {
-      const listShard = yield* runCaptureExact(buildListMutantsArgs(target, sliceRef), cwd, cargoMutantsEnv)
-      if (listShard.exitCode !== 0) {
+      const second = computeCallDeadline()
+      const listShard = yield* runCaptureWithDeadline(
+        buildListMutantsArgs(target, sliceRef, testCodeExcludeRegexes),
+        cwd,
+        cargoMutantsEnv,
+        second.callDeadline,
+      )
+      if (listShard.timedOut) {
+        recordListTimeout("sharded --list --json", listShard.durationSeconds, second.cappedByShard, listShard.cleanupFailed)
+      } else if (listShard.exitCode !== 0) {
         publicErrorCodes.push("discovery_failed")
         privateErrors.push(`${target.id}: sharded --list --json exited ${listShard.exitCode}: ${listShard.stderr.trim()}`)
       } else {
         const parsedShard = safeParseJson<unknown>(listShard.stdout)
-        if (parsedShard === null) {
+        const expectedCount = selectShardIds(discoveredIds, sliceRef.shardIndex, sliceRef.shardCount).length
+        const validShard =
+          expectedCount === 0
+            ? Array.isArray(parsedShard) && parsedShard.length === 0
+              ? []
+              : null
+            : parseNonEmptyMutantEntries(parsedShard)
+        if (validShard === null) {
           publicErrorCodes.push("discovery_failed")
-          privateErrors.push(`${target.id}: sharded --list --json produced invalid JSON`)
+          privateErrors.push(`${target.id}: sharded --list --json produced malformed or empty JSON`)
         } else {
-          assignedIds = extractMutantNames(parsedShard)
+          assignedIds = validShard.map(entry => entry.name!)
         }
       }
     }
-    return { rawEntries: [], discoveredIds, assignedIds, publicErrorCodes, privateErrors }
+    return {
+      rawEntries: [],
+      discoveredIds,
+      assignedIds,
+      testCodeExcludeRegexes,
+      publicErrorCodes,
+      privateErrors,
+      deadlineExceeded,
+    }
+  })
+}
+
+export function discoverCanonicalInventory(
+  cwd: string,
+  env: Record<string, string>,
+  targets: readonly MutantTargetSpec[],
+  deadlineMs: number,
+  listTimeoutSeconds: number = DEFAULT_LIST_TIMEOUT_SECONDS,
+): Effect.Effect<Record<string, readonly string[]>, AppError> {
+  return Effect.gen(function* () {
+    const cargoMutantsEnv = sanitizeCargoMutantsEnv(env)
+    const perCallMs = Math.max(1, Math.floor(listTimeoutSeconds * 1000))
+    const rawFileInventory: Record<string, readonly string[]> = {}
+    for (const { package: pkg, file } of uniqueMutatedFiles(targets)) {
+      const callDeadline = Math.min(deadlineMs, Date.now() + perCallMs)
+      const listed = yield* runCaptureWithDeadline(
+        buildRawFileListArgs(pkg, file),
+        cwd,
+        cargoMutantsEnv,
+        callDeadline,
+      )
+      if (listed.timedOut) {
+        return yield* Effect.fail(
+          new ScriptError({
+            message: listed.cleanupFailed
+              ? "canonical mutant inventory listing timed out and subprocess did not terminate after SIGKILL"
+              : "canonical mutant inventory listing timed out",
+            exitCode: 1,
+          }),
+        )
+      }
+      if (listed.exitCode !== 0) {
+        return yield* Effect.fail(
+          new ScriptError({
+            message: `failed to discover canonical mutant inventory (exit ${listed.exitCode})`,
+            exitCode: 1,
+          }),
+        )
+      }
+      const parsedRaw = safeParseJson<unknown>(listed.stdout)
+      const validEntries = parseNonEmptyMutantEntries(parsedRaw)
+      if (validEntries === null) {
+        return yield* Effect.fail(
+          new ScriptError({
+            message: "canonical mutant inventory command returned invalid JSON",
+            exitCode: 1,
+          }),
+        )
+      }
+      rawFileInventory[file] = validEntries.map(entry => entry.name!)
+    }
+    return rawFileInventory
   })
 }
 
@@ -3031,6 +3408,25 @@ function runVerusSlice(
         const extraPublicErrorCodes: PublicSliceErrorCode[] = [...discoveredPlan.publicErrorCodes]
         const extraPrivateErrors = [...discoveredPlan.privateErrors]
         const verusEnv = sanitizeCargoMutantsEnv(env)
+        if (Date.now() >= deadlineMs || discoveredPlan.deadlineExceeded || extraPublicErrorCodes.includes("discovery_failed")) {
+          const hitDeadline = Date.now() >= deadlineMs || discoveredPlan.deadlineExceeded
+          const skipped = makePlannedSlice(target, sliceRef, discoveredIds, assignedIds)
+          const failedSlice: SliceManifest = {
+            ...skipped,
+            baseline: { ...skipped.baseline, summary: hitDeadline ? "DeadlineExceeded" : "Skipped" },
+            deadlineExceeded: hitDeadline,
+            exitCode: hitDeadline ? 124 : 1,
+          }
+          const projected = toPublicSliceManifest(failedSlice, target, extraPublicErrorCodes)
+          return {
+            publicSlice: projected.publicSlice,
+            privateDetails: {
+              slice: { ...failedSlice, errors: [...extraPrivateErrors, ...projected.privateErrors] },
+              privateErrors: [...extraPrivateErrors, ...projected.privateErrors],
+              cargoMutantsLogExcerpt: null,
+            },
+          }
+        }
         const verusBin = resolveVerusBinary(verusEnv)
         if (!verusEnv.VERUS_Z3_PATH && verusEnv.VERUS_ROOT) {
           verusEnv.VERUS_Z3_PATH = join(verusEnv.VERUS_ROOT, "z3")
@@ -3066,6 +3462,10 @@ function runVerusSlice(
             ? baselineSummaries[0]!.verified
             : null
 
+        if (baselineRun.cleanupFailed) {
+          extraPublicErrorCodes.push("subprocess_cleanup_failed")
+          extraPrivateErrors.push(`${target.id}: baseline Verus subprocess did not terminate after SIGKILL`)
+        }
         if (baselineRun.timedOut || baselineVerified === null || baselineVerified <= 0) {
           const failedSlice: SliceManifest = {
             ...makePlannedSlice(target, sliceRef, discoveredIds, assignedIds),
@@ -3150,6 +3550,10 @@ function runVerusSlice(
           )
           const output = `${run.stdout}\n${run.stderr}`
           if (run.timedOut) {
+            if (run.cleanupFailed) {
+              extraPublicErrorCodes.push("subprocess_cleanup_failed")
+              extraPrivateErrors.push(`${target.id}: Verus mutant subprocess did not terminate after SIGKILL`)
+            }
             timeoutIds.push(id)
             if (Date.now() >= deadlineMs) {
               deadlineExceeded = true
@@ -3246,6 +3650,10 @@ function runVerusSlice(
                 errors: summaries[0]!.errors,
               })
             } else {
+              if (run.cleanupFailed) {
+                extraPublicErrorCodes.push("subprocess_cleanup_failed")
+                extraPrivateErrors.push(`${target.id}: Verus equivalence subprocess did not terminate after SIGKILL`)
+              }
               if (run.timedOut && Date.now() >= deadlineMs) deadlineExceeded = true
               failedEquivProofCount += 1
               extraPrivateErrors.push(
@@ -3380,19 +3788,20 @@ function runSlice(
         const cargoMutantsEnv = sanitizeCargoMutantsEnv(env)
         const baselineLogPath = join(privateWorkDir, "baseline.log")
 
-        if (Date.now() >= deadlineMs) {
+        if (Date.now() >= deadlineMs || discoveredPlan.deadlineExceeded || extraPublicErrorCodes.includes("discovery_failed")) {
+          const hitDeadline = Date.now() >= deadlineMs || discoveredPlan.deadlineExceeded
           const skipped = makePlannedSlice(target, sliceRef, discoveredIds, assignedIds)
-          const timedSlice: SliceManifest = {
+          const failedSlice: SliceManifest = {
             ...skipped,
-            baseline: { ...skipped.baseline, summary: "DeadlineExceeded" },
-            deadlineExceeded: true,
-            exitCode: 124,
+            baseline: { ...skipped.baseline, summary: hitDeadline ? "DeadlineExceeded" : "Skipped" },
+            deadlineExceeded: hitDeadline,
+            exitCode: hitDeadline ? 124 : 1,
           }
-          const projected = toPublicSliceManifest(timedSlice, target, extraPublicErrorCodes)
+          const projected = toPublicSliceManifest(failedSlice, target, extraPublicErrorCodes)
           return {
             publicSlice: projected.publicSlice,
             privateDetails: {
-              slice: { ...timedSlice, errors: [...extraPrivateErrors, ...projected.privateErrors] },
+              slice: { ...failedSlice, errors: [...extraPrivateErrors, ...projected.privateErrors] },
               privateErrors: [...extraPrivateErrors, ...projected.privateErrors],
               cargoMutantsLogExcerpt: null,
             },
@@ -3410,6 +3819,10 @@ function runSlice(
           deadlineMs,
           false,
         )
+        if (buildRun.cleanupFailed) {
+          extraPublicErrorCodes.push("subprocess_cleanup_failed")
+          extraPrivateErrors.push(`${target.id}: baseline build subprocess did not terminate after SIGKILL`)
+        }
         if (buildRun.timedOut || buildRun.exitCode !== 0) {
           let baselineExcerpt: string | null = null
           if (isRegularFile(baselineLogPath)) {
@@ -3451,6 +3864,10 @@ function runSlice(
           deadlineMs,
           true,
         )
+        if (testRun.cleanupFailed) {
+          extraPublicErrorCodes.push("subprocess_cleanup_failed")
+          extraPrivateErrors.push(`${target.id}: baseline test subprocess did not terminate after SIGKILL`)
+        }
         if (testRun.timedOut || testRun.exitCode !== 0) {
           let baselineExcerpt: string | null = null
           if (isRegularFile(baselineLogPath)) {
@@ -3527,7 +3944,14 @@ function runSlice(
 
         let dirtyBeforeRestore = false
         const mutantsRun = yield* runCommandToFileWithDeadline(
-          buildRunMutantsArgs(target, sliceRef, privateOutDir, derivedTimeout, configPath),
+          buildRunMutantsArgs(
+            target,
+            sliceRef,
+            privateOutDir,
+            derivedTimeout,
+            configPath,
+            discoveredPlan.testCodeExcludeRegexes,
+          ),
           cwd,
           cargoMutantsEnv,
           privateLogPath,
@@ -3553,6 +3977,10 @@ function runSlice(
           ),
         )
 
+        if (mutantsRun.cleanupFailed) {
+          extraPublicErrorCodes.push("subprocess_cleanup_failed")
+          extraPrivateErrors.push(`${target.id}: cargo mutants subprocess did not terminate after SIGKILL`)
+        }
         const statusResult = yield* runCaptureExact(["git", "status", "--porcelain"], cwd, cargoMutantsEnv)
         const workingTreeCleanAfter =
           !dirtyBeforeRestore && statusResult.exitCode === 0 && statusResult.stdout.trim() === ""
@@ -3687,6 +4115,7 @@ export interface VerifyOptions {
   readonly historyStatus?: HistoryStatus
   readonly priorManifests?: readonly RunCoverageManifest[]
   readonly rawFileInventory?: Readonly<Record<string, readonly string[]>> | null
+  readonly testCodeExcludeRegexesByFile?: Readonly<Record<string, readonly string[]>> | null
   readonly targets?: readonly MutantTargetSpec[]
   readonly shards?: readonly MutantShardSpec[]
   readonly equivalentMutants?: readonly EquivalentMutantSpec[]
@@ -3772,7 +4201,18 @@ export function parsePriorManifest(raw: unknown): RunCoverageManifest | null {
     seenPriorTargets.add(target.targetId)
     if (typeof target.ok !== "boolean") return null
     if (typeof target.fullyTested !== "boolean") return null
-    for (const field of ["discoveredTotal", "assignedTotal", "checkedTotal", "missed", "timeout", "infraErrors", "untested"] as const) {
+    for (const field of [
+      "discoveredTotal",
+      "assignedTotal",
+      "checkedTotal",
+      "caught",
+      "verusKilled",
+      "missed",
+      "timeout",
+      "unviable",
+      "infraErrors",
+      "untested",
+    ] as const) {
       const value = target[field]
       if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return null
     }
@@ -3794,6 +4234,53 @@ export function parsePriorManifest(raw: unknown): RunCoverageManifest | null {
       )
     ) {
       return null
+    }
+  }
+  if (raw.bucketResults !== undefined) {
+    if (!Array.isArray(raw.bucketResults)) return null
+    const seenBuckets = new Set<number>()
+    for (const entry of raw.bucketResults) {
+      if (!isPlainObject(entry)) return null
+      if (
+        typeof entry.bucket !== "number" ||
+        !Number.isInteger(entry.bucket) ||
+        entry.bucket < 0 ||
+        entry.bucket >= raw.rotation.bucketCount ||
+        seenBuckets.has(entry.bucket)
+      ) {
+        return null
+      }
+      seenBuckets.add(entry.bucket)
+      if (
+        !Array.isArray(entry.shardIndices) ||
+        !entry.shardIndices.every(
+          (idx: unknown): idx is number => typeof idx === "number" && Number.isInteger(idx) && idx >= 0,
+        )
+      ) {
+        return null
+      }
+      if (
+        !Array.isArray(entry.shardsPresent) ||
+        !entry.shardsPresent.every(
+          (idx: unknown): idx is number => typeof idx === "number" && Number.isInteger(idx) && idx >= 0,
+        )
+      ) {
+        return null
+      }
+      for (const field of [
+        "assignedTotal",
+        "checkedTotal",
+        "caught",
+        "missed",
+        "timeout",
+        "unviable",
+        "infraErrors",
+        "untested",
+      ] as const) {
+        const value = entry[field]
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return null
+      }
+      if (typeof entry.fullyTested !== "boolean" || typeof entry.passed !== "boolean") return null
     }
   }
   return raw as unknown as RunCoverageManifest
@@ -3826,6 +4313,7 @@ export function extractCompletedBuckets(
     | "generatedAt"
     | "rotation"
     | "targets"
+    | "bucketResults"
   >,
   writeShardCount: number,
   bucketCount: number = WRITE_ROTATION_BUCKETS,
@@ -3873,42 +4361,60 @@ export function extractCompletedBuckets(
     seenTargets.add(target.targetId)
   }
   const writeTarget = manifest.targets.find(target => target.targetId === ROTATED_TARGET_ID)
-  if (!writeTarget || writeTarget.fullyTested !== true) return []
+  if (!writeTarget) return []
   if (
     typeof writeTarget.discoveredTotal !== "number" ||
     !Number.isInteger(writeTarget.discoveredTotal) ||
     writeTarget.discoveredTotal <= 0 ||
     typeof writeTarget.assignedTotal !== "number" ||
     !Number.isInteger(writeTarget.assignedTotal) ||
-    writeTarget.assignedTotal <= 0 ||
+    writeTarget.assignedTotal < 0 ||
     typeof writeTarget.checkedTotal !== "number" ||
     !Number.isInteger(writeTarget.checkedTotal) ||
-    writeTarget.checkedTotal !== writeTarget.assignedTotal ||
+    writeTarget.checkedTotal < 0 ||
+    typeof writeTarget.caught !== "number" ||
+    !Number.isInteger(writeTarget.caught) ||
+    writeTarget.caught < 0 ||
+    typeof writeTarget.verusKilled !== "number" ||
+    !Number.isInteger(writeTarget.verusKilled) ||
+    writeTarget.verusKilled !== 0 ||
+    typeof writeTarget.unviable !== "number" ||
+    !Number.isInteger(writeTarget.unviable) ||
+    writeTarget.unviable < 0 ||
     typeof writeTarget.untested !== "number" ||
     !Number.isInteger(writeTarget.untested) ||
-    writeTarget.untested !== 0 ||
+    writeTarget.untested < 0 ||
     typeof writeTarget.infraErrors !== "number" ||
     !Number.isInteger(writeTarget.infraErrors) ||
-    writeTarget.infraErrors !== 0 ||
+    writeTarget.infraErrors < 0 ||
     typeof writeTarget.timeout !== "number" ||
     !Number.isInteger(writeTarget.timeout) ||
-    writeTarget.timeout !== 0 ||
+    writeTarget.timeout < 0 ||
     typeof writeTarget.missed !== "number" ||
     !Number.isInteger(writeTarget.missed) ||
     writeTarget.missed < 0
   ) {
     return []
   }
-  if (writeTarget.ok !== (writeTarget.missed === 0)) return []
+  if (
+    writeTarget.caught +
+      writeTarget.verusKilled +
+      writeTarget.missed +
+      writeTarget.timeout +
+      writeTarget.unviable +
+      writeTarget.infraErrors !==
+    writeTarget.checkedTotal
+  ) {
+    return []
+  }
+  if (writeTarget.shardsExpected !== writeShardCount) return []
   if (manifest.ok === true && writeTarget.ok !== true) return []
   if (manifest.shardsResult === "success" && writeTarget.ok !== true) return []
-  if (writeTarget.shardsExpected !== writeShardCount) return []
-  const writePassed = writeTarget.ok === true && writeTarget.missed === 0
   const scheduledList = writeTarget.shardsScheduled
   if (
     !Array.isArray(scheduledList) ||
     !scheduledList.every(
-      (idx: unknown): idx is number => typeof idx === "number" && Number.isInteger(idx) && idx >= 0,
+      (idx: unknown): idx is number => typeof idx === "number" && Number.isInteger(idx) && idx >= 0 && idx < writeShardCount,
     )
   ) {
     return []
@@ -3917,7 +4423,7 @@ export function extractCompletedBuckets(
   if (
     !Array.isArray(presentList) ||
     !presentList.every(
-      (idx: unknown): idx is number => typeof idx === "number" && Number.isInteger(idx) && idx >= 0,
+      (idx: unknown): idx is number => typeof idx === "number" && Number.isInteger(idx) && idx >= 0 && idx < writeShardCount,
     )
   ) {
     return []
@@ -3941,6 +4447,184 @@ export function extractCompletedBuckets(
   if (scheduledSet.size !== scheduledList.length || presentSet.size !== presentList.length) {
     return []
   }
+  const buckets = partitionIndicesIntoBuckets(writeShardCount, bucketCount)
+  const sameIndexSet = (expected: readonly number[], actual: ReadonlySet<number>): boolean =>
+    actual.size === expected.length && expected.every(idx => actual.has(idx))
+  const completed: CompletedBucketObservation[] = []
+
+  if (manifest.bucketResults !== undefined) {
+    if (!Array.isArray(manifest.bucketResults)) return []
+    const seenBuckets = new Set<number>()
+    let sumAssigned = 0
+    let sumChecked = 0
+    let sumCaught = 0
+    let sumUnviable = 0
+    let sumMissed = 0
+    let sumTimeout = 0
+    let sumInfra = 0
+    let sumUntested = 0
+    const unionPresent = new Set<number>()
+    for (const br of manifest.bucketResults) {
+      if (!isPlainObject(br)) return []
+      if (
+        typeof br.bucket !== "number" ||
+        !Number.isInteger(br.bucket) ||
+        br.bucket < 0 ||
+        br.bucket >= bucketCount ||
+        seenBuckets.has(br.bucket)
+      ) {
+        return []
+      }
+      seenBuckets.add(br.bucket)
+      if (
+        !Array.isArray(br.shardIndices) ||
+        !br.shardIndices.every(
+          (idx: unknown): idx is number => typeof idx === "number" && Number.isInteger(idx) && idx >= 0 && idx < writeShardCount,
+        ) ||
+        !Array.isArray(br.shardsPresent) ||
+        !br.shardsPresent.every(
+          (idx: unknown): idx is number => typeof idx === "number" && Number.isInteger(idx) && idx >= 0 && idx < writeShardCount,
+        )
+      ) {
+        return []
+      }
+      const bIndicesSet = new Set<number>(br.shardIndices)
+      const bPresentSet = new Set<number>(br.shardsPresent)
+      if (bIndicesSet.size !== br.shardIndices.length || bPresentSet.size !== br.shardsPresent.length) {
+        return []
+      }
+      const expectedIndices = buckets[br.bucket]!
+      if (expectedIndices.length === 0 || !sameIndexSet(expectedIndices, bIndicesSet)) {
+        return []
+      }
+      for (const idx of bPresentSet) {
+        if (!bIndicesSet.has(idx) || !presentSet.has(idx)) return []
+        unionPresent.add(idx)
+      }
+      for (const field of [
+        "assignedTotal",
+        "checkedTotal",
+        "caught",
+        "missed",
+        "timeout",
+        "unviable",
+        "infraErrors",
+        "untested",
+      ] as const) {
+        const value = br[field]
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return []
+      }
+      if (typeof br.fullyTested !== "boolean" || typeof br.passed !== "boolean") return []
+      const bAssigned = br.assignedTotal as number
+      const bChecked = br.checkedTotal as number
+      const bCaught = br.caught as number
+      const bMissed = br.missed as number
+      const bTimeout = br.timeout as number
+      const bUnviable = br.unviable as number
+      const bInfra = br.infraErrors as number
+      const bUntested = br.untested as number
+      if (bCaught + bMissed + bTimeout + bUnviable + bInfra !== bChecked) return []
+      if (!br.fullyTested && br.passed) return []
+      if ((manifest.ok === true || manifest.shardsResult === "success") && (!br.fullyTested || !br.passed)) {
+        return []
+      }
+      if (br.fullyTested) {
+        const expectedBucketAssigned = expectedAssignedCountForShards(
+          writeTarget.discoveredTotal,
+          expectedIndices,
+          writeShardCount,
+        )
+        if (
+          !sameIndexSet(expectedIndices, bPresentSet) ||
+          bAssigned !== expectedBucketAssigned ||
+          bChecked !== expectedBucketAssigned ||
+          bUntested !== 0 ||
+          bInfra !== 0 ||
+          bTimeout !== 0 ||
+          br.passed !== (bMissed === 0 && (bAssigned === 0 || bCaught > 0))
+        ) {
+          return []
+        }
+      }
+      sumAssigned += bAssigned
+      sumChecked += bChecked
+      sumCaught += bCaught
+      sumUnviable += bUnviable
+      sumMissed += bMissed
+      sumTimeout += bTimeout
+      sumInfra += bInfra
+      sumUntested += bUntested
+    }
+    if (unionPresent.size !== presentSet.size) return []
+    if (
+      sumAssigned !== writeTarget.assignedTotal ||
+      sumChecked !== writeTarget.checkedTotal ||
+      sumCaught !== writeTarget.caught ||
+      sumUnviable !== writeTarget.unviable ||
+      sumMissed !== writeTarget.missed ||
+      sumTimeout !== writeTarget.timeout ||
+      sumInfra !== writeTarget.infraErrors ||
+      sumUntested !== writeTarget.untested
+    ) {
+      return []
+    }
+    if (declaredBucket !== null) {
+      const expectedIndices = buckets[declaredBucket]!
+      if (
+        manifest.bucketResults.length !== 1 ||
+        manifest.bucketResults[0]!.bucket !== declaredBucket ||
+        !sameIndexSet(expectedIndices, scheduledSet)
+      ) {
+        return []
+      }
+      const br = manifest.bucketResults[0]!
+      if (
+        br.fullyTested !== writeTarget.fullyTested ||
+        br.passed !== writeTarget.ok
+      ) {
+        return []
+      }
+    } else {
+      if (manifest.rotation.partialNight !== false) return []
+      const allIndices = Array.from({ length: writeShardCount }, (_, idx) => idx)
+      const nonEmptyBucketCount = buckets.filter(indices => indices.length > 0).length
+      if (!sameIndexSet(allIndices, scheduledSet) || manifest.bucketResults.length !== nonEmptyBucketCount) {
+        return []
+      }
+      if (writeTarget.fullyTested !== manifest.bucketResults.every(br => br.fullyTested)) {
+        return []
+      }
+      const allBucketsPassed = manifest.bucketResults.every(br => br.fullyTested && br.passed)
+      if (writeTarget.ok !== allBucketsPassed) {
+        return []
+      }
+    }
+    for (const br of manifest.bucketResults) {
+      if (!br.fullyTested) continue
+      completed.push({
+        bucket: br.bucket,
+        epochDay: resolvedEpochDay,
+        dateUtc: epochDayToIsoDate(resolvedEpochDay),
+        commitSha: manifest.commitShas[0]!,
+        generatedAt: manifest.generatedAt,
+        passed: br.passed,
+      })
+    }
+    return completed
+  }
+
+  if (writeTarget.fullyTested !== true) return []
+  if (
+    writeTarget.assignedTotal <= 0 ||
+    writeTarget.checkedTotal !== writeTarget.assignedTotal ||
+    writeTarget.untested !== 0 ||
+    writeTarget.infraErrors !== 0 ||
+    writeTarget.timeout !== 0 ||
+    writeTarget.ok !== (writeTarget.missed === 0 && writeTarget.caught > 0)
+  ) {
+    return []
+  }
+  const writePassed = writeTarget.ok === true && writeTarget.missed === 0 && writeTarget.caught > 0
   const expectedAssigned = expectedAssignedCountForShards(
     writeTarget.discoveredTotal,
     scheduledList,
@@ -3949,10 +4633,6 @@ export function extractCompletedBuckets(
   if (writeTarget.assignedTotal !== expectedAssigned || writeTarget.checkedTotal !== expectedAssigned) {
     return []
   }
-  const buckets = partitionIndicesIntoBuckets(writeShardCount, bucketCount)
-  const sameIndexSet = (expected: readonly number[], actual: ReadonlySet<number>): boolean =>
-    actual.size === expected.length && expected.every(idx => actual.has(idx))
-  const completed: CompletedBucketObservation[] = []
   if (declaredBucket !== null) {
     const indices = buckets[declaredBucket]!
     if (indices.length > 0 && sameIndexSet(indices, scheduledSet) && sameIndexSet(indices, presentSet)) {
@@ -4000,6 +4680,7 @@ export function computeBucketCoverageStatuses(
     | "generatedAt"
     | "rotation"
     | "targets"
+    | "bucketResults"
   >[],
   nowEpochDay: number | null,
   writeShardCount: number,
@@ -4064,6 +4745,7 @@ export function verifyRunManifests(
   const historyStatus: HistoryStatus = options.historyStatus ?? "ok"
   const priorManifests = options.priorManifests ?? []
   const rawFileInventory = options.rawFileInventory ?? null
+  const testCodeExcludeRegexesByFile = options.testCodeExcludeRegexesByFile ?? null
   const targets = options.targets ?? MUTANT_TARGETS
   const allShards = options.shards ?? MUTANT_SHARDS
   const equivalentSpecs = options.equivalentMutants ?? EQUIVALENT_MUTANTS
@@ -4264,6 +4946,7 @@ export function verifyRunManifests(
   }
 
   let totalRawFileMutants = 0
+  let totalExcludedTestCodeMutants = 0
   let totalEquivalentMutants = 0
   let totalEquivalentPresent = 0
   let totalEquivalentVerified = 0
@@ -4281,10 +4964,14 @@ export function verifyRunManifests(
         continue
       }
       totalRawFileMutants += raw.length
+      const fileTestExcludes = testCodeExcludeRegexesByFile?.[file] ?? []
+      const testCodeExcluded = filterTestCodeMutants(raw, fileTestExcludes)
+      const testCodeUnion = new Set<string>(testCodeExcluded)
+      totalExcludedTestCodeMutants += testCodeUnion.size
       const activeUnion = new Set<string>()
       let multiTargetCount = 0
       for (const target of fileTargets) {
-        const matched = filterTargetMutants(raw, target)
+        const matched = filterTargetMutants(raw, target, fileTestExcludes)
         expectedDiscoveredByTarget.set(target.id, matched)
         for (const id of matched) {
           if (activeUnion.has(id)) multiTargetCount += 1
@@ -4301,6 +4988,7 @@ export function verifyRunManifests(
       let duplicateInventoryEquivCount = 0
       let duplicateSpecCount = 0
       let overlapEquivCount = 0
+      let overlapTestEquivCount = 0
       for (const spec of fileSpecs) {
         const exactMatches = raw.filter(id => id === spec.name)
         if (exactMatches.length === 0) {
@@ -4312,6 +5000,7 @@ export function verifyRunManifests(
         }
         if (equivalentUnion.has(spec.name)) duplicateSpecCount += 1
         if (activeUnion.has(spec.name)) overlapEquivCount += 1
+        if (testCodeUnion.has(spec.name)) overlapTestEquivCount += 1
         equivalentUnion.add(spec.name)
       }
       if (missingEquivCount > 0) {
@@ -4328,6 +5017,9 @@ export function verifyRunManifests(
       if (overlapEquivCount > 0) {
         pushUniqueError(`${label}: ${overlapEquivCount} mutant(s) are both active and declared equivalent`)
       }
+      if (overlapTestEquivCount > 0) {
+        pushUniqueError(`${label}: ${overlapTestEquivCount} mutant(s) are both test-only excluded and declared equivalent`)
+      }
       const verifiedForFile = Math.min(fileSpecs.length, verifiedEquivalentsByTargetFile.get(file) ?? 0)
       if (verifiedForFile < fileSpecs.length) {
         pushUniqueError(
@@ -4336,10 +5028,12 @@ export function verifyRunManifests(
       }
       totalEquivalentMutants += equivalentUnion.size
       totalEquivalentVerified += verifiedForFile
-      const unaccountedCount = raw.filter(id => !activeUnion.has(id) && !equivalentUnion.has(id)).length
+      const unaccountedCount = raw.filter(
+        id => !activeUnion.has(id) && !equivalentUnion.has(id) && !testCodeUnion.has(id),
+      ).length
       if (unaccountedCount > 0) {
         pushUniqueError(
-          `${label}: ${unaccountedCount} mutant(s) neither assigned to a target nor declared equivalent`,
+          `${label}: ${unaccountedCount} mutant(s) neither assigned to a target, declared equivalent, nor excluded as test-only`,
         )
         invalidInventoryFiles.add(file)
       }
@@ -4361,6 +5055,7 @@ export function verifyRunManifests(
   }
 
   const targetSummaries: TargetCoverageSummary[] = []
+  let runBucketResults: RunBucketResult[] | undefined = undefined
   let totalDiscovered = 0
   let totalAssigned = 0
   let totalViableTested = 0
@@ -4418,6 +5113,7 @@ export function verifyRunManifests(
 
     let targetSliceErrorCount = 0
     let targetTestingIncompleteCount = 0
+    const sliceStateByIndex = new Map<number, { readonly errorCount: number; readonly testingIncomplete: boolean }>()
     for (const slice of targetSlices) {
       const expectedForSlice = externalDiscovered
         ? {
@@ -4426,6 +5122,10 @@ export function verifyRunManifests(
           }
         : null
       const state = validatePublicSliceTestingState(slice, target, equivalentSpecs, expectedForSlice)
+      sliceStateByIndex.set(slice.shardIndex, {
+        errorCount: state.errors.length,
+        testingIncomplete: state.testingIncomplete,
+      })
       for (const err of state.errors) {
         pushUniqueError(err)
         targetSliceErrorCount += 1
@@ -4493,6 +5193,86 @@ export function verifyRunManifests(
       missed === 0 &&
       targetSliceErrorCount === 0 &&
       requiredCaughtOk
+
+    if (target.id === ROTATED_TARGET_ID && Number.isInteger(bucketCount) && bucketCount >= 1) {
+      const partitioned = partitionIndicesIntoBuckets(target.shardCount, bucketCount)
+      const results: RunBucketResult[] = []
+      for (let b = 0; b < partitioned.length; b += 1) {
+        const bIndices = partitioned[b]!
+        if (bIndices.length === 0) continue
+        if (!bIndices.every(idx => expectedIndexSet.has(idx))) continue
+        const bIndexSet = new Set(bIndices)
+        const bSlices = targetSlices.filter(slice => bIndexSet.has(slice.shardIndex))
+        const bShardsPresent = bSlices.map(slice => slice.shardIndex)
+        const bExpectedShardIds = bIndices.map(idx => `${target.id}-${idx}`)
+        const bCaught = bSlices.reduce((sum, slice) => sum + safeNonNegInt(slice.caughtCount), 0)
+        const bVerusKilled = bSlices.reduce((sum, slice) => sum + safeNonNegInt(slice.verusKilledCount), 0)
+        const bMissed = bSlices.reduce((sum, slice) => sum + safeNonNegInt(slice.missedCount), 0)
+        const bTimeout = bSlices.reduce((sum, slice) => sum + safeNonNegInt(slice.timeoutCount), 0)
+        const bUnviable = bSlices.reduce((sum, slice) => sum + safeNonNegInt(slice.unviableCount), 0)
+        const bInfraErrors = bSlices.reduce((sum, slice) => sum + safeNonNegInt(slice.infraErrorCount), 0)
+        const bReportedUntested = bSlices.reduce((sum, slice) => sum + safeNonNegInt(slice.untestedCount), 0)
+        const bAssignedTotal = bSlices.reduce((sum, slice) => sum + safeNonNegInt(slice.assignedCount), 0)
+        const bExpectedAssigned = externalDiscovered
+          ? bIndices.reduce((sum, idx) => sum + (expectedAssignedPerShard.get(idx) ?? 0), 0)
+          : bAssignedTotal
+        const bMissingAssigned = externalDiscovered ? Math.max(0, bExpectedAssigned - bAssignedTotal) : 0
+        const bUntested = bReportedUntested + bMissingAssigned
+        const bCheckedTotal = bCaught + bVerusKilled + bMissed + bTimeout + bUnviable + bInfraErrors
+        const bTestingIncompleteCount = bSlices.reduce(
+          (sum, slice) => sum + (sliceStateByIndex.get(slice.shardIndex)?.testingIncomplete ? 1 : 0),
+          0,
+        )
+        const bSliceErrorCount = bSlices.reduce(
+          (sum, slice) => sum + (sliceStateByIndex.get(slice.shardIndex)?.errorCount ?? 0),
+          0,
+        )
+        const bRequiredCaughtOk =
+          target.requiredCaught.length === 0 ||
+          (bSlices.length > 0 &&
+            bSlices.every(
+              slice =>
+                slice.requiredCaughtOk === true && safeNonNegInt(slice.caughtCount) >= target.requiredCaught.length,
+            ))
+        const bFullyTested =
+          commitShas.size === 1 &&
+          (expectedCommitSha === null || commitShas.has(expectedCommitSha)) &&
+          bShardsPresent.length === bIndices.length &&
+          bIndices.every((idx, pos) => bShardsPresent[pos] === idx) &&
+          bExpectedShardIds.every(id => healthyShardIds.has(id)) &&
+          !invalidInventoryFiles.has(target.file) &&
+          discoveredTotal > 0 &&
+          bMissingAssigned === 0 &&
+          bUntested === 0 &&
+          bInfraErrors === 0 &&
+          bTimeout === 0 &&
+          bCheckedTotal === bAssignedTotal &&
+          bTestingIncompleteCount === 0
+        const bPassed =
+          bFullyTested &&
+          bMissed === 0 &&
+          bSliceErrorCount === 0 &&
+          bRequiredCaughtOk
+        results.push({
+          bucket: b,
+          shardIndices: bIndices,
+          shardsPresent: bShardsPresent,
+          assignedTotal: bAssignedTotal,
+          checkedTotal: bCheckedTotal,
+          caught: bCaught,
+          missed: bMissed,
+          timeout: bTimeout,
+          unviable: bUnviable,
+          infraErrors: bInfraErrors,
+          untested: bUntested,
+          fullyTested: bFullyTested,
+          passed: bPassed,
+        })
+      }
+      if (results.length > 0) {
+        runBucketResults = results
+      }
+    }
 
     targetSummaries.push({
       targetId: target.id,
@@ -4562,7 +5342,11 @@ export function verifyRunManifests(
     },
     commitShas: sortedCommitShas,
     generatedAt,
-    totalRawFileMutants: rawFileInventory !== null ? totalRawFileMutants : totalDiscovered + totalEquivalentMutants,
+    totalRawFileMutants:
+      rawFileInventory !== null
+        ? totalRawFileMutants
+        : totalDiscovered + totalEquivalentMutants + totalExcludedTestCodeMutants,
+    totalExcludedTestCodeMutants,
     totalEquivalentMutants,
     totalEquivalentVerified,
     totalDiscovered,
@@ -4580,6 +5364,7 @@ export function verifyRunManifests(
     shardsPresent: [...seenShardIds].sort(),
     shardsDeferred: deferredShardIds,
     historyStatus,
+    ...(runBucketResults !== undefined ? { bucketResults: runBucketResults } : {}),
     equivalentSummary: {
       declaredCount: totalEquivalentMutants,
       presentCount: totalEquivalentPresent,
@@ -4611,7 +5396,7 @@ export function renderCoverageMarkdown(manifest: RunCoverageManifest): string {
     `- **Scope:** ${scopeLine}`,
     `- **Commit:** ${manifest.commitShas.join(", ") || "none"}`,
     `- **Shards covered tonight:** ${manifest.shardsPresent.length}/${manifest.shardsExpected.length} scheduled (${manifest.shardsDeferred.length} deferred)`,
-    `- **File inventory:** ${manifest.totalRawFileMutants} raw mutants (${manifest.totalDiscovered} active, ${manifest.totalEquivalentMutants} proved equivalent [${manifest.totalEquivalentVerified} verified by Verus])`,
+    `- **File inventory:** ${manifest.totalRawFileMutants} raw mutants (${manifest.totalDiscovered} active, ${manifest.totalEquivalentMutants} proved equivalent [${manifest.totalEquivalentVerified} verified by Verus], ${manifest.totalExcludedTestCodeMutants} test-only excluded)`,
     `- **Scheduled active mutants:** scheduled ${manifest.totalAssigned}, checked ${manifest.totalChecked} (viable tested ${manifest.totalViableTested}: caught ${manifest.totalCaught}, Verus killed ${manifest.totalVerusKilled}, survived ${manifest.totalMissed}, timeout ${manifest.totalTimeout}; unviable ${manifest.totalUnviable}; infra errors ${manifest.totalInfraErrors}; untested ${manifest.totalUntested})`,
     "- **Detailed report:** per-mutant outcomes are uploaded only in encrypted shard artifacts (`private-report.enc.json`).",
     "",
@@ -4627,6 +5412,11 @@ export function renderCoverageMarkdown(manifest: RunCoverageManifest): string {
       `| \`${target.targetId}\` | ${target.mode} | ${shardCell} | ${target.assignedTotal} | ${target.caught} | ${target.verusKilled} | ${target.equivalentVerified} | ${target.unviable} | ${target.timeout} | ${target.missed} | ${target.infraErrors} | ${target.untested} | ${target.deferredMutantCount} | ${target.fullyTested ? "yes" : "no"} | ${target.ok ? "ok" : "fail"} |`,
     )
   }
+  const totalDeferredMutants = manifest.targets.reduce((sum, target) => sum + target.deferredMutantCount, 0)
+  const allTargetsTested = manifest.targets.length > 0 && manifest.targets.every(target => target.fullyTested)
+  lines.push(
+    `| **Total** | - | ${manifest.shardsPresent.length}/${manifest.shardsExpected.length}${manifest.shardsDeferred.length > 0 ? ` (${manifest.shardsDeferred.length} deferred)` : ""} | ${manifest.totalAssigned} | ${manifest.totalCaught} | ${manifest.totalVerusKilled} | ${manifest.totalEquivalentVerified} | ${manifest.totalUnviable} | ${manifest.totalTimeout} | ${manifest.totalMissed} | ${manifest.totalInfraErrors} | ${manifest.totalUntested} | ${totalDeferredMutants} | ${allTargetsTested ? "yes" : "no"} | ${manifest.ok ? "ok" : "fail"} |`,
+  )
   if (manifest.shardsDeferred.length > 0) {
     lines.push(
       "",
@@ -4717,6 +5507,359 @@ function findManifestFiles(rootDir: string): string[] {
     }
   }
   return found.sort()
+}
+
+export type ParsedShardArtifactDir =
+  | { readonly kind: "attempt"; readonly shardId: string; readonly attempt: number }
+  | { readonly kind: "legacy"; readonly shardId: string; readonly attempt: 1 }
+  | { readonly kind: "unstructured"; readonly shardId: null; readonly attempt: 1 }
+  | { readonly kind: "invalid" }
+
+const SHARD_ARTIFACT_ATTEMPT_RE = /^mutants-shard-([a-z0-9-]+)-attempt-([1-9][0-9]*)$/
+const SHARD_ARTIFACT_LEGACY_RE = /^mutants-shard-([a-z0-9-]+)$/
+
+export function parseShardArtifactDirName(dirName: string): ParsedShardArtifactDir {
+  if (!dirName.startsWith("mutants-shard-")) {
+    return { kind: "unstructured", shardId: null, attempt: 1 }
+  }
+  const attemptMatch = SHARD_ARTIFACT_ATTEMPT_RE.exec(dirName)
+  if (attemptMatch) {
+    const shardId = attemptMatch[1]!
+    const attempt = Number(attemptMatch[2]!)
+    if (shardId.includes("-attempt-") || !Number.isSafeInteger(attempt) || attempt < 1) {
+      return { kind: "invalid" }
+    }
+    return { kind: "attempt", shardId, attempt }
+  }
+  if (dirName.includes("-attempt-")) {
+    return { kind: "invalid" }
+  }
+  const legacyMatch = SHARD_ARTIFACT_LEGACY_RE.exec(dirName)
+  if (legacyMatch) {
+    return { kind: "legacy", shardId: legacyMatch[1]!, attempt: 1 }
+  }
+  return { kind: "invalid" }
+}
+
+export interface SelectedShardArtifact {
+  readonly manifestPath: string
+  readonly dirName: string
+  readonly dirShardId: string | null
+  readonly attempt: number
+  readonly supersededAttempts: readonly number[]
+}
+
+export interface ShardArtifactSelection {
+  readonly selected: readonly SelectedShardArtifact[]
+  readonly errors: readonly string[]
+}
+
+export interface GitHubJobRecord {
+  readonly name: string
+  readonly run_attempt: number
+  readonly status?: string | null
+  readonly conclusion?: string | null
+  readonly started_at?: string | null
+  readonly completed_at?: string | null
+}
+
+function flattenGitHubList<T>(raw: unknown, field: string): readonly T[] | null {
+  if (Array.isArray(raw)) {
+    const out: T[] = []
+    for (const item of raw) {
+      if (isPlainObject(item) && Array.isArray(item[field])) {
+        out.push(...(item[field] as readonly T[]))
+      } else if (isPlainObject(item)) {
+        out.push(item as T)
+      } else {
+        return null
+      }
+    }
+    return out
+  }
+  if (isPlainObject(raw) && Array.isArray(raw[field])) {
+    return raw[field] as readonly T[]
+  }
+  return null
+}
+
+const MUTANT_JOB_NAME_RE = /^nightly \(mutants-([a-z0-9-]+)\)$/
+
+export function deriveEffectiveJobAttempts(rawJobs: unknown): ReadonlyMap<string, number> | null {
+  const flat = flattenGitHubList<unknown>(rawJobs, "jobs")
+  if (flat === null) return null
+  const byJobName = new Map<string, GitHubJobRecord[]>()
+  for (const item of flat) {
+    if (!isPlainObject(item)) return null
+    if (typeof item.name !== "string") return null
+    if (typeof item.run_attempt !== "number" || !Number.isInteger(item.run_attempt) || item.run_attempt < 1) {
+      return null
+    }
+    const rec: GitHubJobRecord = {
+      name: item.name,
+      run_attempt: item.run_attempt,
+      status: typeof item.status === "string" ? item.status : null,
+      conclusion: typeof item.conclusion === "string" ? item.conclusion : null,
+      started_at: typeof item.started_at === "string" ? item.started_at : null,
+      completed_at: typeof item.completed_at === "string" ? item.completed_at : null,
+    }
+    const list = byJobName.get(rec.name) ?? []
+    list.push(rec)
+    byJobName.set(rec.name, list)
+  }
+  const result = new Map<string, number>()
+  for (const [name, records] of byJobName) {
+    const match = MUTANT_JOB_NAME_RE.exec(name)
+    if (!match) continue
+    const shardId = match[1]!
+    const sorted = [...records].sort((a, b) => a.run_attempt - b.run_attempt)
+    const latest = sorted[sorted.length - 1]!
+    let effective = latest.run_attempt
+    if (
+      latest.started_at !== null &&
+      latest.started_at !== "" &&
+      latest.completed_at !== null &&
+      latest.completed_at !== ""
+    ) {
+      const firstSame = sorted.find(
+        entry => entry.started_at === latest.started_at && entry.completed_at === latest.completed_at,
+      )
+      if (firstSame) {
+        effective = firstSame.run_attempt
+      }
+    }
+    result.set(shardId, effective)
+  }
+  return result
+}
+
+const VERIFY_JOB_NAMES: ReadonlySet<string> = new Set([
+  "nightly (mutants-kernel-authz)",
+  "nightly (mutants-verify)",
+])
+const HISTORY_ARTIFACT_ATTEMPT_RE = /^mutants-(?:verify|kernel-authz)-attempt-([1-9][0-9]*)$/
+const LEGACY_HISTORY_ARTIFACT_NAMES: ReadonlySet<string> = new Set([
+  "mutants-kernel-authz",
+  "mutants-verify",
+])
+
+export type HistoryArtifactSelection =
+  | { readonly ok: true; readonly artifactId: number | null }
+  | { readonly ok: false; readonly reason: string }
+
+export function selectHistoryArtifactId(rawJobs: unknown, rawArtifacts: unknown): HistoryArtifactSelection {
+  const flatJobs = flattenGitHubList<unknown>(rawJobs, "jobs")
+  const flatArtifacts = flattenGitHubList<unknown>(rawArtifacts, "artifacts")
+  if (flatJobs === null || flatArtifacts === null) {
+    return { ok: false, reason: "malformed GitHub jobs or artifacts JSON" }
+  }
+  const verifyRecords: GitHubJobRecord[] = []
+  for (const item of flatJobs) {
+    if (!isPlainObject(item) || typeof item.name !== "string") {
+      return { ok: false, reason: "malformed GitHub job record" }
+    }
+    if (!VERIFY_JOB_NAMES.has(item.name)) continue
+    if (typeof item.run_attempt !== "number" || !Number.isInteger(item.run_attempt) || item.run_attempt < 1) {
+      return { ok: false, reason: "malformed verify job run_attempt" }
+    }
+    if (typeof item.status !== "string" || item.status.trim().length === 0) {
+      return { ok: false, reason: "malformed verify job status" }
+    }
+    if (
+      item.status === "completed" &&
+      (typeof item.conclusion !== "string" || item.conclusion.trim().length === 0)
+    ) {
+      return { ok: false, reason: "malformed verify job conclusion" }
+    }
+    verifyRecords.push({
+      name: item.name,
+      run_attempt: item.run_attempt,
+      status: item.status,
+      conclusion: typeof item.conclusion === "string" ? item.conclusion : null,
+      started_at: typeof item.started_at === "string" ? item.started_at : null,
+      completed_at: typeof item.completed_at === "string" ? item.completed_at : null,
+    })
+  }
+  if (verifyRecords.length === 0) return { ok: true, artifactId: null }
+  verifyRecords.sort((a, b) => a.run_attempt - b.run_attempt)
+  const latestJob = verifyRecords[verifyRecords.length - 1]!
+  if (latestJob.status !== "completed" || (latestJob.conclusion !== "success" && latestJob.conclusion !== "failure")) {
+    return { ok: true, artifactId: null }
+  }
+  let effectiveAttempt = latestJob.run_attempt
+  if (
+    latestJob.started_at !== null &&
+    latestJob.started_at !== "" &&
+    latestJob.completed_at !== null &&
+    latestJob.completed_at !== ""
+  ) {
+    const firstSame = verifyRecords.find(
+      entry => entry.started_at === latestJob.started_at && entry.completed_at === latestJob.completed_at,
+    )
+    if (firstSame) {
+      effectiveAttempt = firstSame.run_attempt
+    }
+  }
+  const candidates: { readonly id: number; readonly expired: boolean; readonly attempt: number }[] = []
+  for (const item of flatArtifacts) {
+    if (!isPlainObject(item)) {
+      return { ok: false, reason: "malformed GitHub artifact record" }
+    }
+    if (typeof item.name !== "string" || typeof item.id !== "number" || !Number.isInteger(item.id) || item.id < 1) {
+      return { ok: false, reason: "malformed GitHub artifact identity" }
+    }
+    if (typeof item.expired !== "boolean") {
+      return { ok: false, reason: "malformed GitHub artifact expiry flag" }
+    }
+    if (LEGACY_HISTORY_ARTIFACT_NAMES.has(item.name)) {
+      candidates.push({ id: item.id, expired: item.expired, attempt: 0 })
+    } else {
+      const m = HISTORY_ARTIFACT_ATTEMPT_RE.exec(item.name)
+      if (m) {
+        const attempt = Number(m[1]!)
+        if (!Number.isSafeInteger(attempt) || attempt < 1) continue
+        candidates.push({ id: item.id, expired: item.expired, attempt })
+      }
+    }
+  }
+  if (candidates.length === 0) return { ok: true, artifactId: null }
+  candidates.sort((a, b) => (a.attempt !== b.attempt ? a.attempt - b.attempt : a.id - b.id))
+  const winner = candidates[candidates.length - 1]!
+  if (winner.expired) return { ok: true, artifactId: null }
+  if (winner.attempt !== effectiveAttempt && !(effectiveAttempt === 1 && winner.attempt === 0)) {
+    return { ok: true, artifactId: null }
+  }
+  return { ok: true, artifactId: winner.id }
+}
+
+export function parseExpectedAttemptsJson(raw: unknown): ReadonlyMap<string, number> | null {
+  if (!isPlainObject(raw)) return null
+  const out = new Map<string, number>()
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1) return null
+    out.set(key, value)
+  }
+  return out
+}
+
+export function selectShardArtifactDirectories(
+  rootDir: string,
+  options?: {
+    readonly maxRunAttempt?: number
+    readonly expectedAttempts?: ReadonlyMap<string, number>
+    readonly expectedShardIds?: ReadonlySet<string>
+  },
+): ShardArtifactSelection {
+  const maxRunAttempt = options?.maxRunAttempt
+  const expectedAttempts = options?.expectedAttempts
+  const expectedShardIds = options?.expectedShardIds
+  const errors: string[] = []
+  if (expectedAttempts !== undefined && expectedShardIds !== undefined) {
+    for (const shardId of [...expectedShardIds].sort()) {
+      const exp = expectedAttempts.get(shardId)
+      const label = SHARD_BY_ID.has(shardId) ? shardId : "unknown"
+      if (exp === undefined) {
+        errors.push(`shard ${label}: missing job attempt metadata`)
+      } else if (maxRunAttempt !== undefined && exp > maxRunAttempt) {
+        errors.push(`shard ${label}: job attempt ${exp} exceeds current run attempt ${maxRunAttempt}`)
+      }
+    }
+  }
+  const byDirShardId = new Map<
+    string,
+    { readonly manifestPath: string; readonly dirName: string; readonly dirShardId: string; readonly attempt: number }[]
+  >()
+  const unstructured: SelectedShardArtifact[] = []
+  const registeredManifestPaths = new Set<string>()
+  const registerDirEntry = (manifestPath: string, dirName: string, allowUnstructured: boolean) => {
+    if (registeredManifestPaths.has(manifestPath)) return
+    registeredManifestPaths.add(manifestPath)
+    const parsed = parseShardArtifactDirName(dirName)
+    if (parsed.kind === "invalid") {
+      errors.push("malformed shard artifact directory name")
+      return
+    }
+    if (maxRunAttempt !== undefined && parsed.attempt > maxRunAttempt) {
+      const label = parsed.shardId && SHARD_BY_ID.has(parsed.shardId) ? parsed.shardId : "unknown"
+      errors.push(`shard ${label}: artifact attempt ${parsed.attempt} exceeds current run attempt ${maxRunAttempt}`)
+      return
+    }
+    if (parsed.kind === "unstructured") {
+      if (!allowUnstructured) {
+        errors.push("unexpected unstructured shard artifact directory")
+        return
+      }
+      unstructured.push({
+        manifestPath,
+        dirName,
+        dirShardId: null,
+        attempt: 1,
+        supersededAttempts: [],
+      })
+      return
+    }
+    const bucket = byDirShardId.get(parsed.shardId) ?? []
+    bucket.push({
+      manifestPath,
+      dirName,
+      dirShardId: parsed.shardId,
+      attempt: parsed.attempt,
+    })
+    byDirShardId.set(parsed.shardId, bucket)
+  }
+  let hasStructuredTopLevel = false
+  if (existsSync(rootDir)) {
+    const immediateDirs = readdirSync(rootDir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .sort((a, b) => a.name.localeCompare(b.name))
+    hasStructuredTopLevel = immediateDirs.some(entry => entry.name.startsWith("mutants-shard-"))
+    if (maxRunAttempt !== undefined || hasStructuredTopLevel) {
+      for (const entry of immediateDirs) {
+        registerDirEntry(join(rootDir, entry.name, "manifest.json"), entry.name, false)
+      }
+    } else {
+      for (const manifestPath of findManifestFiles(rootDir)) {
+        registerDirEntry(manifestPath, basename(dirname(manifestPath)), true)
+      }
+    }
+  }
+  const selected: SelectedShardArtifact[] = [...unstructured]
+  for (const [shardId, entries] of [...byDirShardId.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    let maxAttempt = 0
+    for (const entry of entries) {
+      if (entry.attempt > maxAttempt) maxAttempt = entry.attempt
+    }
+    const isStaleRotatedShard =
+      maxRunAttempt !== undefined &&
+      expectedShardIds !== undefined &&
+      !expectedShardIds.has(shardId) &&
+      maxAttempt < maxRunAttempt &&
+      SHARD_BY_ID.has(shardId) &&
+      SHARD_BY_ID.get(shardId)!.slices.every(slice => slice.targetId === ROTATED_TARGET_ID)
+    if (isStaleRotatedShard) {
+      continue
+    }
+    const expectedAttempt = expectedAttempts?.get(shardId)
+    if (expectedAttempt !== undefined && maxAttempt !== expectedAttempt) {
+      const label = SHARD_BY_ID.has(shardId) ? shardId : "unknown"
+      errors.push(`shard ${label}: missing artifact for latest job attempt ${expectedAttempt}`)
+      continue
+    }
+    const winners = entries.filter(entry => entry.attempt === maxAttempt)
+    const superseded = [...new Set(entries.filter(entry => entry.attempt < maxAttempt).map(entry => entry.attempt))].sort(
+      (a, b) => a - b,
+    )
+    for (const winner of winners) {
+      selected.push({
+        manifestPath: winner.manifestPath,
+        dirName: winner.dirName,
+        dirShardId: winner.dirShardId,
+        attempt: winner.attempt,
+        supersededAttempts: superseded,
+      })
+    }
+  }
+  return { selected, errors }
 }
 
 function parseFlag(argv: readonly string[], flag: string): string | undefined {
@@ -4894,21 +6037,49 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
       const discoveredPlans: DiscoveredSlicePlan[] = []
       const publicSlices: PublicSliceManifest[] = []
       const privateSlices: PrivateSliceDetails[] = []
+      let discoveryDeadlineExceeded = false
       for (const sliceRef of shard.slices) {
         const target = targetById(sliceRef.targetId)
-        const planOutcome = yield* Effect.exit(discoverSlicePlan(cwd, cargoMutantsEnv, sliceRef))
-        const plan: DiscoveredSlicePlan =
-          planOutcome._tag === "Success"
-            ? planOutcome.value
-            : {
-                rawEntries: [],
-                discoveredIds: [],
-                assignedIds: [],
-                publicErrorCodes: ["discovery_failed"],
-                privateErrors: [`${target.id}: unexpected discovery error: ${String(planOutcome.cause)}`],
-              }
+        let plan: DiscoveredSlicePlan
+        if (discoveryDeadlineExceeded || Date.now() >= deadlineMs) {
+          discoveryDeadlineExceeded = true
+          plan = {
+            rawEntries: [],
+            discoveredIds: [],
+            assignedIds: [],
+            testCodeExcludeRegexes: [],
+            publicErrorCodes: ["discovery_failed", "deadline_exceeded"],
+            privateErrors: [`${target.id}: shard deadline exceeded before mutant discovery`],
+            deadlineExceeded: true,
+          }
+        } else {
+          const planOutcome = yield* Effect.exit(discoverSlicePlan(cwd, cargoMutantsEnv, sliceRef, deadlineMs))
+          plan =
+            planOutcome._tag === "Success"
+              ? planOutcome.value
+              : {
+                  rawEntries: [],
+                  discoveredIds: [],
+                  assignedIds: [],
+                  testCodeExcludeRegexes: [],
+                  publicErrorCodes: ["discovery_failed"],
+                  privateErrors: [`${target.id}: unexpected discovery error: ${String(planOutcome.cause)}`],
+                  deadlineExceeded: false,
+                }
+          if (plan.deadlineExceeded) {
+            discoveryDeadlineExceeded = true
+          }
+        }
         discoveredPlans.push(plan)
-        const planned = makePlannedSlice(target, sliceRef, plan.discoveredIds, plan.assignedIds)
+        const basePlanned = makePlannedSlice(target, sliceRef, plan.discoveredIds, plan.assignedIds)
+        const planned: SliceManifest = plan.deadlineExceeded
+          ? {
+              ...basePlanned,
+              baseline: { ...basePlanned.baseline, summary: "DeadlineExceeded" },
+              deadlineExceeded: true,
+              exitCode: 124,
+            }
+          : basePlanned
         const projected = toPublicSliceManifest(planned, target, plan.publicErrorCodes)
         publicSlices.push(projected.publicSlice)
         privateSlices.push({
@@ -4923,7 +6094,7 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
           shard,
           commitSha,
           false,
-          false,
+          discoveryDeadlineExceeded,
           publicSlices,
           privateSlices,
           publicKeyPem,
@@ -4942,9 +6113,15 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
         return 1
       }
 
-      let anyDeadlineExceeded = false
-      let abortedEarly = false
+      const anyDiscoveryFailed = discoveredPlans.some(
+        plan => plan.deadlineExceeded || plan.publicErrorCodes.includes("discovery_failed"),
+      )
+      let anyDeadlineExceeded = discoveryDeadlineExceeded
+      let abortedEarly = discoveryDeadlineExceeded || anyDiscoveryFailed
       for (const [index, sliceRef] of shard.slices.entries()) {
+        if (abortedEarly) {
+          break
+        }
         const runOutcome = yield* Effect.exit(
           runSlice(cwd, cargoMutantsEnv, sliceRef, discoveredPlans[index]!, deadlineMs, configPath),
         )
@@ -5022,6 +6199,39 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
       return failedCount === 0 && !abortedEarly ? 0 : 1
     }
 
+    if (command === "select-history-artifact") {
+      const jobsPath = parseFlag(argv.slice(1), "--jobs")
+      const artifactsPath = parseFlag(argv.slice(1), "--artifacts")
+      if (!jobsPath || !artifactsPath) {
+        return yield* Effect.fail(
+          new ScriptError({
+            message: "usage: mutants.ts select-history-artifact --jobs <json> --artifacts <json>",
+            exitCode: 2,
+          }),
+        )
+      }
+      const cwd = currentProcess().cwd()
+      const jobsRead = yield* Effect.exit(readFileText(resolve(cwd, jobsPath)))
+      const artifactsRead = yield* Effect.exit(readFileText(resolve(cwd, artifactsPath)))
+      if (jobsRead._tag !== "Success" || artifactsRead._tag !== "Success") {
+        return yield* Effect.fail(new ScriptError({ message: "failed to read history metadata JSON", exitCode: 1 }))
+      }
+      const jobsParsed = safeParseJson<unknown>(jobsRead.value)
+      const artifactsParsed = safeParseJson<unknown>(artifactsRead.value)
+      if (jobsParsed === null || artifactsParsed === null) {
+        return yield* Effect.fail(new ScriptError({ message: "malformed history metadata JSON", exitCode: 1 }))
+      }
+      const selection = selectHistoryArtifactId(jobsParsed, artifactsParsed)
+      if (!selection.ok) {
+        yield* writeLine(`::error::${selection.reason}`)
+        return 1
+      }
+      if (selection.artifactId !== null) {
+        yield* writeLine(String(selection.artifactId))
+      }
+      return 0
+    }
+
     if (command === "verify") {
       const shardsDir = parseFlag(argv.slice(1), "--dir")
       const outPath = parseFlag(argv.slice(1), "--out")
@@ -5033,6 +6243,10 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
       const verusResult = parseFlag(argv.slice(1), "--verus-result") ?? null
       const writeBucketRaw = parseFlag(argv.slice(1), "--write-bucket")
       const epochDayRaw = parseFlag(argv.slice(1), "--epoch-day")
+      const runAttemptRaw = parseFlag(argv.slice(1), "--run-attempt")
+      const expectedAttemptsPath = parseFlag(argv.slice(1), "--expected-attempts")
+      const jobsJsonPath = parseFlag(argv.slice(1), "--jobs-json")
+      const verifyDeadlineRaw = parseFlag(argv.slice(1), "--deadline-minutes")
       const historyDir = parseFlag(argv.slice(1), "--history-dir")
       const historyStatusRaw = parseFlag(argv.slice(1), "--history-status")
       const discoverInventory = argv.includes("--discover-inventory")
@@ -5040,18 +6254,43 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
         return yield* Effect.fail(
           new ScriptError({
             message:
-              "usage: mutants.ts verify --dir <shards-dir> --out <manifest.json> [--expected-sha <sha>] [--public-key <pem>] [--plan-result <status>] [--shards-result <status>] [--verus-result <status>] [--write-bucket <all|0..3>] [--epoch-day <N>] [--history-dir <dir>] [--history-status <ok|partial|unavailable>] [--discover-inventory] [--summary <md>]",
+              "usage: mutants.ts verify --dir <shards-dir> --out <manifest.json> [--expected-sha <sha>] [--public-key <pem>] [--plan-result <status>] [--shards-result <status>] [--verus-result <status>] [--run-attempt <N>] [--expected-attempts <json>] [--jobs-json <json>] [--deadline-minutes <N>] [--write-bucket <all|0..3>] [--epoch-day <N>] [--history-dir <dir>] [--history-status <ok|partial|unavailable>] [--discover-inventory] [--summary <md>]",
             exitCode: 2,
           }),
         )
       }
+      let maxRunAttempt: number | undefined = undefined
+      if (runAttemptRaw !== undefined && runAttemptRaw.trim() !== "") {
+        if (!/^[1-9][0-9]*$/.test(runAttemptRaw.trim())) {
+          return yield* Effect.fail(
+            new ScriptError({ message: "invalid --run-attempt; expected positive integer", exitCode: 2 }),
+          )
+        }
+        const parsedAttempt = Number(runAttemptRaw.trim())
+        if (!Number.isSafeInteger(parsedAttempt) || parsedAttempt < 1) {
+          return yield* Effect.fail(
+            new ScriptError({ message: "invalid --run-attempt; expected positive integer", exitCode: 2 }),
+          )
+        }
+        maxRunAttempt = parsedAttempt
+      }
+      const verifyDeadlineMinutes =
+        verifyDeadlineRaw !== undefined && verifyDeadlineRaw.trim() !== ""
+          ? Number(verifyDeadlineRaw.trim())
+          : DEFAULT_VERIFY_DEADLINE_MINUTES
+      if (!Number.isFinite(verifyDeadlineMinutes) || verifyDeadlineMinutes <= 0) {
+        return yield* Effect.fail(
+          new ScriptError({ message: "invalid --deadline-minutes; expected positive number", exitCode: 2 }),
+        )
+      }
+      const verifyDeadlineMs = Date.now() + Math.floor(verifyDeadlineMinutes * 60_000)
       let historyStatus: HistoryStatus = "ok"
       if (historyStatusRaw !== undefined && historyStatusRaw.trim() !== "") {
         const normalized = historyStatusRaw.trim()
         if (normalized !== "ok" && normalized !== "partial" && normalized !== "unavailable") {
           return yield* Effect.fail(
             new ScriptError({
-              message: `invalid --history-status '${historyStatusRaw}'; expected ok, partial, or unavailable`,
+              message: "invalid --history-status; expected ok, partial, or unavailable",
               exitCode: 2,
             }),
           )
@@ -5064,7 +6303,7 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
         if (!parsedBucket || parsedBucket.kind === "rotate") {
           return yield* Effect.fail(
             new ScriptError({
-              message: `invalid --write-bucket '${writeBucketRaw}'; expected all or 0..${WRITE_ROTATION_BUCKETS - 1}`,
+              message: `invalid --write-bucket; expected all or 0..${WRITE_ROTATION_BUCKETS - 1}`,
               exitCode: 2,
             }),
           )
@@ -5074,7 +6313,7 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
       let epochDay: number | null | undefined = undefined
       if (epochDayRaw !== undefined && epochDayRaw.trim() !== "") {
         if (!/^-?\d+$/.test(epochDayRaw.trim())) {
-          return yield* Effect.fail(new ScriptError({ message: `invalid --epoch-day '${epochDayRaw}'`, exitCode: 2 }))
+          return yield* Effect.fail(new ScriptError({ message: "invalid --epoch-day; expected integer", exitCode: 2 }))
         }
         epochDay = Number.parseInt(epochDayRaw.trim(), 10)
       }
@@ -5114,47 +6353,113 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
       }
 
       let rawFileInventory: Record<string, readonly string[]> | null = null
+      let testCodeExcludeRegexesByFile: Record<string, readonly string[]> | null = null
       if (discoverInventory) {
-        rawFileInventory = {}
-        for (const { package: pkg, file } of uniqueMutatedFiles(MUTANT_TARGETS)) {
-          const listed = yield* runCaptureExact(buildRawFileListArgs(pkg, file), cwd, cargoMutantsEnv)
-          if (listed.exitCode !== 0) {
-            return yield* Effect.fail(
-              new ScriptError({
-                message: `failed to discover canonical mutant inventory (exit ${listed.exitCode})`,
-                exitCode: 1,
-              }),
-            )
-          }
-          const parsedRaw = safeParseJson<unknown>(listed.stdout)
-          if (parsedRaw === null) {
-            return yield* Effect.fail(
-              new ScriptError({
-                message: "canonical mutant inventory command returned invalid JSON",
-                exitCode: 1,
-              }),
-            )
-          }
-          const parsedEntries = extractMutantEntries(parsedRaw)
-          rawFileInventory[file] = parsedEntries.map(entry => entry.name!)
+        const testExcludeRes = yield* Effect.result(discoverTestCodeExcludeRegexes(cwd, MUTANT_TARGETS))
+        if (!Result.isSuccess(testExcludeRes)) {
+          const msg =
+            testExcludeRes.failure instanceof ScriptError
+              ? testExcludeRes.failure.message
+              : "failed to derive test-code exclusions for canonical inventory"
+          yield* writeLine(`::error::${msg}`)
+          return 1
         }
+        testCodeExcludeRegexesByFile = testExcludeRes.success
+        const invRes = yield* Effect.result(
+          discoverCanonicalInventory(cwd, cargoMutantsEnv, MUTANT_TARGETS, verifyDeadlineMs),
+        )
+        if (!Result.isSuccess(invRes)) {
+          const msg =
+            invRes.failure instanceof ScriptError
+              ? invRes.failure.message
+              : "failed to discover canonical mutant inventory"
+          yield* writeLine(`::error::${msg}`)
+          return 1
+        }
+        rawFileInventory = invRes.success
       }
 
-      const manifestPaths = findManifestFiles(resolve(cwd, shardsDir))
+      let expectedAttempts: ReadonlyMap<string, number> | undefined = undefined
+      if (jobsJsonPath !== undefined && jobsJsonPath.trim() !== "") {
+        const jobsRead = yield* Effect.exit(readFileText(resolve(cwd, jobsJsonPath)))
+        if (jobsRead._tag !== "Success") {
+          yield* writeLine("::error::failed to read --jobs-json file")
+          return 1
+        }
+        const derivedAttempts = deriveEffectiveJobAttempts(safeParseJson<unknown>(jobsRead.value))
+        if (derivedAttempts === null) {
+          yield* writeLine("::error::malformed --jobs-json payload")
+          return 1
+        }
+        expectedAttempts = derivedAttempts
+      } else if (expectedAttemptsPath !== undefined && expectedAttemptsPath.trim() !== "") {
+        const resolvedAttempts = resolve(cwd, expectedAttemptsPath)
+        const attemptsRead = yield* Effect.exit(readFileText(resolvedAttempts))
+        if (attemptsRead._tag !== "Success") {
+          yield* writeLine("::error::failed to read --expected-attempts file")
+          return 1
+        }
+        const parsedAttempts = parseExpectedAttemptsJson(safeParseJson<unknown>(attemptsRead.value))
+        if (parsedAttempts === null) {
+          yield* writeLine("::error::malformed --expected-attempts JSON")
+          return 1
+        }
+        expectedAttempts = parsedAttempts
+      }
+
+      const scheduledForSelection = new Set(
+        MUTANT_SHARDS.filter(shard => {
+          if (writeBucket === null) return true
+          if (!shard.slices.every(slice => slice.targetId === ROTATED_TARGET_ID)) return true
+          return shard.slices.every(slice => slice.shardIndex % WRITE_ROTATION_BUCKETS === writeBucket)
+        }).map(shard => shard.id),
+      )
+      const artifactSelection = selectShardArtifactDirectories(resolve(cwd, shardsDir), {
+        ...(maxRunAttempt !== undefined ? { maxRunAttempt } : {}),
+        ...(expectedAttempts !== undefined ? { expectedAttempts } : {}),
+        expectedShardIds: scheduledForSelection,
+      })
+      if (artifactSelection.errors.length > 0) {
+        for (const err of artifactSelection.errors) {
+          yield* writeLine(`::error::${err}`)
+        }
+        return 1
+      }
       const shardManifests: PublicShardManifest[] = []
       const privateReportErrorsByShard = new Map<string, string>()
-      for (const path of manifestPaths) {
-        const raw = yield* readFileText(path)
-        const parsed = safeParseJson<unknown>(raw)
+      for (const selected of artifactSelection.selected) {
+        if (selected.dirShardId !== null && SHARD_BY_ID.has(selected.dirShardId)) {
+          if (selected.supersededAttempts.length > 0) {
+            yield* writeLine(
+              `::notice::mutants shard ${selected.dirShardId}: selected attempt ${selected.attempt} (superseded attempt(s) ${selected.supersededAttempts.join(", ")})`,
+            )
+          } else if (maxRunAttempt !== undefined && selected.attempt < maxRunAttempt) {
+            yield* writeLine(
+              `::notice::mutants shard ${selected.dirShardId}: reused attempt ${selected.attempt} (not rerun in attempt ${maxRunAttempt})`,
+            )
+          }
+        }
+        const path = selected.manifestPath
+        const safeDir = selected.dirShardId && SHARD_BY_ID.has(selected.dirShardId) ? selected.dirShardId : "unknown"
+        if (!isRegularFile(path)) {
+          yield* writeLine(`::error::missing manifest.json for shard ${safeDir}`)
+          return 1
+        }
+        const rawRead = yield* Effect.exit(readFileText(path))
+        if (rawRead._tag !== "Success") {
+          yield* writeLine(`::error::failed to read shard manifest JSON for shard ${safeDir}`)
+          return 1
+        }
+        const parsed = safeParseJson<unknown>(rawRead.value)
         if (!isPlainObject(parsed) || typeof parsed.shardId !== "string" || !Array.isArray(parsed.slices)) {
-          return yield* Effect.fail(
-            new ScriptError({
-              message: `malformed shard manifest JSON at ${basename(dirname(path))}/manifest.json`,
-              exitCode: 1,
-            }),
-          )
+          yield* writeLine(`::error::malformed shard manifest JSON for shard ${safeDir}`)
+          return 1
         }
         const manifest = parsed as unknown as PublicShardManifest
+        if (selected.dirShardId !== null && selected.dirShardId !== manifest.shardId) {
+          yield* writeLine(`::error::shard artifact directory mismatch for shard ${safeDir}`)
+          return 1
+        }
         shardManifests.push(manifest)
         const shardDir = dirname(path)
         const dirEntries = readdirSync(shardDir)
@@ -5173,7 +6478,12 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
           privateReportErrorsByShard.set(manifest.shardId, `missing encrypted private report ${PRIVATE_REPORT_FILENAME}`)
           continue
         }
-        const encRaw = yield* readFileText(encPath)
+        const encRead = yield* Effect.exit(readFileText(encPath))
+        if (encRead._tag !== "Success") {
+          privateReportErrorsByShard.set(manifest.shardId, `failed to read encrypted private report ${PRIVATE_REPORT_FILENAME}`)
+          continue
+        }
+        const encRaw = encRead.value
         const actualSha = sha256Hex(encRaw)
         const actualBytes = Buffer.byteLength(encRaw, "utf8")
         if (
@@ -5229,6 +6539,7 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
         historyStatus,
         priorManifests: loadedHistory.manifests,
         rawFileInventory,
+        testCodeExcludeRegexesByFile,
       })
       const resolvedOut = resolve(cwd, outPath)
       yield* ensureDir(dirname(resolvedOut))
@@ -5294,7 +6605,7 @@ export function runMutantsCli(argv: readonly string[]): Effect.Effect<number, Ap
 
     return yield* Effect.fail(
       new ScriptError({
-        message: "usage: mutants.ts <plan|plan-matrix|run|verify|decrypt> ...",
+        message: "usage: mutants.ts <plan|plan-matrix|run|verify|decrypt|select-history-artifact> ...",
         exitCode: 2,
       }),
     )
