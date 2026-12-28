@@ -7,6 +7,7 @@ mod pack_seal;
 use crate::{
     authz::{Authorizer, DenyAll, ReadRequest, bind_result_authz, read_denied},
     kernel_set::Serving,
+    object_routes::StoreState,
     refusal::Refusal,
     scope::{CellScope, ScopeQuery},
 };
@@ -75,6 +76,21 @@ impl<E: SqlEngine> DerefMut for CellGuard<'_, E> {
         self.0
             .as_mut()
             .unwrap_or_else(|| unreachable!("a cell guard always holds the cell"))
+    }
+}
+
+pub(crate) struct CellToPin<'a, E: SqlEngine> {
+    cell: CellGuard<'a, E>,
+    door: &'a door::Door,
+}
+
+impl<E: SqlEngine> CellToPin<'_, E> {
+    pub(crate) fn store(&self) -> &HostStore<E> {
+        self.cell.owner()
+    }
+
+    pub(crate) fn admit_at(&self, state: StoreState) -> Result<(), Refusal> {
+        self.door.admit_at(&self.cell, || Ok(state))
     }
 }
 
@@ -338,7 +354,7 @@ impl<E: SqlEngine> DevHost<E> {
             .ok_or_else(|| Refusal::host("the cell is unavailable"))?;
         self.door.admit_request(cell)
     }
-    pub(crate) fn cell(&self) -> Result<CellGuard<'_, E>, Refusal> {
+    fn locked_cell(&self) -> Result<CellGuard<'_, E>, Refusal> {
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let guard = self.cell.lock();
         self.waiting.fetch_sub(1, Ordering::AcqRel);
@@ -347,8 +363,18 @@ impl<E: SqlEngine> DevHost<E> {
             .as_ref()
             .ok_or_else(|| Refusal::host("the cell is unavailable"))?;
         Refusal::check_scrub(cell.owner().scrub_status())?;
-        self.door.admit(cell)?;
         Ok(CellGuard(guard))
+    }
+    pub(crate) fn cell(&self) -> Result<CellGuard<'_, E>, Refusal> {
+        let cell = self.locked_cell()?;
+        self.door.admit(&cell)?;
+        Ok(cell)
+    }
+    pub(crate) fn cell_to_pin(&self) -> Result<CellToPin<'_, E>, Refusal> {
+        Ok(CellToPin {
+            cell: self.locked_cell()?,
+            door: &self.door,
+        })
     }
 
     pub fn ingest(

@@ -11,7 +11,7 @@ use norn_kernel::authz::ActorKind;
 
 use super::{ActionCell, DevHost};
 use crate::clock::{Clock as _, ManualClock};
-use crate::object_routes::{row_readable, version_of};
+use crate::object_routes::{StoreState, row_readable};
 use crate::policy::{self, LocalActor, PolicyObjectAccess};
 use crate::principal::is_reserved_principal;
 use crate::refusal::{Refusal, codes};
@@ -24,7 +24,7 @@ static NEXT_DOOR: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Admission {
     door: u64,
-    version: (u64, Option<(u64, u64)>),
+    state: StoreState,
     day: String,
 }
 
@@ -50,6 +50,14 @@ impl Door {
     }
 
     pub(super) fn admit<E: SqlEngine>(&self, cell: &ActionCell<E>) -> Result<(), Refusal> {
+        self.admit_at(cell, || StoreState::now(&cell.owner().read()))
+    }
+
+    pub(super) fn admit_at<E: SqlEngine>(
+        &self,
+        cell: &ActionCell<E>,
+        state: impl FnOnce() -> Result<StoreState, Refusal>,
+    ) -> Result<(), Refusal> {
         let Some(root) = cell.owner().model().membership() else {
             return Ok(());
         };
@@ -64,7 +72,7 @@ impl Door {
         let reader = cell.owner().read();
         let admission = Admission {
             door: self.id,
-            version: version_of(&reader)?,
+            state: state()?,
             day: self.today(cell, root)?,
         };
         let Some(caller) = policy::person_to_admit(Some(&admission)) else {

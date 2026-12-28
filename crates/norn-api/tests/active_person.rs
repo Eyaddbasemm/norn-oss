@@ -7,24 +7,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hegel::generators as gs;
 use norn_api::cell_restore::{ExportSights, backup_cell, restore_cell, restore_export};
 use norn_api::live::{CHANGES_PROTOCOL, LiveReads, LiveSession, Outgoing};
-use norn_api::policy::LocalActor;
+use norn_api::object_query::ObjectQueryParams;
+use norn_api::object_routes::{ObjectAccess, ReadCapability, get_object_query, get_queried_object};
+use norn_api::policy::{LocalActor, PolicyObjectAccess, with_actor};
+use norn_api::refusal::Refusal;
 use norn_api::route_table::{ROUTE_TABLE, is_public_health};
 use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest};
+use norn_api::scope::CellScope;
 use norn_cell::engine::NativeEngine;
 use norn_cell::engine_release::{EngineStamp, MEMBERSHIP_VERSION, StoredVersion, stored_version};
-use norn_cell::{EmergencyAccess, FactWriteRow, day_in};
+use norn_cell::{EmergencyAccess, FactWriteRow, ObjectRecord, day_in};
 use norn_checker::{EntityArtifactSetContext, check_artifact_set};
 use norn_ir::{ArtifactEnvelope, RuntimeValue};
-use norn_kernel::authz::ActorKind;
+use norn_kernel::authz::{AccessRequest, ActorKind};
 use norn_kernel::{FactExpectation, FactKey, FactVersion};
 use serde_json::{Value, json};
 
 use crate::carried_markings::{Failure, filled, kept, opened};
-use crate::cell_fixture::{demo_scope, put_row, writes};
+use crate::cell_fixture::{demo_query, demo_scope, put_row, writes};
 use crate::query_support::governed::commit_owned;
 
 const MEMBER: &str = "sample.Member";
@@ -422,6 +428,129 @@ fn an_account_with_a_record_of_its_own_never_follows_its_responsible_person() ->
             (409, json!("membership.installer_without_access"))
         };
         assert_eq!((status, plan["code"].clone()), wanted, "{who} {plan}");
+    }
+    Ok(())
+}
+
+struct EndedDuring {
+    stored: PathBuf,
+    step: usize,
+    steps: AtomicUsize,
+    failed: Mutex<Option<String>>,
+}
+
+impl EndedDuring {
+    fn end(&self) -> Result<(), Failure> {
+        let rows = vec![
+            Held::SUSPENDED.row("m1", "user:reader")?,
+            put_row(
+                "sample.Card",
+                "c1",
+                [("label", "after".into()), ("cost", 5_i64.into())],
+            ),
+        ];
+        let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(20);
+        let batch = writes(demo_scope().key(), time, rows);
+        drop(commit_owned(kept(&self.stored)?, &batch)?);
+        Ok(())
+    }
+}
+
+impl ObjectAccess for EndedDuring {
+    fn access(
+        &self,
+        scope: &CellScope,
+        actor: &str,
+        capability: ReadCapability,
+        object_type: &str,
+        row: Option<&ObjectRecord>,
+    ) -> Result<AccessRequest, Refusal> {
+        PolicyObjectAccess.access(scope, actor, capability, object_type, row)
+    }
+
+    fn is_row_independent_mapping(&self) -> bool {
+        true
+    }
+
+    fn within_snapshot(&self) {
+        if self.steps.fetch_add(1, Ordering::Relaxed) == self.step
+            && let Err(error) = self.end()
+            && let Ok(mut failed) = self.failed.lock()
+        {
+            *failed = Some(error.to_string());
+        }
+    }
+}
+
+#[test]
+fn access_that_ends_during_a_read_never_shows_what_was_saved_with_its_end() -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let full = directory.path().join("full.sqlite");
+    let card = [("label", "before".into()), ("cost", 5_i64.into())];
+    let rows = vec![
+        keeper("kept"),
+        Held::ACTIVE.row("m1", "user:reader")?,
+        put_row("sample.Card", "c1", card),
+    ];
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+    let batch = writes(demo_scope().key(), time, rows);
+    filled(&full, &documents()?, &batch)?;
+    let reader = person("reader");
+    for listed in [false, true] {
+        let mut told = BTreeSet::new();
+        for step in 0..64 {
+            let stored = directory.path().join(format!("{listed}-{step}.sqlite"));
+            CellRuntime::backup_file(&full, &stored).map_err(|refusal| refusal.message)?;
+            let runtime = opened(&stored, &[])?;
+            let access = EndedDuring {
+                stored,
+                step,
+                steps: AtomicUsize::new(0),
+                failed: Mutex::default(),
+            };
+            let (host, scope, who) = (runtime.host(), demo_query(), Some(reader.user_id.as_str()));
+            let answer = with_actor(Some(&reader), || {
+                if listed {
+                    let query = ObjectQueryParams::default();
+                    get_object_query(host, &scope, who, "sample.Card", &query, &access)
+                        .map(|page| json!(page.records))
+                } else {
+                    get_queried_object(host, &scope, who, "sample.Card", "c1", &access)
+                        .map(|record| json!([record.as_inner()]))
+                }
+            });
+            let answer = match answer {
+                Ok(records) => records[0]["values"]["label"]
+                    .as_str()
+                    .ok_or("no label")?
+                    .to_owned(),
+                Err(refusal) => refusal.code,
+            };
+            assert_eq!(access.failed.lock().as_deref().ok(), Some(&None));
+            let ended = access.steps.load(Ordering::Relaxed) > step;
+            told.insert((ended, answer));
+            let card = ("GET", "/v1/objects/sample.Card/c1");
+            let next = asked(&runtime, Some(&reader), card);
+            let refused = (403, json!("authz.no_active_access"));
+            let shown = (200, Value::Null);
+            assert_eq!(next, if ended { refused } else { shown }, "step {step}");
+            if !ended {
+                break;
+            }
+        }
+        let answers = |of: &[(bool, &str)]| -> BTreeSet<(bool, String)> {
+            of.iter()
+                .map(|(ended, answer)| (*ended, (*answer).to_owned()))
+                .collect()
+        };
+        let met = answers(&[(false, "before"), (true, "authz.no_active_access")]);
+        assert!(met.is_subset(&told), "{told:?}");
+        let mut allowed = met;
+        allowed.extend(answers(&[
+            (true, "before"),
+            (true, "object.snapshot_moved"),
+        ]));
+        assert!(told.is_subset(&allowed), "{told:?}");
     }
     Ok(())
 }

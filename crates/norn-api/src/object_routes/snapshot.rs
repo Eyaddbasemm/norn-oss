@@ -8,53 +8,84 @@ use crate::refusal::Refusal;
 
 use super::{ObjectAccess, snapshot_moved, snapshot_unavailable};
 
-pub(crate) fn version_of<E: SqlEngine>(
-    reader: &HostReader<'_, E>,
-) -> Result<(u64, Option<(u64, u64)>), Refusal> {
-    let revision = match reader.read_isolation() {
-        ReadIsolation::Revisioned => Some(
-            reader
-                .database_revision()
-                .map_err(Refusal::host)?
-                .ok_or_else(snapshot_unavailable)?,
-        ),
-        ReadIsolation::ExclusiveSynchronous => None,
-    };
+type Version = (u64, Option<(u64, u64)>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreState {
+    Revision(u64, u64),
+    Commit(u64),
+}
+
+impl StoreState {
+    pub(crate) fn now<E: SqlEngine>(reader: &HostReader<'_, E>) -> Result<Self, Refusal> {
+        match revision_of(reader)? {
+            Some((own, others)) => Ok(Self::Revision(own, others)),
+            None => Ok(Self::Commit(
+                reader.head_commit_seq().map_err(Refusal::host)?,
+            )),
+        }
+    }
+
+    const fn of((commit, revision): Version) -> Self {
+        match revision {
+            Some((own, others)) => Self::Revision(own, others),
+            None => Self::Commit(commit),
+        }
+    }
+}
+
+fn revision_of<E: SqlEngine>(reader: &HostReader<'_, E>) -> Result<Option<(u64, u64)>, Refusal> {
+    match reader.read_isolation() {
+        ReadIsolation::Revisioned => reader
+            .database_revision()
+            .map_err(Refusal::host)?
+            .ok_or_else(snapshot_unavailable)
+            .map(Some),
+        ReadIsolation::ExclusiveSynchronous => Ok(None),
+    }
+}
+
+pub(crate) fn version_of<E: SqlEngine>(reader: &HostReader<'_, E>) -> Result<Version, Refusal> {
+    let revision = revision_of(reader)?;
     Ok((reader.head_commit_seq().map_err(Refusal::host)?, revision))
 }
 
 pub(crate) fn locked<E: SqlEngine, T>(
     host: &DevHost<E>,
     access: &dyn ObjectAccess,
-    start: &mut Option<(u64, Option<(u64, u64)>)>,
+    start: &mut Option<Version>,
     read: impl FnOnce(&HostReader<'_, E>) -> Result<T, Refusal>,
 ) -> Result<T, Refusal> {
-    let cell = host.cell()?;
-    let reader = cell.owner().read();
+    let cell = host.cell_to_pin()?;
+    let reader = cell.store().read();
+    let admit = |state| cell.admit_at(state);
     reader
-        .in_snapshot(|| Ok(pinned(&reader, access, start, || read(&reader))))
+        .in_snapshot(|| Ok(pinned(&reader, access, start, admit, || read(&reader))))
         .map_err(Refusal::host)?
 }
 
 pub(crate) fn locked_store<E: SqlEngine, T>(
     host: &DevHost<E>,
     access: &dyn ObjectAccess,
-    start: &mut Option<(u64, Option<(u64, u64)>)>,
+    start: &mut Option<Version>,
     read: impl FnOnce(&HostStore<E>, &HostReader<'_, E>) -> Result<T, Refusal>,
 ) -> Result<T, Refusal> {
-    let cell = host.cell()?;
-    let store = cell.owner();
+    let cell = host.cell_to_pin()?;
+    let store = cell.store();
     let reader = store.read();
-    pinned(&reader, access, start, || read(store, &reader))
+    let admit = |state| cell.admit_at(state);
+    pinned(&reader, access, start, admit, || read(store, &reader))
 }
 
 fn pinned<E: SqlEngine, T>(
     reader: &HostReader<'_, E>,
     access: &dyn ObjectAccess,
-    start: &mut Option<(u64, Option<(u64, u64)>)>,
+    start: &mut Option<Version>,
+    admit: impl FnOnce(StoreState) -> Result<(), Refusal>,
     read: impl FnOnce() -> Result<T, Refusal>,
 ) -> Result<T, Refusal> {
     let version = version_of(reader)?;
+    admit(StoreState::of(version))?;
     if access
         .read_version()
         .is_some_and(|expected| expected != version)
