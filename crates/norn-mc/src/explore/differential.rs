@@ -466,7 +466,8 @@ fn colliding_states_compare_all_words_across_growth() {
             Some(node)
         );
     }
-    assert!(graph.enabled.is_empty() && graph.edges.is_empty());
+    assert_eq!(graph.enabled, Vec::new());
+    assert_eq!(graph.edges, Vec::new());
 }
 
 #[test]

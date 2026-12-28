@@ -389,7 +389,7 @@ fn draw_enum_predicate(
 ) -> Result<McProgram, McError> {
     let list: Vec<&String> = values.iter().collect();
     let pick = draw_usize(tc, 0, list.len().saturating_sub(1));
-    let text = list.get(pick).map_or_else(String::new, |s| (*s).clone());
+    let text = list.get(pick).copied().cloned().unwrap_or_default();
     let fun = if tc.draw(gs::booleans()) {
         BinOp::Eq
     } else {
@@ -505,7 +505,7 @@ fn draw_set_value(tc: &hegel::TestCase, domain: &FieldDomain) -> FieldValue {
             }
             let list: Vec<&String> = values.iter().collect();
             let pick = draw_usize(tc, 0, list.len().saturating_sub(1));
-            FieldValue::Enum(list.get(pick).map_or_else(String::new, |s| (*s).clone()))
+            FieldValue::Enum(list.get(pick).copied().cloned().unwrap_or_default())
         }
     }
 }
@@ -837,7 +837,7 @@ fn draw_por_independent_model(tc: &hegel::TestCase) -> Result<McModel, McError> 
         };
         model.actions.push(ActionModel {
             name: "c1_step2".into(),
-            bindings: BTreeMap::from([("a0".to_owned(), o1.clone())]),
+            bindings: BTreeMap::from([("a0".to_owned(), o1)]),
             guard: Some(bool_read("a0", "f0", false)?),
             writes: vec![Write {
                 target: read_path("a0", "f1"),
@@ -1040,7 +1040,7 @@ fn draw_claim_or_domain_model(tc: &hegel::TestCase) -> Result<McModel, McError> 
     Ok(model)
 }
 
-fn draw_timer_deadlock_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
+fn draw_timer_deadlock_model(tc: &hegel::TestCase) -> McModel {
     let mut model = McModel::default();
     let o0 = claim_ref(0);
     let deadlock_end = tc.draw(gs::booleans());
@@ -1097,7 +1097,7 @@ fn draw_timer_deadlock_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
         store_gated: true,
         ..ActionModel::default()
     });
-    Ok(model)
+    model
 }
 
 fn draw_starvation_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
@@ -1155,7 +1155,7 @@ fn draw_model(tc: &hegel::TestCase) -> Result<McModel, McError> {
         0 => draw_por_independent_model(tc),
         1 => draw_law_model(tc),
         2 => draw_claim_or_domain_model(tc),
-        3 => draw_timer_deadlock_model(tc),
+        3 => Ok(draw_timer_deadlock_model(tc)),
         4 => draw_starvation_model(tc),
         _ => draw_general_model(tc),
     }

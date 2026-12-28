@@ -37,7 +37,7 @@ fn put(words: &mut Vec<u64>, span: Span, code: u64) -> Result<(), StepError> {
         || code.checked_shr(span.width).is_some_and(|high| high != 0)
         || span
             .offset
-            .checked_add(usize::try_from(span.width).map_err(|_| invalid_write())?)
+            .checked_add(usize::try_from(span.width).map_err(|_width| invalid_write())?)
             .is_none_or(|end| end.div_ceil(64) > words.len())
     {
         return Err(invalid_write());
