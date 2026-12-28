@@ -12,7 +12,7 @@ pub(crate) struct ByResource {
 }
 
 impl ByResource {
-    pub(crate) fn new(policies: &PolicySet) -> Result<Self, PolicySetError> {
+    pub(crate) fn new(policies: &PolicySet) -> Result<Self, Box<PolicySetError>> {
         let mut typed: HashMap<EntityTypeName, Vec<Policy>> = HashMap::new();
         let mut untyped = Vec::new();
         for policy in policies.policies() {
@@ -25,12 +25,14 @@ impl ByResource {
         let of_type = typed
             .into_iter()
             .map(|(only, own)| {
-                PolicySet::from_policies(untyped.iter().cloned().chain(own)).map(|set| (only, set))
+                PolicySet::from_policies(untyped.iter().cloned().chain(own))
+                    .map(|set| (only, set))
+                    .map_err(Box::new)
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             of_type,
-            of_any: PolicySet::from_policies(untyped)?,
+            of_any: PolicySet::from_policies(untyped).map_err(Box::new)?,
         })
     }
 
