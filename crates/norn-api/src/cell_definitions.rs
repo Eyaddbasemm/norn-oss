@@ -503,18 +503,32 @@ fn copy_advice(copied: &norn_cell::CopiedMarkings) -> Vec<RefusalDiagnostic> {
         .collect()
 }
 
-fn copied_values<E: SqlEngine>(
+fn walked_flows<E: SqlEngine>(
     host: &DevHost<E>,
-    active: &InstalledDefinitionSet,
-    (candidate, marked): (&Model, &norn_cell::NewlyMarked),
-) -> Result<norn_cell::CopiedMarkings, Refusal> {
-    let walk = host.cell()?.owner().flow_walk(active.version);
+    active: u64,
+    without_markings: &[u64],
+) -> Result<norn_cell::FlowWalk, Refusal> {
+    let walk = host.cell()?.owner().flow_walk(active);
     let mut walk = walk.map_err(preflight_refusal)?;
     while let Some(version) = walk.next_version() {
         host.let_waiting_requests_in();
-        let found = host.cell()?.owner().earlier_set(version);
+        let with_markings = without_markings.contains(&version);
+        let found = host.cell()?.owner().earlier_set(version, with_markings);
         walk.add(version, found);
     }
+    Ok(walk)
+}
+
+fn copied_values<E: SqlEngine>(
+    host: &DevHost<E>,
+    active: &InstalledDefinitionSet,
+    walked: Option<norn_cell::FlowWalk>,
+    (candidate, marked): (&Model, &norn_cell::NewlyMarked),
+) -> Result<norn_cell::CopiedMarkings, Refusal> {
+    let walk = match walked {
+        Some(walk) => walk,
+        None => walked_flows(host, active.version, &[])?,
+    };
     let copied = walk.answer(candidate, marked).map_err(preflight_refusal)?;
     let cell = host.cell()?;
     let store = cell.owner();
@@ -689,7 +703,7 @@ fn prepare_change<E: SqlEngine>(
     if let Some(at) = as_of {
         input.installed_at = at;
     }
-    read_earlier_definitions(host, accepted)?;
+    let walked = read_earlier_definitions(host, accepted, active.version)?;
     let (
         model,
         unchanged,
@@ -740,7 +754,7 @@ fn prepare_change<E: SqlEngine>(
     };
     check_upgrade(accepted, approval)?;
     if let Some(marked) = &marked {
-        let copied = copied_values(host, &active, (&model, marked))?;
+        let copied = copied_values(host, &active, walked, (&model, marked))?;
         diagnostics.extend(copy_advice(&copied));
     }
     if let Some(approval) = approval {
@@ -774,13 +788,14 @@ fn prepare_change<E: SqlEngine>(
 fn read_earlier_definitions<E: SqlEngine>(
     host: &DevHost<E>,
     accepted: &Accepted<'_>,
-) -> Result<(), Refusal> {
+    active: u64,
+) -> Result<Option<norn_cell::FlowWalk>, Refusal> {
     let served = {
         let cell = host.cell()?;
         accepted.served(serves_actions(cell.owner().model()))
     };
     let Ok(candidate) = served else {
-        return Ok(());
+        return Ok(None);
     };
     let mut goal = None;
     loop {
@@ -793,14 +808,22 @@ fn read_earlier_definitions<E: SqlEngine>(
     }
     let unread = host.cell()?.owner().unread_definitions(&candidate);
     let unread = unread.unwrap_or_default();
-    for version in unread {
+    let mut walked = None;
+    if !unread.is_empty() {
+        let marks = host.cell()?.owner().marks_saved_values(&candidate);
+        if marks.is_ok_and(|marks| marks) {
+            walked = Some(walked_flows(host, active, &unread)?);
+        }
+    }
+    let unread = host.cell()?.owner().unread_definitions(&candidate);
+    for version in unread.unwrap_or_default() {
         host.let_waiting_requests_in();
         let read = host.cell()?.owner().read_definitions_ahead(version);
         if !read.is_ok_and(|more| more) {
             break;
         }
     }
-    Ok(())
+    Ok(walked)
 }
 
 fn active_set<E: SqlEngine>(host: &DevHost<E>) -> Result<InstalledDefinitionSet, Refusal> {

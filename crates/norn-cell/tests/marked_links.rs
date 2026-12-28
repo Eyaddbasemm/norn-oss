@@ -1144,7 +1144,7 @@ fn walked(store: &HostStore) -> Outcome<(usize, CopiedMarkings)> {
     let mut walk = store.flow_walk(active.ok_or("no definitions")?)?;
     let mut read = Vec::new();
     while let Some(version) = walk.next_version() {
-        walk.add(version, store.earlier_set(version));
+        walk.add(version, store.earlier_set(version, false));
         read.push(version);
     }
     let answer = walk.answer(&marked, &added)?;
@@ -1177,6 +1177,8 @@ fn flows_kept(most: Option<usize>, expected: [usize; 5]) -> Outcome<()> {
     let after = store.conn.external_data_version()?;
     assert_ne!(before, after, "{most:?}");
     let (fourth, installed) = walked(&store)?;
+    let kept = || store.earlier_markings.borrow().flows.versions().len();
+    assert_eq!(kept(), if most.is_some() { 0 } else { 5 });
     let raw = rusqlite::Connection::open(&path)?;
     let change = r#"UPDATE "_norn_definition_version" SET "installed_at" = "installed_at" + 1"#;
     assert_eq!(raw.execute(change, [])?, 5);
@@ -1185,11 +1187,15 @@ fn flows_kept(most: Option<usize>, expected: [usize; 5]) -> Outcome<()> {
     let read = [first, second, third, fourth, fifth];
     assert_eq!(read, expected, "{most:?}");
     assert_eq!(answer.unread_versions, BTreeSet::new(), "{most:?}");
-    for other in [again, later, installed, changed] {
+    for other in [again, later, installed] {
         assert_eq!(other, answer, "{most:?}");
     }
-    let kept = store.earlier_markings.borrow().flows.versions().len();
-    assert_eq!(kept, if most.is_some() { 0 } else { 5 });
+    let unread = CopiedMarkings {
+        unread_versions: (1..=5).collect(),
+        ..CopiedMarkings::default()
+    };
+    assert_eq!(changed, unread, "{most:?}");
+    assert_eq!(kept(), 0, "{most:?}");
     Ok(())
 }
 

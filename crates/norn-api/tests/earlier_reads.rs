@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::carried_markings::{Failure, filled, kept, opened};
 use crate::cell_fixture::{demo_scope, put_row, writes};
-use crate::later_markings::{Place, documents as marked_documents};
+use crate::later_markings::{Place, documents as marked_documents, without_target_marking};
 
 const RECORD: &str = r#"SELECT "hash", "record" FROM "_norn_export_journal""#;
 const SET: &str = r#"SELECT "version","receipt_sha256","canonical_set""#;
@@ -36,7 +36,7 @@ struct Switch {
 
 struct Counting {
     inner: NativeEngine,
-    switch: RefCell<Option<Switch>>,
+    switch: Rc<RefCell<Option<Switch>>>,
     reads: Rc<RefCell<Reads>>,
 }
 
@@ -85,9 +85,10 @@ fn counting(stored: &Path) -> Result<Counted, Failure> {
 
 fn switching(stored: &Path, switch: Option<Switch>) -> Result<Counted, Failure> {
     let reads = Rc::new(RefCell::new(Reads::default()));
+    let after_opening = Rc::new(RefCell::new(None));
     let engine = Counting {
         inner: NativeEngine::open(stored, StoreOptions::default())?,
-        switch: RefCell::new(switch),
+        switch: Rc::clone(&after_opening),
         reads: Rc::clone(&reads),
     };
     let packs = LocalCellPacks {
@@ -97,6 +98,7 @@ fn switching(stored: &Path, switch: Option<Switch>) -> Result<Counted, Failure> 
     let runtime =
         CellRuntime::open_engine(engine, demo_scope(), DEFAULT_LOCAL_CLOCK_MS, &packs, None)
             .map_err(|error| format!("{error:?}"))?;
+    *after_opening.borrow_mut() = switch;
     Ok((runtime, reads))
 }
 
@@ -124,9 +126,19 @@ fn asked(
     artifacts: &[Value],
     version: Option<u64>,
 ) -> Result<Reads, Failure> {
+    let (reads, _body) = asked_and_told(cell, verb, artifacts, version)?;
+    Ok(reads)
+}
+
+fn asked_and_told(
+    cell: &Counted,
+    verb: &str,
+    artifacts: &[Value],
+    version: Option<u64>,
+) -> Result<(Reads, String), Failure> {
     drop(cell.1.take());
     match answered(&cell.0, verb, artifacts, version) {
-        (200, _) => Ok(cell.1.take()),
+        (200, body) => Ok((cell.1.take(), body)),
         (status, body) => Err(format!("{verb} {status}: {body}").into()),
     }
 }
@@ -371,10 +383,11 @@ fn marking_after(versions: usize) -> Result<(), Failure> {
     let directory = tempfile::tempdir()?;
     let stored = directory.path().join("sample.sqlite");
     let mut held = documents()?;
+    without_target_marking(&mut held)?;
     drop(opened(&stored, &held)?);
     scans_saved(&stored, 10, 1)?;
     let mut sets = Vec::new();
-    for number in 1..versions {
+    for number in 2..versions {
         held = more(&held, number)?;
         sets.push(held.clone());
     }
@@ -383,39 +396,55 @@ fn marking_after(versions: usize) -> Result<(), Failure> {
     assert_eq!(earlier.len(), versions);
     let _active = earlier.pop();
 
-    let marked = marked_documents(Some(Place::Field))?;
+    let mut marked = marked_documents(Some(Place::Field))?;
+    without_target_marking(&mut marked)?;
+    let unmarked = more(&held, versions)?;
     let cell = counting(&stored)?;
     let active = u64::try_from(versions)?;
-    for (verb, version, expected) in [
-        ("plan", None, Some(1)),
-        ("plan", None, None),
-        ("apply", Some(active), None),
-        ("plan", None, None),
+    let mut told = Vec::new();
+    for (verb, artifacts, version, expected) in [
+        ("plan", &unmarked, None, None),
+        ("plan", &marked, None, Some(1)),
+        ("plan", &marked, None, None),
+        ("apply", &marked, Some(active), None),
+        ("plan", &marked, None, None),
     ] {
-        let found = asked(&cell, verb, &marked, version)?;
+        let (found, body) = asked_and_told(&cell, verb, artifacts, version)?;
         for (commit, _) in &earlier {
             let count = found.records.get(commit).copied();
             assert_eq!(count, expected, "{versions} {verb} {commit}");
         }
+        let body: Value = serde_json::from_str(&body)?;
+        told.push(body.get("diagnostics").cloned());
     }
+    let first = told.get(1).ok_or("no first plan")?;
+    let text = json!(first).to_string();
+    let copied = "sample.Payment may hold values copied from, calculated from or compared with values this marks: allocated from sample.Scan.graph";
+    assert!(text.contains(copied), "{versions}: {text}");
+    assert_eq!(told.get(2), Some(first), "{versions}");
     Ok(())
 }
 
 #[test]
 fn a_new_marking_reads_each_earlier_version_once() -> Result<(), Failure> {
-    for versions in [2, 10, 50] {
+    for versions in [3, 10, 50] {
         marking_after(versions)?;
     }
     Ok(())
 }
 
-fn changed_there_and_back(during_the_plan: bool) -> Result<(), Failure> {
+fn changed_there_and_back(during_the_plan: bool, comes_back: bool) -> Result<(), Failure> {
     let directory = tempfile::tempdir()?;
     let stored = directory.path().join("sample.sqlite");
     let first = documents()?;
     drop(opened(&stored, &first)?);
-    scans_saved(&stored, 10, 1)?;
-    let other = more(&first, 1)?;
+    card_saved_and_removed(&stored)?;
+    scans_saved(&stored, 20, 1)?;
+    let other = if comes_back {
+        renamed(&first, r#""sample.Card""#, r#""sample.Note""#)?
+    } else {
+        more(&first, 1)?
+    };
     installed(&stored, &[other.clone(), first.clone(), other.clone()])?;
     let before = commits(&stored)?;
     let marked = marked_documents(Some(Place::Field))?;
@@ -431,21 +460,24 @@ fn changed_there_and_back(during_the_plan: bool) -> Result<(), Failure> {
     } else {
         let _planned = asked(&counting(&stored)?, "plan", &marked, None)?;
         installed(&stored, &back)?;
-        answered(&counting(&stored)?.0, "apply", &marked, Some(4))
+        answered(&counting(&stored)?.0, "apply", &marked, Some(5))
     };
     let after = commits(&stored)?;
-    assert_eq!(after.len(), 6, "{during_the_plan}: {answer}");
+    let given = format!("{during_the_plan} {comes_back}: {answer}");
+    assert_eq!(after.len(), 7, "{given}");
     let active = |versions: &[(i64, String)]| versions.last().map(|(_, set)| set.clone());
-    assert_eq!(active(&after), active(&before), "{during_the_plan}");
-    assert_eq!(status, 409, "{during_the_plan}: {answer}");
-    assert!(answer.contains("defs.stale"), "{during_the_plan}: {answer}");
+    assert_eq!(active(&after), active(&before), "{given}");
+    assert_eq!(status, 409, "{given}");
+    assert!(answer.contains("defs.stale"), "{given}");
     Ok(())
 }
 
 #[test]
 fn definitions_changed_there_and_back_make_a_plan_stale() -> Result<(), Failure> {
     for during_the_plan in [true, false] {
-        changed_there_and_back(during_the_plan)?;
+        for comes_back in [true, false] {
+            changed_there_and_back(during_the_plan, comes_back)?;
+        }
     }
     Ok(())
 }

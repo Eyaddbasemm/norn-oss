@@ -5,7 +5,7 @@ use norn_checker::v2_ext::value_flows::{MarkedPlace, ReachedFields, ValueFlows};
 use norn_ir::{ArtifactEnvelope, MarkingId};
 
 use super::HostStore;
-use super::marking_changes::installing_commit;
+use super::marking_changes::{installed_in, installing_commit, keep_stated, marked_after_saving};
 use crate::engine::SqlEngine;
 use crate::error::CellError;
 use crate::model::Model;
@@ -173,6 +173,12 @@ impl<E: SqlEngine> HostStore<E> {
         })
     }
 
+    pub fn marks_saved_values(&self, candidate: &Model) -> Result<bool, CellError> {
+        self.read().check_live()?;
+        let marked = marked_after_saving(&self.conn, &self.model, candidate)?;
+        Ok(self.newly_marked(candidate, &marked)?.is_some())
+    }
+
     pub fn newly_marked(
         &self,
         candidate: &Model,
@@ -214,18 +220,13 @@ impl<E: SqlEngine> HostStore<E> {
         })
     }
 
-    pub fn earlier_set(&self, version: u64) -> Result<EarlierSet, CellError> {
+    pub fn earlier_set(&self, version: u64, with_markings: bool) -> Result<EarlierSet, CellError> {
         self.read().check_live()?;
-        let missing = |reason: &str| CellError::LedgerCorrupt {
-            seq: version,
-            reason: reason.to_owned(),
-        };
-        let commit_seq = installing_commit(&self.conn, version)?
-            .ok_or_else(|| missing("installed definitions version is missing"))?;
-        let install = crate::export_journal::read_record(&self.conn, commit_seq)?
-            .and_then(|record| record.definition_install)
-            .filter(|install| install.installed.version == version)
-            .ok_or_else(|| missing("installed definitions version has no typed export record"))?;
+        let (commit_seq, install) = installed_in(&self.conn, version)?;
+        if with_markings {
+            let at = (version, commit_seq);
+            let _kept = keep_stated(&self.conn, at, &install, &self.earlier_markings);
+        }
         Ok(EarlierSet {
             commit_seq,
             canonical_set: install.installed.canonical_set,

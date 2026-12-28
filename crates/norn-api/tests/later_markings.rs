@@ -406,7 +406,7 @@ fn a_type_comes_back_with_its_markings(tc: hegel::TestCase) {
     );
 }
 
-fn without_target_marking(documents: &mut [Value]) -> Result<(), Failure> {
+pub(crate) fn without_target_marking(documents: &mut [Value]) -> Result<(), Failure> {
     let payment = documents
         .iter_mut()
         .find(|document| document["artifactId"] == "sample.Payment.entity")

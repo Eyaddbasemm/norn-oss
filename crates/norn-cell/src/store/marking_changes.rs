@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::copied_values::EarlierFlows;
-use super::{HostStore, InstalledDefinitionSet};
+use super::{DefinitionInstallRecord, HostStore, InstalledDefinitionSet};
 use crate::engine::{SqlEngine, SqlRow, SqlValue, params};
 use crate::error::CellError;
 use crate::migration::{StorageChains, storage_chains};
@@ -246,14 +246,10 @@ pub(super) fn installing_commit<E: SqlEngine>(
         .transpose()
 }
 
-fn stated_in<E: SqlEngine>(
+pub(super) fn installed_in<E: SqlEngine>(
     engine: &E,
     version: u64,
-    earlier: &RefCell<EarlierMarkings>,
-) -> Result<Arc<EarlierVersion>, CellError> {
-    if let Some(found) = earlier.borrow().versions.get(&version) {
-        return Ok(Arc::clone(found));
-    }
+) -> Result<(u64, DefinitionInstallRecord), CellError> {
     let corrupt = |seq: u64, reason: &str| CellError::LedgerCorrupt {
         seq,
         reason: reason.to_owned(),
@@ -269,11 +265,48 @@ fn stated_in<E: SqlEngine>(
                 "installed definitions version has no typed export record",
             )
         })?;
-    let marked = marked_types(&MarkedObjects::of_retained_install(&install)?);
+    Ok((commit_seq, install))
+}
+
+pub(super) fn keep_stated<E: SqlEngine>(
+    engine: &E,
+    (version, commit_seq): (u64, u64),
+    install: &DefinitionInstallRecord,
+    earlier: &RefCell<EarlierMarkings>,
+) -> Result<(), CellError> {
+    earlier.borrow_mut().follow_file(engine)?;
+    let known = {
+        let earlier = earlier.borrow();
+        earlier.full || earlier.versions.contains_key(&version)
+    };
+    if !known {
+        let _kept = keep_install((version, commit_seq), install, earlier)?;
+    }
+    Ok(())
+}
+
+fn stated_in<E: SqlEngine>(
+    engine: &E,
+    version: u64,
+    earlier: &RefCell<EarlierMarkings>,
+) -> Result<Arc<EarlierVersion>, CellError> {
+    if let Some(found) = earlier.borrow().versions.get(&version) {
+        return Ok(Arc::clone(found));
+    }
+    let (commit_seq, install) = installed_in(engine, version)?;
+    keep_install((version, commit_seq), &install, earlier)
+}
+
+fn keep_install(
+    (version, commit_seq): (u64, u64),
+    install: &DefinitionInstallRecord,
+    earlier: &RefCell<EarlierMarkings>,
+) -> Result<Arc<EarlierVersion>, CellError> {
+    let marked = marked_types(&MarkedObjects::of_retained_install(install)?);
     let chains = storage_chains(&install.model.object_types, |_| true);
     let found = EarlierVersion {
         commit_seq,
-        receipt_sha256: install.installed.receipt_sha256,
+        receipt_sha256: install.installed.receipt_sha256.clone(),
         marked,
     };
     Ok(earlier.borrow_mut().keep(version, found, chains))
