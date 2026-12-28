@@ -1468,10 +1468,10 @@ enum RefStep {
     Stop(McOutcome),
 }
 
-fn collect_reference_successors(
-    compiled: &Compiled<'_>,
-    current: &McState,
-) -> Result<Vec<(usize, McState, Option<Property>)>, (usize, Property)> {
+type RefSuccessor = (usize, McState, Option<Property>);
+type RefSuccessors = Result<Vec<RefSuccessor>, (usize, Property)>;
+
+fn collect_reference_successors(compiled: &Compiled<'_>, current: &McState) -> RefSuccessors {
     let mut successors = Vec::new();
     for step in 0..compiled.steps.len() {
         match compiled.enabled(current, step) {

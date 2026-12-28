@@ -328,8 +328,8 @@ fn budget_stops_mid_batch_after_counting_duplicate_edges() -> Result<(), McError
             let report = check(
                 &m,
                 &McConfig {
-                    enable_por,
                     max_states,
+                    enable_por,
                     ..config()
                 },
             )?;
@@ -512,8 +512,8 @@ fn timers_reset_on_moves_and_require_declared_destinations() -> Result<(), McErr
         let report = check(
             &m,
             &McConfig {
-                fairness,
                 enable_por: true,
+                fairness,
                 ..config()
             },
         )?;
@@ -584,9 +584,9 @@ fn visible_prefix_is_discarded_only_for_a_fresh_invisible_component() -> Result<
     assert_eq!(differential(&m)?, 4);
     for (enable_por, states, edges) in [(false, 4, 4), (true, 3, 2)] {
         let limits = McConfig {
-            enable_por,
-            max_states: states,
             max_depth: 2,
+            max_states: states,
+            enable_por,
             ..config()
         };
         let report = check(&m, &limits)?;
@@ -628,8 +628,8 @@ fn fairness_requires_the_continuously_enabled_discharge() -> Result<(), McError>
         let report = check(
             &m,
             &McConfig {
-                fairness,
                 enable_por: true,
+                fairness,
                 ..config()
             },
         )?;
