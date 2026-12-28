@@ -589,6 +589,81 @@ mod tests {
         Ok(())
     }
 
+    fn setting(name: &str, from: &str, to: Option<&str>) -> Value {
+        let mut payload = json!({"settingVersion": "0.1", "settingKey": format!("demo.{name}"),
+            "valueType": "boolean", "value": true, "effectiveFrom": from,
+            "review": {"state": "active"}, "scopeRequired": []});
+        if let Some(to) = to {
+            payload["effectiveTo"] = json!(to);
+        }
+        artifact(
+            &format!("demo.{name}.setting"),
+            "setting",
+            "1.0.0",
+            &payload,
+        )
+    }
+
+    #[test]
+    fn setup_plan_and_apply_name_every_setting_whose_date_cannot_be_read() -> Test {
+        let directory = tempfile::tempdir()?;
+        let good = pack("1.0.0", &[rule("item", "demo.Item")]);
+        let unreadable = [
+            setting("rate", "soon", None),
+            setting("limit", "2026-01-01", Some("2026-02-30")),
+        ];
+        let names_both = |refusal: &super::Refusal| {
+            let named = ["demo.rate (effectiveFrom", "demo.limit (effectiveTo"];
+            assert_eq!(refusal.status, 422, "{refusal:?}");
+            assert!(
+                named.iter().all(|name| refusal
+                    .diagnostics
+                    .iter()
+                    .any(|found| found.message.contains(name))),
+                "{refusal:?}"
+            );
+        };
+        let first: Vec<Value> = good.iter().chain(&unreadable).cloned().collect();
+        let refused = open_at(&directory.path().join("new.db"), &first)?;
+        names_both(&refused.err().ok_or("installed")?);
+
+        let runtime = said(open_at(&directory.path().join("cell.db"), &good)?)?;
+        let (_, scope) = runtime.startup_owner();
+        let owner = LocalActor::owner("casey").attested();
+        let version = said(runtime.active_definitions_version())?.ok_or("no version")?;
+        for context in [None, Some("a".repeat(64))] {
+            let mut body = json!({"artifacts": unreadable, "expectedVersion": version});
+            if let Some(context) = context {
+                body["impactContext"] = json!(context);
+            }
+            let refused = runtime.plan_definitions(&scope, Some(&owner), &body.to_string());
+            let refused = refused.err().ok_or("planned")?;
+            assert_eq!(refused.code, "defs.refused");
+            names_both(&refused);
+        }
+        let body = json!({"artifacts": unreadable, "expectedVersion": version}).to_string();
+        let refused = runtime.apply_definitions(&scope, Some(&owner), &body);
+        let refused = refused.err().ok_or("applied")?;
+        assert_eq!(refused.code, "defs.refused");
+        names_both(&refused);
+        assert_eq!(said(runtime.active_definitions_version())?, Some(version));
+
+        let faulty = [
+            setting("rate", "2026-01-02", Some("2026-01-01")),
+            setting("limit", "2026-01-01", None),
+        ];
+        let body = json!({"artifacts": faulty, "expectedVersion": version}).to_string();
+        let plan = said(runtime.plan_definitions(&scope, Some(&owner), &body))?;
+        let warned: Vec<_> = plan
+            .diagnostics
+            .iter()
+            .filter(|found| found.code.starts_with("setting.dates."))
+            .map(|found| (found.code.as_str(), found.severity.as_str()))
+            .collect();
+        assert_eq!(warned, [("setting.dates.never_in_force", "warning")]);
+        Ok(())
+    }
+
     #[test]
     fn law_removal_needs_an_explicit_authorized_recorded_approval() -> Test {
         let directory = tempfile::tempdir()?;

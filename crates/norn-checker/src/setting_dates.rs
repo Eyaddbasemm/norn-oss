@@ -90,7 +90,7 @@ impl<'a> Dated<'a> {
     fn period(&self) -> String {
         let from = &self.root.effective_from;
         match &self.root.effective_to {
-            Some(to) => format!("{} ({from} to {to})", self.artifact_id),
+            Some(to) => format!("{} ({from} until {to})", self.artifact_id),
             None => format!("{} (from {from})", self.artifact_id),
         }
     }
@@ -128,7 +128,7 @@ pub(crate) fn findings<A: Borrow<ArtifactEnvelope>>(pool: &[A]) -> Vec<Value> {
                 &unreadable.artifact.artifact_id,
                 unreadable.field,
                 &format!(
-                    "a setting's date can't be read, so installing this change will be refused: {}",
+                    "a setting's date can't be read, so any definition change that keeps it is refused: {}",
                     unreadable.detail
                 ),
             )
@@ -200,6 +200,7 @@ fn finding(code: &str, artifact_id: &str, field: &str, message: &str) -> Value {
 mod tests {
     use super::{Dated, codes, findings, refused, unreadable};
     use crate::EntityArtifactSetContext;
+    use crate::admission_analysis::scope_reports;
     use crate::receipt::{DiagnosticsDigest, ReceiptSources, check_artifact_set_with_receipt};
     use norn_core::utc_day;
     use norn_ir::{ArtifactEnvelope, ResourceLimitProfile};
@@ -300,6 +301,26 @@ mod tests {
                     (row["artifactId"].clone(), pointer.to_owned())
                 })
                 .collect();
+            let mut shared = set.clone();
+            for place in ["north", "south"] {
+                let mut own = serde_json::to_value(drawn(&tc, 99)).unwrap();
+                own["artifactId"] = json!(format!("demo.{place}.setting"));
+                own["scope"] = json!({"orgId": "org_demo", "environmentId": place});
+                own["payload"]["settingKey"] = json!(format!("demo.{place}"));
+                own["payload"]["effectiveFrom"] = json!("2026-01-01");
+                own["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("effectiveTo");
+                shared.push(serde_json::from_value(own).unwrap());
+            }
+            let told: Vec<_> = scope_reports(&shared, &[], &BTreeSet::new())
+                .iter()
+                .flat_map(|report| report["checks"]["settingDates"]["findings"].as_array())
+                .flatten()
+                .cloned()
+                .collect();
+            assert_eq!(told, found);
             wrong.sort_by_key(|(id, _)| id.to_string());
             assert_eq!(named, wrong);
             assert_eq!(unreadable(&set).len(), wrong.len());

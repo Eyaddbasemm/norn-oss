@@ -2878,7 +2878,7 @@
       "review": "needs_review"
     },
     "setting.dates.unreadable": {
-      "message": "تعذّرت قراءة تاريخ أحد الإعدادات، لذلك سيُرفض تثبيت هذا التغيير: {$detail}",
+      "message": "تعذّرت قراءة تاريخ أحد الإعدادات، لذلك يُرفض أي تغيير في التعريفات يُبقي عليه: {$detail}",
       "review": "needs_review"
     },
     "setting.validation.invalid_payload": {

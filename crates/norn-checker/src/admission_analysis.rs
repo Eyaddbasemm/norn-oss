@@ -9,9 +9,13 @@ use serde_json::{Value, json};
 
 use crate::entity_scopes::{ScopedViews, scope_key};
 
-fn analyze<A: Borrow<ArtifactEnvelope>>(candidates: &[A], base: &[A], pool: &[A]) -> Value {
+fn analyze<A: Borrow<ArtifactEnvelope>>(
+    candidates: &[A],
+    base: &[A],
+    pool: &[A],
+    setting_dates: &[Value],
+) -> Value {
     let (anchoring, structural, ontology_lint) = entity_reports(candidates, base, pool);
-    let setting_dates = crate::setting_dates::findings(pool);
     json!({
         "redTeam": crate::red_team::analyze_red_team(pool.iter().map(Borrow::borrow)).to_json_value(),
         "anchoring": anchoring,
@@ -215,18 +219,21 @@ pub fn scope_reports(
     };
     if roots.is_empty() {
         return vec![
-            json!({"scope": norn_ir::ScopeRef::default(), "checks":analyze::<ArtifactEnvelope>(&[],&[],&[])}),
+            json!({"scope": norn_ir::ScopeRef::default(), "checks":analyze::<ArtifactEnvelope>(&[], &[], &[], &[])}),
         ];
     }
     let views = ScopedViews::new(artifacts, base, registry);
     let representatives: BTreeMap<_, _> = roots.iter().map(|a| (scope_key(&a.scope), a)).collect();
+    let mut told = BTreeSet::new();
     representatives
         .into_values()
         .map(|artifact| {
             let view = views.known(artifact);
+            let mut setting_dates = crate::setting_dates::findings(view.pool());
+            setting_dates.retain(|finding| told.insert(finding.to_string()));
             json!({
                 "scope": artifact.scope,
-                "checks": analyze(view.candidates(), view.installed(), view.pool()),
+                "checks": analyze(view.candidates(), view.installed(), view.pool(), &setting_dates),
             })
         })
         .collect()
