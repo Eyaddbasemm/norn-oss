@@ -70,7 +70,9 @@ fn readable_dates(artifacts: &[ArtifactEnvelope]) -> Result<(), CellError> {
     if unreadable.is_empty() {
         Ok(())
     } else {
-        Err(CellError::SettingDatesUnreadable(unreadable))
+        Err(CellError::SettingDatesUnreadable {
+            settings: unreadable,
+        })
     }
 }
 

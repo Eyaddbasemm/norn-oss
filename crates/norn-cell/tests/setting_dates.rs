@@ -94,7 +94,10 @@ fn check_change(with_type: bool, kept: Dates, added: Dates) -> Outcome<()> {
         store.check_definitions(&second, &second_input, Some(1)),
         store.install_definitions(second.clone(), second_input.clone(), Some(1), SCOPE),
     ] {
-        let Err(CellError::SettingDatesUnreadable(mut named)) = refused else {
+        let Err(CellError::SettingDatesUnreadable {
+            settings: mut named,
+        }) = refused
+        else {
             return Err(format!("the change is not refused for its dates: {refused:?}").into());
         };
         named.sort();

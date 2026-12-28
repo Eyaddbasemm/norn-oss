@@ -316,7 +316,7 @@ mod tests {
             }
             let told: Vec<_> = scope_reports(&shared, &[], &BTreeSet::new())
                 .iter()
-                .flat_map(|report| report["checks"]["settingDates"]["findings"].as_array())
+                .filter_map(|report| report["checks"]["settingDates"]["findings"].as_array())
                 .flatten()
                 .cloned()
                 .collect();

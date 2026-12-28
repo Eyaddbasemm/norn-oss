@@ -230,7 +230,7 @@ pub fn unservable(detail: impl Into<String>) -> Refusal {
 }
 
 pub(crate) fn not_provisioned(error: CellError) -> Refusal {
-    if matches!(error, CellError::SettingDatesUnreadable(_)) {
+    if matches!(error, CellError::SettingDatesUnreadable { .. }) {
         unservable(error.to_string())
     } else {
         Refusal::host(error)
