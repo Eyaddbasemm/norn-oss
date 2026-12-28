@@ -352,8 +352,8 @@ fn copied(stored: &Path) -> Result<Vec<(&'static str, PathBuf)>, Failure> {
     CellRuntime::backup_file(stored, file).map_err(|refusal| refusal.message)?;
     let _cell = restore_cell(stored, cell, &beside("staging"), None, false)?;
     let folder = beside("backup");
-    let _backup = backup_cell(stored, &folder, None)?;
-    let _export = restore_export(&folder, export, ExportSights::Without)?;
+    let _backup = backup_cell(stored, &folder, None, None)?;
+    let _export = restore_export(&folder, export, None, ExportSights::Without)?;
     let store = kept(stored)?;
     let head = store.verified_head()?;
     store.fork("trial", &head)?.backup_to_file(fork)?;
