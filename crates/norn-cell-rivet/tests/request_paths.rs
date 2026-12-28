@@ -11,6 +11,7 @@ use norn_api::route_table::ROUTE_TABLE;
 use norn_cell_rivet::router::{Router, app};
 use norn_cell_rivet::services::{GitHosting, StorageServices};
 use rivetkit::client::{Client, ClientConfig};
+use serde_json::{Value, json};
 
 const ADMISSION: &str = "/v2/cell/admission";
 const PROJECTIONS: &str = "/v2/search/projections";
@@ -58,6 +59,9 @@ fn assert_refused(address: SocketAddr, method: &str, target: &str, reason: &str)
     let (status, body) = ask(address, method, target)?;
     assert_eq!(status, 400, "{method} {target}: {body}");
     assert!(body.contains(reason), "{method} {target}: {body}");
+    let told: Value = serde_json::from_str(&body)?;
+    let kind = (told.get("category"), told.get("reason"));
+    assert_eq!(kind, (Some(&json!("invalid")), Some(&Value::Null)));
     Ok(())
 }
 
@@ -71,14 +75,24 @@ const fn every_service() -> StorageServices {
 }
 
 #[tokio::test]
-async fn every_route_is_reached_by_its_plain_path_only() -> Result<()> {
+async fn a_route_is_known_by_its_plain_path_only() -> Result<()> {
     let address = start(every_service()).await?;
     tokio::task::spawn_blocking(move || -> Result<()> {
         let templates = ROUTE_TABLE.iter().map(|route| route.template);
         for template in templates.chain([ADMISSION, PROJECTIONS]) {
             let path = template.replace(['{', '}'], "");
             let (status, body) = ask(address, "GET", &format!("{path}?{SCOPE}"))?;
-            assert_ne!(status, 400, "{path}: {body}");
+            if ["/healthz", "/readyz"].contains(&path.as_str()) {
+                assert_eq!(status, if path == "/healthz" { 200 } else { 503 });
+            } else if ["/v2/analytics/", "/v2/search/", "/v2/agents/", "/git/"]
+                .iter()
+                .any(|service| path.starts_with(service))
+            {
+                assert_eq!(status, 403, "{path}: {body}");
+                assert!(body.contains("authz.denied"), "{path}: {body}");
+            } else {
+                assert_eq!((status, &body), (200, &path));
+            }
             let bare = path.trim_start_matches('/');
             for before in [
                 "//", "///", "/./", "/../", "/x/../", "/%2e/", "/%2E%2e/", "/x/.%2E/", "/\\",

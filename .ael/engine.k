@@ -506,6 +506,13 @@ ael.Component("match_tables") {
     uses = [ref.component("ir")]
 }
 
+ael.Component("linkage") {
+    title = "Deterministic entity matching"
+    statement = "Normalizes keys, builds cross-script blocking keys, and scores candidate record pairs from disclosed fields without I/O."
+    uses = [ref.component("canonical")]
+    preserves = [ref.invariant("ring0_purity")]
+}
+
 ael.Component("core") {
     title = "Typed Core"
     statement = "Checks and evaluates business logic with exact numbers, guaranteed termination and a fuel budget."
@@ -738,6 +745,8 @@ ael.Component("studio") {
         ref.invariant("law_2_one_typed_model"), ref.invariant("law_5_spatial_conversational")
         ref.invariant("law_7_customer_sovereign"), ref.invariant("fork_never_leaks")
         ref.invariant("data_shape_picks_the_view"), ref.invariant("show_before_telling"), ref.invariant("actions_for_facts_live_text_for_prose")
+        ref.invariant("ui_request_totality"), ref.invariant("ui_refusal_words"), ref.invariant("ui_no_shadow_model")
+        ref.invariant("ui_feed_state"), ref.invariant("ui_derived_flow")
     ]
 }
 
@@ -1133,6 +1142,7 @@ ael.Assumption("cell_fits_one_writer") {
 impl.Bind(ref.component("canonical")) { owns = [impl.glob("crates/norn-canonical/**")] }
 impl.Bind(ref.component("ir")) { owns = [impl.glob("crates/norn-ir/**")] }
 impl.Bind(ref.component("match_tables")) { owns = [impl.glob("crates/norn-match/**")] }
+impl.Bind(ref.component("linkage")) { owns = [impl.glob("crates/norn-linkage/**")] }
 impl.Bind(ref.component("core")) { owns = [impl.glob("crates/norn-core/**")] }
 impl.Bind(ref.component("expr")) { owns = [impl.glob("crates/norn-expr/**")] }
 impl.Bind(ref.component("cert")) { owns = [impl.glob("crates/norn-cert/**")] }

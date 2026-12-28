@@ -4,6 +4,11 @@ tasks:
     inputs:
       - "group://rust-shared"
       - "/.config/nextest.toml"
+      - "/scripts/ci/affected.ts"
+      - "/scripts/ci/features.ts"
+      - "/scripts/ci/rust-nextest.ts"
+      - "/scripts/ci/test-report.ts"
+      - "/scripts/ci/test-tiers.ts"
       - "!/fixtures/authoring_v2/**/*.ts"
       # The checker scans TypeScript sources for diagnostics. Keep JSON
       # vectors shared because other Rust suites embed them.
@@ -233,7 +238,7 @@ tasks:
           exit 0
         fi
       fi
-      scope_args=$(bun scripts/ci/affected.ts cargo-args)
+      scope_args=$(bun scripts/ci/affected.ts cargo-args --no-dev)
       mapfile -t scope <<< "$scope_args"
       RUSTDOCFLAGS="-D warnings" cargo doc --locked "${scope[@]}" --no-deps
     env:

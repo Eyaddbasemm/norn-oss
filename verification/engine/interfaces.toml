@@ -8,6 +8,9 @@ authority = [
 commit = [
   "verification/engine/booking_handoff.rs",
 ]
+derived = [
+  "verification/engine/search_noninterference.rs",
+]
 durable = [
   "verification/engine/checked_batch.rs",
 ]
@@ -105,6 +108,7 @@ durable = [
 "crates/norn-kernel/src/limits.rs" = "evolution"
 "crates/norn-kernel/src/timer_schedule.rs" = "external"
 "crates/norn-kernel/src/world" = "external"
+"crates/norn-linkage/src" = "derived"
 "crates/norn-match/src" = "execution"
 "crates/norn-mc/src" = "simulation"
 "crates/norn-olap-datafusion/src" = "derived"
