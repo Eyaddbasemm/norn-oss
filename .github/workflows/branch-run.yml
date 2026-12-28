@@ -22,11 +22,11 @@ on:
       reads:
         description: Reads per measurement
         type: string
-        default: "6000"
+        default: "2000"
       rounds:
         description: Rounds, each with every case in turn
         type: string
-        default: "2"
+        default: "5"
 permissions: {}
 concurrency:
   group: read-profile-${{ inputs.old_run }}-${{ inputs.new_run }}
@@ -73,12 +73,13 @@ jobs:
           }
           fetch old "$OLD_RUN" "$OLD_SHA"
           fetch new "$NEW_RUN" "$NEW_SHA"
-      - name: Install perf
+      - name: Install the tracing tools
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq "linux-tools-$(uname -r)" binutils > /dev/null
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" binutils bpftrace > /dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_mlock_kb=262144 kernel.perf_event_max_sample_rate=10000
           perf --version
-      - name: Profile the reads
-        run: bun scripts/ci/read-profile/profile.ts "$RUNNER_TEMP/old/files/norn" "$RUNNER_TEMP/new/files/norn" "$RUNNER_TEMP/work" "$READS" "$ROUNDS"
+          bpftrace --version
+      - name: Measure and trace the reads
+        run: bun scripts/ci/read-profile/profile.ts "$RUNNER_TEMP/old/files/norn" "$RUNNER_TEMP/new/files/norn" /dev/shm/read-profile "$READS" "$ROUNDS"
