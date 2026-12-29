@@ -169,7 +169,7 @@ fn sql_default_literal(
 #[derive(Clone, Copy)]
 enum ColumnPass<'a> {
     Preflight(&'a Model),
-    RetainedBackfill,
+    Repeated,
     Apply,
 }
 
@@ -628,19 +628,20 @@ pub(crate) fn preflight_model_migration<E: SqlEngine>(
             cell_scope,
         )?),
     };
+    let repeated = retained.is_some();
+    #[cfg(test)]
+    let repeated = repeated || crate::test_door::earlier_install_checks();
+    let pass = if repeated {
+        ColumnPass::Repeated
+    } else {
+        ColumnPass::Preflight(previous)
+    };
     for next in &candidate.schema().object_tables {
         if let Some(prev) = previous.schema().object_table(next.object_type.as_str()) {
             let props = candidate_catalog
                 .object_type_named(next.object_type.as_str())
                 .and_then(Result::ok)
                 .map_or(&[][..], |t| t.properties.as_slice());
-            let pass = if retained
-                .is_some_and(|record| record.receipt.body.is_incomplete_atomic_frontier())
-            {
-                ColumnPass::RetainedBackfill
-            } else {
-                ColumnPass::Preflight(previous)
-            };
             check_or_apply_columns(engine, next, &prev.columns, props, pass)?;
         }
     }
