@@ -616,6 +616,7 @@ mod tests {
 
     #[test]
     fn setup_plan_and_apply_name_every_setting_whose_date_cannot_be_read() -> Test {
+        use norn_cell::engine::SqlEngine as _;
         let directory = tempfile::tempdir()?;
         let good = pack("1.0.0", &[rule("item", "demo.Item")]);
         let unreadable = [
@@ -634,8 +635,13 @@ mod tests {
             );
         };
         let first: Vec<Value> = good.iter().chain(&unreadable).cloned().collect();
-        let refused = open_at(&directory.path().join("new.db"), &first)?;
+        let new = directory.path().join("new.db");
+        let refused = open_at(&new, &first)?;
         names_both(&refused.err().ok_or("installed")?);
+        let engine =
+            norn_cell::engine::NativeEngine::open(&new, norn_cell::StoreOptions::default())?;
+        let written = engine.query("SELECT name FROM sqlite_master", &[])?;
+        assert!(written.is_empty(), "{written:?}");
 
         let runtime = said(open_at(&directory.path().join("cell.db"), &good)?)?;
         let (_, scope) = runtime.startup_owner();

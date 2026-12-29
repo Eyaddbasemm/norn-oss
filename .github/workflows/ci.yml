@@ -519,6 +519,13 @@ jobs:
         with:
           path: crates/norn-skeleton-guard/target/release/norn-gate
           key: docs-gate-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('crates/norn-skeleton-guard/**', '!crates/norn-skeleton-guard/target/**', 'crates/norn-canonical/**', '.cargo/**', 'scripts/ci/guard-suite.ts') }}
+      - name: Restore pinned interop test fixtures cache
+        id: interop-cache
+        if: ${{ startsWith(matrix.task, 'native-') || matrix.task == 'docs' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/norn-interop-cache
+          key: interop-fixtures-${{ hashFiles('scripts/importers/erpnext-runtime.lock.json') }}
       - name: Run the task group
         id: tasks
         env:
@@ -555,6 +562,21 @@ jobs:
             echo "candidate=$NORN_CLI_CONTRACT_CANDIDATE" >> "$GITHUB_OUTPUT"
           fi
           bun scripts/ci/moon-group.ts "$NORN_CI_TASK" --summary detailed
+      - name: Check whether pinned interop fixtures cache is complete on main
+        id: interop-cache-ready
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.task == 'native-1' && steps.interop-cache.outputs.cache-hit != 'true' }}
+        env:
+          NORN_INTEROP_CACHE: ${{ runner.temp }}/norn-interop-cache
+        run: |
+          if bun scripts/importers/erpnext-runtime.ts --verify-cache; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save pinned interop test fixtures cache from main
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.interop-cache-ready.outputs.ready == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/norn-interop-cache
+          key: ${{ steps.interop-cache.outputs.cache-primary-key }}
       - name: Record which tests ran
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

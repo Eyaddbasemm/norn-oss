@@ -35,8 +35,8 @@ mod optional_fields;
 mod system_write;
 
 pub use copied_values::{CopiedMarkings, EarlierSet, FlowWalk, NewlyMarked};
-pub use install::DefinitionSnapshot;
 pub(crate) use install::preflight_definition_install;
+pub use install::{DefinitionSnapshot, readable_dates};
 pub use marking_changes::{DroppedMarking, MOST_LINKS_COUNTED, MarkingChanges, SavesGoal};
 pub(crate) use marking_changes::{EarlierMarkings, last_version};
 pub(crate) use marking_changes::{

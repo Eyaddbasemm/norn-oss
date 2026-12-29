@@ -156,6 +156,12 @@ jobs:
         with:
           tool: nextest@0.9.152,wasm-bindgen@0.2.129,mold@3.0.0
           fallback: none
+      - name: Restore pinned interop test fixtures cache
+        id: interop-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/norn-interop-cache
+          key: interop-fixtures-${{ hashFiles('scripts/importers/erpnext-runtime.lock.json') }}
       - name: Run full-workspace heavy Rust property, Hegel, simulation, DST, and DPOR suites
         run: |
           set -euo pipefail
