@@ -2869,6 +2869,18 @@
       "message": "ترقيات القاعدة لا يمكنها إضعاف ختم موجود أو إزالته دون صلاحية ترحيل من النواة",
       "review": "needs_review"
     },
+    "setting.dates.never_in_force": {
+      "message": "تنتهي نسخة من الإعداد في يوم بدايتها أو قبله، لذلك سترفض أي قاعدة تقرأ هذا الإعداد: {$detail}",
+      "review": "needs_review"
+    },
+    "setting.dates.overlap": {
+      "message": "نسختان من الإعداد ساريتان في اليوم نفسه، لذلك سترفض أي قاعدة تقرأ هذا الإعداد: {$detail}",
+      "review": "needs_review"
+    },
+    "setting.dates.unreadable": {
+      "message": "تعذّرت قراءة تاريخ أحد الإعدادات، لذلك يُرفض أي تغيير في التعريفات يُبقي عليه: {$detail}",
+      "review": "needs_review"
+    },
     "setting.validation.invalid_payload": {
       "message": "حمولة SettingIR غير صالحة عند {$path}: {$detail}",
       "review": "needs_review"

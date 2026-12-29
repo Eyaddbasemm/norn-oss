@@ -22,7 +22,8 @@ impl DefinitionSnapshot {
 
     pub fn law_dates(artifacts: &[ArtifactEnvelope], at: u64) -> Result<Vec<String>, CellError> {
         use norn_kernel::action_commit::v2_row_laws::{RowSettings, reads_settings};
-        let policy = Model::v2_write_laws(artifacts)?;
+        let policy = Model::v2_write_laws(artifacts)
+            .or_else(|error| readable_dates(artifacts).and(Err(error)))?;
         policy
             .laws
             .iter()
@@ -61,6 +62,17 @@ impl<E: SqlEngine> HostStore<E> {
         self.read().check_live()?;
         self.conn
             .read_snapshot(|| DefinitionSnapshot::capture(&self.conn, &self.model, context))
+    }
+}
+
+fn readable_dates(artifacts: &[ArtifactEnvelope]) -> Result<(), CellError> {
+    let unreadable = norn_checker::setting_dates::unreadable(artifacts);
+    if unreadable.is_empty() {
+        Ok(())
+    } else {
+        Err(CellError::SettingDatesUnreadable {
+            settings: unreadable,
+        })
     }
 }
 
@@ -132,6 +144,9 @@ pub(crate) fn preflight_definition_install<E: SqlEngine>(
         previous.as_ref().map(|i| i.canonical_set.as_str()),
     );
     let artifacts = crate::definition_scope::scoped_artifacts(cand_set, "candidate", &scope_ref)?;
+    if !install.deferred_law_check && install.input.readmission.is_none() {
+        readable_dates(&artifacts)?;
+    }
     crate::definition_scope::bind_model(candidate, &artifacts)?;
     candidate.check_governing_laws(&artifacts)?;
     let previous_artifacts = prev_set

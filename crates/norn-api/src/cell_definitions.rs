@@ -157,7 +157,7 @@ pub(crate) fn refused(diagnostics: Vec<RefusalDiagnostic>) -> Refusal {
     refusal
 }
 
-fn unservable(detail: impl Into<String>) -> Refusal {
+pub(crate) fn unservable(detail: impl Into<String>) -> Refusal {
     refused(vec![RefusalDiagnostic {
         code: codes::REFUSED.to_owned(),
         severity: "error".to_owned(),

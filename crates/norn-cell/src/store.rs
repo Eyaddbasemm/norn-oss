@@ -1107,6 +1107,9 @@ impl<E: SqlEngine> HostStore<E> {
             logical_time: input.installed_at,
             ..CommitBatch::default()
         };
+        let deferred_law_check = false;
+        #[cfg(test)]
+        let deferred_law_check = deferred_law_check || crate::test_door::earlier_install_checks();
         let install = DefinitionInstallContext {
             candidate_model: &store.model,
             input,
@@ -1115,7 +1118,7 @@ impl<E: SqlEngine> HostStore<E> {
             retained: None,
             riding: &[],
             committed: None,
-            deferred_law_check: false,
+            deferred_law_check,
         };
         let fresh_identity = RefCell::new(|| source(&store.conn));
         store

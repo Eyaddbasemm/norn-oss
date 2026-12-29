@@ -381,7 +381,7 @@ fn attach_scope_checks(
         object.insert("cardinality".into(), report);
     }
     for scope in verification {
-        for name in ["anchoring", "ontologyLint"] {
+        for name in ["anchoring", "ontologyLint", "settingDates"] {
             if let Some(report) = scope.get("checks").and_then(|checks| checks.get(name)) {
                 let total = object.entry(name).or_insert(Value::Null);
                 if name == "anchoring"
