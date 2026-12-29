@@ -3,6 +3,7 @@
 mod action_sight;
 pub use action_sight::{ActionSight, GivenVersion, KeptSight, RecordSight};
 pub mod analytics;
+mod anchor_core;
 pub mod cell_identity;
 pub mod classification;
 mod codec;
@@ -51,7 +52,11 @@ mod migration;
 pub mod model;
 mod observation_quality;
 mod open_checkpoint;
-pub use open_checkpoint::CheckpointKey;
+pub use open_checkpoint::{
+    AnchorDigest, CheckpointKey, DurableCommit, ExternalAnchor, OpenRefusal, PublishRefusal,
+    StoredPrefix, SuffixStep, VerifiedAnchorPublish, VerifiedAnchoredOpen, digest_from_bytes,
+    digest_from_hex, digest_to_bytes,
+};
 mod outbox_generations;
 pub(crate) mod outbox_ledger;
 mod predicate_scan;

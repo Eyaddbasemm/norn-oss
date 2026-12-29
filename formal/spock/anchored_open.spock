@@ -1,0 +1,1084 @@
+const SKIP_PREFIX_STATE_CHECK: Bool;
+const SKIP_HEAD_STATE_CHECK: Bool;
+const ALLOW_ROLLBACK: Bool;
+const SKIP_SUFFIX_LEN_CHECK: Bool;
+const PUBLISH_AHEAD: Bool;
+const ALLOW_STALE_GEN: Bool;
+const SKIP_SUFFIX_CHECK: Bool;
+const SKIP_GEN_CHECK: Bool;
+const SKIP_PREFIX_EPOCH_CHECK: Bool;
+const SKIP_HEAD_EPOCH_CHECK: Bool;
+const SKIP_PREFIX_HISTORY_CHECK: Bool;
+const SKIP_HEAD_HISTORY_CHECK: Bool;
+const ALLOW_FORK_PUBLISH: Bool;
+const ALLOW_EQUIVOCATION: Bool;
+
+type Gen = 1..=2;
+type Phase = | Open | Sleeping | Refused
+type Refusal = | Clear | Rollback | StateMismatch | GenRegressed | EpochMismatch | EpochRegressed | HistoryMismatch | SuffixGap | SuffixBroken | HeadMismatch | ForkRejected | EquivRejected
+type Op = | Init | Commit | Publish | ForkPublish | EquivPublish | Scrub | Sleep | Adopt | Wake | Failover | Attack
+
+struct Anchor {
+    generation: Int,
+    epoch: Int,
+    commit_seq: Int,
+    history_root: Int,
+    state_root: Int,
+}
+
+struct Step {
+    seq: Int,
+    epoch: Int,
+    prev_root: Int,
+    next_root: Int,
+    next_state_root: Int,
+}
+
+struct LocalStore {
+    gen: Int,
+    prefix_epoch: Int,
+    head_epoch: Int,
+    commit_seq: Int,
+    prefix_history_root: Int,
+    prefix_state_root: Int,
+    head_history_root: Int,
+    head_state_root: Int,
+    suffix_len: Int,
+    s1: Step,
+    s2: Step,
+}
+
+struct State {
+    phase: Phase,
+    active_gen: Int,
+    true_durable_seq: Int,
+    live_durable_seq: Int,
+    staged_seq: Int,
+    true_epoch_1: Int,
+    true_epoch_2: Int,
+    anchor: Anchor,
+    store: LocalStore,
+    opened_gen: Int,
+    opened_seq: Int,
+    opened_epoch: Int,
+    opened_history_root: Int,
+    opened_state_root: Int,
+    fault_injected: Bool,
+    unanchored_divergence_admitted: Bool,
+    last_refusal: Refusal,
+    last_writer: Int,
+    last_publisher: Int,
+    op: Op,
+}
+
+fn zero_step() -> Step {
+    Step { seq: 0, epoch: 1, prev_root: 10, next_root: 10, next_state_root: 100 }
+}
+
+fn initial_anchor() -> Anchor {
+    Anchor { generation: 1, epoch: 1, commit_seq: 0, history_root: 10, state_root: 100 }
+}
+
+fn initial_store() -> LocalStore {
+    let z = zero_step();
+    LocalStore {
+        gen: 1,
+        prefix_epoch: 1,
+        head_epoch: 1,
+        commit_seq: 0,
+        prefix_history_root: 10,
+        prefix_state_root: 100,
+        head_history_root: 10,
+        head_state_root: 100,
+        suffix_len: 0,
+        s1: z,
+        s2: z,
+    }
+}
+
+fn true_epoch_at(s: State, seq: Int) -> Int {
+    if seq <= 0 { 1 } else if seq == 1 { s.true_epoch_1 } else { s.true_epoch_2 }
+}
+
+fn reset_store_to_anchor(store: LocalStore, seq: Int, epoch: Int, hist: Int, state_root: Int) -> LocalStore {
+    let z = zero_step();
+    LocalStore {
+        ..store,
+        prefix_epoch: epoch,
+        head_epoch: epoch,
+        commit_seq: seq,
+        prefix_history_root: hist,
+        prefix_state_root: state_root,
+        head_history_root: hist,
+        head_state_root: state_root,
+        suffix_len: 0,
+        s1: z,
+        s2: z,
+    }
+}
+
+fn suffix_valid_for_anchor(a: Anchor, st: LocalStore, seq: Int, ep: Int, hist: Int, sr: Int) -> Bool {
+    a.commit_seq + st.suffix_len == seq
+        && (if st.suffix_len == 0 {
+            ep == a.epoch && hist == a.history_root && sr == a.state_root
+        } else if st.suffix_len == 1 {
+            st.s1.seq == a.commit_seq + 1
+                && st.s1.epoch >= a.epoch
+                && st.s1.prev_root == a.history_root
+                && ep == st.s1.epoch
+                && hist == st.s1.next_root
+                && sr == st.s1.next_state_root
+        } else {
+            st.s1.seq == a.commit_seq + 1
+                && st.s1.epoch >= a.epoch
+                && st.s1.prev_root == a.history_root
+                && st.s2.seq == st.s1.seq + 1
+                && st.s2.epoch >= st.s1.epoch
+                && st.s2.prev_root == st.s1.next_root
+                && ep == st.s2.epoch
+                && hist == st.s2.next_root
+                && sr == st.s2.next_state_root
+        })
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: Open,
+            active_gen: 1,
+            true_durable_seq: 0,
+            live_durable_seq: 0,
+            staged_seq: 0,
+            true_epoch_1: 1,
+            true_epoch_2: 1,
+            anchor: initial_anchor(),
+            store: initial_store(),
+            opened_gen: 1,
+            opened_seq: 0,
+            opened_epoch: 1,
+            opened_history_root: 10,
+            opened_state_root: 100,
+            fault_injected: false,
+            unanchored_divergence_admitted: false,
+            last_refusal: Clear,
+            last_writer: 1,
+            last_publisher: 1,
+            op: Init,
+        }
+    }
+
+    action stage_commit(self, owner: Gen) -> State {
+        require self.phase == Open && owner == self.active_gen && owner == self.opened_gen;
+        require self.live_durable_seq < 2 && self.staged_seq == self.live_durable_seq;
+        Self { ..self, staged_seq: self.live_durable_seq + 1, last_refusal: Clear, op: Commit }
+    }
+
+    action durable_commit(self, owner: Gen, bump_epoch: Bool) -> State {
+        require self.phase == Open && owner == self.active_gen && owner == self.opened_gen;
+        require self.staged_seq == self.live_durable_seq + 1;
+        let cur_epoch = self.opened_epoch;
+        require !bump_epoch || cur_epoch == 1;
+        let next_seq = self.staged_seq;
+        let next_epoch = if bump_epoch { 2 } else { cur_epoch };
+        let prev_hist = self.opened_history_root;
+        let forked_branch = self.unanchored_divergence_admitted && prev_hist >= 20;
+        let next_hist = if forked_branch { 20 + next_seq } else { 10 + next_seq };
+        let next_state = 100 + next_seq;
+        let step = Step {
+            seq: next_seq,
+            epoch: next_epoch,
+            prev_root: prev_hist,
+            next_root: next_hist,
+            next_state_root: next_state,
+        };
+        let next_store = LocalStore {
+            ..self.store,
+            gen: owner,
+            head_epoch: next_epoch,
+            commit_seq: next_seq,
+            head_history_root: next_hist,
+            head_state_root: next_state,
+            suffix_len: self.store.suffix_len + 1,
+            s1: if self.store.suffix_len == 0 { step } else { self.store.s1 },
+            s2: if self.store.suffix_len == 1 { step } else { self.store.s2 },
+        };
+        Self {
+            ..self,
+            true_durable_seq: if self.unanchored_divergence_admitted { self.true_durable_seq } else { next_seq },
+            live_durable_seq: next_seq,
+            true_epoch_1: if !self.unanchored_divergence_admitted && next_seq == 1 { next_epoch } else { self.true_epoch_1 },
+            true_epoch_2: if !self.unanchored_divergence_admitted && next_seq == 2 { next_epoch } else { self.true_epoch_2 },
+            store: next_store,
+            opened_seq: next_seq,
+            opened_epoch: next_epoch,
+            opened_history_root: next_hist,
+            opened_state_root: next_state,
+            last_refusal: Clear,
+            last_writer: owner,
+            op: Commit,
+        }
+    }
+
+    action publish_anchor(self, owner: Gen) -> State {
+        require self.phase != Refused && self.staged_seq == self.live_durable_seq;
+        require owner <= self.active_gen;
+        require (self.phase == Open && owner == self.opened_gen)
+            || (ALLOW_STALE_GEN && !self.fault_injected && owner < self.active_gen);
+        require ALLOW_STALE_GEN || (owner == self.active_gen && owner >= self.anchor.generation);
+        require owner != self.anchor.generation || self.store.commit_seq > self.anchor.commit_seq;
+        let seq = self.store.commit_seq;
+        let ep = self.store.head_epoch;
+        let hist = self.store.head_history_root;
+        let st = self.store.head_state_root;
+        require seq <= self.live_durable_seq;
+        require suffix_valid_for_anchor(self.anchor, self.store, seq, ep, hist, st);
+        let next = Anchor {
+            generation: owner,
+            epoch: ep,
+            commit_seq: seq,
+            history_root: hist,
+            state_root: st,
+        };
+        Self {
+            ..self,
+            anchor: next,
+            store: reset_store_to_anchor(self.store, seq, ep, hist, st),
+            last_refusal: Clear,
+            last_publisher: owner,
+            op: Publish,
+        }
+    }
+
+    action fork_publish_attempt(self, owner: Gen) -> State {
+        require self.phase == Open && self.staged_seq == self.live_durable_seq;
+        require owner == self.active_gen && owner == self.opened_gen;
+        require self.store.commit_seq > self.anchor.commit_seq;
+        let seq = self.store.commit_seq;
+        let ep = self.store.head_epoch;
+        let forked_prev = if self.anchor.history_root >= 20 { 10 + self.anchor.commit_seq } else { 20 + self.anchor.commit_seq };
+        let forked_hist = if self.store.head_history_root >= 20 { 10 + seq } else { 20 + seq };
+        let chain_ok = ALLOW_FORK_PUBLISH || forked_prev == self.anchor.history_root;
+        let forked = Anchor {
+            generation: owner,
+            epoch: ep,
+            commit_seq: seq,
+            history_root: forked_hist,
+            state_root: self.store.head_state_root,
+        };
+        Self {
+            ..self,
+            phase: if chain_ok { Sleeping } else { self.phase },
+            anchor: if chain_ok { forked } else { self.anchor },
+            last_refusal: if chain_ok { Clear } else { ForkRejected },
+            last_publisher: if chain_ok { owner } else { self.last_publisher },
+            op: ForkPublish,
+        }
+    }
+
+    action equivocate_publish_attempt(self, owner: Gen) -> State {
+        require self.phase == Open && self.staged_seq == self.live_durable_seq;
+        require owner == self.active_gen && owner == self.opened_gen;
+        require self.store.commit_seq == self.anchor.commit_seq;
+        let seq = self.anchor.commit_seq;
+        let ep = self.anchor.epoch;
+        let bad_state = if self.anchor.state_root >= 900 { 100 + seq } else { 900 + seq };
+        let equiv_ok = ALLOW_EQUIVOCATION || bad_state == self.anchor.state_root;
+        let equiv = Anchor {
+            generation: owner,
+            epoch: ep,
+            commit_seq: seq,
+            history_root: self.anchor.history_root,
+            state_root: bad_state,
+        };
+        Self {
+            ..self,
+            phase: if equiv_ok { Sleeping } else { self.phase },
+            anchor: if equiv_ok { equiv } else { self.anchor },
+            last_refusal: if equiv_ok { Clear } else { EquivRejected },
+            last_publisher: if equiv_ok { owner } else { self.last_publisher },
+            op: EquivPublish,
+        }
+    }
+
+    action publish_ahead_crash(self, owner: Gen) -> State {
+        require PUBLISH_AHEAD && self.phase == Open;
+        require owner == self.active_gen && owner == self.opened_gen;
+        require self.staged_seq == self.live_durable_seq + 1;
+        let ahead = self.staged_seq;
+        let ep = self.opened_epoch;
+        let next = Anchor {
+            generation: owner,
+            epoch: ep,
+            commit_seq: ahead,
+            history_root: 10 + ahead,
+            state_root: 100 + ahead,
+        };
+        Self {
+            ..self,
+            phase: Sleeping,
+            staged_seq: self.live_durable_seq,
+            anchor: next,
+            last_refusal: Clear,
+            last_publisher: owner,
+            op: Publish,
+        }
+    }
+
+    action scrub(self) -> State {
+        require self.phase == Open && self.staged_seq == self.live_durable_seq;
+        require self.opened_gen == self.active_gen;
+        require self.store.commit_seq > self.anchor.commit_seq;
+        let seq = self.store.commit_seq;
+        let ep = self.store.head_epoch;
+        let hist = self.store.head_history_root;
+        let st = self.store.head_state_root;
+        require seq <= self.live_durable_seq;
+        require suffix_valid_for_anchor(self.anchor, self.store, seq, ep, hist, st);
+        let next = Anchor {
+            generation: self.active_gen,
+            epoch: ep,
+            commit_seq: seq,
+            history_root: hist,
+            state_root: st,
+        };
+        Self {
+            ..self,
+            anchor: next,
+            store: reset_store_to_anchor(self.store, seq, ep, hist, st),
+            last_refusal: Clear,
+            last_publisher: self.active_gen,
+            op: Scrub,
+        }
+    }
+
+    action sleep(self) -> State {
+        require self.phase == Open;
+        Self { ..self, phase: Sleeping, staged_seq: self.live_durable_seq, last_refusal: Clear, op: Sleep }
+    }
+
+    action adopt_lease(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected;
+        require self.active_gen == 2 && self.store.gen < 2;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, gen: 2 },
+            last_refusal: Clear,
+            op: Adopt,
+        }
+    }
+
+    action wake(self) -> State {
+        require self.phase == Sleeping;
+        let st = self.store;
+        let a = self.anchor;
+        let gen_ok = SKIP_GEN_CHECK || st.gen >= a.generation;
+        let rollback_ok = ALLOW_ROLLBACK || st.commit_seq >= a.commit_seq;
+        let prefix_epoch_ok = SKIP_PREFIX_EPOCH_CHECK || st.prefix_epoch == a.epoch;
+        let prefix_hist_ok = SKIP_PREFIX_HISTORY_CHECK || st.prefix_history_root == a.history_root;
+        let prefix_state_ok = SKIP_PREFIX_STATE_CHECK || st.prefix_state_root == a.state_root;
+        let s1_seq_ok = st.suffix_len < 1 || st.s1.seq == a.commit_seq + 1;
+        let s1_epoch_ok = st.suffix_len < 1 || SKIP_SUFFIX_CHECK || st.s1.epoch >= a.epoch;
+        let s1_link_ok = st.suffix_len < 1 || SKIP_SUFFIX_CHECK || st.s1.prev_root == a.history_root;
+        let s2_seq_ok = st.suffix_len < 2 || st.s2.seq == st.s1.seq + 1;
+        let s2_epoch_ok = st.suffix_len < 2 || SKIP_SUFFIX_CHECK || st.s2.epoch >= st.s1.epoch;
+        let s2_link_ok = st.suffix_len < 2 || SKIP_SUFFIX_CHECK || st.s2.prev_root == st.s1.next_root;
+        let len_ok = SKIP_SUFFIX_LEN_CHECK || (a.commit_seq + st.suffix_len == st.commit_seq);
+        let tip_seq = a.commit_seq + st.suffix_len;
+        let tip_epoch = if st.suffix_len == 0 { a.epoch }
+            else if st.suffix_len == 1 { st.s1.epoch }
+            else { st.s2.epoch };
+        let tip_hist = if st.suffix_len == 0 { a.history_root }
+            else if st.suffix_len == 1 { st.s1.next_root }
+            else { st.s2.next_root };
+        let tip_state = if st.suffix_len == 0 { a.state_root }
+            else if st.suffix_len == 1 { st.s1.next_state_root }
+            else { st.s2.next_state_root };
+        let head_epoch_ok = SKIP_HEAD_EPOCH_CHECK || st.head_epoch == tip_epoch;
+        let head_hist_ok = SKIP_HEAD_HISTORY_CHECK || st.head_history_root == tip_hist;
+        let head_state_ok = SKIP_HEAD_STATE_CHECK || st.head_state_root == tip_state;
+        let admitted = gen_ok && rollback_ok && prefix_epoch_ok && prefix_hist_ok && prefix_state_ok
+            && s1_seq_ok && s1_epoch_ok && s1_link_ok && s2_seq_ok && s2_epoch_ok && s2_link_ok
+            && len_ok && head_epoch_ok && head_hist_ok && head_state_ok;
+        let refusal = if admitted { Clear }
+            else if !gen_ok { GenRegressed }
+            else if !rollback_ok { Rollback }
+            else if !prefix_epoch_ok { EpochMismatch }
+            else if !prefix_hist_ok { HistoryMismatch }
+            else if !prefix_state_ok { StateMismatch }
+            else if !s1_seq_ok || !s2_seq_ok || !len_ok { SuffixGap }
+            else if !s1_epoch_ok || !s2_epoch_ok { EpochRegressed }
+            else if !s1_link_ok || !s2_link_ok { SuffixBroken }
+            else if !head_state_ok { StateMismatch }
+            else { HeadMismatch };
+        let diverged = admitted && (
+            tip_seq < self.true_durable_seq
+                || st.head_history_root != 10 + tip_seq
+                || st.head_state_root != 100 + tip_seq
+        );
+        Self {
+            ..self,
+            phase: if admitted { Open } else { Refused },
+            live_durable_seq: if admitted { tip_seq } else { self.live_durable_seq },
+            staged_seq: if admitted { tip_seq } else { self.staged_seq },
+            opened_gen: if admitted { st.gen } else { self.opened_gen },
+            opened_seq: if admitted { tip_seq } else { self.opened_seq },
+            opened_epoch: if admitted { st.head_epoch } else { self.opened_epoch },
+            opened_history_root: if admitted { st.head_history_root } else { self.opened_history_root },
+            opened_state_root: if admitted { st.head_state_root } else { self.opened_state_root },
+            unanchored_divergence_admitted: self.unanchored_divergence_admitted || diverged,
+            last_refusal: refusal,
+            op: Wake,
+        }
+    }
+
+    action failover(self) -> State {
+        require self.phase != Refused && self.active_gen == 1;
+        Self {
+            ..self,
+            phase: Sleeping,
+            active_gen: 2,
+            staged_seq: self.live_durable_seq,
+            last_refusal: Clear,
+            op: Failover,
+        }
+    }
+
+    action drop_unanchored_suffix(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected;
+        require self.store.commit_seq > self.anchor.commit_seq;
+        let a = self.anchor;
+        Self {
+            ..self,
+            live_durable_seq: a.commit_seq,
+            staged_seq: a.commit_seq,
+            store: reset_store_to_anchor(self.store, a.commit_seq, a.epoch, a.history_root, a.state_root),
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action forge_unanchored_suffix(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected;
+        require self.store.suffix_len >= 1;
+        let st = self.store;
+        let forged_hist = 20 + st.commit_seq;
+        let forged_state = 900 + st.commit_seq;
+        let next_s1 = if st.suffix_len == 1 {
+            Step { ..st.s1, next_root: forged_hist, next_state_root: forged_state }
+        } else { st.s1 };
+        let next_s2 = if st.suffix_len == 2 {
+            Step { ..st.s2, next_root: forged_hist, next_state_root: forged_state }
+        } else { st.s2 };
+        Self {
+            ..self,
+            store: LocalStore {
+                ..st,
+                head_history_root: forged_hist,
+                head_state_root: forged_state,
+                s1: next_s1,
+                s2: next_s2,
+            },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action rollback_store(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected;
+        require self.anchor.commit_seq > 0 && self.store.commit_seq >= self.anchor.commit_seq;
+        let a = self.anchor;
+        let z = zero_step();
+        Self {
+            ..self,
+            store: LocalStore {
+                ..self.store,
+                commit_seq: a.commit_seq - 1,
+                prefix_epoch: a.epoch,
+                head_epoch: a.epoch,
+                prefix_history_root: a.history_root,
+                prefix_state_root: a.state_root,
+                head_history_root: a.history_root,
+                head_state_root: a.state_root,
+                suffix_len: 0,
+                s1: z,
+                s2: z,
+            },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_stale_gen(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.anchor.generation == 2;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, gen: 1 },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_prefix_epoch(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 0;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, prefix_epoch: 3 - self.anchor.epoch },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_prefix_history(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 0;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, prefix_history_root: 20 + self.anchor.commit_seq },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_prefix_state(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 0;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, prefix_state_root: 900 + self.anchor.commit_seq },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_s1_seq(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 1;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, s1: Step { ..self.store.s1, seq: self.store.s1.seq + 1 } },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_s1_epoch(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected;
+        require self.store.suffix_len == 1 && self.anchor.epoch == 2;
+        Self {
+            ..self,
+            store: LocalStore {
+                ..self.store,
+                head_epoch: 1,
+                s1: Step { ..self.store.s1, epoch: 1 },
+            },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_s1_prev(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 1;
+        Self {
+            ..self,
+            store: LocalStore {
+                ..self.store,
+                s1: Step { ..self.store.s1, prev_root: 20 + self.anchor.commit_seq },
+            },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_s1_state(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 1;
+        Self {
+            ..self,
+            store: LocalStore {
+                ..self.store,
+                s1: Step { ..self.store.s1, next_state_root: 900 + self.store.s1.seq },
+            },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_s2_seq(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 2;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, s2: Step { ..self.store.s2, seq: self.store.s2.seq + 1 } },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_s2_epoch(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected;
+        require self.store.suffix_len == 2 && self.store.s1.epoch == 2 && self.store.s2.epoch == 2;
+        Self {
+            ..self,
+            store: LocalStore {
+                ..self.store,
+                head_epoch: 1,
+                s2: Step { ..self.store.s2, epoch: 1 },
+            },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_s2_prev(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 2;
+        Self {
+            ..self,
+            store: LocalStore {
+                ..self.store,
+                s2: Step { ..self.store.s2, prev_root: 20 + self.store.s1.seq },
+            },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_suffix_len_only(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 2;
+        let s1 = self.store.s1;
+        Self {
+            ..self,
+            store: LocalStore {
+                ..self.store,
+                suffix_len: 1,
+                head_epoch: s1.epoch,
+                head_history_root: s1.next_root,
+                head_state_root: s1.next_state_root,
+            },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_head_epoch(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 1;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, head_epoch: 3 - self.store.head_epoch },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_head_history(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected && self.store.suffix_len == 1;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, head_history_root: 20 + self.store.commit_seq },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action corrupt_head_state(self) -> State {
+        require self.phase == Sleeping && !self.fault_injected;
+        Self {
+            ..self,
+            store: LocalStore { ..self.store, head_state_root: 900 + self.store.commit_seq },
+            fault_injected: true,
+            last_refusal: Clear,
+            op: Attack,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any g: Gen {
+                any {
+                    self.stage_commit(g),
+                    any bump: Bool { self.durable_commit(g, bump) },
+                    self.publish_anchor(g),
+                    self.fork_publish_attempt(g),
+                    self.equivocate_publish_attempt(g),
+                    self.publish_ahead_crash(g),
+                }
+            },
+            self.scrub(),
+            self.sleep(),
+            self.adopt_lease(),
+            self.wake(),
+            self.failover(),
+            self.drop_unanchored_suffix(),
+            self.forge_unanchored_suffix(),
+            self.rollback_store(),
+            self.corrupt_stale_gen(),
+            self.corrupt_prefix_epoch(),
+            self.corrupt_prefix_history(),
+            self.corrupt_prefix_state(),
+            self.corrupt_s1_seq(),
+            self.corrupt_s1_epoch(),
+            self.corrupt_s1_prev(),
+            self.corrupt_s1_state(),
+            self.corrupt_s2_seq(),
+            self.corrupt_s2_epoch(),
+            self.corrupt_s2_prev(),
+            self.corrupt_suffix_len_only(),
+            self.corrupt_head_epoch(),
+            self.corrupt_head_history(),
+            self.corrupt_head_state(),
+        }
+    }
+
+    fn anchor_never_ahead_of_durable(self) -> Bool {
+        self.anchor.commit_seq <= self.live_durable_seq
+            && self.anchor.generation <= self.active_gen
+    }
+
+    fn open_never_rolls_back_below_anchor(self) -> Bool {
+        self.phase == Open ==> (
+            self.opened_seq >= self.anchor.commit_seq
+                && self.store.prefix_history_root == self.anchor.history_root
+                && self.store.prefix_state_root == self.anchor.state_root
+                && self.store.prefix_epoch == self.anchor.epoch
+        )
+    }
+
+    fn open_suffix_chain_consistent(self) -> Bool {
+        self.phase == Open ==> (
+            self.opened_seq == self.store.commit_seq
+                && suffix_valid_for_anchor(
+                    self.anchor,
+                    self.store,
+                    self.opened_seq,
+                    self.opened_epoch,
+                    self.opened_history_root,
+                    self.opened_state_root,
+                )
+        )
+    }
+
+    fn open_matches_anchor_gen(self) -> Bool {
+        self.phase == Open ==> self.opened_gen >= self.anchor.generation
+    }
+
+    fn rollback_classified_as_rollback(self) -> Bool {
+        (self.op == Wake && self.phase == Refused
+            && self.store.gen >= self.anchor.generation
+            && self.store.commit_seq < self.anchor.commit_seq)
+            ==> self.last_refusal == Rollback
+    }
+
+    fn fault_free_matches_true_history(self) -> Bool {
+        (self.phase == Open && !self.fault_injected) ==> (
+            self.opened_seq == self.true_durable_seq
+                && self.opened_history_root == 10 + self.opened_seq
+                && self.opened_state_root == 100 + self.opened_seq
+                && self.opened_epoch == true_epoch_at(self, self.opened_seq)
+                && self.anchor.history_root == 10 + self.anchor.commit_seq
+                && self.anchor.state_root == 100 + self.anchor.commit_seq
+                && self.anchor.epoch == true_epoch_at(self, self.anchor.commit_seq)
+        )
+    }
+
+    fn anchor_chain_monotonic(self, n: State) -> Bool {
+        (n.op == Publish || n.op == Scrub || n.op == ForkPublish || n.op == EquivPublish) ==> (
+            n.anchor.commit_seq >= self.anchor.commit_seq
+                && n.anchor.epoch >= self.anchor.epoch
+                && (n.anchor.commit_seq == self.anchor.commit_seq ==> (
+                    n.anchor.history_root == self.anchor.history_root
+                        && n.anchor.state_root == self.anchor.state_root
+                        && n.anchor.epoch == self.anchor.epoch
+                ))
+                && (n.anchor.commit_seq > self.anchor.commit_seq ==> (
+                    n.anchor.commit_seq > self.live_durable_seq
+                        || suffix_valid_for_anchor(
+                            self.anchor,
+                            self.store,
+                            n.anchor.commit_seq,
+                            n.anchor.epoch,
+                            n.anchor.history_root,
+                            n.anchor.state_root,
+                        )
+                ))
+        )
+    }
+
+    fn lease_fenced_publish(self, n: State) -> Bool {
+        (n.op == Publish || n.op == Scrub) ==> (
+            n.last_publisher == self.active_gen
+                && n.anchor.generation >= self.anchor.generation
+                && n.anchor.commit_seq >= self.anchor.commit_seq
+                && n.anchor.epoch >= self.anchor.epoch
+        )
+    }
+
+    fn lease_fenced_commit(self, n: State) -> Bool {
+        n.live_durable_seq > self.live_durable_seq ==> (
+            self.phase == Open
+                && n.last_writer == self.active_gen
+                && n.live_durable_seq == self.live_durable_seq + 1
+        )
+    }
+
+    fn fast_suffix_wake() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == Wake && s.phase == Open && !s.unanchored_divergence_admitted
+                && s.opened_seq > s.anchor.commit_seq
+        })
+    }
+
+    fn epoch_advance_suffix_wake() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == Wake && s.phase == Open && !s.unanchored_divergence_admitted
+                && s.opened_epoch > s.anchor.epoch
+        })
+    }
+
+    fn scrub_advances_anchor() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == Scrub && s.phase == Open && s.anchor.commit_seq > 0
+                && s.anchor.commit_seq == s.live_durable_seq
+        })
+    }
+
+    fn failover_and_wake() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == Wake && s.phase == Open && s.opened_gen == 2 && s.anchor.generation == 2
+        })
+    }
+
+    fn unanchored_drop_possible() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == Wake && s.phase == Open && s.unanchored_divergence_admitted
+                && s.opened_seq == s.anchor.commit_seq
+                && s.opened_seq < s.true_durable_seq
+        })
+    }
+
+    fn unanchored_forgery_possible() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == Wake && s.phase == Open && s.unanchored_divergence_admitted
+                && s.opened_seq > s.anchor.commit_seq
+                && s.opened_history_root != 10 + s.opened_seq
+        })
+    }
+
+    fn post_forgery_publish_extends_anchor() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == Publish && s.unanchored_divergence_admitted
+                && s.anchor.commit_seq > 0
+                && s.anchor.history_root == 20 + s.anchor.commit_seq
+        })
+    }
+
+    fn rollback_refused() -> Temporal {
+        possibly(fn(s: State) { s.phase == Refused && s.last_refusal == Rollback })
+    }
+
+    fn tampered_head_state_refused() -> Temporal {
+        possibly(fn(s: State) {
+            s.phase == Refused && s.last_refusal == StateMismatch && s.store.suffix_len > 0
+        })
+    }
+
+    fn stale_gen_refused() -> Temporal {
+        possibly(fn(s: State) { s.phase == Refused && s.last_refusal == GenRegressed })
+    }
+
+    fn prefix_epoch_mismatch_refused() -> Temporal {
+        possibly(fn(s: State) { s.phase == Refused && s.last_refusal == EpochMismatch })
+    }
+
+    fn epoch_regression_refused() -> Temporal {
+        possibly(fn(s: State) { s.phase == Refused && s.last_refusal == EpochRegressed })
+    }
+
+    fn history_mismatch_refused() -> Temporal {
+        possibly(fn(s: State) { s.phase == Refused && s.last_refusal == HistoryMismatch })
+    }
+
+    fn suffix_gap_refused() -> Temporal {
+        possibly(fn(s: State) { s.phase == Refused && s.last_refusal == SuffixGap })
+    }
+
+    fn suffix_break_refused() -> Temporal {
+        possibly(fn(s: State) { s.phase == Refused && s.last_refusal == SuffixBroken })
+    }
+
+    fn head_mismatch_refused() -> Temporal {
+        possibly(fn(s: State) { s.phase == Refused && s.last_refusal == HeadMismatch })
+    }
+
+    fn fork_publish_refused() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == ForkPublish && s.last_refusal == ForkRejected
+        })
+    }
+
+    fn same_gen_equivocation_refused() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == EquivPublish && s.last_refusal == EquivRejected
+                && s.active_gen == s.anchor.generation
+        })
+    }
+
+    fn cross_gen_equivocation_refused() -> Temporal {
+        possibly(fn(s: State) {
+            s.op == EquivPublish && s.last_refusal == EquivRejected
+                && s.active_gen > s.anchor.generation
+        })
+    }
+}
+
+model anchored_open {
+    const SKIP_PREFIX_STATE_CHECK = false;
+    const SKIP_HEAD_STATE_CHECK = false;
+    const ALLOW_ROLLBACK = false;
+    const SKIP_SUFFIX_LEN_CHECK = false;
+    const PUBLISH_AHEAD = false;
+    const ALLOW_STALE_GEN = false;
+    const SKIP_SUFFIX_CHECK = false;
+    const SKIP_GEN_CHECK = false;
+    const SKIP_PREFIX_EPOCH_CHECK = false;
+    const SKIP_HEAD_EPOCH_CHECK = false;
+    const SKIP_PREFIX_HISTORY_CHECK = false;
+    const SKIP_HEAD_HISTORY_CHECK = false;
+    const ALLOW_FORK_PUBLISH = false;
+    const ALLOW_EQUIVOCATION = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::anchor_never_ahead_of_durable,
+        State::open_never_rolls_back_below_anchor,
+        State::open_suffix_chain_consistent,
+        State::open_matches_anchor_gen,
+        State::rollback_classified_as_rollback,
+        State::fault_free_matches_true_history,
+    ];
+    step_properties = [
+        State::anchor_chain_monotonic,
+        State::lease_fenced_publish,
+        State::lease_fenced_commit,
+    ];
+    deadlock = false;
+}
+
+model anchored_open_paths {
+    ..anchored_open;
+    properties = [
+        State::fast_suffix_wake,
+        State::epoch_advance_suffix_wake,
+        State::scrub_advances_anchor,
+        State::failover_and_wake,
+        State::unanchored_drop_possible,
+        State::unanchored_forgery_possible,
+        State::post_forgery_publish_extends_anchor,
+        State::rollback_refused,
+        State::tampered_head_state_refused,
+        State::stale_gen_refused,
+        State::prefix_epoch_mismatch_refused,
+        State::epoch_regression_refused,
+        State::history_mismatch_refused,
+        State::suffix_gap_refused,
+        State::suffix_break_refused,
+        State::head_mismatch_refused,
+        State::fork_publish_refused,
+        State::same_gen_equivocation_refused,
+        State::cross_gen_equivocation_refused,
+    ];
+}
+
+model skip_prefix_state_check {
+    ..anchored_open;
+    const SKIP_PREFIX_STATE_CHECK = true;
+    expect = invariant(State::open_never_rolls_back_below_anchor);
+}
+
+model skip_head_state_check {
+    ..anchored_open;
+    const SKIP_HEAD_STATE_CHECK = true;
+    expect = invariant(State::open_suffix_chain_consistent);
+}
+
+model allow_rollback_open {
+    ..anchored_open;
+    const ALLOW_ROLLBACK = true;
+    expect = invariant(State::rollback_classified_as_rollback);
+}
+
+model skip_suffix_len_check {
+    ..anchored_open;
+    const SKIP_SUFFIX_LEN_CHECK = true;
+    expect = invariant(State::open_suffix_chain_consistent);
+}
+
+model publish_before_durable_commit {
+    ..anchored_open;
+    const PUBLISH_AHEAD = true;
+    expect = invariant(State::anchor_never_ahead_of_durable);
+}
+
+model allow_stale_gen_publish {
+    ..anchored_open;
+    const ALLOW_STALE_GEN = true;
+    expect = step_property(State::lease_fenced_publish);
+}
+
+model skip_suffix_chain_check {
+    ..anchored_open;
+    const SKIP_SUFFIX_CHECK = true;
+    expect = invariant(State::open_suffix_chain_consistent);
+}
+
+model skip_gen_check {
+    ..anchored_open;
+    const SKIP_GEN_CHECK = true;
+    expect = invariant(State::open_matches_anchor_gen);
+}
+
+model skip_prefix_epoch_check {
+    ..anchored_open;
+    const SKIP_PREFIX_EPOCH_CHECK = true;
+    expect = invariant(State::open_never_rolls_back_below_anchor);
+}
+
+model skip_head_epoch_check {
+    ..anchored_open;
+    const SKIP_HEAD_EPOCH_CHECK = true;
+    expect = invariant(State::open_suffix_chain_consistent);
+}
+
+model skip_prefix_history_check {
+    ..anchored_open;
+    const SKIP_PREFIX_HISTORY_CHECK = true;
+    expect = invariant(State::open_never_rolls_back_below_anchor);
+}
+
+model skip_head_history_check {
+    ..anchored_open;
+    const SKIP_HEAD_HISTORY_CHECK = true;
+    expect = invariant(State::open_suffix_chain_consistent);
+}
+
+model allow_fork_publish {
+    ..anchored_open;
+    const ALLOW_FORK_PUBLISH = true;
+    expect = step_property(State::anchor_chain_monotonic);
+}
+
+model allow_equivocation_publish {
+    ..anchored_open;
+    const ALLOW_EQUIVOCATION = true;
+    expect = step_property(State::anchor_chain_monotonic);
+}
