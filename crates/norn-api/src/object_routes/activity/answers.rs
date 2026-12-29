@@ -38,7 +38,9 @@ impl Answers {
     }
 
     pub(super) fn get(&mut self, object_type: &str, id: &str) -> Option<bool> {
-        let answer = self.kept.get(object_type)?.get(id).copied()?;
+        let full = (self.entries == 0).then_some(true);
+        let kept = self.kept.get(object_type).and_then(|kept| kept.get(id));
+        let answer = kept.copied().or(full)?;
         #[cfg(test)]
         if let Some(times) = self.reused.get_mut(usize::from(answer)) {
             *times = times.saturating_add(1);
