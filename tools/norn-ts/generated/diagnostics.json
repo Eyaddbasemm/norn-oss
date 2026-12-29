@@ -6738,8 +6738,8 @@
     },
     {
       "code": "widget.validation.ring1_required",
-      "fix": "Validate widget artifacts with Ring-1 norn-ui-checker rather than Ring-0 norn-checker alone.",
-      "message": "widget artifacts require Ring-1 norn-ui-checker validation and cannot be admitted by Ring-0 norn-checker alone",
+      "fix": "Validate widget artifacts with a Ring-1 UI validator rather than Ring-0 norn-checker alone.",
+      "message": "widget artifacts require Ring-1 UI validation and cannot be admitted by Ring-0 norn-checker alone",
       "no_fix": null,
       "severity": "error",
       "tier": "T2"

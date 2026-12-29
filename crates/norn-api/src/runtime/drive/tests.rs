@@ -906,10 +906,7 @@ fn require_closed_routes(host: &DriveHost, token: &str) {
             .replace("{actionId}", "other")
             .replace("{viewId}", "other")
             .replace("{goalId}", "other")
-            .replace("{id}", "other")
-            .replace("{org}", "org_demo")
-            .replace("{env}", "dev")
-            .replace("{repo}", "other");
+            .replace("{id}", "other");
         assert!(!path.contains('{'), "{route:?}");
         let mut req = request(&path, token);
         route.method.clone_into(&mut req.method);

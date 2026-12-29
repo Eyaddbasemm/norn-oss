@@ -48,19 +48,288 @@ fn no_cross_product_with_an_incompatible_client() -> Result<(), String> {
     Ok(())
 }
 
+const RETIRED_BASE_SOURCE: &str = r#"
+impl Actor for SearchActor {
+    fn create(&self) {}
+}
+fn health_routes(router: Router) -> Router {
+    router
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+}
+"#;
+
+const INCIDENTAL_BASE_SOURCE: &str = r#"
+fn notes() {
+    let _ = ("/healthz", "/readyz", "SearchActor", "create");
+}
+"#;
+
+const CFG_TEST_BASE_SOURCE: &str = r#"
+#[cfg(test)]
+mod tests {
+    impl Actor for SearchActor {
+        fn create(&self) {}
+    }
+    fn health_routes(router: Router) -> Router {
+        router
+            .route("/healthz", get(healthz))
+            .route("/readyz", get(readyz))
+    }
+}
+"#;
+
+const UNRELATED_BASE_SOURCE: &str = "pub fn unrelated() {}\n";
+
+fn fake_base_sources(path: &str) -> Option<Vec<(String, String)>> {
+    match path {
+        "crates/live/src/lib.rs"
+        | "crates/deleted/src/lib.rs"
+        | "crates/deleted/tests/test_only.rs" => {
+            Some(vec![(path.to_owned(), RETIRED_BASE_SOURCE.to_owned())])
+        }
+        "crates/deleted/src/incidental.rs" => {
+            Some(vec![(path.to_owned(), INCIDENTAL_BASE_SOURCE.to_owned())])
+        }
+        "crates/deleted/src/cfg_test_only.rs" => {
+            Some(vec![(path.to_owned(), CFG_TEST_BASE_SOURCE.to_owned())])
+        }
+        "crates/deleted/src/unrelated.rs" => {
+            Some(vec![(path.to_owned(), UNRELATED_BASE_SOURCE.to_owned())])
+        }
+        _ => None,
+    }
+}
+
 #[test]
 fn registration_and_implementation_cannot_disappear_together() -> Result<(), String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let old = Contracts::parse(SPEC)?;
     let mut changed = Contracts::parse(SPEC)?;
     let mut out = Vec::new();
     changed.features.remove("health").ok_or("health")?;
     let layer = changed.layers.get_mut("commit").ok_or("commit")?;
     assert!(layer.laws.remove("affine-consumption"));
-    changed.regressions(&old, &mut out);
+    changed.regressions(&root, &old, |_| None, &mut out);
     assert_eq!(out.len(), 2);
     assert!(
         out.iter()
             .all(|finding| finding.rule == "assurance-regression")
+    );
+    Ok(())
+}
+
+fn retire_health_and_worker_entry(path: &str) -> Result<Contracts, String> {
+    use super::contracts::Retirement;
+    use std::collections::BTreeSet;
+
+    let mut next = Contracts::parse(SPEC)?;
+    next.features.remove("health").ok_or("health")?;
+    assert!(
+        next.features
+            .get_mut("worker")
+            .ok_or("worker")?
+            .entries
+            .remove("actor SearchActor.create")
+    );
+    let entry = Retirement {
+        reason: "retired surface".to_owned(),
+        removed_paths: BTreeSet::from([path.to_owned()]),
+    };
+    next.retired
+        .features
+        .insert("health".to_owned(), entry.clone());
+    next.retired
+        .entries
+        .entry("worker".to_owned())
+        .or_default()
+        .insert("actor SearchActor.create".to_owned(), entry);
+    Ok(next)
+}
+
+#[test]
+fn retired_features_and_entries_require_base_paths_absent_on_disk() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = dir.path();
+    let live_file = root.join("crates/live/src/lib.rs");
+    std::fs::create_dir_all(live_file.parent().ok_or("parent")?).map_err(|e| e.to_string())?;
+    std::fs::write(&live_file, "pub fn live() {}\n").map_err(|e| e.to_string())?;
+
+    let old = Contracts::parse(SPEC)?;
+
+    let mut unretired = Contracts::parse(SPEC)?;
+    unretired.features.remove("health").ok_or("health")?;
+    assert!(
+        unretired
+            .features
+            .get_mut("worker")
+            .ok_or("worker")?
+            .entries
+            .remove("actor SearchActor.create")
+    );
+    let mut out = Vec::new();
+    unretired.regressions(root, &old, fake_base_sources, &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(
+        out.iter()
+            .all(|finding| finding.rule == "assurance-regression")
+    );
+
+    for bad_path in [
+        "crates/live/src/lib.rs",
+        "../absent",
+        "nope",
+        "crates/deleted/src/unrelated.rs",
+        "crates/deleted/src/incidental.rs",
+        "crates/deleted/src/cfg_test_only.rs",
+        "crates/deleted/tests/test_only.rs",
+    ] {
+        let rejected = retire_health_and_worker_entry(bad_path)?;
+        if matches!(bad_path, "crates/live/src/lib.rs" | "../absent") {
+            assert!(rejected.validate_retired(root).is_err());
+        }
+        let mut rejected_out = Vec::new();
+        rejected.regressions(root, &old, fake_base_sources, &mut rejected_out);
+        assert_eq!(rejected_out.len(), 2);
+        assert!(
+            rejected_out
+                .iter()
+                .all(|finding| finding.rule == "assurance-regression")
+        );
+    }
+
+    let valid = retire_health_and_worker_entry("crates/deleted/src/lib.rs")?;
+    valid.validate_retired(root)?;
+    let mut valid_out = Vec::new();
+    valid.regressions(root, &old, fake_base_sources, &mut valid_out);
+    assert_eq!(valid_out, Vec::<crate::Violation>::new());
+    Ok(())
+}
+
+#[test]
+fn retired_surfaces_cannot_move_into_another_active_feature() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = dir.path();
+    let old = Contracts::parse(SPEC)?;
+
+    let health_entry = old
+        .features
+        .get("health")
+        .ok_or("health")?
+        .entries
+        .iter()
+        .next()
+        .ok_or("health entry")?
+        .clone();
+    let mut moved_feature_entry = retire_health_and_worker_entry("crates/deleted/src/lib.rs")?;
+    moved_feature_entry
+        .features
+        .get_mut("version")
+        .ok_or("version")?
+        .entries
+        .insert(health_entry);
+    let mut moved_feature_out = Vec::new();
+    moved_feature_entry.regressions(root, &old, fake_base_sources, &mut moved_feature_out);
+    assert_eq!(moved_feature_out.len(), 1);
+    assert!(
+        moved_feature_out
+            .iter()
+            .all(|finding| finding.rule == "assurance-regression")
+    );
+
+    let mut moved_entry = retire_health_and_worker_entry("crates/deleted/src/lib.rs")?;
+    moved_entry
+        .features
+        .get_mut("agent-work")
+        .ok_or("agent-work")?
+        .entries
+        .insert("actor SearchActor.create".to_owned());
+    assert!(moved_entry.validate_retired(root).is_err());
+    let mut moved_entry_out = Vec::new();
+    moved_entry.regressions(root, &old, fake_base_sources, &mut moved_entry_out);
+    assert_eq!(moved_entry_out.len(), 1);
+    assert!(
+        moved_entry_out
+            .iter()
+            .all(|finding| finding.rule == "assurance-regression")
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_retirement_requires_matching_production_command_hierarchy() -> Result<(), String> {
+    use super::contracts::Retirement;
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = dir.path();
+    let old = Contracts::parse(SPEC)?;
+    let retire_cli = |entry: &str| -> Result<Contracts, String> {
+        let mut next = Contracts::parse(SPEC)?;
+        assert!(
+            next.features
+                .get_mut("authoring")
+                .ok_or("authoring")?
+                .entries
+                .remove(entry)
+        );
+        next.retired
+            .entries
+            .entry("authoring".to_owned())
+            .or_default()
+            .insert(
+                entry.to_owned(),
+                Retirement {
+                    reason: "retired command".to_owned(),
+                    removed_paths: BTreeSet::from(["crates/norn-cli/src/retired.rs".to_owned()]),
+                },
+            );
+        Ok(next)
+    };
+    let check = |entry: &str, source: &str| -> Result<Vec<crate::Violation>, String> {
+        let retired = retire_cli(entry)?;
+        let mut out = Vec::new();
+        retired.regressions(
+            root,
+            &old,
+            |path| Some(vec![(path.to_owned(), source.to_owned())]),
+            &mut out,
+        );
+        Ok(out)
+    };
+
+    for bad_source in [
+        "enum Command { #[cfg(test)] Add }",
+        "enum PackCommand { Add }",
+    ] {
+        let findings = check("cli add", bad_source)?;
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.rule == "assurance-regression")
+        );
+    }
+    assert_eq!(
+        check("cli add", "enum Command { Add }")?,
+        Vec::<crate::Violation>::new()
+    );
+
+    for bad_source in [
+        "enum Command { Add }",
+        "enum PackCommand { #[cfg(test)] Add }",
+    ] {
+        let findings = check("cli pack add", bad_source)?;
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.rule == "assurance-regression")
+        );
+    }
+    assert_eq!(
+        check("cli pack add", "enum PackCommand { Add }")?,
+        Vec::<crate::Violation>::new()
     );
     Ok(())
 }

@@ -3239,7 +3239,6 @@ dependencies = [
  "norn-kernel",
  "norn-olap-datafusion",
  "norn-testkit",
- "norn-ui-checker",
  "p256",
  "percent-encoding",
  "rsa",
@@ -3395,7 +3394,6 @@ dependencies = [
  "norn-ir",
  "norn-projections",
  "norn-testkit",
- "norn-ui-checker",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -3453,20 +3451,6 @@ name = "norn-expr"
 version = "0.1.0"
 dependencies = [
  "norn-core",
-]
-
-[[package]]
-name = "norn-git-lake"
-version = "0.1.0"
-dependencies = [
- "hex",
- "norn-canonical",
- "object_store 0.14.2",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -3625,19 +3609,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
-]
-
-[[package]]
-name = "norn-ui-checker"
-version = "0.2.0"
-dependencies = [
- "norn-checker",
- "norn-core",
- "norn-datalog",
- "norn-expr",
- "norn-ir",
- "norn-testkit",
- "serde_json",
 ]
 
 [[package]]
