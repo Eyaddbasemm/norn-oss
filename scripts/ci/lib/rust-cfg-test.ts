@@ -713,3 +713,41 @@ export function buildTestCodeExcludeRegexes(file: string, source: string): reado
   const body = clauses.length === 1 ? clauses[0]! : `(?:${clauses.join("|")})`
   return [`^${escapeRegExp(file)}:${body}: `]
 }
+
+export interface CompoundCfgTestAttr {
+  readonly line: number
+  readonly predicate: string
+}
+
+export function findCompoundCfgTestAttrs(source: string): readonly CompoundCfgTestAttr[] {
+  const { noComments, codeOnly } = scanRust(source)
+  const lineStarts = buildLineStarts(source)
+  const found: CompoundCfgTestAttr[] = []
+  let i = 0
+  while (i < codeOnly.length) {
+    if (codeOnly[i] === "#") {
+      let j = skipWhitespace(codeOnly, i + 1)
+      if (codeOnly[j] === "!") j = skipWhitespace(codeOnly, j + 1)
+      if (codeOnly[j] === "[") {
+        const closeBracket = findMatchingDelim(codeOnly, j)
+        if (closeBracket !== -1) {
+          const rawAttr = noComments.slice(j + 1, closeBracket).trim()
+          const cfgCall = extractWrappedCall(rawAttr)
+          if (cfgCall && cfgCall.name === "cfg" && isTestOnlyCfgPredicate(cfgCall.inner)) {
+            const predicate = cfgCall.inner.trim()
+            if (predicate !== "test") {
+              found.push({
+                line: offsetToLineCol(source, lineStarts, i).line,
+                predicate,
+              })
+            }
+          }
+          i = closeBracket + 1
+          continue
+        }
+      }
+    }
+    i += 1
+  }
+  return found
+}
