@@ -182,6 +182,7 @@ impl Edition {
             binding_indexes: Vec::new(),
             law_artifacts: Vec::new(),
             setting_artifacts: Vec::new(),
+            membership: None,
         })
     }
 

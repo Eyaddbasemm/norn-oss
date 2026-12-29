@@ -32,7 +32,7 @@ async fn cell_authority_requires_the_same_delegator_for_both_sides_of_a_handoff(
         ..StorageServices::default()
     };
     let cell = axum::Router::new().fallback(|uri: http::Uri| async move {
-        if uri.path() == "/metadata" {
+        if uri.path() == "/metadata" || uri.path().ends_with("/v2/cell/admission") {
             return axum::Json(json!({}));
         }
         assert!(uri.path().ends_with("/v1/objects/rooms.WorkThread/thread"));

@@ -1272,6 +1272,9 @@ async fn cell_fixture(request: axum::extract::Request) -> axum::Json<serde_json:
     if path.ends_with("/v2/search/projections") {
         return projection_fixture(request).await;
     }
+    if path.ends_with("/v2/cell/admission") {
+        return axum::Json(json!({}));
+    }
     let bytes = axum::body::to_bytes(request.into_body(), 65536)
         .await
         .unwrap();

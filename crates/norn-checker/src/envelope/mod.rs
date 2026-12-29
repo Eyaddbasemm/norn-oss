@@ -166,6 +166,7 @@ const fn artifact_payload_validation_code(kind: &ArtifactKind) -> &'static str {
         ArtifactKind::DefinedConcept => "defined_concept.validation.invalid_payload",
         ArtifactKind::Labels => "labels.validation.invalid_payload",
         ArtifactKind::Model => "model.validation.invalid_payload",
+        ArtifactKind::Membership => "membership.validation.invalid_payload",
     }
 }
 

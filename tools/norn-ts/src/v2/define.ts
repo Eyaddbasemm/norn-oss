@@ -499,6 +499,25 @@ export interface NoOverlapDef<Id extends string = string, D = unknown> {
   readonly end: string
 }
 
+type KeysHolding<D, V> = D extends ObjectDef<string, infer Props> ? { [K in KeyableFields<Props>]: Unmarked<Props[K]> extends V | null ? K : never }[KeyableFields<Props>] : string
+
+type StatusOf<D> = KeysHolding<D, string> | (D extends ObjectDef<string, PropertySpecs, LinkSpecs, infer State> ? [State] extends [never] ? never : "status" : never)
+
+/** Required fields: `kind`, `id`, `on`, `subject`, `status`, `active`, `from`, `until`, `timezone`, `keepers`, `withoutRecord`. */
+export interface MembershipDef<Id extends string = string, D = unknown> {
+  readonly kind: "membership"
+  readonly id: Id
+  readonly on: D
+  readonly subject: string
+  readonly status: string
+  readonly active: ReadonlyArray<string>
+  readonly from: string | null
+  readonly until: string | null
+  readonly timezone: string
+  readonly keepers: { readonly property: string; readonly anyOf: ReadonlyArray<string> }
+  readonly withoutRecord: ReadonlyArray<string>
+}
+
 type TemporalKeys<D> = D extends ObjectDef<string, infer Props> ? { [K in KeyableFields<Props>]: Unmarked<Props[K]> extends CalendarDate | string ? K : never }[KeyableFields<Props>] : string
 type NumericKeys<D> = D extends ObjectDef<string, infer Props> ? { [K in keyof Props]: Unmarked<Props[K]> extends number | Decimal ? K : never }[keyof Props] & string : string
 
@@ -740,6 +759,33 @@ export const Define = {
     partitionBy: spec.partitionBy ?? [],
     start: spec.start,
     end: spec.end,
+  }),
+  membership: <const NS extends string, const Id extends string, const D extends ObjectDef>(
+    domain: DomainDef<NS>,
+    spec: {
+      readonly id: Id
+      readonly on: D
+      readonly subject: KeysHolding<D, string>
+      readonly status: StatusOf<D>
+      readonly active: readonly [string, ...string[]]
+      readonly from?: KeysHolding<D, CalendarDate>
+      readonly until?: KeysHolding<D, CalendarDate>
+      readonly timezone: string
+      readonly keepers: { readonly property: KeysHolding<D, string>; readonly anyOf: readonly [string, ...string[]] }
+      readonly withoutRecord?: ReadonlyArray<string>
+    },
+  ): MembershipDef<`${NS}.${Id}`, D> => ({
+    kind: "membership",
+    id: `${domain.namespace}.${spec.id}`,
+    on: spec.on,
+    subject: spec.subject,
+    status: spec.status,
+    active: spec.active,
+    from: spec.from ?? null,
+    until: spec.until ?? null,
+    timezone: spec.timezone,
+    keepers: spec.keepers,
+    withoutRecord: spec.withoutRecord ?? [],
   }),
   refuseIf: <const R extends RefusalDef>(
     when: Operand<boolean>,
