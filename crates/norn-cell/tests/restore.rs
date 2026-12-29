@@ -518,7 +518,14 @@ fn assert_changed_install_refused(
         StoreOptions::default(),
         None,
     );
-    assert!(restored.is_err(), "{restored:?}");
+    assert!(
+        matches!(
+            &restored,
+            Err(RestoreError::Export(ExportError::Invalid(why)))
+                if why == "typed installation is not the exclusive install commit"
+        ),
+        "{restored:?}"
+    );
     assert!(!target.exists());
     Ok(())
 }
