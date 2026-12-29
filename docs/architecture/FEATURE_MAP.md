@@ -56,7 +56,7 @@ Statuses were reviewed at [`077b74e1a`](https://github.com/Norn-cloud/norn-oss/c
 
 | Feature | Status | Evidence | Where, and what is missing |
 |---|---|---|---|
-| Governed analytics on DataFusion | Live & Proven | Runtime enforced, sampled | `crates/norn-olap-datafusion` |
+| Governed Arrow snapshot views | Live & Proven | Runtime enforced, sampled | `crates/norn-olap-datafusion` |
 | Weighted goals | Wired / Needs Polish | Runtime enforced, sampled | `POST /v1/goals/{goalId}/evaluate` (#773), with editable weights on the Studio Views page (#785, #789). It scores the current state. It does not search for a better plan or save weights |
 | Staffing decision and apply | Wired / Needs Polish | Sampled | `POST /v1/views/{viewId}/decision` evaluates and `POST /v2/actions/{actionId}/apply-capacity` applies. No Studio screen |
 | Seasonal forecast against a naive baseline | Wired / Needs Polish | Sampled | Engine only, no Studio screen |
@@ -71,7 +71,7 @@ Statuses were reviewed at [`077b74e1a`](https://github.com/Norn-cloud/norn-oss/c
 | Odoo | Partial / Gap | Sampled on recorded responses | `registry/packs/odoo`, `fixtures/packs/odoo-rest`. No live connector |
 | ERPNext | Partial / Gap | Sampled on recorded responses | `registry/packs/erpnext`, `fixtures/packs/erpnext-rest`. No live connector |
 | Shopify, Stripe, Google Sheets | Partial / Gap | Sampled on synthetic records | `registry/packs`. No live connector |
-| Postgres | Planned | None | Only an unused SQL dialect in `live_introspect.rs` |
+| Postgres | Planned | None | No connector code |
 | Zoho, QuickBooks | Planned | None | Reference entries in `registry/standards` only |
 | WhatsApp | Planned | None | No connector code |
 | Document reading (OCR) | Partial / Gap | Sampled | An example adapter in `packs/lake-intent` |

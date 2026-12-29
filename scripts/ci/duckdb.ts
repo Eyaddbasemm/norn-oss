@@ -49,22 +49,13 @@ export function runDuckdbChecks(): Effect.Effect<number, AppError> {
       [
         "cargo", "nextest", "--profile", "ci", "run", "--locked", "--ignore-default-filter", "--no-fail-fast",
         "-p", "norn-olap-datafusion", "--lib", "--no-tests", "fail",
-        "-E", "test(/^datafusion::/)",
       ],
       { cwd, env },
     )
     yield* runInheritChecked(
       [
         "cargo", "nextest", "--profile", "ci", "run", "--locked", "--ignore-default-filter", "--no-fail-fast",
-        "-p", "norn-olap-datafusion", "--features", "duckdb", "--lib", "--no-tests", "fail",
-        "-E", "test(/^live_introspect::tests::.*duckdb/)",
-      ],
-      { cwd, env },
-    )
-    yield* runInheritChecked(
-      [
-        "cargo", "nextest", "--profile", "ci", "run", "--locked", "--ignore-default-filter", "--no-fail-fast",
-        "-p", "norn-cell", "--features", "duckdb", "--lib", "--test", "suites", "--no-tests", "fail",
+        "-p", "norn-cell", "--lib", "--test", "suites", "--no-tests", "fail",
       ],
       { cwd, env },
     )

@@ -713,13 +713,6 @@ impl<E: SqlEngine> DevHost<E> {
             .collect())
     }
 
-    pub fn analytics_tables(&self) -> Result<Vec<norn_cell::analytics::TableSchema>, Refusal> {
-        self.cell()?
-            .owner()
-            .analytics_tables()
-            .map_err(Refusal::host)
-    }
-
     pub fn retained_definition(
         &self,
         id: &str,

@@ -21,7 +21,6 @@ const DATAFUSION_INPUTS = [
   "crates/norn-api/src/host/definition_cache.rs",
   "crates/norn-api/src/view_routes.rs",
   "crates/norn-api/Cargo.toml",
-  "crates/norn-cell/src/analytics/",
   "crates/norn-cell/Cargo.toml",
   "Cargo.toml",
   "Cargo.lock",
