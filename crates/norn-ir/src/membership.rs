@@ -90,14 +90,20 @@ fn bounded(
 
 impl MembershipRoot {
     pub fn declared_in(artifacts: &[ArtifactEnvelope]) -> Result<Option<Self>, (String, String)> {
-        artifacts
+        let mut found = artifacts
             .iter()
-            .find(|artifact| artifact.kind() == ArtifactKind::Membership)
-            .map(|artifact| {
-                let declared = artifact.payload.to_json_value().decode::<Self>();
-                declared.map_err(|error| (artifact.artifact_id.clone(), error))
-            })
-            .transpose()
+            .filter(|artifact| artifact.kind() == ArtifactKind::Membership);
+        let Some(artifact) = found.next() else {
+            return Ok(None);
+        };
+        if let Some(extra) = found.next() {
+            let one = "a workspace has one membership declaration, and this set has more";
+            return Err((extra.artifact_id.clone(), one.to_owned()));
+        }
+        let declared = artifact.payload.to_json_value().decode::<Self>();
+        declared
+            .map(Some)
+            .map_err(|error| (artifact.artifact_id.clone(), error))
     }
 
     pub fn properties(&self) -> impl Iterator<Item = &PropertyId> {

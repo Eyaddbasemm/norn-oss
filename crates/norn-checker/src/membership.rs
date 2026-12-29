@@ -154,6 +154,37 @@ fn property_faults(
     out
 }
 
+fn stated_type(artifact: &ArtifactEnvelope) -> Option<String> {
+    let payload = artifact.payload.to_json_value();
+    let stated = payload.as_object()?.get("objectType")?.as_object()?;
+    let name = stated.get("name").and_then(|name| name.as_str());
+    Some(name.unwrap_or_default().to_owned())
+}
+
+fn has_unread_types(
+    root: &MembershipRoot,
+    set: [&[ArtifactEnvelope]; 2],
+    views: &ScopedViews<'_>,
+) -> bool {
+    let object_type = root.object_type.as_str();
+    let every = views.every();
+    let known: BTreeSet<&str> = every
+        .iter()
+        .flat_map(|view| view.catalog().object_type_names())
+        .collect();
+    let mut stated = set
+        .into_iter()
+        .flatten()
+        .filter(|artifact| artifact.kind() == ArtifactKind::Entity)
+        .filter_map(stated_type);
+    stated.any(|name| !known.contains(name.as_str()))
+        || every.iter().any(|view| {
+            let catalog = view.catalog();
+            catalog.object_type_named(object_type).is_some()
+                && catalog.target_types(object_type).is_none()
+        })
+}
+
 fn narrower_faults(
     artifact: &ArtifactEnvelope,
     root: &MembershipRoot,
@@ -293,10 +324,26 @@ pub(crate) fn check_set(
             "/kind",
         ));
     }
-    let contracts =
-        MarkingContracts::of_artifacts(base.iter().chain(artifacts)).unwrap_or_default();
+    let (contracts, unread) = match MarkingContracts::of_artifacts(base.iter().chain(artifacts)) {
+        Ok(contracts) => (contracts, None),
+        Err(error) => (MarkingContracts::default(), Some(error)),
+    };
     for (artifact, root) in declared(artifacts).chain(declared(base)) {
-        for (pointer, detail) in declaration_faults(&root) {
+        let markings = unread
+            .iter()
+            .map(|error| format!("the markings of a definition can't be read: {error}"));
+        let types = has_unread_types(&root, [artifacts, base], views).then(|| {
+            "an object type can't be read, so its records can't be told from records of this type"
+                .to_owned()
+        });
+        let unread = markings
+            .chain(types)
+            .map(|detail| ("/payload/objectType", detail));
+        let faults = declaration_faults(&root).into_iter();
+        for (pointer, detail) in faults
+            .map(|(pointer, detail)| (pointer, detail.to_owned()))
+            .chain(unread)
+        {
             out.push(Diagnostic::artifact_error(
                 "membership.validation.invalid_declaration",
                 format!("a membership declaration cannot be applied: {detail}"),

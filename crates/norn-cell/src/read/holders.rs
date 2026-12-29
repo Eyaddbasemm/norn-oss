@@ -280,7 +280,7 @@ impl<E: SqlEngine> HostReader<'_, E> {
             .conn
             .query_optional(
                 &format!(
-                    "SELECT 1 WHERE EXISTS (SELECT 1 FROM {} WHERE {}=?1) OR EXISTS (SELECT 1 FROM \"{VERSIONS}\" AS held WHERE held.\"world\"=?1 AND held.\"root_type\"=?2 AND (SELECT count(*) FROM \"{FACT_VALUES}\" AS kept WHERE kept.\"world\"=held.\"world\" AND kept.\"root_type\"=held.\"root_type\" AND kept.\"id\"=held.\"id\" AND kept.\"version\"<=held.\"version\" AND kept.\"object_type\" IN (SELECT value FROM json_each(?3))) < held.\"version\")",
+                    "SELECT 1 WHERE EXISTS (SELECT 1 FROM {} WHERE {}=?1) OR EXISTS (SELECT 1 FROM \"{VERSIONS}\" AS held WHERE held.\"world\"=?1 AND held.\"root_type\"=?2 AND (SELECT count(*) FROM \"{FACT_VALUES}\" AS kept WHERE kept.\"world\"=held.\"world\" AND kept.\"root_type\"=held.\"root_type\" AND kept.\"id\"=held.\"id\" AND kept.\"version\">=1 AND kept.\"version\"<=held.\"version\" AND kept.\"object_type\" IN (SELECT value FROM json_each(?3))) < held.\"version\")",
                     quote_identifier(&model.table(object_type)?.table),
                     quote_identifier(WORLD_COLUMN),
                 ),

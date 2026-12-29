@@ -7,7 +7,15 @@ use serde_json::{Value as Json, json};
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
 const SCOPE: &str = "example/a";
-const DECLARED: [Option<&str>; 3] = [None, Some("keeper"), Some("lead")];
+const MODELS: [Option<&str>; 3] = [None, Some("keeper"), Some("lead")];
+const SETS: [&[&str]; 6] = [
+    &[],
+    &["keeper"],
+    &["lead"],
+    &["keeper", "keeper"],
+    &["keeper", "lead"],
+    &["lead", "keeper"],
+];
 
 fn artifact(kind: &str, name: &str, payload: &Json) -> Json {
     json!({"irVersion": "0.1", "artifactId": format!("yard.{name}.{kind}"),
@@ -24,7 +32,7 @@ fn members(role: &str) -> Json {
 
 fn definitions(
     in_the_model: Option<&str>,
-    in_the_set: Option<&str>,
+    in_the_set: &[&str],
     at: u64,
 ) -> Outcome<(Model, InstalledDefinitionInput)> {
     let properties =
@@ -32,7 +40,9 @@ fn definitions(
     let object = json!({"name": "yard.Worker", "properties": properties});
     let entity = json!({"entityVersion": "2.0", "objectType": object});
     let mut set = vec![artifact("entity", "Worker", &entity)];
-    set.extend(in_the_set.map(|role| artifact("membership", "members", &members(role))));
+    for (role, name) in in_the_set.iter().zip(["members", "others"]) {
+        set.push(artifact("membership", name, &members(role)));
+    }
     let artifacts: Vec<ArtifactEnvelope> = serde_json::from_value(json!(set))?;
     let model = Model::from_snapshot(
         &ModelDefinitionSnapshot {
@@ -58,9 +68,9 @@ fn definitions(
 
 #[test]
 fn an_install_keeps_the_declaration_that_its_artifacts_state() -> Outcome<()> {
-    for in_the_model in DECLARED {
-        for in_the_set in DECLARED {
-            let (first, first_input) = definitions(None, None, 1)?;
+    for in_the_model in MODELS {
+        for in_the_set in SETS {
+            let (first, first_input) = definitions(None, &[], 1)?;
             let mut store = HostStore::open_in_memory(first.clone())?;
             store.bind("scope", SCOPE)?;
             store.install_definitions(first, first_input, Some(0), SCOPE)?;
@@ -71,7 +81,7 @@ fn an_install_keeps_the_declaration_that_its_artifacts_state() -> Outcome<()> {
                 .install_definitions(next, input, Some(1), SCOPE)
                 .map(drop);
             let which = format!("{in_the_model:?} {in_the_set:?}");
-            let agrees = in_the_model == in_the_set;
+            let agrees = in_the_model.as_slice() == in_the_set;
             for told in [checked, installed] {
                 match told {
                     Ok(()) => assert!(agrees, "{which}"),

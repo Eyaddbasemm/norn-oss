@@ -1342,6 +1342,38 @@ fn a_declaration_reads_no_field_that_a_narrower_type_marks() -> Result<(), Failu
 }
 
 #[test]
+fn a_declaration_needs_every_type_and_marking_to_be_readable() -> Result<(), Failure> {
+    let documents = narrower_members()?;
+    for name in ["Card", "Scan", "Member"] {
+        for (place, part, value) in [
+            ("/payload/objectType", "markings", json!(5)),
+            ("/payload/objectType", "markings", json!([5])),
+            ("/payload/objectType/properties/0", "markings", json!({})),
+            ("/payload/objectType", "extends", json!("sample.Missing")),
+            (
+                "/payload/objectType/properties/0",
+                "type",
+                json!({"kind": 5}),
+            ),
+        ] {
+            let mut others = documents.clone();
+            let declared = others.pop().ok_or("no declaration")?;
+            let mut unread = others.remove(place_of(&others, name)?);
+            let held = unread.pointer_mut(place).ok_or("no such place")?;
+            held[part] = value.clone();
+            for found in every_split(&[vec![declared], vec![unread], others])? {
+                let refused = found.iter().any(|(code, message, _place)| {
+                    code == "membership.validation.invalid_declaration"
+                        && message.contains("can't be read")
+                });
+                assert!(refused, "{name} {place} {part} {value} {found:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn reviewed_evidence_is_no_narrower_record_of_the_declared_type() -> Result<(), Failure> {
     let reviewing = documents()?;
     let reviewing = &reviewing[place_of(&reviewing, "from_scan")?];
