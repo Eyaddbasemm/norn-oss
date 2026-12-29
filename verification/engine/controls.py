@@ -1072,6 +1072,23 @@ def evolution_cli_runtime_material():
             "rejected_mutants": rejected}, mutants
 
 
+RUNTIME_PROFILE = "dev"
+EVOLUTION_ENGINE_PROFILE = "dev"
+EVOLUTION_CLI_PROFILE = None
+
+
+def _cargo_test_command(cargo_args, target_dir, *, profile=None, tests=None, no_run=False):
+    cmd = ["cargo", "test"]
+    if profile is not None:
+        cmd.extend(["--profile", profile])
+    if no_run:
+        cmd.append("--no-run")
+    cmd.extend(["--locked", *cargo_args, "--target-dir", str(target_dir)])
+    if tests is not None:
+        cmd.extend(["--", "--exact", *tests])
+    return cmd
+
+
 def check_runtime(work):
     material, mutants = runtime_material()
     work.mkdir(parents=True)
@@ -1086,16 +1103,34 @@ def check_runtime(work):
         "CARGO_PROFILE_TEST_DEBUG": "0",
     }
 
-    def cargo(suite, tests):
-        return subprocess.run(["cargo", "test", "--locked", *SUITES[suite][0], "--target-dir", str(work / "target"),
-                               "--", "--exact", *tests],
-                              cwd=work, env=env, text=True, capture_output=True, timeout=1800)
+    def cargo(suite, tests=None, *, no_run=False):
+        return subprocess.run(
+            _cargo_test_command(
+                SUITES[suite][0],
+                work / "target",
+                profile=RUNTIME_PROFILE,
+                tests=tests,
+                no_run=no_run,
+            ),
+            cwd=work, env=env, text=True, capture_output=True, timeout=1800,
+        )
 
-    for suite, (_, prefix, _) in SUITES.items():
+    for suite, (cargo_args, prefix, _) in SUITES.items():
         tests = sorted({prefix + test for owner, test, *_ in ENGINE_RUNTIME.values() if owner == suite})
+        build_started = time.monotonic()
+        build = cargo(suite, no_run=True)
+        build_elapsed = time.monotonic() - build_started
+        if build.returncode:
+            raise ValueError(f"{suite}: clean engine build did not succeed\n{build.stdout}{build.stderr}")
+        test_started = time.monotonic()
         clean = cargo(suite, tests)
+        test_elapsed = time.monotonic() - test_started
         if clean.returncode or f"test result: ok. {len(tests)} passed; 0 failed;" not in clean.stdout:
             raise ValueError(f"{suite}: clean engine did not pass\n{clean.stdout}{clean.stderr}")
+        print(
+            f"runtime clean {suite} ({cargo_args[1]}): build={build_elapsed:.1f}s test={test_elapsed:.1f}s",
+            file=sys.stderr,
+        )
     for name, changed_files in mutants.items():
         test, failure = (material["rejected_mutants"][name][key] for key in ("test", "failure"))
         try:
@@ -1126,20 +1161,37 @@ def _prepare_evolution_worktree(work, material):
     }
 
 
-def _run_evolution_clean_and_mutants(work, env, suites, runtime_specs, material, mutants, after_clean):
-    def cargo(suite, tests):
-        return subprocess.run(["cargo", "test", "--locked", *suites[suite][0], "--target-dir", str(work / "target"),
-                               "--", "--exact", *tests],
-                              cwd=work, env=env, text=True, capture_output=True, timeout=1800)
+def _run_evolution_clean_and_mutants(
+    work, env, suites, runtime_specs, material, mutants, after_clean, *, profile=None,
+):
+    def cargo(suite, tests=None, *, no_run=False):
+        return subprocess.run(
+            _cargo_test_command(
+                suites[suite][0],
+                work / "target",
+                profile=profile,
+                tests=tests,
+                no_run=no_run,
+            ),
+            cwd=work, env=env, text=True, capture_output=True, timeout=1800,
+        )
 
     for suite, (cargo_args, prefix, _) in suites.items():
         tests = sorted({prefix + test for owner, test, *_ in runtime_specs.values() if owner == suite})
-        started = time.monotonic()
+        build_started = time.monotonic()
+        build = cargo(suite, no_run=True)
+        build_elapsed = time.monotonic() - build_started
+        if build.returncode:
+            raise ValueError(f"{suite}: clean evolution build did not succeed\n{build.stdout}{build.stderr}")
+        test_started = time.monotonic()
         clean = cargo(suite, tests)
-        elapsed = time.monotonic() - started
+        test_elapsed = time.monotonic() - test_started
         if clean.returncode or f"test result: ok. {len(tests)} passed; 0 failed;" not in clean.stdout:
             raise ValueError(f"{suite}: clean evolution runtime did not pass\n{clean.stdout}{clean.stderr}")
-        print(f"evolution clean build {cargo_args[1]}: {elapsed:.1f}s", file=sys.stderr)
+        print(
+            f"evolution clean {suite} ({cargo_args[1]}): build={build_elapsed:.1f}s test={test_elapsed:.1f}s",
+            file=sys.stderr,
+        )
     after_clean()
     for name, changed_files in mutants.items():
         test, failure = (material["rejected_mutants"][name][key] for key in ("test", "failure"))
@@ -1164,8 +1216,8 @@ def check_evolution_engine_runtime(work):
 
     def run_kernel_compile_fail():
         doc = subprocess.run(
-            ["cargo", "test", "--locked", "-p", "norn-kernel", "--doc", "limits::",
-             "--target-dir", str(work / "target")],
+            ["cargo", "test", "--profile", EVOLUTION_ENGINE_PROFILE, "--locked", "-p", "norn-kernel",
+             "--doc", "limits::", "--target-dir", str(work / "target")],
             cwd=work, env=env, text=True, capture_output=True, timeout=1800,
         )
         if doc.returncode or f"test result: ok. {len(compile_fail_examples)} passed; 0 failed;" not in doc.stdout:
@@ -1187,7 +1239,8 @@ def check_evolution_engine_runtime(work):
             print(f"rejected evolution-compile-fail-{idx} with {code}", file=sys.stderr)
 
     return _run_evolution_clean_and_mutants(
-        work, env, EVOLUTION_ENGINE_SUITES, EVOLUTION_ENGINE_RUNTIME, material, mutants, run_kernel_compile_fail
+        work, env, EVOLUTION_ENGINE_SUITES, EVOLUTION_ENGINE_RUNTIME, material, mutants,
+        run_kernel_compile_fail, profile=EVOLUTION_ENGINE_PROFILE,
     )
 
 
@@ -1211,7 +1264,8 @@ def check_evolution_cli_runtime(work):
             print(f"rejected {name} with {code}", file=sys.stderr)
 
     return _run_evolution_clean_and_mutants(
-        work, env, EVOLUTION_CLI_SUITES, EVOLUTION_CLI_RUNTIME, material, mutants, run_cli_compile_fail
+        work, env, EVOLUTION_CLI_SUITES, EVOLUTION_CLI_RUNTIME, material, mutants,
+        run_cli_compile_fail, profile=EVOLUTION_CLI_PROFILE,
     )
 
 
