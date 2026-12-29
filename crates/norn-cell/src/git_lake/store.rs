@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use object_store::path::Path as ObjectPath;
@@ -24,54 +23,30 @@ use super::pktline::{
 const DEFAULT_CACHE_MAX_BYTES: u64 = 67_108_864;
 
 #[derive(Debug)]
-enum CacheBackend {
-    Memory {
-        entries: BTreeMap<String, Vec<u8>>,
-    },
-    Disk {
-        dir: PathBuf,
-        sizes: BTreeMap<String, u64>,
-    },
-}
-
-#[derive(Debug)]
 struct CacheState {
     max_bytes: u64,
     used_bytes: u64,
     order: VecDeque<String>,
-    backend: CacheBackend,
+    entries: BTreeMap<String, Vec<u8>>,
 }
 
 impl CacheState {
-    fn evict_entry(&mut self, layer_id: &str) -> Result<(), GitLakeError> {
-        let removed_bytes = match &mut self.backend {
-            CacheBackend::Memory { entries } => entries
-                .remove(layer_id)
-                .map_or(0_u64, |buf| u64::try_from(buf.len()).unwrap_or(0)),
-            CacheBackend::Disk { dir, sizes } => {
-                let bytes = sizes.remove(layer_id).unwrap_or(0);
-                let path = dir.join(format!("{layer_id}.pack"));
-                if let Err(err) = std::fs::remove_file(path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(GitLakeError::Io(err));
-                }
-                bytes
-            }
-        };
+    fn evict_entry(&mut self, layer_id: &str) {
+        let removed_bytes = self
+            .entries
+            .remove(layer_id)
+            .map_or(0_u64, |buf| u64::try_from(buf.len()).unwrap_or(0));
         self.used_bytes = self.used_bytes.saturating_sub(removed_bytes);
         self.order.retain(|item| item != layer_id);
-        Ok(())
     }
 
-    fn evict_to_fit(&mut self, incoming_bytes: u64) -> Result<(), GitLakeError> {
+    fn evict_to_fit(&mut self, incoming_bytes: u64) {
         while self.used_bytes.saturating_add(incoming_bytes) > self.max_bytes {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.evict_entry(&oldest)?;
+            self.evict_entry(&oldest);
         }
-        Ok(())
     }
 }
 
@@ -88,26 +63,9 @@ impl DisposablePackCache {
                 max_bytes,
                 used_bytes: 0,
                 order: VecDeque::new(),
-                backend: CacheBackend::Memory {
-                    entries: BTreeMap::new(),
-                },
+                entries: BTreeMap::new(),
             }),
         }
-    }
-
-    pub fn new_disk(dir: PathBuf, max_bytes: u64) -> Result<Self, GitLakeError> {
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self {
-            inner: Mutex::new(CacheState {
-                max_bytes,
-                used_bytes: 0,
-                order: VecDeque::new(),
-                backend: CacheBackend::Disk {
-                    dir,
-                    sizes: BTreeMap::new(),
-                },
-            }),
-        })
     }
 
     #[must_use]
@@ -117,26 +75,7 @@ impl DisposablePackCache {
 
     pub fn wipe(&self) -> Result<(), GitLakeError> {
         let mut state = self.lock_state()?;
-        match &mut state.backend {
-            CacheBackend::Memory { entries } => entries.clear(),
-            CacheBackend::Disk { dir, sizes } => {
-                if dir.exists() {
-                    for entry_res in std::fs::read_dir(dir)? {
-                        let path = entry_res?.path();
-                        if path
-                            .extension()
-                            .and_then(std::ffi::OsStr::to_str)
-                            .is_some_and(|ext| ext == "pack" || ext == "tmp")
-                            && let Err(err) = std::fs::remove_file(path)
-                            && err.kind() != std::io::ErrorKind::NotFound
-                        {
-                            return Err(GitLakeError::Io(err));
-                        }
-                    }
-                }
-                sizes.clear();
-            }
-        }
+        state.entries.clear();
         state.order.clear();
         state.used_bytes = 0;
         Ok(())
@@ -149,34 +88,11 @@ impl DisposablePackCache {
     ) -> Result<Option<Vec<u8>>, GitLakeError> {
         validate_layer_id(layer_id)?;
         let mut state = self.lock_state()?;
-        let mut missing_on_disk = false;
-        let maybe_bytes = match &state.backend {
-            CacheBackend::Memory { entries } => entries.get(layer_id).cloned(),
-            CacheBackend::Disk { dir, sizes } => {
-                if sizes.contains_key(layer_id) {
-                    let path = dir.join(format!("{layer_id}.pack"));
-                    match std::fs::read(path) {
-                        Ok(bytes) => Some(bytes),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            missing_on_disk = true;
-                            None
-                        }
-                        Err(err) => return Err(GitLakeError::Io(err)),
-                    }
-                } else {
-                    None
-                }
-            }
-        };
-        if missing_on_disk {
-            state.evict_entry(layer_id)?;
-            return Ok(None);
-        }
-        let Some(bytes) = maybe_bytes else {
+        let Some(bytes) = state.entries.get(layer_id).cloned() else {
             return Ok(None);
         };
         if sha256_hex(&bytes) != expected_sha256 {
-            state.evict_entry(layer_id)?;
+            state.evict_entry(layer_id);
             return Ok(None);
         }
         Ok(Some(bytes))
@@ -226,20 +142,9 @@ impl DisposablePackCache {
         if size > state.max_bytes {
             return Ok(());
         }
-        state.evict_entry(layer_id)?;
-        state.evict_to_fit(size)?;
-        match &mut state.backend {
-            CacheBackend::Memory { entries } => {
-                entries.insert(layer_id.to_owned(), bytes.to_vec());
-            }
-            CacheBackend::Disk { dir, sizes } => {
-                let path = dir.join(format!("{layer_id}.pack"));
-                let tmp = dir.join(format!("{layer_id}.tmp"));
-                std::fs::write(&tmp, bytes)?;
-                std::fs::rename(tmp, path)?;
-                sizes.insert(layer_id.to_owned(), size);
-            }
-        }
+        state.evict_entry(layer_id);
+        state.evict_to_fit(size);
+        state.entries.insert(layer_id.to_owned(), bytes.to_vec());
         state.order.push_back(layer_id.to_owned());
         state.used_bytes = state.used_bytes.saturating_add(size);
         Ok(())
