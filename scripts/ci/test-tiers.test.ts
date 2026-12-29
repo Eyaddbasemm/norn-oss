@@ -27,7 +27,7 @@ import {
   verifyInventoryAndParity,
 } from "./test-tiers.ts"
 
-function evalNextestFilter(expr: string, tc: RustTestCase): boolean {
+function compileNextestFilter(expr: string): (tc: RustTestCase) => boolean {
   let pos = 0
   const len = expr.length
 
@@ -44,30 +44,30 @@ function evalNextestFilter(expr: string, tc: RustTestCase): boolean {
     return false
   }
 
-  const parseOr = (): boolean => {
-    let acc = parseAnd()
+  const parseOr = (): ((tc: RustTestCase) => boolean) => {
+    const branches = [parseAnd()]
     while (consume("|")) {
-      const rhs = parseAnd()
-      acc = acc || rhs
+      branches.push(parseAnd())
     }
-    return acc
+    if (branches.length === 1) return branches[0]!
+    return tc => branches.some(fn => fn(tc))
   }
 
-  const parseAnd = (): boolean => {
-    let acc = parseUnary()
+  const parseAnd = (): ((tc: RustTestCase) => boolean) => {
+    const branches = [parseUnary()]
     while (consume("&")) {
-      const rhs = parseUnary()
-      acc = acc && rhs
+      branches.push(parseUnary())
     }
-    return acc
+    if (branches.length === 1) return branches[0]!
+    return tc => branches.every(fn => fn(tc))
   }
 
-  const parseUnary = (): boolean => {
+  const parseUnary = (): ((tc: RustTestCase) => boolean) => {
     skipWs()
     if (consume("not(")) {
       const inner = parseOr()
       assert.ok(consume(")"), `expected ')' after not(...) at ${pos}`)
-      return !inner
+      return tc => !inner(tc)
     }
     if (consume("(")) {
       const inner = parseOr()
@@ -77,30 +77,30 @@ function evalNextestFilter(expr: string, tc: RustTestCase): boolean {
     return parseAtom()
   }
 
-  const parseAtom = (): boolean => {
+  const parseAtom = (): ((tc: RustTestCase) => boolean) => {
     skipWs()
-    if (consume("all()")) return true
-    if (consume("none()")) return false
+    if (consume("all()")) return () => true
+    if (consume("none()")) return () => false
     if (consume("package(=")) {
       const end = expr.indexOf(")", pos)
       assert.ok(end >= 0, "unterminated package(=...)")
       const pkg = expr.slice(pos, end)
       pos = end + 1
-      return tc.package === pkg
+      return tc => tc.package === pkg
     }
     if (consume("kind(=")) {
       const end = expr.indexOf(")", pos)
       assert.ok(end >= 0, "unterminated kind(=...)")
       const kind = expr.slice(pos, end)
       pos = end + 1
-      return tc.targetKind === kind
+      return tc => tc.targetKind === kind
     }
     if (consume("binary(=")) {
       const end = expr.indexOf(")", pos)
       assert.ok(end >= 0, "unterminated binary(=...)")
       const bin = expr.slice(pos, end)
       pos = end + 1
-      return tc.targetName === bin
+      return tc => tc.targetName === bin
     }
     if (consume("test(/")) {
       let end = pos
@@ -115,15 +115,16 @@ function evalNextestFilter(expr: string, tc: RustTestCase): boolean {
       assert.ok(end < len, "unterminated test(/.../)")
       const pattern = expr.slice(pos, end)
       pos = end + 2
-      return new RegExp(pattern).test(tc.fullName)
+      const re = new RegExp(pattern)
+      return tc => re.test(tc.fullName)
     }
     assert.fail(`unexpected nextest filter token at ${pos}: ${expr.slice(pos, pos + 40)}`)
   }
 
-  const result = parseOr()
+  const matcher = parseOr()
   skipWs()
   assert.equal(pos, len, `trailing nextest filter text at ${pos}: ${expr.slice(pos, pos + 40)}`)
-  return result
+  return matcher
 }
 
 const inventory = Effect.runSync(scanWorkspaceTests(REPO))
@@ -153,8 +154,8 @@ describe("test-tiers inventory, filterset parity, and workflow wiring", () => {
 
   test("emitted nextest fast and heavy filters form an exact covering over every active Rust test across lib, bin, and test targets", () => {
     const active = inventory.rustTests.filter(t => !t.ignored)
-    const fastFilter = buildRustNextestFilter(inventory, "fast")!
-    const heavyFilter = buildRustNextestFilter(inventory, "heavy")!
+    const fastMatch = compileNextestFilter(buildRustNextestFilter(inventory, "fast")!)
+    const heavyMatch = compileNextestFilter(buildRustNextestFilter(inventory, "heavy")!)
     const allFilter = buildRustNextestFilter(inventory, "all")
     assert.equal(allFilter, null)
 
@@ -172,8 +173,8 @@ describe("test-tiers inventory, filterset parity, and workflow wiring", () => {
             }),
           subject: tc =>
             Effect.sync(() => {
-              const inFast = evalNextestFilter(fastFilter, tc)
-              const inHeavy = evalNextestFilter(heavyFilter, tc)
+              const inFast = fastMatch(tc)
+              const inHeavy = heavyMatch(tc)
               return {
                 inFast,
                 inHeavy,
@@ -187,8 +188,8 @@ describe("test-tiers inventory, filterset parity, and workflow wiring", () => {
   })
 
   test("simulation, interleaving and release tests always run in the heavy tier", () => {
-    const heavyFilter = buildRustNextestFilter(inventory, "heavy")!
-    const fastFilter = buildRustNextestFilter(inventory, "fast")!
+    const heavyMatch = compileNextestFilter(buildRustNextestFilter(inventory, "heavy")!)
+    const fastMatch = compileNextestFilter(buildRustNextestFilter(inventory, "fast")!)
     const active = inventory.rustTests.filter(t => !t.ignored)
     const releaseCases = active.filter(tc => tc.releaseEvidence)
     assert.equal(releaseCases.length, inventory.releaseEvidence.length)
@@ -196,12 +197,12 @@ describe("test-tiers inventory, filterset parity, and workflow wiring", () => {
     return Effect.runPromise(
       Effect.gen(function* () {
         yield* checkProperty("a simulated run is selected as heavy", constantFrom(simulated), tc =>
-          Effect.sync(() => assert.equal(evalNextestFilter(heavyFilter, tc), true, tc.fullName)),
+          Effect.sync(() => assert.equal(heavyMatch(tc), true, tc.fullName)),
         )
         yield* checkProperty("release rows stay active in both tiers", constantFrom(releaseCases), tc =>
           Effect.sync(() => {
-            assert.equal(evalNextestFilter(fastFilter, tc), true)
-            assert.equal(evalNextestFilter(heavyFilter, tc), true)
+            assert.equal(fastMatch(tc), true)
+            assert.equal(heavyMatch(tc), true)
           }),
         )
       }),
@@ -221,15 +222,15 @@ describe("test-tiers inventory, filterset parity, and workflow wiring", () => {
       Effect.sync(() => {
         const pkgSet = new Set(pkgs)
         const scoped = inventory.rustTests.filter(t => !t.ignored && pkgSet.has(t.package))
-        const fastFilter = buildRustNextestFilter(inventory, "fast", pkgs)!
-        const heavyFilter = buildRustNextestFilter(inventory, "heavy", pkgs)!
+        const fastMatch = compileNextestFilter(buildRustNextestFilter(inventory, "fast", pkgs)!)
+        const heavyMatch = compileNextestFilter(buildRustNextestFilter(inventory, "heavy", pkgs)!)
         for (const tc of scoped) {
           assert.equal(
-            evalNextestFilter(fastFilter, tc),
+            fastMatch(tc),
             tc.bucket === "fast" || tc.bucket === "release-evidence-heavy",
           )
           assert.equal(
-            evalNextestFilter(heavyFilter, tc),
+            heavyMatch(tc),
             tc.bucket === "heavy" || tc.bucket === "release-evidence-heavy",
           )
         }
@@ -283,14 +284,14 @@ describe("test-tiers inventory, filterset parity, and workflow wiring", () => {
   })
 
   test("heavy patterns and helpers calling them classify as heavy and stay out of the fast tier", () => {
-    const fastFilter = buildRustNextestFilter(inventory, "fast")!
-    const heavyFilter = buildRustNextestFilter(inventory, "heavy")!
+    const fastMatch = compileNextestFilter(buildRustNextestFilter(inventory, "fast")!)
+    const heavyMatch = compileNextestFilter(buildRustNextestFilter(inventory, "heavy")!)
     const active = inventory.rustTests.filter(t => !t.ignored)
     for (const tc of active.filter(t => t.reasons.includes("proptest") || t.reasons.includes("vopr-dst"))) {
       assert.notEqual(tc.bucket, "fast")
       if (tc.bucket === "heavy") {
-        assert.equal(evalNextestFilter(fastFilter, tc), false)
-        assert.equal(evalNextestFilter(heavyFilter, tc), true)
+        assert.equal(fastMatch(tc), false)
+        assert.equal(heavyMatch(tc), true)
       }
     }
 

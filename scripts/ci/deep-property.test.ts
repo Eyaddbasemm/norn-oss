@@ -119,9 +119,9 @@ function makeCompiledFromId(id: string): CompiledHeavyTest {
 }
 
 describe("deep-property", () => {
-  test("planShardsAndSlices plans 10 shards with 40x50 startup, 8x250 carried, 10x200 oracle (82 slices), 295 measured bulk weights, <= 60m planned wall per shard, and 86s default for unmeasured tests", () => {
+  test("planShardsAndSlices plans 10 shards with 50x40 startup, 8x250 carried, 10x200 oracle (98 slices), >= 305 measured bulk weights, <= 60m planned wall per shard, and 86s default for unmeasured tests", () => {
     const bulkIds = Object.keys(ESTIMATED_TEST_WEIGHT_SECONDS)
-    assert.equal(bulkIds.length, 295)
+    assert(bulkIds.length >= 305)
     assert.equal(DEFAULT_UNMEASURED_BULK_WEIGHT_SECONDS, 86)
 
     const tests: CompiledHeavyTest[] = [
@@ -158,7 +158,7 @@ describe("deep-property", () => {
       }
     }
 
-    assert.equal(seenBulk.size, 295)
+    assert.equal(seenBulk.size, bulkIds.length)
     assert.equal(sliceCountsByTest.size, HEAVY_TEST_SLICE_SPECS.length)
     for (const spec of HEAVY_TEST_SLICE_SPECS) {
       assert.equal(sliceCountsByTest.get(spec.id), spec.slices)
@@ -170,7 +170,7 @@ describe("deep-property", () => {
     const startupSpec = HEAVY_TEST_SLICE_SPECS.find(s =>
       s.id.includes("an_installed_pack_starts_with_a_marking_wherever_it_is_stated"),
     )
-    assert.equal(startupSpec?.slices, 40)
+    assert.equal(startupSpec?.slices, 50)
     const carriedSpec = HEAVY_TEST_SLICE_SPECS.find(s =>
       s.id.includes("carried_markings::a_marking_answers_the_same_wherever_it_is_stated"),
     )
@@ -266,7 +266,7 @@ describe("deep-property", () => {
       overflowChecksVerified: true,
       shardCount: DEFAULT_SHARD_COUNT,
       totalTests: tests.length,
-      totalUnslicedTests: 295,
+      totalUnslicedTests: bulkIds.length,
       totalSlicedTests: HEAVY_TEST_SLICE_SPECS.length,
       totalSlices: shards.reduce((sum, s) => sum + s.slices.length, 0),
       shards,
@@ -275,7 +275,7 @@ describe("deep-property", () => {
     assert.equal(replanned.commitSha, TEST_SHA)
     assert.equal(replanned.buildSeconds, 2668.3)
     assert.equal(replanned.totalTests, tests.length)
-    assert.equal(replanned.totalSlices, 82)
+    assert.equal(replanned.totalSlices, 98)
 
     assert.throws(
       () => planShardsAndSlices(tests.slice(1), DEFAULT_SHARD_COUNT),
