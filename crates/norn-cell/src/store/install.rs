@@ -65,7 +65,7 @@ impl<E: SqlEngine> HostStore<E> {
     }
 }
 
-fn readable_dates(artifacts: &[ArtifactEnvelope]) -> Result<(), CellError> {
+pub fn readable_dates(artifacts: &[ArtifactEnvelope]) -> Result<(), CellError> {
     let unreadable = norn_checker::setting_dates::unreadable(artifacts);
     if unreadable.is_empty() {
         Ok(())
