@@ -74,18 +74,25 @@ class ResolveNornCellLibraryTests(unittest.TestCase):
 class ParseModeTests(unittest.TestCase):
     def test_accepts_known_modes_and_rejects_unknown_flags(self):
         self.assertEqual(parse_mode(["--formal"]), "formal")
-        self.assertEqual(parse_mode(["--runtime"]), "runtime")
+        self.assertEqual(parse_mode(["--engine-runtime"]), "engine-runtime")
+        self.assertEqual(parse_mode(["--match-runtime"]), "match-runtime")
+        self.assertEqual(parse_mode(["--batch-runtime"]), "batch-runtime")
         self.assertEqual(parse_mode(["--evolution-engine-runtime"]), "evolution-engine-runtime")
         self.assertEqual(parse_mode(["--evolution-cli-runtime"]), "evolution-cli-runtime")
         for invalid in (
             [],
             ["--all"],
+            ["--runtime"],
             ["--unknown"],
             ["--evolution-runtime"],
-            ["--formal", "--runtime"],
-            ["--runtime", "--evolution-engine-runtime"],
+            ["--formal", "--engine-runtime"],
+            ["--engine-runtime", "--match-runtime"],
+            ["--match-runtime", "--batch-runtime"],
+            ["--engine-runtime", "--evolution-engine-runtime"],
             ["--evolution-engine-runtime", "--evolution-cli-runtime"],
             ["formal"],
+            ["runtime"],
+            ["engine-runtime"],
             ["evolution-engine-runtime"],
         ):
             with self.assertRaises(ValueError):

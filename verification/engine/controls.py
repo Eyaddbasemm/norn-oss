@@ -1915,29 +1915,31 @@ def run_formal(work):
             "modules": audited, "controls": controls, "handoffs": handoffs, "local_compositions": local}
 
 
-def run_runtime(work):
-    failures = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        match_job = pool.submit(check_match, work / "match")
-        engine = pool.submit(check_runtime, work / "runtime")
-        batch = pool.submit(check_batch_runtime, work / "batch")
-        try:
-            match_results = match_job.result()
-        except Exception:
-            failures.append(("match runtime", traceback.format_exc()))
-        try:
-            runtime = engine.result()
-        except Exception:
-            failures.append(("runtime mutations", traceback.format_exc()))
-        try:
-            batch_results = batch.result()
-        except Exception:
-            failures.append(("checked batch runtime", traceback.format_exc()))
-    if failures:
-        raise ControlFailures(failures)
+def run_engine_runtime(work):
+    try:
+        runtime = check_runtime(work / "runtime")
+    except Exception:
+        raise ControlFailures([("runtime mutations", traceback.format_exc())])
     return {"scope": "sampled runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
-            "match_runtime": match_results, "batch_runtime": batch_results,
             "runtime": runtime}
+
+
+def run_match_runtime(work):
+    try:
+        match_results = check_match(work / "match")
+    except Exception:
+        raise ControlFailures([("match runtime", traceback.format_exc())])
+    return {"scope": "sampled match runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
+            "match_runtime": match_results}
+
+
+def run_batch_runtime(work):
+    try:
+        batch_results = check_batch_runtime(work / "batch")
+    except Exception:
+        raise ControlFailures([("checked batch runtime", traceback.format_exc())])
+    return {"scope": "sampled checked batch runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
+            "batch_runtime": batch_results}
 
 
 def run_evolution_engine_runtime(work):
@@ -1961,8 +1963,12 @@ def run_evolution_cli_runtime(work):
 def run(work, mode):
     if mode == "formal":
         return run_formal(work)
-    if mode == "runtime":
-        return run_runtime(work)
+    if mode == "engine-runtime":
+        return run_engine_runtime(work)
+    if mode == "match-runtime":
+        return run_match_runtime(work)
+    if mode == "batch-runtime":
+        return run_batch_runtime(work)
     if mode == "evolution-engine-runtime":
         return run_evolution_engine_runtime(work)
     if mode == "evolution-cli-runtime":
@@ -1973,14 +1979,19 @@ def run(work, mode):
 def parse_mode(argv):
     if argv == ["--formal"]:
         return "formal"
-    if argv == ["--runtime"]:
-        return "runtime"
+    if argv == ["--engine-runtime"]:
+        return "engine-runtime"
+    if argv == ["--match-runtime"]:
+        return "match-runtime"
+    if argv == ["--batch-runtime"]:
+        return "batch-runtime"
     if argv == ["--evolution-engine-runtime"]:
         return "evolution-engine-runtime"
     if argv == ["--evolution-cli-runtime"]:
         return "evolution-cli-runtime"
     raise ValueError(
-        "usage: controls.py <--formal|--runtime|--evolution-engine-runtime|--evolution-cli-runtime>"
+        "usage: controls.py <--formal|--engine-runtime|--match-runtime|--batch-runtime|"
+        "--evolution-engine-runtime|--evolution-cli-runtime>"
     )
 
 
