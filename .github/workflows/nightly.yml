@@ -109,6 +109,13 @@ jobs:
           OIDC_IDENTITY_ID: ${{ vars.NORN_CACHE_READER_IDENTITY_ID }}
           OIDC_PROJECT_ID: ${{ vars.NORN_CACHE_READER_PROJECT_ID }}
         run: bun scripts/ci/oidc-secrets.ts --optional prod /sccache NORN_SCCACHE_BUCKET NORN_SCCACHE_ENDPOINT NORN_SCCACHE_KEY_ID NORN_SCCACHE_SECRET
+      - name: Restore pinned interop test fixtures cache
+        id: interop-cache
+        if: ${{ startsWith(matrix.task, 'native-') || matrix.task == 'docs' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/norn-interop-cache
+          key: interop-fixtures-${{ hashFiles('scripts/importers/erpnext-runtime.lock.json') }}
       - name: Run the whole task group without the task cache
         env:
           NORN_MBX_BUCKET: ${{ steps.cache-creds.outputs.norn_sccache_bucket }}
@@ -117,6 +124,21 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ steps.cache-creds.outputs.norn_sccache_secret }}
           NORN_MBX_MODE: read-only
         run: bun scripts/ci/moon-group.ts "$NORN_CI_TASK" --summary detailed
+      - name: Check whether pinned interop fixtures cache is complete on main
+        id: interop-cache-ready
+        if: ${{ github.ref == 'refs/heads/main' && matrix.task == 'native-1' && steps.interop-cache.outputs.cache-hit != 'true' }}
+        env:
+          NORN_INTEROP_CACHE: ${{ runner.temp }}/norn-interop-cache
+        run: |
+          if bun scripts/importers/erpnext-runtime.ts --verify-cache; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save pinned interop test fixtures cache from main
+        if: ${{ github.ref == 'refs/heads/main' && steps.interop-cache-ready.outputs.ready == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/norn-interop-cache
+          key: ${{ steps.interop-cache.outputs.cache-primary-key }}
 
   deep-property-dst:
     name: nightly (${{ matrix.suite }})
@@ -389,6 +411,12 @@ jobs:
           pattern: deep-property-archive-attempt-*
           merge-multiple: false
           path: ${{ runner.temp }}/deep-property-archives
+      - name: Restore pinned interop test fixtures cache
+        id: interop-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/norn-interop-cache
+          key: interop-fixtures-${{ hashFiles('scripts/importers/erpnext-runtime.lock.json') }}
       - name: Run heavy-test shard from prebuilt archive
         run: |
           set -euo pipefail
@@ -404,6 +432,21 @@ jobs:
             --run-id "${{ github.run_id }}" \
             --soft-timeout-ms 4800000 \
             --out-dir "$RUNNER_TEMP/deep-property-out"
+      - name: Check whether pinned interop fixtures cache is complete on main
+        id: interop-cache-ready
+        if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 0 && steps.interop-cache.outputs.cache-hit != 'true' }}
+        env:
+          NORN_INTEROP_CACHE: ${{ runner.temp }}/norn-interop-cache
+        run: |
+          if bun scripts/importers/erpnext-runtime.ts --verify-cache; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save pinned interop test fixtures cache from main
+        if: ${{ github.ref == 'refs/heads/main' && steps.interop-cache-ready.outputs.ready == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/norn-interop-cache
+          key: ${{ steps.interop-cache.outputs.cache-primary-key }}
       - name: Upload public shard counts and encrypted private report
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
