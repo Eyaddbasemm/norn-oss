@@ -3286,6 +3286,22 @@ export function discoverSlicePlan(
         privateErrors.push(`${target.id}: cargo mutants --list --json produced malformed or empty JSON`)
       } else {
         discoveredIds = validAll.map(entry => entry.name!)
+        const leakedTestCode = filterTestCodeMutants(discoveredIds, testCodeExcludeRegexes)
+        if (leakedTestCode.length > 0) {
+          publicErrorCodes.push("discovery_failed")
+          const msg = `${target.id}: ${leakedTestCode.length} test-only mutant(s) were not excluded by cargo-mutants`
+          privateErrors.push(msg)
+          yield* writeLine(`::error::mutants ${msg}`)
+          return {
+            rawEntries: [],
+            discoveredIds: [],
+            assignedIds: [],
+            testCodeExcludeRegexes,
+            publicErrorCodes,
+            privateErrors,
+            deadlineExceeded,
+          }
+        }
       }
     }
 
@@ -3317,6 +3333,14 @@ export function discoverSlicePlan(
           privateErrors.push(`${target.id}: sharded --list --json produced malformed or empty JSON`)
         } else {
           assignedIds = validShard.map(entry => entry.name!)
+          const leakedAssigned = filterTestCodeMutants(assignedIds, testCodeExcludeRegexes)
+          if (leakedAssigned.length > 0) {
+            publicErrorCodes.push("discovery_failed")
+            const msg = `${target.id}: ${leakedAssigned.length} test-only mutant(s) were not excluded in shard listing`
+            privateErrors.push(msg)
+            yield* writeLine(`::error::mutants ${msg}`)
+            assignedIds = []
+          }
         }
       }
     }
