@@ -1152,6 +1152,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read # Check out this commit.
+      id-token: write # Exchange GitHub OIDC for read-only remote compiler cache credentials on same-repo pull requests.
     env:
       RUSTUP_TOOLCHAIN: 1.100.0-x86_64-unknown-linux-gnu
       CARGO_INCREMENTAL: "1"
@@ -1163,11 +1164,39 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        with:
+          bun-version: 1.4.5
+      - name: Install Effect runtime dependencies for CI scripts
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        working-directory: tools/norn-ts
+        run: bun install --frozen-lockfile --ignore-scripts --backend copyfile
+      - name: Read shared compiler cache credentials over OIDC
+        id: cache-creds
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          OIDC_VAULT_API: ${{ vars.NORN_OIDC_VAULT_API }}
+          OIDC_IDENTITY_ID: ${{ vars.NORN_CACHE_READER_IDENTITY_ID }}
+          OIDC_PROJECT_ID: ${{ vars.NORN_CACHE_READER_PROJECT_ID }}
+        run: bun scripts/ci/oidc-secrets.ts --optional prod /sccache NORN_SCCACHE_BUCKET NORN_SCCACHE_ENDPOINT NORN_SCCACHE_KEY_ID NORN_SCCACHE_SECRET
       - name: Reject incorrect runtime implementations
         if: ${{ !cancelled() }}
+        env:
+          NORN_MBX_ENABLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'true' || 'false' }}
+          NORN_MBX_BUCKET: ${{ steps.cache-creds.outputs.norn_sccache_bucket }}
+          NORN_MBX_ENDPOINT: ${{ steps.cache-creds.outputs.norn_sccache_endpoint }}
+          AWS_ACCESS_KEY_ID: ${{ steps.cache-creds.outputs.norn_sccache_key_id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.cache-creds.outputs.norn_sccache_secret }}
+          MBX_REMOTE_MODE: read-only
+          MBX_REMOTE_TRUST_WRITES: "false"
         run: |
           set -euo pipefail
-          python3 -B verification/engine/controls.py --runtime > "$RUNNER_TEMP/runtime-controls.json"
+          if [[ $NORN_MBX_ENABLE == true ]]; then
+            bun scripts/ci/runtime-controls-mbx.ts --mode --runtime --output "$RUNNER_TEMP/runtime-controls.json"
+          else
+            python3 -B verification/engine/controls.py --runtime > "$RUNNER_TEMP/runtime-controls.json"
+          fi
           jq -e '(.runtime.rejected_mutants | length) == 8 and
                  (.match_runtime.rejected_mutants | length) == 6 and
                  (.batch_runtime.rejected_mutants | length) == 11' "$RUNNER_TEMP/runtime-controls.json"
@@ -1194,6 +1223,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read # Check out this commit.
+      id-token: write # Exchange GitHub OIDC for read-only remote compiler cache credentials on same-repo pull requests.
     env:
       RUSTUP_TOOLCHAIN: 1.100.0-x86_64-unknown-linux-gnu
       CARGO_INCREMENTAL: "1"
@@ -1205,11 +1235,39 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        with:
+          bun-version: 1.4.5
+      - name: Install Effect runtime dependencies for CI scripts
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        working-directory: tools/norn-ts
+        run: bun install --frozen-lockfile --ignore-scripts --backend copyfile
+      - name: Read shared compiler cache credentials over OIDC
+        id: cache-creds
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          OIDC_VAULT_API: ${{ vars.NORN_OIDC_VAULT_API }}
+          OIDC_IDENTITY_ID: ${{ vars.NORN_CACHE_READER_IDENTITY_ID }}
+          OIDC_PROJECT_ID: ${{ vars.NORN_CACHE_READER_PROJECT_ID }}
+        run: bun scripts/ci/oidc-secrets.ts --optional prod /sccache NORN_SCCACHE_BUCKET NORN_SCCACHE_ENDPOINT NORN_SCCACHE_KEY_ID NORN_SCCACHE_SECRET
       - name: Reject incorrect evolution engine runtime implementations
         if: ${{ !cancelled() }}
+        env:
+          NORN_MBX_ENABLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'true' || 'false' }}
+          NORN_MBX_BUCKET: ${{ steps.cache-creds.outputs.norn_sccache_bucket }}
+          NORN_MBX_ENDPOINT: ${{ steps.cache-creds.outputs.norn_sccache_endpoint }}
+          AWS_ACCESS_KEY_ID: ${{ steps.cache-creds.outputs.norn_sccache_key_id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.cache-creds.outputs.norn_sccache_secret }}
+          MBX_REMOTE_MODE: read-only
+          MBX_REMOTE_TRUST_WRITES: "false"
         run: |
           set -euo pipefail
-          python3 -B verification/engine/controls.py --evolution-engine-runtime > "$RUNNER_TEMP/evolution-engine-runtime-controls.json"
+          if [[ $NORN_MBX_ENABLE == true ]]; then
+            bun scripts/ci/runtime-controls-mbx.ts --mode --evolution-engine-runtime --output "$RUNNER_TEMP/evolution-engine-runtime-controls.json"
+          else
+            python3 -B verification/engine/controls.py --evolution-engine-runtime > "$RUNNER_TEMP/evolution-engine-runtime-controls.json"
+          fi
           jq -e '(.evolution_engine_runtime.rejected_mutants | length) == 8' "$RUNNER_TEMP/evolution-engine-runtime-controls.json"
       - id: digests
         run: |
@@ -1234,6 +1292,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read # Check out this commit.
+      id-token: write # Exchange GitHub OIDC for read-only remote compiler cache credentials on same-repo pull requests.
     env:
       RUSTUP_TOOLCHAIN: 1.100.0-x86_64-unknown-linux-gnu
       CARGO_INCREMENTAL: "1"
@@ -1245,11 +1304,39 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        with:
+          bun-version: 1.4.5
+      - name: Install Effect runtime dependencies for CI scripts
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        working-directory: tools/norn-ts
+        run: bun install --frozen-lockfile --ignore-scripts --backend copyfile
+      - name: Read shared compiler cache credentials over OIDC
+        id: cache-creds
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          OIDC_VAULT_API: ${{ vars.NORN_OIDC_VAULT_API }}
+          OIDC_IDENTITY_ID: ${{ vars.NORN_CACHE_READER_IDENTITY_ID }}
+          OIDC_PROJECT_ID: ${{ vars.NORN_CACHE_READER_PROJECT_ID }}
+        run: bun scripts/ci/oidc-secrets.ts --optional prod /sccache NORN_SCCACHE_BUCKET NORN_SCCACHE_ENDPOINT NORN_SCCACHE_KEY_ID NORN_SCCACHE_SECRET
       - name: Reject incorrect evolution cli runtime implementations
         if: ${{ !cancelled() }}
+        env:
+          NORN_MBX_ENABLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'true' || 'false' }}
+          NORN_MBX_BUCKET: ${{ steps.cache-creds.outputs.norn_sccache_bucket }}
+          NORN_MBX_ENDPOINT: ${{ steps.cache-creds.outputs.norn_sccache_endpoint }}
+          AWS_ACCESS_KEY_ID: ${{ steps.cache-creds.outputs.norn_sccache_key_id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.cache-creds.outputs.norn_sccache_secret }}
+          MBX_REMOTE_MODE: read-only
+          MBX_REMOTE_TRUST_WRITES: "false"
         run: |
           set -euo pipefail
-          python3 -B verification/engine/controls.py --evolution-cli-runtime > "$RUNNER_TEMP/evolution-cli-runtime-controls.json"
+          if [[ $NORN_MBX_ENABLE == true ]]; then
+            bun scripts/ci/runtime-controls-mbx.ts --mode --evolution-cli-runtime --output "$RUNNER_TEMP/evolution-cli-runtime-controls.json"
+          else
+            python3 -B verification/engine/controls.py --evolution-cli-runtime > "$RUNNER_TEMP/evolution-cli-runtime-controls.json"
+          fi
           jq -e '(.evolution_cli_runtime.rejected_mutants | length) == 6' "$RUNNER_TEMP/evolution-cli-runtime-controls.json"
       - id: digests
         run: |

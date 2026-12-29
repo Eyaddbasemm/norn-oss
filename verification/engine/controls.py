@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from typing import NamedTuple
@@ -787,13 +788,48 @@ def match_artifacts(output):
     return libraries, search
 
 
+_MBX_REPORT_LOCK = threading.Lock()
+_MBX_REPORT_SEQ = 0
+
+
+def _next_mbx_report_path(reports_dir, label):
+    global _MBX_REPORT_SEQ
+    with _MBX_REPORT_LOCK:
+        _MBX_REPORT_SEQ += 1
+        seq = _MBX_REPORT_SEQ
+    safe = re.sub(r"[^a-z0-9-]+", "-", label.lower()).strip("-") or "cargo"
+    return str(Path(reports_dir) / f"{safe}.{seq}.json")
+
+
+def runtime_cargo_env(base_env=None, *, include_test_debug=True, set_debug=True, report_label=None):
+    source = os.environ if base_env is None else base_env
+    mbx_active = bool(
+        source.get("MBX_REMOTE_URL")
+        or source.get("MBX_CACHE_DIR")
+        or source.get("RUSTC_WRAPPER")
+    )
+    env = dict(source)
+    if set_debug:
+        env["CARGO_INCREMENTAL"] = "0" if mbx_active else (source.get("CARGO_INCREMENTAL") or "1")
+        env["CARGO_PROFILE_DEV_DEBUG"] = "0"
+        if include_test_debug:
+            env["CARGO_PROFILE_TEST_DEBUG"] = "0"
+    elif mbx_active:
+        env["CARGO_INCREMENTAL"] = "0"
+    reports_dir = source.get("NORN_CI_MBX_REPORTS")
+    if reports_dir and report_label and not source.get("MBX_STATS_REPORT"):
+        env["MBX_STATS_REPORT"] = _next_mbx_report_path(reports_dir, report_label)
+    return env
+
+
 def check_match(work):
     evidence, mutants, example = match_material()
     work.mkdir()
     target = work / "target"
     cargo = ["cargo", "build", "--lib", "--locked", "--target-dir", str(target),
              "--message-format=json-render-diagnostics", "-p", "norn-ir", "-p", "norn-match"]
-    build = subprocess.run(cargo, cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE, timeout=600)
+    build = subprocess.run(cargo, cwd=ROOT, env=runtime_cargo_env(set_debug=False, report_label="match-build"),
+                           check=True, text=True, stdout=subprocess.PIPE, timeout=600)
     libraries, search = match_artifacts(build.stdout)
     common = ["rustc", "--edition=2024", *search, "--extern", f"norn_ir={libraries['norn_ir']}"]
     test = MATCH_ROOT / "tests/soundness.rs"
@@ -812,7 +848,9 @@ def check_match(work):
         raise ValueError(f"expected all four baseline tests\n{baseline.stdout}")
     print(baseline.stdout, file=sys.stderr)
     doc = subprocess.run(["cargo", "test", "--locked", "--target-dir", str(target), "-p", "norn-match",
-                          "--doc", "CompiledMatch"], cwd=ROOT, text=True, timeout=600,
+                          "--doc", "CompiledMatch"], cwd=ROOT,
+                         env=runtime_cargo_env(set_debug=False, report_label="match-doc"),
+                         text=True, timeout=600,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if doc.returncode or "1 passed; 0 failed" not in doc.stdout:
         raise ValueError(f"expected CompiledMatch compile-fail doctest\n{doc.stdout}")
@@ -1081,21 +1119,16 @@ def check_runtime(work):
     for path, digest in material["inputs_sha256"].items():
         if sha((work / path).read_bytes()) != digest:
             raise ValueError(f"changed runtime input {path}")
-    env = {
-        **os.environ,
-        "CARGO_INCREMENTAL": "1",
-        "CARGO_PROFILE_DEV_DEBUG": "0",
-        "CARGO_PROFILE_TEST_DEBUG": "0",
-    }
+    env = runtime_cargo_env()
 
-    def cargo(suite, tests):
+    def cargo(suite, tests, label):
         return subprocess.run(["cargo", "test", "--locked", *SUITES[suite][0], "--target-dir", str(work / "target"),
                                "--", "--exact", *tests],
-                              cwd=work, env=env, text=True, capture_output=True, timeout=1800)
+                              cwd=work, env=runtime_cargo_env(env, report_label=label), text=True, capture_output=True, timeout=1800)
 
     for suite, (_, prefix, _) in SUITES.items():
         tests = sorted({prefix + test for owner, test, *_ in ENGINE_RUNTIME.values() if owner == suite})
-        clean = cargo(suite, tests)
+        clean = cargo(suite, tests, f"runtime-clean-{suite}")
         if clean.returncode or f"test result: ok. {len(tests)} passed; 0 failed;" not in clean.stdout:
             raise ValueError(f"{suite}: clean engine did not pass\n{clean.stdout}{clean.stderr}")
     for name, changed_files in mutants.items():
@@ -1103,7 +1136,7 @@ def check_runtime(work):
         try:
             for path, text in changed_files.items():
                 (work / path).write_text(text)
-            result = cargo(ENGINE_RUNTIME[name][0], [test])
+            result = cargo(ENGINE_RUNTIME[name][0], [test], f"runtime-mutant-{name}")
         finally:
             for path in changed_files:
                 (work / path).write_bytes((ROOT / path).read_bytes())
@@ -1120,24 +1153,19 @@ def _prepare_evolution_worktree(work, material):
     for path, digest in material["inputs_sha256"].items():
         if sha((work / path).read_bytes()) != digest:
             raise ValueError(f"changed evolution runtime input {path}")
-    return {
-        **os.environ,
-        "CARGO_INCREMENTAL": "1",
-        "CARGO_PROFILE_DEV_DEBUG": "0",
-        "CARGO_PROFILE_TEST_DEBUG": "0",
-    }
+    return runtime_cargo_env()
 
 
 def _run_evolution_clean_and_mutants(work, env, suites, runtime_specs, material, mutants, after_clean):
-    def cargo(suite, tests):
+    def cargo(suite, tests, label):
         return subprocess.run(["cargo", "test", "--locked", *suites[suite][0], "--target-dir", str(work / "target"),
                                "--", "--exact", *tests],
-                              cwd=work, env=env, text=True, capture_output=True, timeout=1800)
+                              cwd=work, env=runtime_cargo_env(env, report_label=label), text=True, capture_output=True, timeout=1800)
 
     for suite, (cargo_args, prefix, _) in suites.items():
         tests = sorted({prefix + test for owner, test, *_ in runtime_specs.values() if owner == suite})
         started = time.monotonic()
-        clean = cargo(suite, tests)
+        clean = cargo(suite, tests, f"evolution-clean-{suite}")
         elapsed = time.monotonic() - started
         if clean.returncode or f"test result: ok. {len(tests)} passed; 0 failed;" not in clean.stdout:
             raise ValueError(f"{suite}: clean evolution runtime did not pass\n{clean.stdout}{clean.stderr}")
@@ -1148,7 +1176,7 @@ def _run_evolution_clean_and_mutants(work, env, suites, runtime_specs, material,
         try:
             for path, text in changed_files.items():
                 (work / path).write_text(text)
-            result = cargo(runtime_specs[name][0], [test])
+            result = cargo(runtime_specs[name][0], [test], f"evolution-mutant-{name}")
         finally:
             for path in changed_files:
                 (work / path).write_bytes((ROOT / path).read_bytes())
@@ -1168,14 +1196,16 @@ def check_evolution_engine_runtime(work):
         doc = subprocess.run(
             ["cargo", "test", "--locked", "-p", "norn-kernel", "--doc", "limits::",
              "--target-dir", str(work / "target")],
-            cwd=work, env=env, text=True, capture_output=True, timeout=1800,
+            cwd=work, env=runtime_cargo_env(env, report_label="evolution-kernel-doc"),
+            text=True, capture_output=True, timeout=1800,
         )
         if doc.returncode or f"test result: ok. {len(compile_fail_examples)} passed; 0 failed;" not in doc.stdout:
             raise ValueError(f"evolution limits compile-fail doctests failed\n{doc.stdout}{doc.stderr}")
         kernel_build = subprocess.run(
             ["cargo", "build", "--lib", "--locked", "-p", "norn-kernel", "--target-dir", str(work / "target"),
              "--message-format=json-render-diagnostics"],
-            cwd=work, env=env, check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
+            cwd=work, env=runtime_cargo_env(env, report_label="evolution-kernel-lib"),
+            check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
         )
         kernel_lib, kernel_search = resolve_norn_kernel_library(kernel_build.stdout)
         for idx, (code, example) in enumerate(compile_fail_examples):
@@ -1204,7 +1234,8 @@ def check_evolution_cli_runtime(work):
                 probe = subprocess.run(
                     ["cargo", "test", "--no-run", "--locked", "-p", "norn-cli", "--bin", "norn",
                      "--color=never", "--target-dir", str(work / "target")],
-                    cwd=work, env=env, text=True, capture_output=True, timeout=1800,
+                    cwd=work, env=runtime_cargo_env(env, report_label=f"evolution-cli-probe-{name}"),
+                    text=True, capture_output=True, timeout=1800,
                 )
             finally:
                 (work / path).write_bytes((ROOT / path).read_bytes())
@@ -1335,24 +1366,23 @@ def check_batch_runtime(work):
         if sha((work / path).read_bytes()) != digest:
             raise ValueError(f"batch input drift: {path}")
     target = work / "target"
-    env = {
-        **os.environ,
-        "CARGO_INCREMENTAL": "1",
-        "CARGO_PROFILE_DEV_DEBUG": "0",
-    }
+    env = runtime_cargo_env(include_test_debug=False)
     command = [
         "cargo", "test", "--profile", "dev", "--locked", "-p", "norn-cell",
         "--target-dir", str(target),
     ]
     for mode, pattern, count in [("--lib", TEST, 11), ("--doc", "CheckedBatch", 2)]:
-        run = subprocess.run([*command, mode, pattern], cwd=work, env=env, text=True, stdout=subprocess.PIPE, timeout=1800)
+        run = subprocess.run([*command, mode, pattern], cwd=work,
+                             env=runtime_cargo_env(env, include_test_debug=False, report_label=f"batch-clean-{mode.lstrip('-')}"),
+                             text=True, stdout=subprocess.PIPE, timeout=1800)
         print(run.stdout, file=sys.stderr)
         if run.returncode or f"test result: ok. {count} passed;" not in run.stdout:
             raise ValueError(f"expected {count} passing tests for {pattern}")
     build = subprocess.run(
         ["cargo", "build", "--lib", "--locked", "-p", "norn-cell", "--target-dir", str(target),
          "--message-format=json-render-diagnostics"],
-        cwd=work, env=env, check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
+        cwd=work, env=runtime_cargo_env(env, include_test_debug=False, report_label="batch-lib"),
+        check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
     )
     library, search = resolve_norn_cell_library(build.stdout)
     for code, example in examples:
@@ -1367,7 +1397,8 @@ def check_batch_runtime(work):
             for path, data in edits.items():
                 (work / path).write_text(data)
             run = subprocess.run([*command, "--lib", TEST + name, "--", "--exact"],
-                                 cwd=work, env=env, text=True, capture_output=True, timeout=900)
+                                 cwd=work, env=runtime_cargo_env(env, include_test_debug=False, report_label=f"batch-mutant-{name}"),
+                                 text=True, capture_output=True, timeout=900)
             if (run.returncode != 101 or message not in run.stdout
                     or f"test {TEST}{name} ... FAILED" not in run.stdout
                     or "0 passed; 1 failed;" not in run.stdout):
