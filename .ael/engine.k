@@ -627,6 +627,16 @@ ael.Component("cell") {
     ]
 }
 
+ael.Component("lake_store") {
+    title = "Lake segment manifests"
+    statement = "Describes lake segments and their block digests in a canonical manifest, and records which generations readers still hold."
+    uses = [ref.component("canonical")]
+    forbids = [
+        ael.Forbid(ref.component("cell")) { reason = "The lake store never reads or writes a company's ledger." }
+        ael.Forbid(ref.component("kernel")) { reason = "The lake store checks bytes against digests. It never decides an action." }
+    ]
+}
+
 ael.Component("olap") {
     title = "Analytics engine"
     statement = "Answers governed questions with DataFusion over snapshots of the cell and propagates information-flow labels."
@@ -661,7 +671,7 @@ ael.Component("cell_rivet") {
     statement = "Hosts one actor per tenant cell plus opt-in analytics, search, agent and Git actors."
     description = "Each extra actor is off until the operator sets its switch, for example NORN_AGENTS_ENABLED. There is no solver actor."
     uses = [
-        ref.component("api"), ref.component("canonical"), ref.component("cell"), ref.component("kernel")
+        ref.component("api"), ref.component("canonical"), ref.component("cell"), ref.component("kernel"), ref.component("lake_store")
         ael.Use(ref.component("rivet_engine")) { purpose = "Places actors and stores their SQLite pages durably." }
     ]
     implements = [ref.interface("cell_http_api")]
@@ -1154,6 +1164,7 @@ impl.Bind(ref.component("authz")) { owns = [impl.glob("crates/norn-authz/**")] }
 impl.Bind(ref.component("builtins")) { owns = [impl.glob("crates/norn-builtins/**")] }
 impl.Bind(ref.component("kernel")) { owns = [impl.glob("crates/norn-kernel/**")] }
 impl.Bind(ref.component("cell")) { owns = [impl.glob("crates/norn-cell/**")] }
+impl.Bind(ref.component("lake_store")) { owns = [impl.glob("crates/norn-lake-store/**")] }
 impl.Bind(ref.component("olap")) { owns = [impl.glob("crates/norn-olap-datafusion/**")] }
 impl.Bind(ref.component("ui_checker")) { owns = [impl.glob("crates/norn-ui-checker/**")] }
 impl.Bind(ref.component("api")) { owns = [impl.glob("crates/norn-api/**")] }

@@ -1,11 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use norn_canonical::{CanonicalJsonError, canonical_json_of};
 use serde::{Deserialize, Serialize};
-use transparency_sha2::{Digest as _, Sha256};
-
-use crate::codec::canonical_json;
-use crate::error::CellError;
+use sha2::{Digest as _, Sha256};
 
 pub const LAKE_MANIFEST_FORMAT: &str = "norn.lake.manifest/1";
 pub const MANIFEST_FILENAME: &str = "manifest.json";
@@ -41,8 +39,8 @@ pub enum LakeStoreError {
     ManifestConflict(String),
     #[error("invalid object path `{path}`: {reason}")]
     InvalidPath { path: String, reason: &'static str },
-    #[error("canonical serialization: {0}")]
-    Canonical(#[from] CellError),
+    #[error("canonical serialization: canonical json: {0}")]
+    Canonical(#[from] CanonicalJsonError),
     #[error("manifest json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("object storage: {0}")]
@@ -294,13 +292,11 @@ impl BlockDigestIndex {
         let first_block = start.checked_div(bs).ok_or_else(|| {
             LakeStoreError::InvalidBlockIndex("block_size division failed".to_owned())
         })?;
-        let last_byte = end
-            .checked_sub(1)
-            .ok_or_else(|| LakeStoreError::InvalidRange {
-                start,
-                end,
-                total_bytes: self.total_bytes,
-            })?;
+        let last_byte = end.checked_sub(1).ok_or(LakeStoreError::InvalidRange {
+            start,
+            end,
+            total_bytes: self.total_bytes,
+        })?;
         let last_block = last_byte.checked_div(bs).ok_or_else(|| {
             LakeStoreError::InvalidBlockIndex("block_size division failed".to_owned())
         })?;
@@ -443,7 +439,7 @@ impl SegmentManifest {
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, LakeStoreError> {
-        Ok(canonical_json(self)?.into_bytes())
+        Ok(canonical_json_of(self)?)
     }
 
     pub fn digest_hex(&self) -> Result<String, LakeStoreError> {

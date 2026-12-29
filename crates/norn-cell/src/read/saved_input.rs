@@ -76,7 +76,7 @@ fn proven<T>(found: Result<Option<T>, CellError>) -> Result<Option<T>, CellError
 fn saved_policy(canonical_set: &str) -> CachedPolicy {
     static CACHE: OnceLock<Mutex<Vec<(String, CachedPolicy)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    let digest = crate::lake_store::sha256_hex(canonical_set.as_bytes());
+    let digest = crate::codec::sha256_hex(canonical_set.as_bytes());
     if let Ok(entries) = cache.lock()
         && let Some((_, policy)) = entries.iter().find(|(known, _)| *known == digest)
     {

@@ -3,6 +3,7 @@ use norn_ir::canonical::HashProfile;
 use norn_ir::{PropertyKind, RuntimeValue as Value};
 use norn_projections::{PropertyColumn, ValueEncoding};
 use serde::Serialize;
+use transparency_sha2::{Digest as _, Sha256};
 
 use crate::engine::{MAX_SAFE_INTEGER, SqlValue};
 use crate::error::CellError;
@@ -125,6 +126,12 @@ pub(crate) fn canonical_json_and_hash<T: Serialize + ?Sized>(
 pub(crate) fn hash_json<T: Serialize + ?Sized>(value: &T) -> Result<String, CellError> {
     let bytes = norn_ir::canonical::canonical_json_of(value)?;
     Ok(HashProfile::Norn1.hash_canonical_bytes(&bytes))
+}
+
+#[must_use]
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    hex::encode(digest)
 }
 
 fn sql_integer(value: i64) -> SqlValue {

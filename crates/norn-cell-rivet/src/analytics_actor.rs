@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{Result, anyhow};
 use http::Method;
 use norn_api::scope::CellScope;
-use norn_cell::lake_store::manifest::{
+use norn_lake_store::manifest::{
     BlockDigestIndex, LAKE_MANIFEST_FORMAT, LakeStoreError, MANIFEST_FILENAME, ReaderPinGuard,
     SegmentDescriptor, SegmentKind, SegmentManifest, SnapshotPin, sha256_hex,
     validate_relative_path,

@@ -142,7 +142,7 @@ fn sealed_types(saved: &Seals) -> String {
             text.push('\0');
         }
     }
-    crate::lake_store::sha256_hex(text.as_bytes())
+    crate::codec::sha256_hex(text.as_bytes())
 }
 
 fn moved(groups: &mut Groups, before: Option<&RecordGroup>, after: Option<&RecordGroup>) -> bool {

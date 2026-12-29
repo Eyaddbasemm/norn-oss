@@ -16,6 +16,7 @@ members = [
   "crates/norn-expr",
   "crates/norn-ir",
   "crates/norn-kernel",
+  "crates/norn-lake-store",
   "crates/norn-linkage",
   "crates/norn-match",
   "crates/norn-mc",
@@ -43,6 +44,7 @@ default-members = [
   "crates/norn-expr",
   "crates/norn-ir",
   "crates/norn-kernel",
+  "crates/norn-lake-store",
   "crates/norn-linkage",
   "crates/norn-match",
   "crates/norn-mc",
@@ -220,6 +222,9 @@ opt-level = 1
 [profile.test.package.norn-cell]
 opt-level = 1
 
+[profile.test.package.norn-lake-store]
+opt-level = 1
+
 # Optimize all non-workspace dependencies in test builds (SQLite, crypto, JSON,
 # Cedar, DataFusion/Arrow, Tokio, Serde) without touching `dev` / `clippy`
 # / `doc` builds. Cached in remote mbx across CI runs.
@@ -264,6 +269,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.nightly-test.package.norn-cell]
+opt-level = 2
+
+[profile.nightly-test.package.norn-lake-store]
 opt-level = 2
 
 # overflow-checks stay on in release for workspace crates: silent wraparound is

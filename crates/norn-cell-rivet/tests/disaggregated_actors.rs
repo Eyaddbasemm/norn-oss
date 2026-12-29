@@ -20,7 +20,6 @@ use norn_cell::git_lake::hash::{GitHashFormat, GitObjectKind, GitOid};
 use norn_cell::git_lake::manifest::{PushJudgmentRequest, PushPolicyDecision};
 use norn_cell::git_lake::pack::{GitObject, PackLimits, build_pack, parse_pack};
 use norn_cell::git_lake::pktline::{GitService, PktLine, encode_pkt_line, read_pkt_line};
-use norn_cell::lake_store::manifest::{MIN_BLOCK_SIZE, SegmentKind, SnapshotPin};
 use norn_cell::search::segment::SegmentBuildConfig;
 use norn_cell::search::types::{FilterPredicate, SearchDocument, SearchMode, SearchQuery};
 use norn_cell_rivet::analytics_actor::{
@@ -38,6 +37,7 @@ use norn_cell_rivet::search_actor::{
     SearchQueryRequest, SearchTombstone,
 };
 use norn_cell_rivet::services::{GitHosting, StorageServices};
+use norn_lake_store::manifest::{MIN_BLOCK_SIZE, SegmentKind, SnapshotPin};
 
 #[derive(Debug)]
 struct ToggleGovernanceBridge {
