@@ -59,7 +59,7 @@ fn only_added<E: SqlEngine>(
         &format!(
             r#"SELECT 1 FROM "{FACT_VALUES}" WHERE "world" IN (?1,?2) AND "root_type"=?3 AND "commit_seq">?4 AND "version">1 LIMIT 1"#
         ),
-        params![MAIN_WORLD, held.last_world.as_str(), root, since],
+        params![MAIN_WORLD, MAIN_WORLD, root, since],
         |row| row.get::<i64>(0),
     )?;
     Ok(changed.is_none())
