@@ -237,35 +237,6 @@ impl<E: SqlEngine> HostReader<'_, E> {
         Err(CellError::LastKeeper)
     }
 
-    pub fn texts_held(
-        &self,
-        world: &str,
-        object_type: &str,
-        property: &str,
-    ) -> Result<Vec<String>, CellError> {
-        self.check_live()?;
-        let stored =
-            crate::history_selection::storage_root(object_type, self.model().chain(object_type)?)
-                .ok_or_else(|| CellError::UnknownObjectType(object_type.to_owned()))?;
-        let held = self.model().column(stored, property)?;
-        let column = held
-            .column
-            .column
-            .as_deref()
-            .map(quote_identifier)
-            .ok_or(CellError::OutOfRange("a lookup needs a physical column"))?;
-        let sql = format!(
-            "SELECT DISTINCT {column} FROM {} WHERE {}=?1 AND {column} IS NOT NULL ORDER BY {column}",
-            quote_identifier(&held.table.table),
-            quote_identifier(WORLD_COLUMN),
-        );
-        self.conn
-            .query(&sql, params![world])?
-            .into_iter()
-            .map(|row| SqlRow(row).get(0))
-            .collect()
-    }
-
     pub fn ever_held(&self, world: &str, object_type: &str) -> Result<bool, CellError> {
         self.check_live()?;
         let model = self.model();

@@ -155,7 +155,7 @@ gap = "Atomic publication and ownership across facts, links, classifications, re
 [layers.durable]
 requires = ["commit"]
 laws = ["strict-serializability", "classification-version", "acknowledged-durability", "recovery", "migration", "restore", "fork-isolation", "retention"]
-sources = ["crates/norn-cell/src/system.rs", "crates/norn-cell/src/store/guest.rs", "crates/norn-cell/src/store/checked.rs", "crates/norn-cell/src/host.rs", "crates/norn-cell/src/host/v2_commit.rs", "crates/norn-cell/src/host/helpers.rs", "crates/norn-cell/src/store.rs", "crates/norn-cell/src/write.rs", "crates/norn-cell/src/read/objects.rs", "crates/norn-cell/src/read/markings_batch.rs", "crates/norn-cell/src/model.rs", "crates/norn-cell/src/observation_quality.rs", "crates/norn-cell/src/history.rs", "crates/norn-cell/src/link_lineage.rs", "crates/norn-cell/src/record_proof.rs", "crates/norn-cell/src/kept_count.rs", "crates/norn-cell/src/flow_run.rs", "crates/norn-cell/src/engine.rs", "crates/norn-cell/src/restore.rs", "crates/norn-cell/src/migration.rs", "crates/norn-cell/src/fork.rs", "crates/norn-cell/src/read/ledger.rs", "crates/norn-cell/src/companion.rs", "crates/norn-cell/src/sight_restore.rs", "crates/norn-cell/src/read/late_markings.rs", "crates/norn-cell/src/read/holders.rs", "crates/norn-cell/src/store/marking_changes.rs", "crates/norn-cell/src/engine_release.rs"]
+sources = ["crates/norn-cell/src/system.rs", "crates/norn-cell/src/store/guest.rs", "crates/norn-cell/src/store/checked.rs", "crates/norn-cell/src/host.rs", "crates/norn-cell/src/host/v2_commit.rs", "crates/norn-cell/src/host/helpers.rs", "crates/norn-cell/src/store.rs", "crates/norn-cell/src/write.rs", "crates/norn-cell/src/read/objects.rs", "crates/norn-cell/src/read/markings_batch.rs", "crates/norn-cell/src/model.rs", "crates/norn-cell/src/observation_quality.rs", "crates/norn-cell/src/history.rs", "crates/norn-cell/src/link_lineage.rs", "crates/norn-cell/src/record_proof.rs", "crates/norn-cell/src/kept_count.rs", "crates/norn-cell/src/flow_run.rs", "crates/norn-cell/src/engine.rs", "crates/norn-cell/src/restore.rs", "crates/norn-cell/src/migration.rs", "crates/norn-cell/src/fork.rs", "crates/norn-cell/src/read/ledger.rs", "crates/norn-cell/src/companion.rs", "crates/norn-cell/src/sight_restore.rs", "crates/norn-cell/src/read/late_markings.rs", "crates/norn-cell/src/read/holders.rs", "crates/norn-cell/src/store/marking_changes.rs", "crates/norn-cell/src/store/held_texts.rs", "crates/norn-cell/src/engine_release.rs"]
 units = ["crates/norn-cell/src/companion_core.rs", "crates/norn-cell/src/count_groups.rs", "crates/norn-cell/src/history_selection.rs", "crates/norn-cell/src/marking_evidence.rs", "crates/norn-cell/src/record_vouch.rs", "crates/norn-cell/src/review_subjects.rs", "crates/norn-cell/src/store/decision.rs", "spock:traces"]
 gap = "Legacy omission, historical labels, corrupt or rolled-back media, WAL, schema transitions and recovery correspondence"
 
@@ -505,12 +505,6 @@ unit = "crates/norn-cell/src/review_subjects.rs"
 law = "classification-version"
 guard = "crate::review_subjects::model_is_a"
 
-[mediation."crates/norn-cell/src/read/holders.rs::HostReader::texts_held -> query"]
-layer = "durable"
-unit = "crates/norn-cell/src/history_selection.rs"
-law = "classification-version"
-guard = "crate::history_selection::storage_root"
-
 [mediation."crates/norn-cell/src/read/holders.rs::HostReader::ever_held -> query_optional"]
 layer = "durable"
 unit = "crates/norn-cell/src/history_selection.rs"
@@ -522,6 +516,24 @@ layer = "durable"
 unit = "crates/norn-cell/src/marking_evidence.rs"
 law = "classification-version"
 guard = "crate::marking_evidence::same_slot"
+
+[mediation."crates/norn-cell/src/store/held_texts.rs::only_added -> query_optional"]
+layer = "durable"
+unit = "crates/norn-cell/src/history_selection.rs"
+law = "classification-version"
+guard = "crate::history_selection::decode_high_water"
+
+[mediation."crates/norn-cell/src/store/held_texts.rs::HostStore::read_held_texts -> query"]
+layer = "durable"
+unit = "crates/norn-cell/src/history_selection.rs"
+law = "classification-version"
+guard = "crate::history_selection::storage_root"
+
+[mediation."crates/norn-cell/src/store/held_texts.rs::HostStore::read_held_texts -> query_row"]
+layer = "durable"
+unit = "crates/norn-cell/src/history_selection.rs"
+law = "classification-version"
+guard = "crate::history_selection::storage_root"
 
 [mediation."crates/norn-cell/src/store/marking_changes.rs::ever_saved -> query_optional"]
 layer = "durable"

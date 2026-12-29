@@ -1,7 +1,9 @@
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod callers_law;
 mod definition_cache;
 mod door;
 use definition_cache::{CachedCatalog, CachedViewResults, CachedViews};
-pub(crate) use door::Admission;
+pub(crate) use door::{Admission, SavedCallers};
 mod install_backfill;
 mod pack_seal;
 use crate::{
@@ -868,9 +870,47 @@ impl<E: SqlEngine> DevHost<E> {
         &self,
         cell: &ActionCell<E>,
         candidate: &Model,
+        saved: &SavedCallers,
     ) -> Result<door::Losing, Refusal> {
         self.check_declaration(cell, candidate)?;
-        self.door.losing_access(self, cell, candidate)
+        self.door.losing_access(self, cell, candidate, saved)
+    }
+
+    pub(crate) fn cell_with_callers(
+        &self,
+        candidate: Option<&Model>,
+        a_turn: u32,
+    ) -> Result<(CellGuard<'_, E>, SavedCallers), Refusal> {
+        let mut cell = self.cell()?;
+        let mut saved = SavedCallers::default();
+        let named = candidate.map(|candidate| door::names_callers(self, &cell, candidate));
+        if !matches!(named, Some(Ok(Some(_)))) {
+            return Ok((cell, saved));
+        }
+        let (mut turns, mut failures) = (None, 0_u8);
+        loop {
+            drop(cell);
+            self.let_waiting_requests_in();
+            cell = self.cell()?;
+            let actors = (norn_kernel::ACTION_CALL_TYPE, "actor");
+            let left = cell
+                .owner()
+                .read_held_texts(actors, &mut saved.held, a_turn);
+            let caught_up = saved.all;
+            saved.all = matches!(left, Ok(0));
+            if let Ok(left) = left {
+                let most = turns.get_or_insert_with(|| {
+                    let needed = left.div_ceil(u64::from(a_turn.max(1)));
+                    needed.saturating_mul(2).saturating_add(SPARE_TURNS)
+                });
+                *most = most.saturating_sub(1);
+            } else {
+                failures = failures.saturating_add(1);
+            }
+            if (caught_up && saved.all) || turns == Some(0) || failures == MOST_FAILURES {
+                return Ok((cell, saved));
+            }
+        }
     }
 
     fn check_declaration(&self, cell: &ActionCell<E>, candidate: &Model) -> Result<(), Refusal> {
@@ -905,6 +945,9 @@ impl<E: SqlEngine> DevHost<E> {
 pub const PAGE_ROWS: usize = 100;
 
 const YIELD_BOUND: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const CALLS_A_TURN: u32 = 10_000;
+const SPARE_TURNS: u64 = 16;
+const MOST_FAILURES: u8 = 3;
 
 #[must_use]
 pub fn page_count(

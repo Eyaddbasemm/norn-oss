@@ -13,6 +13,8 @@ mod companion;
 mod declared_members;
 #[path = "../tests/exact_values.rs"]
 mod exact_values;
+#[path = "../tests/held_texts.rs"]
+mod held_texts;
 #[path = "../tests/kept_counts.rs"]
 mod kept_counts;
 #[path = "../tests/ledger_export.rs"]

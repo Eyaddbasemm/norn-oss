@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use norn_cell::{
-    CellError, EmergencyAccess, HostReader, MAIN_WORLD, Model, day_in, engine::SqlEngine,
+    CellError, EmergencyAccess, HeldTexts, HostReader, MAIN_WORLD, Model, day_in, engine::SqlEngine,
 };
 use norn_ir::{MembershipRoot, PropertyId, RuntimeObject, RuntimeValue};
 use norn_kernel::LogicalTime;
@@ -32,6 +32,13 @@ pub(crate) struct Admission {
 pub(crate) struct Losing {
     pub callers: Vec<String>,
     pub owners_stay: bool,
+    pub cut_short: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SavedCallers {
+    pub held: HeldTexts,
+    pub all: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -169,42 +176,26 @@ impl Door {
         host: &DevHost<E>,
         cell: &ActionCell<E>,
         candidate: &Model,
+        saved: &SavedCallers,
     ) -> Result<Losing, Refusal> {
-        let installed = cell.owner().model().membership();
-        let Some(next) = candidate
-            .membership()
-            .filter(|next| installed != Some(*next))
-        else {
+        let Some((next, caller)) = names_callers(host, cell, candidate)? else {
             return Ok(Losing::default());
         };
-        let Some(caller) = policy::person_to_admit(None).filter(|c| host.audits(&c.user_id)) else {
-            return Ok(Losing::default());
-        };
-        let reader = cell.owner().read();
-        if let Some(held) = installed
-            && reads_withheld(host, &reader, held, &caller.user_id)?
-        {
-            return Ok(Losing::default());
-        }
+        let (reader, installed) = (cell.owner().read(), cell.owner().model().membership());
         let let_in = |root: &MembershipRoot| admitted(&reader, root, &self.today(cell, root)?);
         let before = installed.map(let_in).transpose()?;
         let after = let_in(next)?;
-        if !reader.model().has_type(norn_kernel::ACTION_CALL_TYPE) {
-            return Ok(Losing::default());
-        }
         let owners_stay = !has_records(&reader, next.object_type.as_str())?;
-        let mut known = reader
-            .texts_held(MAIN_WORLD, norn_kernel::ACTION_CALL_TYPE, "actor")
-            .map_err(Refusal::host)?;
-        known.retain(|id| {
+        let ends = |id: &&String| {
             !is_reserved_principal(id)
-                && *id != caller.user_id
-                && before.as_ref().is_none_or(|held| held.contains(id))
-                && !after.contains(id)
-        });
+                && **id != caller.user_id
+                && before.as_ref().is_none_or(|held| held.contains(*id))
+                && !after.contains(*id)
+        };
         Ok(Losing {
-            callers: known,
+            callers: saved.held.texts().iter().filter(ends).cloned().collect(),
             owners_stay,
+            cut_short: !saved.all,
         })
     }
 
@@ -304,6 +295,30 @@ fn keeper_stays<E: SqlEngine>(
         return Err(Refusal::from_cell_error(&CellError::LastKeeper));
     }
     Ok(())
+}
+
+pub(super) fn names_callers<'c, E: SqlEngine>(
+    host: &DevHost<E>,
+    cell: &ActionCell<E>,
+    candidate: &'c Model,
+) -> Result<Option<(&'c MembershipRoot, LocalActor)>, Refusal> {
+    let (reader, installed) = (cell.owner().read(), cell.owner().model().membership());
+    let changed = candidate
+        .membership()
+        .filter(|next| installed != Some(*next));
+    let auditor = || policy::person_to_admit(None).filter(|c| host.audits(&c.user_id));
+    let Some((next, caller)) = changed.and_then(|next| Some((next, auditor()?))) else {
+        return Ok(None);
+    };
+    if !reader.model().has_type(norn_kernel::ACTION_CALL_TYPE) {
+        return Ok(None);
+    }
+    if let Some(held) = installed
+        && reads_withheld(host, &reader, held, &caller.user_id)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((next, caller)))
 }
 
 fn reads_withheld<E: SqlEngine>(

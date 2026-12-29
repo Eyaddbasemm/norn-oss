@@ -20,7 +20,7 @@ use serde_json::value::RawValue;
 use utoipa::ToSchema;
 
 use crate::authz::{AccessRequest, Operation, read_denied};
-use crate::host::{ActionCell, DevHost, serves_actions};
+use crate::host::{ActionCell, CALLS_A_TURN, DevHost, SavedCallers, serves_actions};
 use crate::kernel_set::{self, Accepted, AdmittedSet, KernelRefusal, Submission};
 use crate::refusal::{Refusal, RefusalDiagnostic};
 use crate::scope::ScopeQuery;
@@ -400,16 +400,20 @@ fn warning(code: &str, message: String) -> RefusalDiagnostic {
 fn access_advice<E: SqlEngine>(
     host: &DevHost<E>,
     cell: &ActionCell<E>,
-    candidate: &Model,
+    (candidate, saved): (&Model, &SavedCallers),
 ) -> Result<Vec<RefusalDiagnostic>, Refusal> {
     const NAMED: usize = 50;
-    let losing = host.admit_declaration(cell, candidate)?;
+    let losing = host.admit_declaration(cell, candidate, saved)?;
     let mut found = Vec::new();
     if candidate.membership() != cell.owner().model().membership() {
+        let rest = if losing.cut_short {
+            ". Not every saved action call could be read, so callers may be missing"
+        } else {
+            ""
+        };
         found.push(warning(
             codes::ACCESS_CHANGED,
-            "this changes the declaration of who may use this workspace. A plan names the callers it knows who would lose access, if you may audit this workspace and read every record the installed declaration uses"
-                .to_owned(),
+            format!("this changes the declaration of who may use this workspace. A plan names the callers it knows who would lose access, if you may audit this workspace and read every record the installed declaration uses{rest}"),
         ));
     }
     let named: Vec<&str> = losing
@@ -780,7 +784,8 @@ fn prepare_change<E: SqlEngine>(
     if let Some(at) = as_of {
         input.installed_at = at;
     }
-    let walked = read_earlier_definitions(host, accepted, active.version)?;
+    let served = served_ahead(host, accepted)?;
+    let walked = read_earlier_definitions(host, served.as_ref(), active.version)?;
     let (
         model,
         unchanged,
@@ -790,7 +795,7 @@ fn prepare_change<E: SqlEngine>(
         disclosure_catalog,
         marked,
     ) = {
-        let cell = host.cell()?;
+        let (cell, saved) = host.cell_with_callers(served.as_ref(), CALLS_A_TURN)?;
         let store = cell.owner();
         store
             .check_active(active.version, active.commit_seq)
@@ -814,7 +819,7 @@ fn prepare_change<E: SqlEngine>(
         } else {
             let changes = store.marking_changes(&model).map_err(preflight_refusal)?;
             diagnostics.extend(marking_advice(&changes));
-            diagnostics.extend(access_advice(host, &cell, &model)?);
+            diagnostics.extend(access_advice(host, &cell, (&model, &saved))?);
             store
                 .newly_marked(&model, &changes.marked_after_saving)
                 .map_err(preflight_refusal)?
@@ -863,37 +868,41 @@ fn prepare_change<E: SqlEngine>(
     })
 }
 
-fn read_earlier_definitions<E: SqlEngine>(
+fn served_ahead<E: SqlEngine>(
     host: &DevHost<E>,
     accepted: &Accepted<'_>,
+) -> Result<Option<Model>, Refusal> {
+    let serving = serves_actions(host.cell()?.owner().model());
+    Ok(accepted.served(serving).ok())
+}
+
+fn read_earlier_definitions<E: SqlEngine>(
+    host: &DevHost<E>,
+    candidate: Option<&Model>,
     active: u64,
 ) -> Result<Option<norn_cell::FlowWalk>, Refusal> {
-    let served = {
-        let cell = host.cell()?;
-        accepted.served(serves_actions(cell.owner().model()))
-    };
-    let Ok(candidate) = served else {
+    let Some(candidate) = candidate else {
         return Ok(None);
     };
     let mut goal = None;
     loop {
-        let more = host.cell()?.owner().read_saves_ahead(&candidate, goal);
+        let more = host.cell()?.owner().read_saves_ahead(candidate, goal);
         let Ok(Some(more)) = more else {
             break;
         };
         goal = Some(more);
         host.let_waiting_requests_in();
     }
-    let unread = host.cell()?.owner().unread_definitions(&candidate);
+    let unread = host.cell()?.owner().unread_definitions(candidate);
     let unread = unread.unwrap_or_default();
     let mut walked = None;
     if !unread.is_empty() {
-        let marks = host.cell()?.owner().marks_saved_values(&candidate);
+        let marks = host.cell()?.owner().marks_saved_values(candidate);
         if marks.is_ok_and(|marks| marks) {
             walked = Some(walked_flows(host, active, &unread)?);
         }
     }
-    let unread = host.cell()?.owner().unread_definitions(&candidate);
+    let unread = host.cell()?.owner().unread_definitions(candidate);
     for version in unread.unwrap_or_default() {
         host.let_waiting_requests_in();
         let read = host.cell()?.owner().read_definitions_ahead(version);
