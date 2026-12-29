@@ -5,19 +5,19 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Result, anyhow};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use norn_api::scope::CellScope;
-use norn_cell::git_lake::GitLakeError;
-use norn_cell::git_lake::hash::{
+use norn_git_lake::GitLakeError;
+use norn_git_lake::hash::{
     GitHashFormat, GitObjectKind, GitOid, parse_commit_parents_and_tree, parse_tag_target,
     parse_tree_children, sha256_hex,
 };
-use norn_cell::git_lake::manifest::{
+use norn_git_lake::manifest::{
     CompactionOutcome, DEFAULT_HEAD_REF, GitRepoManifest, PackLayerMeta, PushJudgmentRequest,
     PushPolicyDecision, ReceivePackOutcome, RefUpdateIntent,
 };
-use norn_cell::git_lake::pack::{
+use norn_git_lake::pack::{
     GitObject, PackLimits, build_pack, decode_single_pack_entry, parse_pack,
 };
-use norn_cell::git_lake::pktline::{
+use norn_git_lake::pktline::{
     GitService, ReceivePackCommand, advertise_refs, encode_receive_pack_response,
     encode_upload_pack_response, parse_receive_pack_request, parse_upload_pack_request,
 };
@@ -703,7 +703,7 @@ impl GitRepoService {
         }
 
         if !req.done {
-            return norn_cell::git_lake::pktline::encode_pkt_line(b"NAK\n");
+            return norn_git_lake::pktline::encode_pkt_line(b"NAK\n");
         }
         let mut verified = BTreeMap::new();
         let excluded = self

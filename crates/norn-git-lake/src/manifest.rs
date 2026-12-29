@@ -63,9 +63,8 @@ impl GitRepoManifest {
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, GitLakeError> {
-        let json = crate::codec::canonical_json(self)
-            .map_err(|err| GitLakeError::Manifest(err.to_string()))?;
-        Ok(json.into_bytes())
+        norn_canonical::canonical_json_of(self)
+            .map_err(|err| GitLakeError::Manifest(format!("canonical json: {err}")))
     }
 
     pub fn sha256(&self) -> Result<String, GitLakeError> {

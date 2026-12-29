@@ -465,11 +465,11 @@ export const MUTANT_TARGETS: readonly MutantTargetSpec[] = [
     cargoFeatures: [],
     cargoTargets: ["--lib", "--test", "suites"],
     nextestFilter:
-      "package(norn-cell) & !(test(/^compression::/) | test(/^error::/) | test(/^git_lake::/) | test(/^history_selection::/) | test(/^lake_store::/) | test(/^search::/) | test(/^host::helpers::/) | test(/^transparency::tests::/))",
+      "package(norn-cell) & !(test(/^compression::/) | test(/^error::/) | test(/^history_selection::/) | test(/^lake_store::/) | test(/^search::/) | test(/^host::helpers::/) | test(/^transparency::tests::/))",
     reachingReason: "SQLite Writer commit, identity, marking, link, quantity, and effect paths in norn-cell",
     excludedTests: [
       {
-        scope: "compression:: | error:: | git_lake:: | history_selection:: | lake_store:: | search:: | host::helpers:: | transparency::tests::",
+        scope: "compression:: | error:: | history_selection:: | lake_store:: | search:: | host::helpers:: | transparency::tests::",
         reason: "standalone storage, history-selection, search, error, helper, and Merkle unit tests that do not construct Writer",
       },
     ],
