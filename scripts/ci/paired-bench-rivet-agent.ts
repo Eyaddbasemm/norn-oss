@@ -98,7 +98,12 @@ export function metricsForGroups(groups: readonly MeasurementGroup[]): readonly 
     )
   }
   if (set.has("scheduled")) {
-    out.push("scheduled_action_median_ms", "scheduled_action_p95_ms")
+    out.push(
+      "scheduled_action_median_ms",
+      "scheduled_action_p95_ms",
+      "scheduled_action_start_median_ms",
+      "scheduled_action_start_p95_ms",
+    )
   }
   if (set.has("concurrent")) {
     out.push(
@@ -111,13 +116,13 @@ export function metricsForGroups(groups: readonly MeasurementGroup[]): readonly 
     )
   }
   if (set.has("upgrade")) {
-    out.push("upgrade_first_start_ms", "upgrade_second_start_ms")
+    out.push("upgrade_first_start_ms", "upgrade_second_start_ms", "upgrade_extra_ms")
   }
   if (set.has("memory")) {
     out.push("engine_rss_rest_mib", "cell_rss_rest_mib", "engine_rss_load_mib", "cell_rss_load_mib")
   }
   if (set.has("disk")) {
-    out.push("store_disk_after_mib")
+    out.push("store_disk_after_mib", "store_disk_allocated_after_mib")
   }
   return out
 }
@@ -172,8 +177,9 @@ function assertDiskBudget(path: string, minFreeGiB: number, label: string): numb
   return free
 }
 
-function dirBytes(root: string): number {
-  let total = 0
+function dirSizes(root: string): { readonly logicalBytes: number; readonly allocatedBytes: number } {
+  let logicalBytes = 0
+  let allocatedBytes = 0
   const stack = [root]
   while (stack.length > 0) {
     const cur = stack.pop()!
@@ -188,16 +194,27 @@ function dirBytes(root: string): number {
       if (e.isDirectory()) stack.push(p)
       else if (e.isFile()) {
         try {
-          total += statSync(p).size
+          const st = statSync(p)
+          logicalBytes += st.size
+          allocatedBytes += st.blocks * 512
         } catch {}
       }
     }
   }
-  return total
+  return { logicalBytes, allocatedBytes }
+}
+
+function storeSizes(workDir: string): { readonly logicalBytes: number; readonly allocatedBytes: number } {
+  const log = dirSizes(join(workDir, "log"))
+  const obj = dirSizes(join(workDir, "objects"))
+  return {
+    logicalBytes: log.logicalBytes + obj.logicalBytes,
+    allocatedBytes: log.allocatedBytes + obj.allocatedBytes,
+  }
 }
 
 function storeBytes(workDir: string): number {
-  return dirBytes(join(workDir, "log")) + dirBytes(join(workDir, "objects"))
+  return storeSizes(workDir).logicalBytes
 }
 
 export interface ArmEngineConfig {
@@ -474,6 +491,7 @@ async function waitUntil<T>(
   step: string,
   fn: () => Promise<T | false | null | undefined>,
   timeoutMs = 60_000,
+  pollMs = 50,
 ): Promise<T> {
   const end = Date.now() + timeoutMs
   for (;;) {
@@ -482,7 +500,7 @@ async function waitUntil<T>(
       if (v) return v
     } catch {}
     if (Date.now() > end) throw new Error(`step ${step} timed out`)
-    await sleep(50)
+    await sleep(pollMs)
   }
 }
 
@@ -561,7 +579,7 @@ async function startStack(opts: {
     },
   })
 
-  await waitUntil("rivet-engine-health", async () => (await fetch(`${endpointHttp}/health`)).ok)
+  await waitUntil("rivet-engine-health", async () => (await fetch(`${endpointHttp}/health`)).ok, 60_000, 5)
 
   const proxy = await startTlsProxy(enginePort, opts.keyPath, opts.certPath)
   const caPath = join(dirname(opts.certPath), "ca.crt")
@@ -586,8 +604,8 @@ async function startStack(opts: {
   })
 
   const baseUrl = `http://127.0.0.1:${listenPort}`
-  await waitUntil("cell-healthz", async () => (await fetch(`${baseUrl}/healthz`)).ok)
-  await waitUntil("cell-readyz", async () => (await fetch(`${baseUrl}/readyz`)).ok, 60_000)
+  await waitUntil("cell-healthz", async () => (await fetch(`${baseUrl}/healthz`)).ok, 60_000, 5)
+  await waitUntil("cell-readyz", async () => (await fetch(`${baseUrl}/readyz`)).ok, 60_000, 5)
 
   const reqJson = async (
     step: string,
@@ -746,7 +764,7 @@ async function prepareWarmSnapshot(
     readonly certPath: string
     readonly keyPath: string
   },
-): Promise<number> {
+): Promise<{ readonly logicalBytes: number; readonly allocatedBytes: number }> {
   rmSync(dstDir, { recursive: true, force: true })
   rmSync(dstLakeDir, { recursive: true, force: true })
   if (opts.fullCopy) {
@@ -770,7 +788,7 @@ async function prepareWarmSnapshot(
   } finally {
     await stack.stop(false)
   }
-  return storeBytes(dstDir)
+  return storeSizes(dstDir)
 }
 
 interface WaitTracker {
@@ -805,17 +823,45 @@ function createWaitTracker(): WaitTracker {
   }
 }
 
+export function computeScheduledLagMs(
+  scheduledAt: unknown,
+  firedAt: unknown,
+  observedAtMs: number,
+  delayMs = 1000,
+): { readonly startLagMs: number; readonly saveLagMs: number } {
+  const scheduledMs = parseInstantMs(scheduledAt)
+  const firedMs = parseInstantMs(firedAt)
+  if (scheduledMs === null || firedMs === null || !Number.isFinite(observedAtMs)) {
+    throw new Error("step scheduled-timestamp failed")
+  }
+  const dueMs = scheduledMs + delayMs
+  const startLagMs = firedMs - dueMs
+  const rawSaveLagMs = observedAtMs - dueMs
+  if (startLagMs < 0 || rawSaveLagMs < 0) {
+    throw new Error("step scheduled-early-fire failed")
+  }
+  const saveLagMs = rawSaveLagMs === 0 ? 0.5 : rawSaveLagMs
+  return { startLagMs, saveLagMs }
+}
+
 async function runScheduledActionOps(
   stack: Awaited<ReturnType<typeof startStack>>,
   tag: string,
   count: number,
   waits: WaitTracker,
-): Promise<{ readonly medianMs: number; readonly p95Ms: number; readonly retries: number }> {
-  const lags: number[] = []
+): Promise<{
+  readonly medianMs: number
+  readonly p95Ms: number
+  readonly startMedianMs: number
+  readonly startP95Ms: number
+  readonly retries: number
+}> {
+  const saveLags: number[] = []
+  const startLags: number[] = []
   let retries = 0
   const batchSize = 5
   for (let start = 0; start < count; start += batchSize) {
-    const batchIds: string[] = []
+    const openIds = new Set<string>()
     const end = Math.min(count, start + batchSize)
     for (let i = start; i < end; i++) {
       const tid = `tm_${tag}_${i}`
@@ -827,34 +873,45 @@ async function runScheduledActionOps(
       })
       waits.record("scheduled-arm", msSince(t0))
       retries += res.retries
-      batchIds.push(tid)
+      openIds.add(tid)
     }
-    for (const tid of batchIds) {
-      const firedRecord = await waitUntil(
-        "scheduled-fire",
-        async () => {
-          const r = await stack.reqJson("scheduled-poll", "GET", `/v1/objects/bench.BenchTimer/${tid}`)
-          retries += r.retries
-          const values = r.json.values as Record<string, unknown> | undefined
-          if (!values || values.status !== "fired") return false
-          return values
-        },
-        30_000,
-      )
-      const scheduledMs = parseInstantMs(firedRecord.scheduled_at)
-      const firedMs = parseInstantMs(firedRecord.fired_at)
-      if (scheduledMs === null || firedMs === null) {
-        throw new Error("step scheduled-timestamp failed")
+    const deadline = Date.now() + 30_000
+    while (openIds.size > 0) {
+      if (Date.now() > deadline) {
+        throw new Error("step scheduled-fire timed out")
       }
-      const dueMs = scheduledMs + 1000
-      const lagMs = Math.max(1, firedMs - dueMs)
-      lags.push(lagMs)
-      waits.record("scheduled-lag", lagMs)
+      const checking = [...openIds]
+      const results = await Promise.all(
+        checking.map(async tid => {
+          const r = await stack.reqJson("scheduled-poll", "GET", `/v1/objects/bench.BenchTimer/${tid}`)
+          const observedAtMs = Date.now()
+          return { tid, retries: r.retries, values: r.json.values as Record<string, unknown> | undefined, observedAtMs }
+        }),
+      )
+      for (const item of results) {
+        retries += item.retries
+        if (item.values && item.values.status === "fired") {
+          const { startLagMs, saveLagMs } = computeScheduledLagMs(
+            item.values.scheduled_at,
+            item.values.fired_at,
+            item.observedAtMs,
+          )
+          startLags.push(startLagMs)
+          saveLags.push(saveLagMs)
+          waits.record("scheduled-lag", saveLagMs)
+          openIds.delete(item.tid)
+        }
+      }
+      if (openIds.size > 0) {
+        await sleep(5)
+      }
     }
   }
   return {
-    medianMs: median(lags),
-    p95Ms: percentile(lags, 0.95),
+    medianMs: median(saveLags),
+    p95Ms: percentile(saveLags, 0.95),
+    startMedianMs: median(startLags),
+    startP95Ms: percentile(startLags, 0.95),
     retries,
   }
 }
@@ -880,6 +937,7 @@ async function main(): Promise<void> {
     const scheduledOpsPerSample = Number.parseInt(parseFlag(args, "--scheduled-ops") ?? "20", 10)
     const concurrentReaders = Number.parseInt(parseFlag(args, "--concurrent-readers") ?? "8", 10)
     const concurrentOpsPerClient = Number.parseInt(parseFlag(args, "--concurrent-ops") ?? "40", 10)
+    const restSettleMs = Number.parseInt(parseFlag(args, "--rest-settle-ms") ?? "3000", 10)
     const minFreeGiB = Number(parseFlag(args, "--min-free-gib") ?? "5")
     const groups = parseMeasurementGroups(parseFlag(args, "--measurements"))
     const groupSet = new Set<MeasurementGroup>(groups)
@@ -993,8 +1051,8 @@ async function main(): Promise<void> {
         await stack.stop(false)
       }
 
-      const rawStoreBytes = storeBytes(rawDir)
-      const warmOldBytes = await prepareWarmSnapshot(rawDir, warmOldDir, rawLakeDir, warmOldLakeDir, {
+      const rawStore = storeSizes(rawDir)
+      const warmOldStore = await prepareWarmSnapshot(rawDir, warmOldDir, rawLakeDir, warmOldLakeDir, {
         engineBin: oldEngineBin,
         binPath: resolve(oldBin),
         fullCopy: false,
@@ -1002,7 +1060,7 @@ async function main(): Promise<void> {
         certPath: certs.certPath,
         keyPath: certs.keyPath,
       })
-      const warmNewBytes = await prepareWarmSnapshot(rawDir, warmNewDir, rawLakeDir, warmNewLakeDir, {
+      const warmNewStore = await prepareWarmSnapshot(rawDir, warmNewDir, rawLakeDir, warmNewLakeDir, {
         engineBin: newEngineBin,
         binPath: resolve(newBin),
         fullCopy: true,
@@ -1022,15 +1080,19 @@ async function main(): Promise<void> {
         scheduledOpsPerSample,
         concurrentReaders,
         concurrentOpsPerClient,
+        restSettleMs,
         requestedOldEngineVersion,
         observedOldEngineVersion,
         requestedNewEngineVersion,
         observedNewEngineVersion,
         oldEngineSha256,
         newEngineSha256,
-        rawStoreMiB: Number((rawStoreBytes / 1048576).toFixed(2)),
-        warmOldStoreMiB: Number((warmOldBytes / 1048576).toFixed(2)),
-        warmNewStoreMiB: Number((warmNewBytes / 1048576).toFixed(2)),
+        rawStoreMiB: Number((rawStore.logicalBytes / 1048576).toFixed(2)),
+        warmOldStoreMiB: Number((warmOldStore.logicalBytes / 1048576).toFixed(2)),
+        warmNewStoreMiB: Number((warmNewStore.logicalBytes / 1048576).toFixed(2)),
+        rawStoreAllocatedMiB: Number((rawStore.allocatedBytes / 1048576).toFixed(2)),
+        warmOldStoreAllocatedMiB: Number((warmOldStore.allocatedBytes / 1048576).toFixed(2)),
+        warmNewStoreAllocatedMiB: Number((warmNewStore.allocatedBytes / 1048576).toFixed(2)),
         freeGiBAfterPrepare: Number(getFreeDiskGiB(resolvedState).toFixed(2)),
         seedElapsedSec: Number((msSince(t0) / 1000).toFixed(1)),
       }
@@ -1051,6 +1113,7 @@ async function main(): Promise<void> {
           scheduledOpsPerSample,
           concurrentReaders,
           concurrentOpsPerClient,
+          restSettleMs,
           minFreeGiB,
           meta,
         }),
@@ -1079,6 +1142,7 @@ async function main(): Promise<void> {
       readonly scheduledOpsPerSample: number
       readonly concurrentReaders: number
       readonly concurrentOpsPerClient: number
+      readonly restSettleMs: number
       readonly minFreeGiB: number
     }
     assertDiskBudget(resolvedState, state.minFreeGiB, `sample-${block}-${arm}-r${round}`)
@@ -1110,13 +1174,14 @@ async function main(): Promise<void> {
             certPath: state.certs.certPath,
             keyPath: state.certs.keyPath,
           })
+          let firstMs = 0
           let firstRetries = 0
           try {
             const r1 = await firstStack.reqJson("upgrade-first-cell-read", "GET", `/v1/objects/rooms.WorkThread/${benchThreads[0]}`)
             const r2 = await firstStack.reqJson("upgrade-first-agent-status", "GET", "/v2/agents/status")
             firstRetries = r1.retries + r2.retries
           } finally {
-            const firstMs = msSince(tFirst)
+            firstMs = msSince(tFirst)
             if (groupSet.has("upgrade")) {
               metrics.upgrade_first_start_ms = firstMs
               retries.upgrade_first_start_ms = firstRetries
@@ -1126,8 +1191,11 @@ async function main(): Promise<void> {
           }
 
           if (groupSet.has("disk")) {
-            metrics.store_disk_after_mib = Math.max(0.01, storeBytes(upgradeDir) / 1048576)
+            const afterSizes = storeSizes(upgradeDir)
+            metrics.store_disk_after_mib = Math.max(0.01, afterSizes.logicalBytes / 1048576)
+            metrics.store_disk_allocated_after_mib = Math.max(0.01, afterSizes.allocatedBytes / 1048576)
             retries.store_disk_after_mib = 0
+            retries.store_disk_allocated_after_mib = 0
           }
 
           if (groupSet.has("upgrade")) {
@@ -1150,6 +1218,8 @@ async function main(): Promise<void> {
               const secondMs = msSince(tSecond)
               metrics.upgrade_second_start_ms = secondMs
               retries.upgrade_second_start_ms = secondRetries
+              metrics.upgrade_extra_ms = firstMs - secondMs
+              retries.upgrade_extra_ms = firstRetries + secondRetries
               waits.record("upgrade-second-start", secondMs)
               await secondStack.stop(false)
             }
@@ -1200,6 +1270,9 @@ async function main(): Promise<void> {
             let enginePeakLoadMiB = 0
             let cellPeakLoadMiB = 0
             if (groupSet.has("memory")) {
+              if (state.restSettleMs > 0) {
+                await sleep(state.restSettleMs)
+              }
               const rest = stack.readRss()
               metrics.engine_rss_rest_mib = rest.engineMiB
               metrics.cell_rss_rest_mib = rest.cellMiB
@@ -1350,8 +1423,12 @@ async function main(): Promise<void> {
               const sched = await runScheduledActionOps(stack, tag, state.scheduledOpsPerSample, waits)
               metrics.scheduled_action_median_ms = sched.medianMs
               metrics.scheduled_action_p95_ms = sched.p95Ms
+              metrics.scheduled_action_start_median_ms = sched.startMedianMs
+              metrics.scheduled_action_start_p95_ms = sched.startP95Ms
               retries.scheduled_action_median_ms = sched.retries
               retries.scheduled_action_p95_ms = sched.retries
+              retries.scheduled_action_start_median_ms = sched.retries
+              retries.scheduled_action_start_p95_ms = sched.retries
               sampleRssPeak()
             }
 

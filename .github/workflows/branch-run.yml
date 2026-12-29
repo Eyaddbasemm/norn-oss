@@ -472,6 +472,7 @@ jobs:
           new_ver="${NEW_RIVET_ENGINE_VERSION:-$RIVET_ENGINE_VERSION}"
           bun scripts/ci/paired-bench.ts aggregate \
             --in-dir "$RUNNER_TEMP/bench-runners" \
+            --expected-runners 3 \
             --expected-old-engine-version "$old_ver" \
             --expected-new-engine-version "$new_ver" \
             --out "$RUNNER_TEMP/bench-report/paired-bench-report.json"

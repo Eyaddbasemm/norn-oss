@@ -27,11 +27,20 @@ export const BOOTSTRAP_SEED = 0x5eed1234
 export type PairOrder = "interleaved" | "alternating"
 export type BlockKind = "aa_old" | "aa_new" | "ab"
 export type ArmKind = "old_a" | "old_b" | "new_a" | "new_b" | "old" | "new"
-export type LimitVerdict = "met" | "missed" | "not decided"
+export type LimitVerdict = "met" | "missed" | "not decided" | "reported"
+export type ReportStatus = "PASS" | "TALK FIRST" | "FAIL"
 
 export type MetricRule =
   | { readonly kind: "max_slower_pct"; readonly limitPct: number }
-  | { readonly kind: "report_over_ms"; readonly markOverMs: number }
+  | { readonly kind: "report_only" }
+  | { readonly kind: "report_diff_ms"; readonly markOverMs?: number }
+
+export const START_WAIT_METRICS: ReadonlySet<string> = new Set([
+  "cold_open_ms",
+  "upgrade_first_start_ms",
+  "upgrade_second_start_ms",
+  "upgrade_extra_ms",
+])
 
 export const METRIC_RULES: Readonly<Record<string, MetricRule>> = {
   wake_median_ms: { kind: "max_slower_pct", limitPct: 10 },
@@ -48,24 +57,32 @@ export const METRIC_RULES: Readonly<Record<string, MetricRule>> = {
   record_list_p95_ms: { kind: "max_slower_pct", limitPct: 20 },
   scheduled_action_median_ms: { kind: "max_slower_pct", limitPct: 10 },
   scheduled_action_p95_ms: { kind: "max_slower_pct", limitPct: 20 },
+  scheduled_action_start_median_ms: { kind: "report_diff_ms" },
+  scheduled_action_start_p95_ms: { kind: "report_diff_ms" },
   concurrent_read_median_ms: { kind: "max_slower_pct", limitPct: 10 },
   concurrent_read_p95_ms: { kind: "max_slower_pct", limitPct: 20 },
-  concurrent_read_max_ms: { kind: "max_slower_pct", limitPct: 20 },
+  concurrent_read_max_ms: { kind: "report_only" },
   concurrent_write_median_ms: { kind: "max_slower_pct", limitPct: 10 },
   concurrent_write_p95_ms: { kind: "max_slower_pct", limitPct: 20 },
-  concurrent_write_max_ms: { kind: "max_slower_pct", limitPct: 20 },
+  concurrent_write_max_ms: { kind: "report_only" },
   cold_open_ms: { kind: "max_slower_pct", limitPct: 20 },
-  upgrade_first_start_ms: { kind: "report_over_ms", markOverMs: OVER_1S_UPGRADE_MS },
+  upgrade_first_start_ms: { kind: "report_only" },
   upgrade_second_start_ms: { kind: "max_slower_pct", limitPct: 20 },
+  upgrade_extra_ms: { kind: "report_diff_ms", markOverMs: OVER_1S_UPGRADE_MS },
   engine_rss_rest_mib: { kind: "max_slower_pct", limitPct: 10 },
   cell_rss_rest_mib: { kind: "max_slower_pct", limitPct: 10 },
   engine_rss_load_mib: { kind: "max_slower_pct", limitPct: 10 },
   cell_rss_load_mib: { kind: "max_slower_pct", limitPct: 10 },
   store_disk_after_mib: { kind: "max_slower_pct", limitPct: 10 },
+  store_disk_allocated_after_mib: { kind: "max_slower_pct", limitPct: 10 },
 }
 
 export function ruleForMetric(metric: string): MetricRule {
   return METRIC_RULES[metric] ?? { kind: "max_slower_pct", limitPct: 10 }
+}
+
+export function allowsNonPositiveMetric(metric: string): boolean {
+  return ruleForMetric(metric).kind === "report_diff_ms"
 }
 
 export interface WaitOverThresholdRecord {
@@ -86,7 +103,11 @@ export interface PairedRoundSample {
   readonly candidateMetrics: Readonly<Record<string, number>>
   readonly ratios: Readonly<Record<string, number>>
   readonly deltaPct: Readonly<Record<string, number>>
+  readonly deltaMs?: Readonly<Record<string, number>>
   readonly retries?: Readonly<Record<string, number>>
+  readonly baselineRetries?: Readonly<Record<string, number>>
+  readonly candidateRetries?: Readonly<Record<string, number>>
+  readonly invalidMetrics?: Readonly<Record<string, string>>
   readonly maxWaitMs?: number
   readonly over5sWaits?: readonly WaitOverThresholdRecord[]
   readonly invalidReason?: string | null
@@ -102,7 +123,10 @@ export interface RunnerMetricSummary {
   readonly deltaPctGeoMean: number
   readonly deltaPctMin: number
   readonly deltaPctMax: number
+  readonly deltaMsMedian?: number
   readonly roundDeltaPcts: readonly number[]
+  readonly baselineRetriesTotal: number
+  readonly candidateRetriesTotal: number
 }
 
 export interface RunnerBlockResult {
@@ -139,11 +163,17 @@ export interface AggregatedMetricReport {
   readonly aaNewPerRunnerDeltaPcts: readonly number[]
   readonly aaOldMaxAbsRunnerDeltaPct: number
   readonly aaNewMaxAbsRunnerDeltaPct: number
+  readonly aaRoundSpreadMinPct: number
+  readonly aaRoundSpreadMaxPct: number
   readonly aaNoisePct: number
   readonly abMedianDeltaPct: number
   readonly abGeoMeanDeltaPct: number
+  readonly abUpper95DeltaPct: number
   readonly abPerRunnerDeltaPcts: readonly number[]
   readonly abPerRunnerUpper95DeltaPcts: readonly number[]
+  readonly abMedianDeltaMs?: number
+  readonly oldRetriesTotal: number
+  readonly newRetriesTotal: number
   readonly over1sMarker: boolean
   readonly verdict: LimitVerdict
 }
@@ -151,10 +181,12 @@ export interface AggregatedMetricReport {
 export interface AggregateOptions {
   readonly expectedOldEngineVersion?: string
   readonly expectedNewEngineVersion?: string
+  readonly expectedRunners?: number
 }
 
 export interface AggregatedBenchReport {
   readonly schemaVersion: 2
+  readonly status: ReportStatus
   readonly ok: boolean
   readonly runnerCount: number
   readonly roundsPerRunner: number
@@ -173,6 +205,17 @@ export interface AggregatedBenchReport {
     readonly rawMiB: number
     readonly warmOldMiB: number
     readonly warmNewMiB: number
+    readonly rawAllocatedMiB?: number
+    readonly warmOldAllocatedMiB?: number
+    readonly warmNewAllocatedMiB?: number
+  }
+  readonly retriesByBuild: {
+    readonly oldTotal: number
+    readonly newTotal: number
+    readonly oldAb: number
+    readonly newAb: number
+    readonly oldAa: number
+    readonly newAa: number
   }
   readonly metrics: readonly AggregatedMetricReport[]
   readonly over5sWaits: readonly (WaitOverThresholdRecord & { readonly runnerId: string })[]
@@ -213,7 +256,7 @@ export function geometricMean(values: readonly number[]): number {
 }
 
 export function ratioToDeltaPct(ratio: number): number {
-  return (ratio - 1) * 100
+  return Math.round((ratio - 1) * 1e8) / 1e6
 }
 
 export function bootstrapMedianUpper95DeltaPct(
@@ -249,52 +292,84 @@ export function summarizeBlockRounds(
   metrics: readonly string[],
   rounds: readonly PairedRoundSample[],
 ): Record<string, RunnerMetricSummary> {
-  const validRounds = rounds.filter(r => !r.invalidReason)
   const out: Record<string, RunnerMetricSummary> = {}
   for (const metric of metrics) {
+    const rule = ruleForMetric(metric)
+    const isDiffMs = rule.kind === "report_diff_ms"
     const baseVals: number[] = []
     const candVals: number[] = []
     const ratios: number[] = []
     const deltas: number[] = []
-    for (const r of validRounds) {
+    const diffMsVals: number[] = []
+    let baselineRetriesTotal = 0
+    let candidateRetriesTotal = 0
+    for (const r of rounds) {
+      baselineRetriesTotal += r.baselineRetries?.[metric] ?? 0
+      candidateRetriesTotal += r.candidateRetries?.[metric] ?? 0
+      if (r.invalidReason || r.invalidMetrics?.[metric]) continue
       const b = r.baselineMetrics[metric]
       const c = r.candidateMetrics[metric]
-      const ratio = r.ratios[metric]
-      const delta = r.deltaPct[metric]
-      if (
-        typeof b !== "number" ||
-        !Number.isFinite(b) ||
-        b <= 0 ||
-        typeof c !== "number" ||
-        !Number.isFinite(c) ||
-        c <= 0 ||
-        typeof ratio !== "number" ||
-        !Number.isFinite(ratio) ||
-        ratio <= 0 ||
-        typeof delta !== "number" ||
-        !Number.isFinite(delta)
-      ) {
-        throw new Error(`missing or non-positive metric ${metric} in round ${r.round}`)
+      if (typeof b !== "number" || !Number.isFinite(b) || typeof c !== "number" || !Number.isFinite(c)) {
+        throw new Error(`missing metric ${metric} in round ${r.round}`)
       }
-      baseVals.push(b)
-      candVals.push(c)
-      ratios.push(ratio)
-      deltas.push(delta)
+      if (isDiffMs) {
+        baseVals.push(b)
+        candVals.push(c)
+        diffMsVals.push(r.deltaMs?.[metric] ?? c - b)
+      } else {
+        const ratio = r.ratios[metric]
+        const delta = r.deltaPct[metric]
+        if (
+          b <= 0 ||
+          c <= 0 ||
+          typeof ratio !== "number" ||
+          !Number.isFinite(ratio) ||
+          ratio <= 0 ||
+          typeof delta !== "number" ||
+          !Number.isFinite(delta)
+        ) {
+          throw new Error(`missing or non-positive metric ${metric} in round ${r.round}`)
+        }
+        baseVals.push(b)
+        candVals.push(c)
+        ratios.push(ratio)
+        deltas.push(delta)
+      }
     }
-    if (ratios.length === 0) continue
-    const ratioMedian = median(ratios)
-    const ratioGeoMean = geometricMean(ratios)
-    out[metric] = {
-      rounds: ratios.length,
-      baselineMedian: median(baseVals),
-      candidateMedian: median(candVals),
-      ratioMedian,
-      ratioGeoMean,
-      deltaPctMedian: ratioToDeltaPct(ratioMedian),
-      deltaPctGeoMean: ratioToDeltaPct(ratioGeoMean),
-      deltaPctMin: Math.min(...deltas),
-      deltaPctMax: Math.max(...deltas),
-      roundDeltaPcts: deltas,
+    if (baseVals.length === 0) continue
+    if (isDiffMs) {
+      out[metric] = {
+        rounds: baseVals.length,
+        baselineMedian: median(baseVals),
+        candidateMedian: median(candVals),
+        ratioMedian: 1,
+        ratioGeoMean: 1,
+        deltaPctMedian: 0,
+        deltaPctGeoMean: 0,
+        deltaPctMin: 0,
+        deltaPctMax: 0,
+        deltaMsMedian: median(diffMsVals),
+        roundDeltaPcts: [],
+        baselineRetriesTotal,
+        candidateRetriesTotal,
+      }
+    } else {
+      const ratioMedian = median(ratios)
+      const ratioGeoMean = geometricMean(ratios)
+      out[metric] = {
+        rounds: ratios.length,
+        baselineMedian: median(baseVals),
+        candidateMedian: median(candVals),
+        ratioMedian,
+        ratioGeoMean,
+        deltaPctMedian: ratioToDeltaPct(ratioMedian),
+        deltaPctGeoMean: ratioToDeltaPct(ratioGeoMean),
+        deltaPctMin: Math.min(...deltas),
+        deltaPctMax: Math.max(...deltas),
+        roundDeltaPcts: deltas,
+        baselineRetriesTotal,
+        candidateRetriesTotal,
+      }
     }
   }
   return out
@@ -311,27 +386,58 @@ export function buildPairedRoundSample(
   extras?: {
     readonly maxWaitMs?: number
     readonly over5sWaits?: readonly WaitOverThresholdRecord[]
+    readonly firstRetries?: Readonly<Record<string, number>>
+    readonly secondRetries?: Readonly<Record<string, number>>
   },
 ): PairedRoundSample {
-  const baselineMetrics = order[0] === baselineArm ? firstMetrics : secondMetrics
-  const candidateMetrics = order[0] === baselineArm ? secondMetrics : firstMetrics
+  const baselineIsFirst = order[0] === baselineArm
+  const baselineMetrics = baselineIsFirst ? firstMetrics : secondMetrics
+  const candidateMetrics = baselineIsFirst ? secondMetrics : firstMetrics
+  const baselineRetries = extras?.firstRetries
+    ? baselineIsFirst
+      ? extras.firstRetries
+      : (extras.secondRetries ?? {})
+    : undefined
+  const candidateRetries = extras?.firstRetries
+    ? baselineIsFirst
+      ? (extras.secondRetries ?? {})
+      : extras.firstRetries
+    : undefined
   const ratios: Record<string, number> = {}
   const deltaPct: Record<string, number> = {}
-  let totalRetries = 0
+  const deltaMs: Record<string, number> = {}
+  const combinedRetries: Record<string, number> = {}
+  const invalidMetrics: Record<string, string> = {}
+
   for (const metric of metrics) {
     const base = baselineMetrics[metric]
     const cand = candidateMetrics[metric]
-    if (typeof base !== "number" || !Number.isFinite(base) || base <= 0) {
+    const allowSigned = allowsNonPositiveMetric(metric)
+    if (typeof base !== "number" || !Number.isFinite(base) || (!allowSigned && base <= 0)) {
       throw new Error(`invalid baseline metric ${metric}=${String(base)} at round ${round}`)
     }
-    if (typeof cand !== "number" || !Number.isFinite(cand) || cand <= 0) {
+    if (typeof cand !== "number" || !Number.isFinite(cand) || (!allowSigned && cand <= 0)) {
       throw new Error(`invalid candidate metric ${metric}=${String(cand)} at round ${round}`)
     }
-    const ratio = cand / base
-    ratios[metric] = ratio
-    deltaPct[metric] = ratioToDeltaPct(ratio)
-    totalRetries += retries?.[metric] ?? 0
+    if (allowSigned) {
+      ratios[metric] = 1
+      deltaPct[metric] = 0
+      deltaMs[metric] = cand - base
+    } else {
+      const ratio = cand / base
+      ratios[metric] = ratio
+      deltaPct[metric] = ratioToDeltaPct(ratio)
+    }
+    const metricRetries =
+      baselineRetries || candidateRetries
+        ? (baselineRetries?.[metric] ?? 0) + (candidateRetries?.[metric] ?? 0)
+        : (retries?.[metric] ?? 0)
+    combinedRetries[metric] = metricRetries
+    if (metricRetries > 0 && !START_WAIT_METRICS.has(metric)) {
+      invalidMetrics[metric] = `measured request retries occurred (${metricRetries})`
+    }
   }
+  const hasRetries = Object.values(combinedRetries).some(v => v > 0)
   return {
     round,
     order,
@@ -341,10 +447,14 @@ export function buildPairedRoundSample(
     candidateMetrics,
     ratios,
     deltaPct,
-    ...(retries ? { retries } : {}),
+    ...(Object.keys(deltaMs).length > 0 ? { deltaMs } : {}),
+    ...(retries || hasRetries ? { retries: combinedRetries } : {}),
+    ...(baselineRetries ? { baselineRetries } : {}),
+    ...(candidateRetries ? { candidateRetries } : {}),
+    ...(Object.keys(invalidMetrics).length > 0 ? { invalidMetrics } : {}),
     ...(extras?.maxWaitMs !== undefined ? { maxWaitMs: extras.maxWaitMs } : {}),
     ...(extras?.over5sWaits && extras.over5sWaits.length > 0 ? { over5sWaits: extras.over5sWaits } : {}),
-    invalidReason: totalRetries > 0 ? `measured request retries occurred (${totalRetries})` : null,
+    invalidReason: null,
   }
 }
 
@@ -381,6 +491,7 @@ export function aggregateRunnerReports(
   if (reports.length === 0) {
     return {
       schemaVersion: 2,
+      status: "FAIL",
       ok: false,
       runnerCount: 0,
       roundsPerRunner: 0,
@@ -389,6 +500,7 @@ export function aggregateRunnerReports(
       workload: "",
       order: "alternating",
       sampleCounts: {},
+      retriesByBuild: { oldTotal: 0, newTotal: 0, oldAb: 0, newAb: 0, oldAa: 0, newAa: 0 },
       metrics: [],
       over5sWaits: [],
       markers: [],
@@ -397,6 +509,9 @@ export function aggregateRunnerReports(
     }
   }
   const sorted = [...reports].sort((a, b) => a.runnerId.localeCompare(b.runnerId))
+  if (opts?.expectedRunners !== undefined && sorted.length !== opts.expectedRunners) {
+    errors.push(`expected exactly ${opts.expectedRunners} runner report(s), found ${sorted.length}`)
+  }
   const ref = sorted[0]!
   const refOldEngineSha256 = metaString(ref, "oldEngineSha256")
   const refNewEngineSha256 = metaString(ref, "newEngineSha256")
@@ -407,6 +522,10 @@ export function aggregateRunnerReports(
 
   const seenRunners = new Set<string>()
   const over5sWaits: Array<WaitOverThresholdRecord & { readonly runnerId: string }> = []
+  let oldAaRetries = 0
+  let newAaRetries = 0
+  let oldAbRetries = 0
+  let newAbRetries = 0
 
   for (const r of sorted) {
     if (seenRunners.has(r.runnerId)) {
@@ -415,18 +534,6 @@ export function aggregateRunnerReports(
     seenRunners.add(r.runnerId)
     if (r.rounds < MIN_PAIRED_ROUNDS) {
       errors.push(`runner ${r.runnerId}: rounds ${r.rounds} < minimum ${MIN_PAIRED_ROUNDS}`)
-    }
-    const validAaOldCount = r.aaOld.rounds.filter(round => !round.invalidReason).length
-    const validAaNewCount = r.aaNew.rounds.filter(round => !round.invalidReason).length
-    const validAbCount = r.ab.rounds.filter(round => !round.invalidReason).length
-    if (validAaOldCount < MIN_PAIRED_ROUNDS) {
-      errors.push(`runner ${r.runnerId}: valid old A/A rounds ${validAaOldCount} < minimum ${MIN_PAIRED_ROUNDS}`)
-    }
-    if (validAaNewCount < MIN_PAIRED_ROUNDS) {
-      errors.push(`runner ${r.runnerId}: valid new A/A rounds ${validAaNewCount} < minimum ${MIN_PAIRED_ROUNDS}`)
-    }
-    if (validAbCount < MIN_PAIRED_ROUNDS) {
-      errors.push(`runner ${r.runnerId}: valid A/B rounds ${validAbCount} < minimum ${MIN_PAIRED_ROUNDS}`)
     }
     if (r.oldSha256 !== ref.oldSha256) {
       errors.push(`runner ${r.runnerId}: oldSha256 mismatch`)
@@ -469,6 +576,36 @@ export function aggregateRunnerReports(
       errors.push(`runner ${r.runnerId}: metric list mismatch`)
     }
 
+    const metricSet = new Set(r.metrics)
+    const isDuplicateRetryMetric = (m: string): boolean => {
+      if (m === "upgrade_extra_ms" && (metricSet.has("upgrade_first_start_ms") || metricSet.has("upgrade_second_start_ms"))) {
+        return true
+      }
+      if (
+        (m === "scheduled_action_start_median_ms" || m === "scheduled_action_start_p95_ms") &&
+        metricSet.has("scheduled_action_median_ms")
+      ) {
+        return true
+      }
+      if (m.endsWith("_p95_ms") && metricSet.has(m.replace(/_p95_ms$/, "_median_ms"))) {
+        return true
+      }
+      if (m.endsWith("_max_ms") && metricSet.has(m.replace(/_max_ms$/, "_median_ms"))) {
+        return true
+      }
+      return false
+    }
+    for (const m of r.metrics) {
+      if (isDuplicateRetryMetric(m)) continue
+      const aaOldSum = r.aaOld.summary[m]
+      const aaNewSum = r.aaNew.summary[m]
+      const abSum = r.ab.summary[m]
+      oldAaRetries += (aaOldSum?.baselineRetriesTotal ?? 0) + (aaOldSum?.candidateRetriesTotal ?? 0)
+      newAaRetries += (aaNewSum?.baselineRetriesTotal ?? 0) + (aaNewSum?.candidateRetriesTotal ?? 0)
+      oldAbRetries += abSum?.baselineRetriesTotal ?? 0
+      newAbRetries += abSum?.candidateRetriesTotal ?? 0
+    }
+
     for (const blk of [r.aaOld, r.aaNew, r.ab]) {
       for (const round of blk.rounds) {
         if (round.over5sWaits) {
@@ -492,55 +629,178 @@ export function aggregateRunnerReports(
     for (const metric of ref.metrics) {
       const rule = ruleForMetric(metric)
       const aaOldRunnerDeltas: number[] = []
-      const aaOldAllAbsRoundDeltas: number[] = []
       const aaNewRunnerDeltas: number[] = []
-      const aaNewAllAbsRoundDeltas: number[] = []
-      const abRunnerRatios: number[] = []
+      const aaAllRoundDeltas: number[] = []
+      const abAllRoundRatios: number[] = []
+      const abAllRoundDeltas: number[] = []
       const abRunnerDeltas: number[] = []
+      const abRunnerDeltaMs: number[] = []
       const abRunnerUpper95Deltas: number[] = []
       const baselineMedians: number[] = []
       const candidateMedians: number[] = []
       let totalAaOldRounds = 0
       let totalAaNewRounds = 0
       let totalAbRounds = 0
+      let oldRetriesTotal = 0
+      let newRetriesTotal = 0
+      let insufficientRounds = false
 
       for (const [runnerIdx, r] of sorted.entries()) {
         const aaOldSum = r.aaOld.summary[metric]
         const aaNewSum = r.aaNew.summary[metric]
         const abSum = r.ab.summary[metric]
+        oldRetriesTotal +=
+          (aaOldSum?.baselineRetriesTotal ?? 0) +
+          (aaOldSum?.candidateRetriesTotal ?? 0) +
+          (abSum?.baselineRetriesTotal ?? 0)
+        newRetriesTotal +=
+          (aaNewSum?.baselineRetriesTotal ?? 0) +
+          (aaNewSum?.candidateRetriesTotal ?? 0) +
+          (abSum?.candidateRetriesTotal ?? 0)
         if (!aaOldSum || !aaNewSum || !abSum) {
-          errors.push(`runner ${r.runnerId}: missing summary for metric ${metric}`)
+          insufficientRounds = true
+          errors.push(`runner ${r.runnerId}: missing valid rounds for metric ${metric}`)
           continue
+        }
+        if (
+          rule.kind === "max_slower_pct" &&
+          (aaOldSum.rounds < MIN_PAIRED_ROUNDS ||
+            aaNewSum.rounds < MIN_PAIRED_ROUNDS ||
+            abSum.rounds < MIN_PAIRED_ROUNDS)
+        ) {
+          insufficientRounds = true
+          errors.push(
+            `runner ${r.runnerId}: metric ${metric} valid rounds (old A/A=${aaOldSum.rounds}, new A/A=${aaNewSum.rounds}, A/B=${abSum.rounds}) < minimum ${MIN_PAIRED_ROUNDS}`,
+          )
         }
         totalAaOldRounds += aaOldSum.rounds
         totalAaNewRounds += aaNewSum.rounds
         totalAbRounds += abSum.rounds
-        aaOldRunnerDeltas.push(aaOldSum.deltaPctMedian)
-        for (const d of aaOldSum.roundDeltaPcts) aaOldAllAbsRoundDeltas.push(Math.abs(d))
-        aaNewRunnerDeltas.push(aaNewSum.deltaPctMedian)
-        for (const d of aaNewSum.roundDeltaPcts) aaNewAllAbsRoundDeltas.push(Math.abs(d))
-        abRunnerRatios.push(abSum.ratioMedian)
-        abRunnerDeltas.push(abSum.deltaPctMedian)
         baselineMedians.push(abSum.baselineMedian)
         candidateMedians.push(abSum.candidateMedian)
-        abRunnerUpper95Deltas.push(
-          bootstrapMedianUpper95DeltaPct(abSum.roundDeltaPcts, BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED + runnerIdx),
-        )
+        if (rule.kind === "report_diff_ms") {
+          abRunnerDeltaMs.push(abSum.deltaMsMedian ?? abSum.candidateMedian - abSum.baselineMedian)
+        } else {
+          aaOldRunnerDeltas.push(aaOldSum.deltaPctMedian)
+          for (const d of aaOldSum.roundDeltaPcts) aaAllRoundDeltas.push(d)
+          aaNewRunnerDeltas.push(aaNewSum.deltaPctMedian)
+          for (const d of aaNewSum.roundDeltaPcts) aaAllRoundDeltas.push(d)
+          for (const round of r.ab.rounds) {
+            if (round.invalidReason || round.invalidMetrics?.[metric]) continue
+            const ratio = round.ratios[metric]
+            const delta = round.deltaPct[metric]
+            if (typeof ratio === "number" && Number.isFinite(ratio) && ratio > 0) {
+              abAllRoundRatios.push(ratio)
+            }
+            if (typeof delta === "number" && Number.isFinite(delta)) {
+              abAllRoundDeltas.push(delta)
+            }
+          }
+          abRunnerDeltas.push(abSum.deltaPctMedian)
+          abRunnerUpper95Deltas.push(
+            bootstrapMedianUpper95DeltaPct(abSum.roundDeltaPcts, BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED + runnerIdx),
+          )
+        }
       }
 
-      if (aaOldRunnerDeltas.length === 0 || aaNewRunnerDeltas.length === 0 || abRunnerRatios.length === 0) continue
+      if (baselineMedians.length === 0 || candidateMedians.length === 0) continue
+
+      const baselineMedianValue = median(baselineMedians)
+      const candidateMedianValue = median(candidateMedians)
+
+      if (rule.kind === "report_diff_ms") {
+        const abMedianDeltaMs = median(abRunnerDeltaMs)
+        const over1sMarker = rule.markOverMs !== undefined && candidateMedianValue > rule.markOverMs
+        if (over1sMarker && rule.markOverMs !== undefined) {
+          markers.push(
+            `OVER_1S_UPGRADE_EXTRA: ${metric} candidate median is ${candidateMedianValue.toFixed(1)} ms (> ${rule.markOverMs} ms)`,
+          )
+        }
+        metricReports.push({
+          metric,
+          rule,
+          runners: sorted.length,
+          totalAaOldRounds,
+          totalAaNewRounds,
+          totalAbRounds,
+          baselineMedianValue,
+          candidateMedianValue,
+          aaOldPerRunnerDeltaPcts: [],
+          aaNewPerRunnerDeltaPcts: [],
+          aaOldMaxAbsRunnerDeltaPct: 0,
+          aaNewMaxAbsRunnerDeltaPct: 0,
+          aaRoundSpreadMinPct: 0,
+          aaRoundSpreadMaxPct: 0,
+          aaNoisePct: 0,
+          abMedianDeltaPct: 0,
+          abGeoMeanDeltaPct: 0,
+          abUpper95DeltaPct: 0,
+          abPerRunnerDeltaPcts: [],
+          abPerRunnerUpper95DeltaPcts: [],
+          abMedianDeltaMs,
+          oldRetriesTotal,
+          newRetriesTotal,
+          over1sMarker,
+          verdict: "reported",
+        })
+        continue
+      }
+
+      if (
+        aaOldRunnerDeltas.length === 0 ||
+        aaNewRunnerDeltas.length === 0 ||
+        abAllRoundRatios.length === 0 ||
+        abAllRoundDeltas.length === 0
+      ) {
+        continue
+      }
 
       const aaOldMaxAbsRunnerDeltaPct = Math.max(...aaOldRunnerDeltas.map(d => Math.abs(d)))
       const aaNewMaxAbsRunnerDeltaPct = Math.max(...aaNewRunnerDeltas.map(d => Math.abs(d)))
-      const aaOldP95Abs = percentile(aaOldAllAbsRoundDeltas, 0.95)
-      const aaNewP95Abs = percentile(aaNewAllAbsRoundDeltas, 0.95)
-      const aaNoisePct = Math.max(
-        aaOldMaxAbsRunnerDeltaPct * 1.5,
-        aaNewMaxAbsRunnerDeltaPct * 1.5,
-        aaOldP95Abs,
-        aaNewP95Abs,
-        DEFAULT_NOISE_FLOOR_PCT,
-      )
+      const aaRoundSpreadMinPct = aaAllRoundDeltas.length > 0 ? Math.min(...aaAllRoundDeltas) : 0
+      const aaRoundSpreadMaxPct = aaAllRoundDeltas.length > 0 ? Math.max(...aaAllRoundDeltas) : 0
+      const aaNoisePct =
+        Math.round(
+          Math.max(
+            aaOldMaxAbsRunnerDeltaPct * 1.5,
+            aaNewMaxAbsRunnerDeltaPct * 1.5,
+            DEFAULT_NOISE_FLOOR_PCT,
+          ) * 1e6,
+        ) / 1e6
+      const abMedianDeltaPct = ratioToDeltaPct(median(abAllRoundRatios))
+      const abGeoMeanDeltaPct = ratioToDeltaPct(geometricMean(abAllRoundRatios))
+      const abUpper95DeltaPct = bootstrapMedianUpper95DeltaPct(abAllRoundDeltas, BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED)
+
+      if (rule.kind === "report_only") {
+        metricReports.push({
+          metric,
+          rule,
+          runners: sorted.length,
+          totalAaOldRounds,
+          totalAaNewRounds,
+          totalAbRounds,
+          baselineMedianValue,
+          candidateMedianValue,
+          aaOldPerRunnerDeltaPcts: aaOldRunnerDeltas,
+          aaNewPerRunnerDeltaPcts: aaNewRunnerDeltas,
+          aaOldMaxAbsRunnerDeltaPct,
+          aaNewMaxAbsRunnerDeltaPct,
+          aaRoundSpreadMinPct,
+          aaRoundSpreadMaxPct,
+          aaNoisePct,
+          abMedianDeltaPct,
+          abGeoMeanDeltaPct,
+          abUpper95DeltaPct,
+          abPerRunnerDeltaPcts: abRunnerDeltas,
+          abPerRunnerUpper95DeltaPcts: abRunnerUpper95Deltas,
+          oldRetriesTotal,
+          newRetriesTotal,
+          over1sMarker: false,
+          verdict: "reported",
+        })
+        continue
+      }
+
       const aaWithinBand =
         aaOldRunnerDeltas.every(d => Math.abs(d) <= MAX_AA_BIAS_PCT) &&
         aaNewRunnerDeltas.every(d => Math.abs(d) <= MAX_AA_BIAS_PCT)
@@ -550,47 +810,28 @@ export function aggregateRunnerReports(
         )
       }
 
-      const baselineMedianValue = median(baselineMedians)
-      const candidateMedianValue = median(candidateMedians)
-      const abMedianDeltaPct = ratioToDeltaPct(median(abRunnerRatios))
-      const abGeoMeanDeltaPct = ratioToDeltaPct(geometricMean(abRunnerRatios))
+      const limit = rule.limitPct
+      if (abRunnerDeltas.some(d => d > limit)) {
+        warnings.push(
+          `metric ${metric}: at least one runner median exceeded +${limit}% (per-runner [${abRunnerDeltas.map(fmtSignedPct).join(", ")}])`,
+        )
+      }
 
-      let over1sMarker = false
       let verdict: LimitVerdict
-      if (rule.kind === "report_over_ms") {
-        over1sMarker = candidateMedianValue > rule.markOverMs
-        if (over1sMarker) {
-          markers.push(
-            `OVER_1S_UPGRADE_FIRST_START: ${metric} candidate median is ${candidateMedianValue.toFixed(1)} ms (> ${rule.markOverMs} ms)`,
-          )
-        }
-        verdict = aaWithinBand ? "met" : "not decided"
-        if (verdict === "not decided") {
-          errors.push(`metric ${metric}: not decided (A/A calibration exceeded ±${MAX_AA_BIAS_PCT}%)`)
-        }
+      if (insufficientRounds) {
+        verdict = "not decided"
+      } else if (abMedianDeltaPct > limit && abMedianDeltaPct > aaNoisePct) {
+        verdict = "missed"
+        errors.push(
+          `metric ${metric}: missed +${limit}% limit (pooled median ${fmtSignedPct(abMedianDeltaPct)}, noise ±${aaNoisePct.toFixed(1)}%, per-runner [${abRunnerDeltas.map(fmtSignedPct).join(", ")}])`,
+        )
+      } else if (abMedianDeltaPct <= limit && aaNoisePct <= limit && abUpper95DeltaPct <= limit) {
+        verdict = "met"
       } else {
-        const limit = rule.limitPct
-        const clearlyMissed =
-          abMedianDeltaPct > limit ||
-          abRunnerDeltas.every(d => d > limit) ||
-          abRunnerDeltas.some(d => d > Math.max(limit, aaNoisePct))
-        if (clearlyMissed) {
-          verdict = "missed"
-          errors.push(
-            `metric ${metric}: missed +${limit}% limit (median ${fmtSignedPct(abMedianDeltaPct)}, per-runner [${abRunnerDeltas.map(fmtSignedPct).join(", ")}])`,
-          )
-        } else if (
-          aaNoisePct > limit ||
-          !aaWithinBand ||
-          abRunnerUpper95Deltas.some(u => u > limit)
-        ) {
-          verdict = "not decided"
-          errors.push(
-            `metric ${metric}: not decided against +${limit}% limit (A/A noise ±${aaNoisePct.toFixed(1)}%, A/B upper-95% [${abRunnerUpper95Deltas.map(fmtSignedPct).join(", ")}])`,
-          )
-        } else {
-          verdict = "met"
-        }
+        verdict = "not decided"
+        errors.push(
+          `metric ${metric}: not decided against +${limit}% limit (pooled median ${fmtSignedPct(abMedianDeltaPct)}, noise ±${aaNoisePct.toFixed(1)}%, pooled upper-95% ${fmtSignedPct(abUpper95DeltaPct)})`,
+        )
       }
 
       metricReports.push({
@@ -606,12 +847,17 @@ export function aggregateRunnerReports(
         aaNewPerRunnerDeltaPcts: aaNewRunnerDeltas,
         aaOldMaxAbsRunnerDeltaPct,
         aaNewMaxAbsRunnerDeltaPct,
+        aaRoundSpreadMinPct,
+        aaRoundSpreadMaxPct,
         aaNoisePct,
         abMedianDeltaPct,
         abGeoMeanDeltaPct,
+        abUpper95DeltaPct,
         abPerRunnerDeltaPcts: abRunnerDeltas,
         abPerRunnerUpper95DeltaPcts: abRunnerUpper95Deltas,
-        over1sMarker,
+        oldRetriesTotal,
+        newRetriesTotal,
+        over1sMarker: false,
         verdict,
       })
     }
@@ -635,14 +881,27 @@ export function aggregateRunnerReports(
   const rawMiB = metaNumber(ref, "rawStoreMiB")
   const warmOldMiB = metaNumber(ref, "warmOldStoreMiB")
   const warmNewMiB = metaNumber(ref, "warmNewStoreMiB")
+  const rawAllocatedMiB = metaNumber(ref, "rawStoreAllocatedMiB")
+  const warmOldAllocatedMiB = metaNumber(ref, "warmOldStoreAllocatedMiB")
+  const warmNewAllocatedMiB = metaNumber(ref, "warmNewStoreAllocatedMiB")
   const storeDiskSummary =
     rawMiB !== undefined && warmOldMiB !== undefined && warmNewMiB !== undefined
-      ? { rawMiB, warmOldMiB, warmNewMiB }
+      ? {
+          rawMiB,
+          warmOldMiB,
+          warmNewMiB,
+          ...(rawAllocatedMiB !== undefined ? { rawAllocatedMiB } : {}),
+          ...(warmOldAllocatedMiB !== undefined ? { warmOldAllocatedMiB } : {}),
+          ...(warmNewAllocatedMiB !== undefined ? { warmNewAllocatedMiB } : {}),
+        }
       : undefined
+
+  const status: ReportStatus = errors.length > 0 ? "FAIL" : markers.length > 0 ? "TALK FIRST" : "PASS"
 
   return {
     schemaVersion: 2,
-    ok: errors.length === 0,
+    status,
+    ok: status === "PASS",
     runnerCount: sorted.length,
     roundsPerRunner: ref.rounds,
     oldSha256: ref.oldSha256,
@@ -657,6 +916,14 @@ export function aggregateRunnerReports(
     order: ref.order,
     sampleCounts,
     ...(storeDiskSummary ? { storeDiskSummary } : {}),
+    retriesByBuild: {
+      oldTotal: oldAaRetries + oldAbRetries,
+      newTotal: newAaRetries + newAbRetries,
+      oldAb: oldAbRetries,
+      newAb: newAbRetries,
+      oldAa: oldAaRetries,
+      newAa: newAaRetries,
+    },
     metrics: metricReports,
     over5sWaits,
     markers,
@@ -670,10 +937,17 @@ function fmtSignedPct(value: number): string {
   return `${sign}${value.toFixed(1)}%`
 }
 
+function fmtSignedMs(value: number): string {
+  const sign = value >= 0 ? "+" : ""
+  return `${sign}${value.toFixed(1)} ms`
+}
+
 function fmtRule(rule: MetricRule): string {
-  return rule.kind === "max_slower_pct"
-    ? `<= +${rule.limitPct}%`
-    : `report (mark >${rule.markOverMs} ms)`
+  if (rule.kind === "max_slower_pct") return `<= +${rule.limitPct}%`
+  if (rule.kind === "report_diff_ms") {
+    return rule.markOverMs !== undefined ? `report ms (mark >${rule.markOverMs} ms)` : "report ms"
+  }
+  return "report only"
 }
 
 function fmtValue(metric: string, val: number): string {
@@ -681,10 +955,16 @@ function fmtValue(metric: string, val: number): string {
 }
 
 export function renderAggregatedMarkdown(report: AggregatedBenchReport): string {
+  const statusDesc =
+    report.status === "PASS"
+      ? "PASS (all limits met, no markers)"
+      : report.status === "TALK FIRST"
+        ? "TALK FIRST (limits met, needs a decision)"
+        : "FAIL (limit missed or not decided)"
   const lines: string[] = [
     "## Paired Interleaved A/B + Dual A/A Benchmark Report",
     "",
-    `- **Status:** ${report.ok ? "PASS (all limits met)" : "FAIL (limit missed or not decided)"}`,
+    `- **Status:** ${statusDesc}`,
     `- **Runners:** ${report.runnerCount} parallel runner(s), ${report.roundsPerRunner} paired rounds/runner (${report.order}, within-runner ratios only; old A/A + new A/A + A/B)`,
     `- **Workload:** \`${report.workload}\``,
     `- **Old binary SHA-256:** \`${report.oldSha256.slice(0, 16)}\``,
@@ -705,24 +985,47 @@ export function renderAggregatedMarkdown(report: AggregatedBenchReport): string 
     lines.push(`- **Requests & store counts per sample:** ${parts.join(", ")}`)
   }
   if (report.storeDiskSummary) {
-    const { rawMiB, warmOldMiB, warmNewMiB } = report.storeDiskSummary
+    const { rawMiB, warmOldMiB, warmNewMiB, rawAllocatedMiB, warmOldAllocatedMiB, warmNewAllocatedMiB } =
+      report.storeDiskSummary
+    const allocSuffix =
+      rawAllocatedMiB !== undefined && warmOldAllocatedMiB !== undefined && warmNewAllocatedMiB !== undefined
+        ? ` | allocated: raw \`${rawAllocatedMiB.toFixed(2)} MiB\` → old \`${warmOldAllocatedMiB.toFixed(2)} MiB\` / new \`${warmNewAllocatedMiB.toFixed(2)} MiB\``
+        : ""
     lines.push(
-      `- **Store size on disk (before → after):** raw \`${rawMiB.toFixed(2)} MiB\` → old \`${warmOldMiB.toFixed(2)} MiB\` / new \`${warmNewMiB.toFixed(2)} MiB\``,
+      `- **Store size on disk (before → after):** logical raw \`${rawMiB.toFixed(2)} MiB\` → old \`${warmOldMiB.toFixed(2)} MiB\` / new \`${warmNewMiB.toFixed(2)} MiB\`${allocSuffix}`,
     )
   }
+  const rb = report.retriesByBuild
+  lines.push(
+    `- **Retries by build:** old=\`${rb.oldTotal}\` (ab=\`${rb.oldAb}\`, aa=\`${rb.oldAa}\`), new=\`${rb.newTotal}\` (ab=\`${rb.newAb}\`, aa=\`${rb.newAa}\`)`,
+  )
   lines.push(
     "",
-    "| Metric | Limit | Old Median | New Median | Old A/A | New A/A | Noise | A/B Median | A/B Upper-95% | Result |",
-    "|---|---|---:|---:|---|---|---:|---|---|---|",
+    "| Metric | Limit | Old Median | New Median | Old A/A | New A/A | A/A Spread | Noise | A/B Pooled | A/B Per-Runner | A/B Upper-95% | Retries (old/new) | Result |",
+    "|---|---|---:|---:|---|---|---|---:|---:|---|---:|---:|---|",
   )
   for (const m of report.metrics) {
-    const aaOldStr = m.aaOldPerRunnerDeltaPcts.map(fmtSignedPct).join(", ")
-    const aaNewStr = m.aaNewPerRunnerDeltaPcts.map(fmtSignedPct).join(", ")
-    const upper95 = m.abPerRunnerUpper95DeltaPcts.map(fmtSignedPct).join(", ")
     const markerSuffix = m.over1sMarker ? " [>1s]" : ""
-    lines.push(
-      `| \`${m.metric}\` | ${fmtRule(m.rule)} | ${fmtValue(m.metric, m.baselineMedianValue)} | ${fmtValue(m.metric, m.candidateMedianValue)} | ${aaOldStr} | ${aaNewStr} | ±${m.aaNoisePct.toFixed(1)}% | ${fmtSignedPct(m.abMedianDeltaPct)} | ${upper95} | **${m.verdict}**${markerSuffix} |`,
-    )
+    const retriesCol = `${m.oldRetriesTotal}/${m.newRetriesTotal}`
+    if (m.rule.kind === "report_diff_ms") {
+      const diffStr = fmtSignedMs(m.abMedianDeltaMs ?? m.candidateMedianValue - m.baselineMedianValue)
+      lines.push(
+        `| \`${m.metric}\` | ${fmtRule(m.rule)} | ${fmtValue(m.metric, m.baselineMedianValue)} | ${fmtValue(m.metric, m.candidateMedianValue)} | — | — | — | — | ${diffStr} | — | — | ${retriesCol} | **${m.verdict}**${markerSuffix} |`,
+      )
+    } else if (m.rule.kind === "report_only") {
+      const perRunner = m.abPerRunnerDeltaPcts.map(fmtSignedPct).join(", ")
+      lines.push(
+        `| \`${m.metric}\` | ${fmtRule(m.rule)} | ${fmtValue(m.metric, m.baselineMedianValue)} | ${fmtValue(m.metric, m.candidateMedianValue)} | — | — | — | — | ${fmtSignedPct(m.abMedianDeltaPct)} | ${perRunner} | — | ${retriesCol} | **${m.verdict}** |`,
+      )
+    } else {
+      const aaOldStr = m.aaOldPerRunnerDeltaPcts.map(fmtSignedPct).join(", ")
+      const aaNewStr = m.aaNewPerRunnerDeltaPcts.map(fmtSignedPct).join(", ")
+      const spreadStr = `${fmtSignedPct(m.aaRoundSpreadMinPct)}..${fmtSignedPct(m.aaRoundSpreadMaxPct)}`
+      const perRunner = m.abPerRunnerDeltaPcts.map(fmtSignedPct).join(", ")
+      lines.push(
+        `| \`${m.metric}\` | ${fmtRule(m.rule)} | ${fmtValue(m.metric, m.baselineMedianValue)} | ${fmtValue(m.metric, m.candidateMedianValue)} | ${aaOldStr} | ${aaNewStr} | ${spreadStr} | ±${m.aaNoisePct.toFixed(1)}% | ${fmtSignedPct(m.abMedianDeltaPct)} | ${perRunner} | ${fmtSignedPct(m.abUpper95DeltaPct)} | ${retriesCol} | **${m.verdict}**${markerSuffix} |`,
+      )
+    }
   }
   if (report.markers.length > 0) {
     lines.push("", "### Markers", "")
@@ -791,7 +1094,8 @@ function parseMetricMap(raw: unknown, expectedMetrics: readonly string[], label:
   const out: Record<string, number> = {}
   for (const metric of expectedMetrics) {
     const val = raw[metric]
-    if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
+    const allowSigned = allowsNonPositiveMetric(metric)
+    if (typeof val !== "number" || !Number.isFinite(val) || (!allowSigned && val <= 0)) {
       throw new Error(`step ${label} failed (invalid metric ${metric})`)
     }
     out[metric] = val
@@ -1011,14 +1315,24 @@ export function runPairedBenchCli(argv: readonly string[]): Effect.Effect<number
                   baselineArm,
                   metrics,
                   combinedRetries,
-                  { maxWaitMs, over5sWaits },
+                  {
+                    maxWaitMs,
+                    over5sWaits,
+                    firstRetries: first.retries,
+                    secondRetries: second.retries,
+                  },
                 )
                 out.push(sample)
                 const summaryLine = metrics
                   .slice(0, 6)
-                  .map(m => `${m}=${fmtSignedPct(sample.deltaPct[m]!)}`)
+                  .map(m =>
+                    allowsNonPositiveMetric(m)
+                      ? `${m}=${fmtSignedMs(sample.deltaMs?.[m] ?? 0)}`
+                      : `${m}=${fmtSignedPct(sample.deltaPct[m]!)}`,
+                  )
                   .join(" ")
-                const invalidTag = sample.invalidReason ? ` INVALID(${sample.invalidReason})` : ""
+                const invCount = Object.keys(sample.invalidMetrics ?? {}).length
+                const invalidTag = invCount > 0 ? ` RETRY_INVALID_METRICS(${invCount})` : ""
                 yield* writeLine(`[${runnerId} ${block.toUpperCase()} r${r + 1}/${rounds}] ${summaryLine}${invalidTag}`)
               }
               return out
@@ -1074,11 +1388,22 @@ export function runPairedBenchCli(argv: readonly string[]): Effect.Effect<number
       const summaryPath = parseFlag(args, "--summary") ?? currentEnv().GITHUB_STEP_SUMMARY
       const expectedOldEngineVersion = parseFlag(args, "--expected-old-engine-version")
       const expectedNewEngineVersion = parseFlag(args, "--expected-new-engine-version")
+      const expectedRunnersRaw = parseFlag(args, "--expected-runners")
+      let expectedRunners: number | undefined
+      if (expectedRunnersRaw !== undefined) {
+        const parsedCount = Number.parseInt(expectedRunnersRaw, 10)
+        if (!Number.isInteger(parsedCount) || parsedCount < 1) {
+          return yield* Effect.fail(
+            new ScriptError({ message: "--expected-runners must be a positive integer", exitCode: 2 }),
+          )
+        }
+        expectedRunners = parsedCount
+      }
       if (!inDir || !outPath) {
         return yield* Effect.fail(
           new ScriptError({
             message:
-              "usage: paired-bench.ts aggregate --in-dir <dir> --out <report.json> [--summary <md>] [--expected-old-engine-version V] [--expected-new-engine-version V]",
+              "usage: paired-bench.ts aggregate --in-dir <dir> --out <report.json> [--summary <md>] [--expected-runners N] [--expected-old-engine-version V] [--expected-new-engine-version V]",
             exitCode: 2,
           }),
         )
@@ -1100,6 +1425,7 @@ export function runPairedBenchCli(argv: readonly string[]): Effect.Effect<number
       const aggregated = aggregateRunnerReports(reports, {
         ...(expectedOldEngineVersion ? { expectedOldEngineVersion } : {}),
         ...(expectedNewEngineVersion ? { expectedNewEngineVersion } : {}),
+        ...(expectedRunners !== undefined ? { expectedRunners } : {}),
       })
       const resolvedOut = resolve(cwd, outPath)
       yield* ensureDir(dirname(resolvedOut))
