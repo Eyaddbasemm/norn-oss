@@ -92,7 +92,8 @@ impl<'a> Dated<'a> {
     }
 
     fn meets(&self, other: &Self) -> bool {
-        scopes_overlap(self.scope, other.scope) && self.version.overlaps(&other.version)
+        (scopes_overlap(self.scope, other.scope) || !self.artifact_id.is_empty())
+            && self.version.overlaps(&other.version)
     }
 
     fn period(&self) -> String {
