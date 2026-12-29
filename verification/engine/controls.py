@@ -844,14 +844,14 @@ EVOLUTION_ENGINE_SUITES = {
     "evolution_bounds": (("-p", "norn-kernel", "--lib"), "limits::tests::", "crates/norn-kernel/src/limits.rs"),
 }
 EVOLUTION_CLI_SUITES = {
-    "pack_lock": (("-p", "norn-cli", "--bin", "norn"), "pack_lock::tests::", "crates/norn-cli/src/pack_lock/tests.rs"),
+    "pack_lock": (("-p", "norn-pack-lock", "--lib"), "tests::", "crates/norn-pack-lock/src/tests.rs"),
 }
 SCORING = "crates/norn-cell/src/search/scoring.rs"
 SEGMENTS = "crates/norn-cell/src/search/store.rs"
 CELL_ENGINE_RELEASE = "crates/norn-cell/src/engine_release.rs"
 KERNEL_LIMITS = "crates/norn-kernel/src/limits.rs"
-PACK_LOCK_STORE = "crates/norn-cli/src/pack_lock/store.rs"
-PACK_LOCK_MOD = "crates/norn-cli/src/pack_lock/mod.rs"
+PACK_LOCK_STORE = "crates/norn-pack-lock/src/store.rs"
+PACK_LOCK_MOD = "crates/norn-pack-lock/src/lib.rs"
 ENGINE_RUNTIME = {
     "write-fields-in-sequence": (
         "packed", "packed_swap_reads_the_old_state", "a write read an earlier write of the same step",
@@ -922,14 +922,12 @@ EVOLUTION_ENGINE_RUNTIME = {
 EVOLUTION_CLI_RUNTIME = {
     "pack-lock-skip-format-check": (
         "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
-        "upgraded pack lock format must be refused",
+        "an incoming pack lock with another format must be refused",
         ((PACK_LOCK_STORE,
-          "if expected_format != LOCK_FORMAT {\n"
-          "            return Err(format!(\n"
-          "                \"{LOCK_FILE}: expected format `{expected_format}`, active format is `{LOCK_FORMAT}`\"\n"
-          "            ));\n"
-          "        }",
-          "let _ = expected_format;"),)),
+          "if document.get(\"format\").and_then(Value::as_str) != Some(LOCK_FORMAT) {\n"
+          "        return Err(format!(\"{LOCK_FILE} is not {LOCK_FORMAT}\"));\n"
+          "    }",
+          "let _ = document.get(\"format\");"),)),
     "pack-lock-skip-pack-receipt-digest-check": (
         "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
         "drifted pack entry digest must be refused",
@@ -1202,7 +1200,7 @@ def check_evolution_cli_runtime(work):
             try:
                 (work / path).write_text((ROOT / path).read_text() + snippet)
                 probe = subprocess.run(
-                    ["cargo", "test", "--no-run", "--locked", "-p", "norn-cli", "--bin", "norn",
+                    ["cargo", "test", "--no-run", "--locked", "-p", "norn-pack-lock", "--lib",
                      "--color=never", "--target-dir", str(work / "target")],
                     cwd=work, env=env, text=True, capture_output=True, timeout=1800,
                 )

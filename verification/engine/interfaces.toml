@@ -118,6 +118,7 @@ durable = [
 "crates/norn-match/src" = "execution"
 "crates/norn-mc/src" = "simulation"
 "crates/norn-olap-datafusion/src" = "derived"
+"crates/norn-pack-lock/src" = "source"
 "crates/norn-projections/src" = "derived"
 "crates/norn-ui-checker/src" = "ui"
 "tools/norn-ts/src" = "source"

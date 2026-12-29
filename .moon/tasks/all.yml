@@ -371,6 +371,7 @@ fileGroups:
     - "/crates/norn-match/**/*"
     - "/crates/norn-mc/**/*"
     - "/crates/norn-olap-datafusion/**/*"
+    - "/crates/norn-pack-lock/**/*"
     - "/crates/norn-projections/**/*"
     - "/crates/norn-ui-checker/**/*"
     - "!/crates/norn-api/tests/**/*"
@@ -392,6 +393,7 @@ fileGroups:
     - "!/crates/norn-match/tests/**/*"
     - "!/crates/norn-mc/tests/**/*"
     - "!/crates/norn-olap-datafusion/tests/**/*"
+    - "!/crates/norn-pack-lock/tests/**/*"
     - "!/crates/norn-projections/tests/**/*"
     - "!/crates/norn-ui-checker/tests/**/*"
   crates-native:
@@ -414,6 +416,7 @@ fileGroups:
     - "/crates/norn-match/**/*"
     - "/crates/norn-mc/**/*"
     - "/crates/norn-olap-datafusion/**/*"
+    - "/crates/norn-pack-lock/**/*"
     - "/crates/norn-projections/**/*"
     - "/crates/norn-ui-checker/**/*"
     - "!/crates/norn-api/tests/**/*"
@@ -435,6 +438,7 @@ fileGroups:
     - "!/crates/norn-match/tests/**/*"
     - "!/crates/norn-mc/tests/**/*"
     - "!/crates/norn-olap-datafusion/tests/**/*"
+    - "!/crates/norn-pack-lock/tests/**/*"
     - "!/crates/norn-projections/tests/**/*"
     - "!/crates/norn-ui-checker/tests/**/*"
   crates-rivet:

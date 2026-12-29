@@ -3414,11 +3414,11 @@ dependencies = [
  "norn-authoring",
  "norn-checker-wasm",
  "norn-ir",
+ "norn-pack-lock",
  "norn-testkit",
  "rustix",
  "serde",
  "serde_json",
- "similar",
  "subtle",
  "tempfile",
  "tikv-jemallocator",
@@ -3534,6 +3534,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-normalization",
+]
+
+[[package]]
+name = "norn-pack-lock"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
 ]
 
 [[package]]
