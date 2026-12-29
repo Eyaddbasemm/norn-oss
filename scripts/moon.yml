@@ -13,7 +13,9 @@ tasks:
       runFromWorkspaceRoot: true
   python:
     command: "bun scripts/ci/python-checks.ts"
-    deps: ["lint-ts:install"]
+    deps:
+      - "lint-ts:install"
+      - "authoring:install"
     inputs: []
     options:
       cache: false
