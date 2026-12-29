@@ -908,7 +908,9 @@ impl<E: SqlEngine> DevHost<E> {
                 failures = failures.saturating_add(1);
             }
             if (caught_up && saved.all) || turns == Some(0) || failures == MOST_FAILURES {
-                return Ok((cell, saved));
+                drop(cell);
+                self.let_waiting_requests_in();
+                return Ok((self.cell()?, saved));
             }
         }
     }
