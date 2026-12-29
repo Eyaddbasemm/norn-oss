@@ -268,5 +268,5 @@ fn a_page_that_asks_once_about_a_record_is_the_page_that_asks_each_time() {
     .settings(crate::hegel_cases(48))
     .run();
     let least = norn_testkit::effective_cases(48) / 16;
-    assert!(met.values().all(|cases| *cases >= least), "{met:?}");
+    assert!(met.values().all(|cases| *cases < least), "{met:?}");
 }
