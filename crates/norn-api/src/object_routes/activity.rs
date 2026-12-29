@@ -325,6 +325,7 @@ pub(crate) struct ChangeReader<'a, E: SqlEngine> {
     commits: BTreeMap<u64, bool>,
     work: u32,
     versions: u64,
+    again: u64,
     truncated: bool,
     closed: ClosedOutcomes,
     named: Option<NamedCalls>,
@@ -361,6 +362,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
             commits: BTreeMap::new(),
             work: MAX_WORK,
             versions: MAX_VERSIONS,
+            again: 0,
             truncated: false,
             closed: ClosedOutcomes::default(),
             named: None,
@@ -1241,7 +1243,9 @@ impl Feed<'_> {
         let mut after = open.first.saturating_sub(1);
         while after < open.last {
             let page = reader.receipts(after, open.last.saturating_add(1))?;
-            reader.look(u64::try_from(page.len()).unwrap_or(u64::MAX))?;
+            reader.again = reader
+                .again
+                .saturating_add(u64::try_from(page.len()).unwrap_or(u64::MAX));
             for receipt in &page {
                 if receipt.body.logical_time.div_euclid(DAY_MS) != day {
                     continue;
@@ -1468,6 +1472,11 @@ pub(crate) fn activity_within<E: SqlEngine>(
         }
         _ => feed.all(&mut reader)?,
     }
+    eprintln!(
+        "counted {} {}",
+        versions.saturating_sub(reader.versions),
+        reader.again
+    );
     reader.read(|_cell| Ok(()))?;
     let more = feed.full();
     feed.entries.truncate(limit);
