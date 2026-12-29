@@ -501,6 +501,8 @@ export interface NoOverlapDef<Id extends string = string, D = unknown> {
 
 type KeysHolding<D, V> = D extends ObjectDef<string, infer Props> ? { [K in KeyableFields<Props>]: Unmarked<Props[K]> extends V | null ? K : never }[KeyableFields<Props>] : string
 
+type StatusOf<D> = KeysHolding<D, string> | (D extends ObjectDef<string, PropertySpecs, LinkSpecs, infer State> ? [State] extends [never] ? never : "status" : never)
+
 /** Required fields: `kind`, `id`, `on`, `subject`, `status`, `active`, `from`, `until`, `timezone`, `keepers`, `withoutRecord`. */
 export interface MembershipDef<Id extends string = string, D = unknown> {
   readonly kind: "membership"
@@ -764,7 +766,7 @@ export const Define = {
       readonly id: Id
       readonly on: D
       readonly subject: KeysHolding<D, string>
-      readonly status: KeysHolding<D, string>
+      readonly status: StatusOf<D>
       readonly active: readonly [string, ...string[]]
       readonly from?: KeysHolding<D, CalendarDate>
       readonly until?: KeysHolding<D, CalendarDate>

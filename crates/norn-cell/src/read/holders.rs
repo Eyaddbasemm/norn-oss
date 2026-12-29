@@ -9,7 +9,7 @@ use crate::engine::{SqlEngine, SqlRow, SqlValue, params};
 use crate::error::CellError;
 use crate::model::ColumnRef;
 use crate::store::{CommitBatch, FactWriteRow, MAIN_WORLD};
-use crate::system::VERSIONS;
+use crate::system::{FACT_VALUES, VERSIONS};
 use crate::write::Writer;
 
 const PAGE: usize = 256;
@@ -187,10 +187,16 @@ impl<E: SqlEngine> HostReader<'_, E> {
         }
     }
 
+    pub fn has_had_members(&self) -> Result<bool, CellError> {
+        self.model().membership().map_or(Ok(false), |root| {
+            self.ever_held(MAIN_WORLD, root.object_type.as_str())
+        })
+    }
+
     pub(crate) fn keep_a_keeper(
         &self,
         batch: &CommitBatch,
-        installing: bool,
+        (installing, had_members): (bool, bool),
     ) -> Result<(), CellError> {
         let Some(root) = self
             .model()
@@ -200,14 +206,16 @@ impl<E: SqlEngine> HostReader<'_, E> {
             return Ok(());
         };
         let object_type = root.object_type.as_str();
-        let stored_as = self.root_type(object_type)?;
+        let model = self.model();
         let touched = batch
             .writes
             .iter()
             .map(FactWriteRow::target)
             .chain(batch.facts.iter().map(Writer::<E>::fact_target))
-            .any(|(changed, _key)| self.root_type(changed).is_ok_and(|held| held == stored_as));
-        if !(installing || touched) || !self.ever_held(MAIN_WORLD, object_type)? {
+            .any(|(changed, _key)| {
+                model.is_a(changed, object_type) || model.is_a(object_type, changed)
+            });
+        if !(installing || touched) || !(had_members || self.ever_held(MAIN_WORLD, object_type)?) {
             return Ok(());
         }
         let today = day_in(batch.logical_time, &root.timezone)?;
@@ -260,16 +268,23 @@ impl<E: SqlEngine> HostReader<'_, E> {
 
     pub fn ever_held(&self, world: &str, object_type: &str) -> Result<bool, CellError> {
         self.check_live()?;
-        let root =
-            crate::history_selection::storage_root(object_type, self.model().chain(object_type)?)
-                .ok_or_else(|| CellError::UnknownObjectType(object_type.to_owned()))?;
+        let model = self.model();
+        let root = crate::history_selection::storage_root(object_type, model.chain(object_type)?)
+            .ok_or_else(|| CellError::UnknownObjectType(object_type.to_owned()))?;
+        let others: Vec<&str> = model
+            .object_types()
+            .map(|def| def.name.as_str())
+            .filter(|name| model.is_a(name, root) && !model.is_a(name, object_type))
+            .collect();
         Ok(self
             .conn
             .query_optional(
                 &format!(
-                    "SELECT 1 FROM \"{VERSIONS}\" WHERE \"world\"=?1 AND \"root_type\"=?2 LIMIT 1"
+                    "SELECT 1 WHERE EXISTS (SELECT 1 FROM {} WHERE {}=?1) OR EXISTS (SELECT 1 FROM \"{VERSIONS}\" AS held WHERE held.\"world\"=?1 AND held.\"root_type\"=?2 AND (SELECT count(*) FROM \"{FACT_VALUES}\" AS kept WHERE kept.\"world\"=held.\"world\" AND kept.\"root_type\"=held.\"root_type\" AND kept.\"id\"=held.\"id\" AND kept.\"version\"<=held.\"version\" AND kept.\"object_type\" IN (SELECT value FROM json_each(?3))) < held.\"version\")",
+                    quote_identifier(&model.table(object_type)?.table),
+                    quote_identifier(WORLD_COLUMN),
                 ),
-                params![world, root],
+                params![world, root, serde_json::to_string(&others)?],
                 |row| row.get::<i64>(0),
             )?
             .is_some())

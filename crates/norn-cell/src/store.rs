@@ -1987,6 +1987,9 @@ impl<E: SqlEngine> HostStore<E> {
                     joined_markings.set(true);
                 }
             }
+            let had_members = installation.is_some()
+                && retained.is_none()
+                && HostReader::new(&self.conn, &self.model).has_had_members()?;
             let (version, install_record, synthetic_batch) = if let Some(install) = &installation {
                 let preflight = preflight_definition_install(
                     &self.conn, &self.model, install, actual_version, retained,
@@ -2224,7 +2227,7 @@ impl<E: SqlEngine> HostStore<E> {
                 if !matches!(origin, CommitOrigin::Retained(_)) {
                     writer
                         .counting_reader(commit_model)
-                        .keep_a_keeper(effective_batch, installation.is_some())?;
+                        .keep_a_keeper(effective_batch, (installation.is_some(), had_members))?;
                 }
                 let (first_event_seq, ledger_head, entries) = writer.append_events(self.fork.as_ref())?;
                 if matches!(origin, CommitOrigin::Retained(_)) {

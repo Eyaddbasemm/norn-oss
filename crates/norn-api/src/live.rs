@@ -819,7 +819,7 @@ impl LiveSession {
             }];
         };
         let mut out = if self.rules.as_ref() == Some(&cell.rules()) {
-            Vec::new()
+            turned_away(cell, self.actor.as_ref()).unwrap_or_default()
         } else {
             self.refresh(reads, cell)
         };

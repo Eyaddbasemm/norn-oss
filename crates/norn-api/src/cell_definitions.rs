@@ -412,16 +412,26 @@ fn access_advice<E: SqlEngine>(
                 .to_owned(),
         ));
     }
-    let named: Vec<&str> = losing.iter().take(NAMED).map(String::as_str).collect();
-    let more = match losing.len().saturating_sub(named.len()) {
+    let named: Vec<&str> = losing
+        .callers
+        .iter()
+        .take(NAMED)
+        .map(String::as_str)
+        .collect();
+    let more = match losing.callers.len().saturating_sub(named.len()) {
         0 => String::new(),
         more => format!(" and {more} more"),
+    };
+    let until_the_first = if losing.owners_stay {
+        ", except for callers with the owner role: they get in until the first record of this type is saved"
+    } else {
+        ""
     };
     if !named.is_empty() {
         found.push(warning(
             codes::ACCESS_ENDS,
             format!(
-                "these callers have used this workspace and have no record in force: {}{more}. Their access ends when this is installed. A service account also gets in through the person its key names as responsible, which isn't known here. Callers who only read aren't listed",
+                "these callers have used this workspace and have no record in force: {}{more}. Their access ends when this is installed{until_the_first}. A service account also gets in through the person its key names as responsible, which isn't known here. Callers who only read aren't listed",
                 named.join(", ")
             ),
         ));

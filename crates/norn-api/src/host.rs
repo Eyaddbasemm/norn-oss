@@ -868,7 +868,7 @@ impl<E: SqlEngine> DevHost<E> {
         &self,
         cell: &ActionCell<E>,
         candidate: &Model,
-    ) -> Result<Vec<String>, Refusal> {
+    ) -> Result<door::Losing, Refusal> {
         self.check_declaration(cell, candidate)?;
         self.door.losing_access(self, cell, candidate)
     }

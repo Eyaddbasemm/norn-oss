@@ -956,6 +956,14 @@ impl Model {
                 "retained setting artifacts differ from the installed artifact set".to_owned(),
             ));
         }
+        let declared = MembershipRoot::declared_in(artifacts)
+            .map_err(|(id, error)| CellError::DefinitionReceiptInvalid(format!("{id}: {error}")))?;
+        if self.membership() != declared.as_ref() {
+            return Err(CellError::DefinitionReceiptInvalid(
+                "the retained membership declaration differs from the installed artifact set"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
 

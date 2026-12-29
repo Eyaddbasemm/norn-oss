@@ -28,6 +28,12 @@ pub(crate) struct Admission {
     day: String,
 }
 
+#[derive(Default)]
+pub(crate) struct Losing {
+    pub callers: Vec<String>,
+    pub owners_stay: bool,
+}
+
 #[derive(Clone, Copy)]
 enum Lookup {
     Indexed,
@@ -110,14 +116,16 @@ impl Door {
                 "the installed set has a membership declaration and this one has none; add the installed declaration to the definitions",
             ));
         };
-        if installed == Some(root) {
+        if installed == Some(root) || policy::is_starting() {
             return keeper_stays(&cell.owner().read(), root, &self.today(cell, root)?);
         }
-        if !policy::has_person() {
-            return Ok(());
-        }
-        let Some(caller) = policy::person_to_admit(None) else {
-            return Ok(());
+        let Some(caller) = policy::person_to_admit(None).filter(|_caller| policy::has_person())
+        else {
+            return if installed.is_some() {
+                Err(no_active_access())
+            } else {
+                keeper_stays(&cell.owner().read(), root, &self.today(cell, root)?)
+            };
         };
         if let Some(held) = installed
             && !self.is_let_in(cell, &caller)
@@ -161,38 +169,43 @@ impl Door {
         host: &DevHost<E>,
         cell: &ActionCell<E>,
         candidate: &Model,
-    ) -> Result<Vec<String>, Refusal> {
+    ) -> Result<Losing, Refusal> {
         let installed = cell.owner().model().membership();
         let Some(next) = candidate
             .membership()
             .filter(|next| installed != Some(*next))
         else {
-            return Ok(Vec::new());
+            return Ok(Losing::default());
         };
         let Some(caller) = policy::person_to_admit(None).filter(|c| host.audits(&c.user_id)) else {
-            return Ok(Vec::new());
+            return Ok(Losing::default());
         };
         let reader = cell.owner().read();
         if let Some(held) = installed
             && reads_withheld(host, &reader, held, &caller.user_id)?
         {
-            return Ok(Vec::new());
+            return Ok(Losing::default());
         }
         let let_in = |root: &MembershipRoot| admitted(&reader, root, &self.today(cell, root)?);
         let before = installed.map(let_in).transpose()?;
         let after = let_in(next)?;
         if !reader.model().has_type(norn_kernel::ACTION_CALL_TYPE) {
-            return Ok(Vec::new());
+            return Ok(Losing::default());
         }
+        let owners_stay = !has_records(&reader, next.object_type.as_str())?;
         let mut known = reader
             .texts_held(MAIN_WORLD, norn_kernel::ACTION_CALL_TYPE, "actor")
             .map_err(Refusal::host)?;
         known.retain(|id| {
             !is_reserved_principal(id)
+                && *id != caller.user_id
                 && before.as_ref().is_none_or(|held| held.contains(id))
                 && !after.contains(id)
         });
-        Ok(known)
+        Ok(Losing {
+            callers: known,
+            owners_stay,
+        })
     }
 
     pub(super) fn open_for<E: SqlEngine>(
@@ -275,13 +288,19 @@ fn keeper_stays<E: SqlEngine>(
     day: &str,
 ) -> Result<(), Refusal> {
     let object_type = root.object_type.as_str();
-    if has_records(reader, object_type)?
-        && !reader
-            .any_of_type(MAIN_WORLD, object_type, |record| {
-                root.keeps(&record.values, day)
-            })
-            .map_err(Refusal::host)?
-    {
+    let ever_had_members =
+        reader.has_had_members().map_err(Refusal::host)? || has_records(reader, object_type)?;
+    let has_keeper = || {
+        Ok::<_, Refusal>(
+            reader.model().has_type(object_type)
+                && reader
+                    .any_of_type(MAIN_WORLD, object_type, |record| {
+                        root.keeps(&record.values, day)
+                    })
+                    .map_err(Refusal::host)?,
+        )
+    };
+    if ever_had_members && !has_keeper()? {
         return Err(Refusal::from_cell_error(&CellError::LastKeeper));
     }
     Ok(())

@@ -208,15 +208,18 @@ export const members = Norn.membership(desk, {
 })
 ```
 
-A caller needs one record whose `subject` is their id (`user:ada`), whose `status` is listed in `active`, and whose first and last day include today. Both days count, and an empty day sets no limit. A record with an empty status gives no access. Everyone else gets `authz.no_active_access`. A service account without a record of its own is judged by its responsible person, if its token names one. An account with a record of its own never gets in through someone else's: end the record to keep the account out, or delete it to let the responsible person decide again. `withoutRecord` lists callers that need no record, each by its full id.
+A caller needs one record whose `subject` is their id (`user:ada`), whose `status` is listed in `active`, and whose first and last day include today. Both days count, and an empty day sets no limit. A record with an empty status, or with a day that isn't in the calendar, gives no access. Everyone else gets `authz.no_active_access`. Until the first record of this type is saved, a caller with the `owner` role gets in without one and can change the declaration. Deleting every record later doesn't bring that back. A service account without a record of its own is judged by its responsible person, if its token names one. An account with a record of its own never gets in through someone else's: end the record to keep the account out, or delete it to let the responsible person decide again. `withoutRecord` lists callers that need no record, each by its full id.
 
 - The properties the declaration reads can't carry a marking. Whoever changes it has to be allowed to read every record of the type. If a record keeps a marking from earlier, someone who may reveal it has to make the change.
+- The same goes for every narrower type: its records are records of the declared type too.
+- `status` can be the status of the type's lifecycle.
 - The records can't be evidence that an action reviews.
 - A guest needs a record or an entry in `withoutRecord` as well, under `guest:` and the person id of the grant.
 - One record is enough. If people work in several companies in one cell, limit each company with its own rules as well.
 - A workspace has one declaration. `norn cell plan` names the callers it knows who would lose access, if you may audit the workspace and read every record the installed declaration uses.
 - At least one record of a keeper has to stay in force without a last day. Its `subject` has to be a person's id, which starts with `user:`. A change that would end the last one is refused.
-- Only a keeper can change the declaration. Definitions that leave it out are refused.
+- Only a keeper can change the declaration, or someone let in by an emergency start. Whoever starts the server with other definitions can change it too. Definitions that leave it out are refused.
+- Once a record was saved, a new declaration needs a keeper as well, even if it names another type. A start that would leave none is refused: start with the installed definitions, or first save a record that the new ones name as a keeper.
 - The cell needs a release that reads storage version 19 from then on. An older release refuses the cell and its later backups. Make a backup right before you install the first declaration.
 - If nobody can get in, start the server with `--emergency-access user:ada --emergency-operator NAME --emergency-reason TEXT`. It lets one person in for eight hours and records who, by whom and why.
 

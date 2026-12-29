@@ -37,7 +37,10 @@ use crate::cell_fixture::{demo_query, demo_scope, put_row, writes};
 use crate::query_support::governed::commit_owned;
 
 const MEMBER: &str = "sample.Member";
+const HELPER: &str = "sample.Helper";
+const SCAN: &str = "sample.Scan";
 const ZONE: &str = "Africa/Cairo";
+const REVIEW_SUBJECT: &str = "/payload/extensions/norn.v2~11.0.0/action/review/subjectType";
 const DAY_MS: u64 = 86_400_000;
 const EIGHT_HOURS_MS: u64 = 28_800_000;
 const STATUSES: [Option<&str>; 3] = [Some("active"), Some("suspended"), None];
@@ -294,10 +297,6 @@ fn saved(stored: &Path) -> Result<u64, Failure> {
 fn only_a_record_in_force_opens_the_workspace() -> Result<(), Failure> {
     let directory = tempfile::tempdir()?;
     let stored = directory.path().join("sample.sqlite");
-    let card = || {
-        let values = [("label", "one".into()), ("cost", 5_i64.into())];
-        put_row("sample.Card", "c1", values)
-    };
     let mut rows = vec![card()];
     let callers = callers(&mut rows)?;
     let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
@@ -356,6 +355,7 @@ fn only_a_record_in_force_opens_the_workspace() -> Result<(), Failure> {
 
 fn narrower_members() -> Result<Vec<Value>, Failure> {
     let mut documents = documents()?;
+    documents.retain(|document| document["kind"] != "action");
     for document in &mut documents {
         if document["kind"] == "membership" || document["name"] == "Member" {
             document["scope"] = json!({"orgId": "org_demo"});
@@ -366,6 +366,7 @@ fn narrower_members() -> Result<Vec<Value>, Failure> {
         }
     }
     let rules = rules_of(&mut documents)?;
+    rules.retain(|rule| rule["ruleId"] != "from_scan");
     let mut read = rules
         .iter()
         .find(|rule| rule["resourceType"] == "sample.Card")
@@ -431,6 +432,194 @@ fn an_account_with_a_record_of_its_own_never_follows_its_responsible_person() ->
             (409, json!("membership.installer_without_access"))
         };
         assert_eq!((status, plan["code"].clone()), wanted, "{who} {plan}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Saved {
+    Member,
+    Scan,
+    Deleted,
+}
+
+fn every_order(longest: usize) -> Vec<Vec<Saved>> {
+    let mut last = vec![Vec::new()];
+    let mut all = last.clone();
+    for _ in 0..longest {
+        last = last
+            .iter()
+            .flat_map(|done: &Vec<Saved>| {
+                let next = match done.last() {
+                    None | Some(Saved::Deleted) => [Saved::Member, Saved::Scan],
+                    Some(kind) => [*kind, Saved::Deleted],
+                };
+                next.map(|next| [done.as_slice(), &[next]].concat())
+            })
+            .collect();
+        all.extend(last.iter().cloned());
+    }
+    all
+}
+
+fn as_scan(mut row: FactWriteRow) -> FactWriteRow {
+    if let FactWriteRow::Put {
+        object_type,
+        values,
+        ..
+    } = &mut row
+    {
+        SCAN.clone_into(object_type);
+        let _none = values.insert("graph".to_owned(), "one".into());
+    }
+    row
+}
+
+fn card() -> FactWriteRow {
+    let values = [("label", "one".into()), ("cost", 5_i64.into())];
+    put_row("sample.Card", "c1", values)
+}
+
+fn installed(
+    runtime: &CellRuntime<NativeEngine>,
+    actor: &LocalActor,
+    artifact: &Value,
+) -> Result<Value, Failure> {
+    let (status, plan) = planned(runtime, actor, std::slice::from_ref(artifact));
+    assert_eq!(status, 200, "{plan}");
+    let body = json!({"artifacts": [artifact], "expectedVersion": plan["baseVersion"]});
+    let (status, told) = posted(runtime, actor, "/v1/cell/definitions:apply", &body)?;
+    assert_eq!(status, 200, "{told}");
+    Ok(plan)
+}
+
+#[test]
+fn only_a_record_of_the_declared_type_ends_the_first_setup() -> Result<(), Failure> {
+    let mut undeclared = narrower_members()?;
+    let _declaration = undeclared.pop();
+    let declared = |free: &[&str]| {
+        let mut declared = declaration("1.0.0", &["active"], &["keeper"], free);
+        declared["payload"]["objectType"] = json!(SCAN);
+        declared
+    };
+    let cards = ("GET", "/v1/objects/sample.Card");
+    let owner = person("owner");
+    let clerk = LocalActor::new(owner.user_id.clone(), roles().split_off(2));
+    let shown = (200, Value::Null);
+    let closed = (403, json!("authz.no_active_access"));
+    for order in every_order(4) {
+        let directory = tempfile::tempdir()?;
+        let stored = directory.path().join("sample.sqlite");
+        let mut time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+        filled(
+            &stored,
+            &undeclared,
+            &writes(demo_scope().key(), time, vec![card()]),
+        )?;
+        let mut kind = MEMBER;
+        for saved in &order {
+            let row = Held::ACTIVE.row("m1", "user:reader")?;
+            let row = match saved {
+                Saved::Member => row,
+                Saved::Scan => as_scan(row),
+                Saved::Deleted => FactWriteRow::Delete {
+                    object_type: kind.to_owned(),
+                    key: "m1".to_owned(),
+                },
+            };
+            kind = if *saved == Saved::Scan { SCAN } else { MEMBER };
+            time = time.saturating_add(10);
+            let batch = writes(demo_scope().key(), time, vec![row]);
+            drop(commit_owned(kept(&stored)?, &batch)?);
+        }
+        let had_one = order.contains(&Saved::Scan);
+        let runtime = opened(&stored, &[])?;
+        for (free, code) in [
+            (&[][..], "membership.installer_without_access"),
+            (&["user:owner"][..], "membership.last_keeper"),
+        ] {
+            let (status, plan) = planned(&runtime, &owner, &[declared(free)]);
+            let wanted = if had_one {
+                (409, json!(code))
+            } else {
+                shown.clone()
+            };
+            assert_eq!((status, plan["code"].clone()), wanted, "{order:?} {plan}");
+        }
+        if had_one {
+            continue;
+        }
+        let _plan = installed(&runtime, &owner, &declared(&[]))?;
+        assert_eq!(asked(&runtime, Some(&owner), cards), shown, "{order:?}");
+        assert_eq!(asked(&runtime, Some(&clerk), cards), closed, "{order:?}");
+        let rows = vec![as_scan(keeper("first"))];
+        let batch = writes(demo_scope().key(), time.saturating_add(10_000), rows);
+        drop(commit_owned(kept(&stored)?, &batch)?);
+        let first = person("first");
+        assert_eq!(asked(&runtime, Some(&owner), cards), closed, "{order:?}");
+        assert_eq!(asked(&runtime, Some(&first), cards), shown, "{order:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn no_message_is_answered_after_the_last_day() -> Result<(), Failure> {
+    let directory = tempfile::tempdir()?;
+    let stored = directory.path().join("sample.sqlite");
+    let last_day = Held {
+        until: Some(Day::Today),
+        ..Held::ACTIVE
+    };
+    let rows = vec![card(), keeper("kept"), last_day.row("m1", "user:reader")?];
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+    let batch = writes(demo_scope().key(), time, rows);
+    filled(&stored, &documents()?, &batch)?;
+    let today = Day::Today.text()?;
+    let mut before = time;
+    let mut after = time.saturating_add(DAY_MS);
+    while after.saturating_sub(before) > 1 {
+        let between = before.midpoint(after);
+        if day_in(between, ZONE)? == today {
+            before = between;
+        } else {
+            after = between;
+        }
+    }
+    let runtime = opened(&stored, &[])?;
+    let _now = runtime.advance_clock_to(before);
+    let reads = LiveReads::default();
+    let path = "/v1/objects/sample.Card?orgId=org_demo&environmentId=dev";
+    let subscribe = |id: &str| json!({"type": "subscribe", "id": id, "path": path});
+    let messages = [
+        subscribe("cards"),
+        subscribe("more"),
+        json!({"type": "unsubscribe", "id": "cards"}),
+        json!({"type": "catchUp", "id": "cards"}),
+        json!({"type": "renew", "id": "cards", "token": "next"}),
+        json!({"type": "confirmed"}),
+        json!({"type": "other", "id": "cards"}),
+        json!({"type": "subscribe"}),
+    ];
+    let reader = person("reader");
+    let mut sessions = Vec::new();
+    for message in &messages {
+        for first in [None, Some(subscribe("cards"))] {
+            let mut session = followed(&runtime, &reader)?;
+            if let Some(first) = first {
+                let told = session.receive(&reads, &runtime, &first.to_string());
+                let shown = |sent: &Outgoing| matches!(sent, Outgoing::Message(text) if text.contains("label"));
+                assert!(told.iter().any(shown), "{told:?}");
+            }
+            sessions.push((message, session));
+        }
+    }
+    let _now = runtime.advance_clock_to(after);
+    for (message, mut session) in sessions {
+        let told = session.receive(&reads, &runtime, &message.to_string());
+        assert!(
+            matches!(told.as_slice(), [Outgoing::Close { code: 4401, .. }]),
+            "{message} {told:?}"
+        );
     }
     Ok(())
 }
@@ -1040,18 +1229,199 @@ fn a_declaration_is_judged_alike_however_the_set_is_split() -> Result<(), Failur
             member.into_iter().collect(),
             others.clone(),
         ];
-        let judged = |own: [bool; 3]| {
+        let whole = judged_alike(&parts)?;
+        assert_eq!(whole.is_empty(), fits, "{whole:?}");
+    }
+    Ok(())
+}
+
+fn every_split(parts: &[Vec<Value>; 3]) -> Result<Vec<BTreeSet<Finding>>, Failure> {
+    (0..8_u8)
+        .map(|mask| {
+            let own = [1, 2, 4].map(|part| mask & part != 0);
             let side = |wanted: bool| -> Vec<Value> {
                 let held = parts.iter().zip(own).filter(|(_, own)| *own == wanted);
                 held.flat_map(|(part, _)| part.clone()).collect()
             };
             membership_faults(&side(true), &side(false))
+        })
+        .collect()
+}
+
+fn judged_alike(parts: &[Vec<Value>; 3]) -> Result<BTreeSet<Finding>, Failure> {
+    let mut splits = every_split(parts)?;
+    let whole = splits.pop().ok_or("no split")?;
+    for split in splits {
+        assert_eq!(split, whole);
+    }
+    Ok(whole)
+}
+
+fn in_one_scope(documents: &mut [Value]) {
+    for document in documents {
+        document["scope"] = json!({"orgId": "org_demo", "environmentId": "dev"});
+    }
+}
+
+fn place_of(documents: &[Value], name: &str) -> Result<usize, Failure> {
+    Ok(documents
+        .iter()
+        .position(|document| document["name"] == name)
+        .ok_or("no such definition")?)
+}
+
+fn marked_scans() -> Result<Vec<(Vec<Value>, bool)>, Failure> {
+    const FIRST: &str = "/payload/objectType";
+    const SECOND: &str = "/payload/extensions/norn.v2~11.0.0/object";
+    let documents = narrower_members()?;
+    let (member, scan) = (
+        place_of(&documents, "Member")?,
+        place_of(&documents, "Scan")?,
+    );
+    let shared = place_of(&documents, "Scanned")?;
+    let marks = json!(["sample.first"]);
+    let mut sets = vec![(documents.clone(), true)];
+    let mut change = |at: usize, place: &str, name: &str, value: Value, fits: bool| {
+        let mut set = documents.clone();
+        set[at].pointer_mut(place).ok_or("no such place")?[name] = value;
+        sets.push((set, fits));
+        Ok::<_, Failure>(())
+    };
+    let graph = format!("{FIRST}/properties/0");
+    change(scan, &graph, "markings", marks.clone(), true)?;
+    for (at, place) in [
+        (scan, FIRST),
+        (scan, SECOND),
+        (shared, "/payload/interface"),
+    ] {
+        change(at, place, "markings", marks.clone(), false)?;
+    }
+    let own = documents[scan].pointer(&graph).ok_or("no graph")?;
+    let read = documents[member]["payload"]["objectType"]["properties"]
+        .as_array()
+        .ok_or("no properties")?;
+    for property in read {
+        let mut marked = property.clone();
+        marked["markings"] = marks.clone();
+        change(scan, FIRST, "properties", json!([own, marked]), false)?;
+        let mut kind = if property["type"]["kind"] == "date" {
+            json!({"kind": "date"})
+        } else {
+            json!({"kind": "text", "maxBytes": 64})
         };
-        let whole = judged([true; 3])?;
-        assert_eq!(whole.is_empty(), fits, "{whole:?}");
-        for mask in 0..8_u8 {
-            let own = [1, 2, 4].map(|part| mask & part != 0);
-            assert_eq!(judged(own)?, whole, "{own:?}");
+        if property["constraints"]["nullable"] == json!(true) {
+            kind = json!({"kind": "option", "inner": kind});
+        }
+        let name = property["id"].as_str().ok_or("no id")?;
+        let place = format!("{SECOND}/properties");
+        let marked = json!({"type": kind, "markings": marks});
+        change(scan, &place, name, marked, false)?;
+    }
+    Ok(sets)
+}
+
+#[test]
+fn a_declaration_reads_no_field_that_a_narrower_type_marks() -> Result<(), Failure> {
+    for (documents, fits) in marked_scans()? {
+        for together in [false, true] {
+            let mut others = documents.clone();
+            if together {
+                in_one_scope(&mut others);
+            }
+            let declared = others.pop().ok_or("no declaration")?;
+            let member = others.remove(place_of(&others, "Member")?);
+            let whole = judged_alike(&[vec![declared], vec![member], others])?;
+            assert_eq!(whole.is_empty(), fits, "{together} {whole:?}");
+            for (code, _message, place) in &whole {
+                assert_eq!(code, "membership.admission.property_kind");
+                assert_eq!(place.as_deref(), Some("/payload/objectType"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reviewed_evidence_is_no_narrower_record_of_the_declared_type() -> Result<(), Failure> {
+    let reviewing = documents()?;
+    let reviewing = &reviewing[place_of(&reviewing, "from_scan")?];
+    for narrower in [false, true] {
+        for together in [false, true] {
+            for subject in [SCAN, "sample.Scanned"] {
+                let mut action = reviewing.clone();
+                *action
+                    .pointer_mut(REVIEW_SUBJECT)
+                    .ok_or("no reviewed type")? = json!(subject);
+                let mut others = narrower_members()?;
+                if together {
+                    in_one_scope(&mut others);
+                }
+                let declared = others.pop().ok_or("no declaration")?;
+                if !narrower {
+                    let scan = place_of(&others, "Scan")?;
+                    for form in ["objectType", "extensions/norn.v2~11.0.0/object"] {
+                        let _parent = others[scan]
+                            .pointer_mut(&format!("/payload/{form}"))
+                            .and_then(Value::as_object_mut)
+                            .ok_or("no such form")?
+                            .remove("extends");
+                    }
+                }
+                for found in every_split(&[vec![declared], vec![action], others])? {
+                    let refused = found
+                        .iter()
+                        .any(|(code, ..)| code == "membership.validation.invalid_declaration");
+                    assert_eq!(refused, narrower, "{together} {subject} {found:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_declared_value_is_one_line_without_space_around_it() -> Result<(), Failure> {
+    const LISTS: [&str; 3] = [
+        "/payload/active",
+        "/payload/keepers/anyOf",
+        "/payload/withoutRecord",
+    ];
+    let mut others = documents()?;
+    let _declaration = others.pop();
+    let blank = |at: char| {
+        matches!(
+            u32::from(at),
+            0x09..=0x0d | 0x20 | 0xa0 | 0x1680 | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f
+                | 0x205f | 0x3000 | 0xfeff
+        )
+    };
+    let control = |at: char| matches!(u32::from(at), 0..=0x1f | 0x7f..=0x9f);
+    let characters = ('\0'..='\u{ff}')
+        .chain('\u{2000}'..='\u{206f}')
+        .chain(['\u{1680}', '\u{180e}', '\u{3000}', '\u{feff}', '\u{4e2d}']);
+    for at in characters {
+        let forms = [
+            (format!("{at}ab"), control(at) || blank(at)),
+            (format!("a{at}b"), control(at)),
+            (format!("ab{at}"), control(at) || blank(at)),
+        ];
+        for turn in 0..3 {
+            let mut turned = forms.iter().cycle().skip(turn);
+            let mut next = || turned.next().ok_or("no form");
+            let (active, keepers, free) = (next()?, next()?, next()?);
+            let declared = declaration("1.0.0", &[&active.0], &[&keepers.0], &[&free.0]);
+            let found: BTreeSet<String> = membership_faults(&[declared], &others)?
+                .into_iter()
+                .filter(|(code, ..)| code == "membership.validation.invalid_declaration")
+                .filter_map(|(_code, _message, place)| place)
+                .collect();
+            let wanted: BTreeSet<String> = LISTS
+                .into_iter()
+                .zip([active, keepers, free])
+                .filter(|(_list, form)| form.1)
+                .map(|(list, _form)| list.to_owned())
+                .collect();
+            assert_eq!(found, wanted, "{:x} {turn}", u32::from(at));
         }
     }
     Ok(())
@@ -1061,10 +1431,14 @@ fn a_declaration_is_judged_alike_however_the_set_is_split() -> Result<(), Failur
 fn reviewed_evidence_never_says_who_has_access() -> Result<(), Failure> {
     let mut documents = documents()?;
     let _declaration = documents.pop();
-    let review = "/payload/extensions/norn.v2~11.0.0/action/review/subjectType";
     let reviewed: BTreeSet<String> = documents
         .iter()
-        .filter_map(|document| document.pointer(review)?.as_str().map(str::to_owned))
+        .filter_map(|document| {
+            document
+                .pointer(REVIEW_SUBJECT)?
+                .as_str()
+                .map(str::to_owned)
+        })
         .collect();
     let directory = tempfile::tempdir()?;
     let runtime = opened(&directory.path().join("sample.sqlite"), &documents)?;
@@ -1203,6 +1577,9 @@ fn an_emergency_start_lets_one_person_in_until_it_ends(tc: hegel::TestCase) {
 
 const FIRST_DAY: u64 = 10;
 const NAMES: [&str; 3] = ["ada", "ben", "cleo"];
+const KINDS: [(&str, &str); 2] = [(MEMBER, "change_member"), (HELPER, "change_helper")];
+
+type Records = [Option<Member>; 3];
 
 #[derive(Debug, Clone, Copy)]
 struct Member {
@@ -1214,6 +1591,7 @@ struct Member {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rules {
+    helpers: bool,
     suspended_count: bool,
     clerks_keep: bool,
     free: Option<usize>,
@@ -1233,20 +1611,18 @@ impl Rules {
             .map(|free| format!("user:{}", NAMES[free]))
             .into_iter()
             .collect();
-        declaration(
+        let mut declared = declaration(
             version,
             &named("active", "suspended", self.suspended_count),
             &named("keeper", "clerk", self.clerks_keep),
             &free.iter().map(String::as_str).collect::<Vec<_>>(),
-        )
+        );
+        declared["payload"]["objectType"] = json!(KINDS[usize::from(self.helpers)].0);
+        declared
     }
 
     fn in_force(self, member: Member, today: u64) -> bool {
         (member.active || self.suspended_count) && member.covers(today)
-    }
-
-    fn admits(self, members: &[Member; 3], who: usize, today: u64) -> bool {
-        self.free == Some(who) || self.in_force(members[who], today)
     }
 
     fn keeps(self, member: Member, today: u64) -> bool {
@@ -1254,27 +1630,54 @@ impl Rules {
             && member.until.is_none()
             && self.in_force(member, today)
     }
+}
 
-    fn change(
-        self,
-        next: Self,
-        by: usize,
-        members: &[Member; 3],
-        today: u64,
-    ) -> Result<(), (u16, Value)> {
+#[derive(Debug, Clone, Copy)]
+struct Workspace {
+    rules: Rules,
+    records: [Records; 2],
+    let_in: Option<(usize, u64)>,
+    today: u64,
+}
+
+impl Workspace {
+    fn declared(&self) -> Records {
+        self.records[usize::from(self.rules.helpers)]
+    }
+
+    fn has(&self, who: usize) -> bool {
+        let own = self.declared()[who];
+        self.rules.free == Some(who)
+            || own.is_some_and(|member| self.rules.in_force(member, self.today))
+    }
+
+    fn opens_to(&self, who: usize) -> bool {
+        self.let_in == Some((who, self.today))
+            || self.has(who)
+            || self.declared().iter().all(Option::is_none)
+    }
+
+    fn keeper(&self, who: usize) -> bool {
+        self.declared()[who].is_some_and(|member| self.rules.keeps(member, self.today))
+    }
+
+    fn change(&self, rules: Rules, by: usize) -> Result<Self, (u16, Value)> {
         let refused = |status: u16, code: &str| Err((status, json!(code)));
-        if !self.admits(members, by, today) {
+        let next = Self { rules, ..*self };
+        let let_in = self.let_in == Some((by, self.today));
+        let first = next.declared().iter().all(Option::is_none);
+        if !self.opens_to(by) {
             refused(403, "authz.no_active_access")
-        } else if self == next {
-            Ok(())
-        } else if !self.keeps(members[by], today) {
+        } else if rules == self.rules {
+            Ok(next)
+        } else if !let_in && !self.keeper(by) {
             refused(403, "membership.keeper_required")
-        } else if !next.admits(members, by, today) {
+        } else if !first && !next.has(by) {
             refused(409, "membership.installer_without_access")
-        } else if !members.iter().any(|member| next.keeps(*member, today)) {
+        } else if !(0..NAMES.len()).any(|who| next.keeper(who)) {
             refused(409, "membership.last_keeper")
         } else {
-            Ok(())
+            Ok(next)
         }
     }
 }
@@ -1296,14 +1699,64 @@ impl Member {
             "starts": day(self.from)?, "ends": day(self.until)?
         }))
     }
+
+    fn row(self, object_type: &str, name: &str) -> Result<FactWriteRow, Failure> {
+        let person = format!("user:{name}");
+        let mut values: BTreeMap<String, RuntimeValue> =
+            BTreeMap::from([("person".to_owned(), person.as_str().into())]);
+        for (field, value) in self.values()?.as_object().ok_or("no fields")? {
+            if let Some(text) = value.as_str() {
+                values.insert(field.clone(), text.into());
+            }
+        }
+        Ok(FactWriteRow::Put {
+            object_type: object_type.to_owned(),
+            key: name.to_owned(),
+            values,
+        })
+    }
+}
+
+fn with_helpers() -> Result<Vec<Value>, Failure> {
+    let renamed = |held: &Value| -> Result<Value, Failure> {
+        let text = held.to_string().replace("Member", "Helper");
+        Ok(serde_json::from_str(
+            &text.replace("change_member", "change_helper"),
+        )?)
+    };
+    let mut documents: Vec<Value> = serde_json::from_str(include_str!("fixtures/members.json"))?;
+    let of_members = |held: &&Value| held["name"] == "Member" || held["name"] == "change_member";
+    let helpers = documents.iter().filter(of_members).map(renamed);
+    let helpers = helpers.collect::<Result<Vec<_>, _>>()?;
+    documents.extend(helpers);
+    let rules = rules_of(&mut documents)?;
+    let on_members = |rule: &&Value| rule["resourceType"] == MEMBER;
+    let on_helpers = rules.iter().filter(on_members).map(renamed);
+    let on_helpers = on_helpers.collect::<Result<Vec<_>, _>>()?;
+    rules.extend(on_helpers);
+    rules.push(audit_rule());
+    Ok(documents)
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Step {
     NextDay,
-    Relabel { by: usize },
-    Change { by: usize, of: usize, to: Member },
-    Declare { by: usize, next: Rules },
+    Relabel {
+        by: usize,
+    },
+    Change {
+        by: usize,
+        helper: bool,
+        of: usize,
+        to: Member,
+    },
+    Declare {
+        by: usize,
+        next: Rules,
+    },
+    Emergency {
+        who: usize,
+    },
 }
 
 fn posted(
@@ -1383,47 +1836,47 @@ fn declared(
     })
 }
 
-fn check_steps(steps: &[Step]) -> Result<(), Failure> {
+fn check_steps(helpers: Records, steps: &[Step]) -> Result<usize, Failure> {
     let directory = tempfile::tempdir()?;
     let stored = directory.path().join("sample.sqlite");
-    let mut documents: Vec<Value> = serde_json::from_str(include_str!("fixtures/members.json"))?;
-    let mut rules = Rules {
-        suspended_count: false,
-        clerks_keep: false,
-        free: None,
+    let mut documents = with_helpers()?;
+    let members = [true, false, false].map(|keeper| {
+        Some(Member {
+            keeper,
+            active: true,
+            from: None,
+            until: None,
+        })
+    });
+    let mut now = Workspace {
+        rules: Rules {
+            helpers: false,
+            suspended_count: false,
+            clerks_keep: false,
+            free: None,
+        },
+        records: [members, helpers],
+        let_in: None,
+        today: FIRST_DAY,
     };
-    rules_of(&mut documents)?.push(audit_rule());
-    documents.push(rules.declared("1.0.0"));
+    documents.push(now.rules.declared("1.0.0"));
     let mut rows = vec![put_row(
         "sample.Card",
         "c1",
         [("label", "label-start".into())],
     )];
-    let mut members = [true, false, false].map(|keeper| Member {
-        keeper,
-        active: true,
-        from: None,
-        until: None,
-    });
-    for (name, member) in NAMES.iter().zip(members) {
-        rows.push(put_row(
-            MEMBER,
-            name,
-            [
-                ("person", format!("user:{name}").as_str().into()),
-                (
-                    "role",
-                    if member.keeper { "keeper" } else { "clerk" }.into(),
-                ),
-                ("status", "active".into()),
-            ],
-        ));
+    for ((object_type, _action), records) in KINDS.iter().zip(now.records) {
+        for (name, member) in NAMES.iter().zip(records) {
+            if let Some(member) = member {
+                rows.push(member.row(object_type, name)?);
+            }
+        }
     }
     let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
     filled(&stored, &documents, &writes(demo_scope().key(), time, rows))?;
     let runtime = opened(&stored, &[])?;
     let reads = LiveReads::default();
-    let mut today = FIRST_DAY;
+    let mut moves = 0_usize;
     let mut known = BTreeSet::new();
     let mut screens = NAMES.map(|_name| None::<LiveSession>);
     let mut idle = NAMES.map(|_name| None::<LiveSession>);
@@ -1435,10 +1888,9 @@ fn check_steps(steps: &[Step]) -> Result<(), Failure> {
         let key = format!("step-{at}");
         let closed = (403, json!("authz.no_active_access"));
         match step.copied() {
-            None => {}
             Some(Step::NextDay) => {
-                today = today.saturating_add(1);
-                let days = DAY_MS.saturating_mul(today.saturating_sub(FIRST_DAY));
+                now.today = now.today.saturating_add(1);
+                let days = DAY_MS.saturating_mul(now.today.saturating_sub(FIRST_DAY));
                 let _now = runtime.advance_clock_to(DEFAULT_LOCAL_CLOCK_MS.saturating_add(days));
             }
             Some(Step::Relabel { by }) => {
@@ -1446,34 +1898,36 @@ fn check_steps(steps: &[Step]) -> Result<(), Failure> {
                 let body = json!({
                     "ids": {"card": "c1"}, "input": {"label": text}, "idempotencyKey": key
                 });
-                let open = rules.admits(&members, by, today);
+                let open = now.opens_to(by);
                 let wanted = if open { (200, Value::Null) } else { closed };
                 assert_eq!(acted(&runtime, by, "relabel", &body)?, wanted, "{at}");
                 label = open.then_some(text);
                 known.extend(open.then_some(by));
             }
-            Some(Step::Change { by, of, to }) => {
+            Some(Step::Change { by, helper, of, to })
+                if now.records[usize::from(helper)][of].is_some() =>
+            {
                 let body = json!({
                     "ids": {"member": NAMES[of]}, "input": to.values()?, "idempotencyKey": key
                 });
-                let mut next = members;
-                next[of] = to;
-                let wanted = if !rules.admits(&members, by, today) {
+                let mut next = now;
+                next.records[usize::from(helper)][of] = Some(to);
+                let wanted = if !now.opens_to(by) {
                     closed
-                } else if next.iter().any(|member| rules.keeps(*member, today)) {
-                    members = next;
+                } else if (0..NAMES.len()).any(|who| next.keeper(who)) {
+                    now = next;
                     known.insert(by);
                     (200, Value::Null)
                 } else {
                     (409, json!("membership.last_keeper"))
                 };
-                assert_eq!(acted(&runtime, by, "change_member", &body)?, wanted, "{at}");
+                let action = KINDS[usize::from(helper)].1;
+                assert_eq!(acted(&runtime, by, action, &body)?, wanted, "{at}");
             }
             Some(Step::Declare { by, next }) => {
-                let wanted = rules.change(next, by, &members, today).map(|()| {
-                    let ends = |who: &usize| {
-                        rules.admits(&members, *who, today) && !next.admits(&members, *who, today)
-                    };
+                let changed = now.change(next, by);
+                let wanted = changed.clone().map(|next| {
+                    let ends = |who: &usize| now.has(*who) && !next.has(*who);
                     known
                         .iter()
                         .copied()
@@ -1483,16 +1937,25 @@ fn check_steps(steps: &[Step]) -> Result<(), Failure> {
                 });
                 let told = declared(&runtime, by, &next.declared(&format!("1.0.{at}")))?;
                 assert_eq!(told, wanted, "{at}");
-                if told.is_ok() {
-                    rules = next;
+                if let Ok(next) = changed {
+                    let moved = next.rules.helpers != now.rules.helpers;
+                    moves = moves.saturating_add(usize::from(moved));
+                    now = next;
                 }
             }
+            Some(Step::Emergency { who }) => {
+                let person = format!("user:{}", NAMES[who]);
+                let entry = runtime.open_in_emergency(&person, "operator", "locked out");
+                assert_eq!(entry.is_ok(), now.let_in.is_none(), "{at}");
+                now.let_in = now.let_in.or(Some((who, now.today)));
+            }
+            None | Some(Step::Change { .. }) => {}
         }
         reads.committed(&runtime, None);
         for (((who, name), screen), idle) in
             NAMES.iter().enumerate().zip(&mut screens).zip(&mut idle)
         {
-            let (actor, open) = (person(name), rules.admits(&members, who, today));
+            let (actor, open) = (person(name), now.opens_to(who));
             let who = format!("{name} at step {at}");
             let admission = runtime.admission(Some(&actor.clone().attested()));
             assert_eq!(admission.is_ok(), open, "{who}");
@@ -1537,51 +2000,252 @@ fn check_steps(steps: &[Step]) -> Result<(), Failure> {
             }
         }
     }
+    Ok(moves)
+}
+
+#[test]
+fn a_declaration_names_another_type_only_while_a_keeper_stays() -> Result<(), Failure> {
+    let rules = |helpers: bool| Rules {
+        helpers,
+        suspended_count: false,
+        clerks_keep: false,
+        free: None,
+    };
+    let keeper = Member {
+        keeper: true,
+        active: true,
+        from: None,
+        until: None,
+    };
+    let ending = Member {
+        until: Some(FIRST_DAY),
+        ..keeper
+    };
+    let clerk = Member {
+        keeper: false,
+        ..keeper
+    };
+    for (helpers, moves) in [
+        ([None, None, None], 0),
+        ([Some(ending), Some(clerk), None], 0),
+        ([Some(keeper), Some(clerk), None], 4),
+    ] {
+        let to = |by: usize, helpers: bool| Step::Declare {
+            by,
+            next: rules(helpers),
+        };
+        let steps = [
+            to(0, true),
+            to(0, false),
+            to(2, true),
+            Step::Emergency { who: 1 },
+            to(1, true),
+            to(1, false),
+            Step::NextDay,
+            to(1, true),
+        ];
+        assert_eq!(check_steps(helpers, &steps)?, moves, "{helpers:?}");
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    Start,
+    Keeper,
+    Clerk,
+}
+
+#[test]
+fn a_declaration_is_replaced_by_a_keeper_or_by_the_start_and_keeps_a_keeper() -> Result<(), Failure>
+{
+    let directory = tempfile::tempdir()?;
+    let undeclared = with_helpers()?;
+    let first = declaration("1.0.0", &["active"], &["keeper"], &[]);
+    let rows = vec![
+        put_row("sample.Card", "c1", [("label", "one".into())]),
+        keeper("kept"),
+        Held::ACTIVE.row("m1", "user:clerk")?,
+    ];
+    let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+    let batch = writes(demo_scope().key(), time, rows);
+    let cards = ("GET", "/v1/objects/sample.Card");
+    for declared in [false, true] {
+        let mut documents = undeclared.clone();
+        documents.extend(declared.then(|| first.clone()));
+        let full = directory.path().join(format!("{declared}.sqlite"));
+        filled(&full, &documents, &batch)?;
+        for (at, (object_type, role)) in
+            [(MEMBER, "keeper"), (MEMBER, "somebody"), (HELPER, "keeper")]
+                .into_iter()
+                .enumerate()
+        {
+            let mut next = declaration("1.0.1", &["active", "leave"], &[role], &[]);
+            next["payload"]["objectType"] = json!(object_type);
+            let stays = role == "keeper" && (object_type == MEMBER || !declared);
+            for by in [By::Start, By::Keeper, By::Clerk] {
+                let which = format!("{declared} {object_type} {role} {by:?}");
+                let stored = directory
+                    .path()
+                    .join(format!("{declared}-{at}-{by:?}.sqlite"));
+                CellRuntime::backup_file(&full, &stored).map_err(|refusal| refusal.message)?;
+                let before = saved(&stored)?;
+                let wanted = if by == By::Clerk && declared {
+                    Some("membership.keeper_required")
+                } else {
+                    (!stays).then_some("membership.last_keeper")
+                };
+                if by == By::Start {
+                    let mut documents = undeclared.clone();
+                    documents.push(next.clone());
+                    let told = opened(&stored, &documents).map(drop);
+                    let told = told.err().map(|error| error.to_string());
+                    assert_eq!(told.is_some(), wanted.is_some(), "{which} {told:?}");
+                    for part in wanted.into_iter().flat_map(|code| {
+                        [
+                            code,
+                            "start with their source",
+                            "first save a record that they name as a keeper",
+                        ]
+                    }) {
+                        assert!(
+                            told.as_deref().is_some_and(|told| told.contains(part)),
+                            "{told:?}"
+                        );
+                    }
+                } else {
+                    let name = if by == By::Keeper { "kept" } else { "clerk" };
+                    let runtime = opened(&stored, &[])?;
+                    if wanted.is_none() {
+                        let _plan = installed(&runtime, &person(name), &next)?;
+                    } else {
+                        let (_status, plan) =
+                            planned(&runtime, &person(name), std::slice::from_ref(&next));
+                        assert_eq!(plan["code"].as_str(), wanted, "{which} {plan}");
+                    }
+                }
+                assert_eq!(saved(&stored)? == before, wanted.is_some(), "{which}");
+                let runtime = opened(&stored, &[])?;
+                let told = asked(&runtime, Some(&person("kept")), cards);
+                assert_eq!(told, (200, Value::Null), "{which}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plan_names_the_people_who_lose_access_and_says_when_owners_do() -> Result<(), Failure> {
+    let declared = declaration("1.0.0", &["active"], &["keeper"], &[]);
+    let cards = ("GET", "/v1/objects/sample.Card");
+    for mask in [0_u8, 1, 3, 5, 7] {
+        let directory = tempfile::tempdir()?;
+        let stored = directory.path().join("sample.sqlite");
+        let with_record: Vec<bool> = [1, 2, 4].map(|bit| mask & bit != 0).into();
+        let mut rows = vec![put_row("sample.Card", "c1", [("label", "one".into())])];
+        for (name, has) in NAMES.iter().zip(&with_record) {
+            rows.extend(has.then(|| keeper(name)));
+        }
+        let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
+        let batch = writes(demo_scope().key(), time, rows);
+        filled(&stored, &with_helpers()?, &batch)?;
+        let runtime = opened(&stored, &[])?;
+        for (by, name) in NAMES.iter().enumerate() {
+            let body = json!({
+                "ids": {"card": "c1"}, "input": {"label": name}, "idempotencyKey": name
+            });
+            let done = acted(&runtime, by, "relabel", &body)?;
+            assert_eq!(done, (200, Value::Null), "{mask}");
+        }
+        let plan = installed(&runtime, &person(NAMES[0]), &declared)?;
+        let ending: Vec<&str> = plan["diagnostics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|found| found["code"] == "defs.access_ends")
+            .filter_map(|found| found["message"].as_str())
+            .collect();
+        assert_eq!(ending.is_empty(), mask == 7, "{mask} {ending:?}");
+        for told in &ending {
+            let stay = told.contains("except for callers with the owner role");
+            assert_eq!(stay, mask == 0, "{told}");
+        }
+        let gets_in = |name: &str, owner: bool| {
+            let roles = if owner { roles() } else { roles().split_off(2) };
+            let caller = LocalActor::new(format!("user:{name}"), roles);
+            asked(&runtime, Some(&caller), cards).0 == 200
+        };
+        for (at, (name, has)) in NAMES.iter().zip(&with_record).enumerate() {
+            let named = ending
+                .iter()
+                .any(|told| told.contains(&format!("user:{name}")));
+            assert_eq!(named, !has && at != 0, "{mask} {name} {ending:?}");
+            assert_eq!(gets_in(name, false), *has, "{mask} {name}");
+            assert_eq!(gets_in(name, true), *has || mask == 0, "{mask} {name}");
+        }
+        if mask == 0 {
+            let rows = vec![keeper(NAMES[0])];
+            let batch = writes(demo_scope().key(), time.saturating_add(10_000), rows);
+            drop(commit_owned(kept(&stored)?, &batch)?);
+            for (at, name) in NAMES.iter().enumerate() {
+                assert_eq!(gets_in(name, true), at == 0, "{name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn some_member(tc: &hegel::TestCase) -> Member {
+    let day = || {
+        let at = tc.draw(crate::ints(
+            FIRST_DAY.saturating_sub(2),
+            FIRST_DAY.saturating_add(4),
+        ));
+        tc.draw(gs::booleans()).then_some(at)
+    };
+    let (from, until) = (day(), day());
+    Member {
+        keeper: tc.draw(gs::booleans()),
+        active: tc.draw(gs::booleans()),
+        from,
+        until,
+    }
 }
 
 #[hegel::test(crate::hegel_cases(80))]
 fn access_follows_the_records_while_people_are_connected(tc: hegel::TestCase) {
+    let helpers = NAMES.map(|_name| tc.draw(gs::booleans()).then(|| some_member(&tc)));
     let count = tc.draw(crate::ints(1_usize, 12));
     let mut steps = Vec::with_capacity(count);
     for _ in 0..count {
         let who = || crate::ints(0_usize, NAMES.len().saturating_sub(1));
-        steps.push(match tc.draw(crate::ints(0_u8, 7)) {
+        steps.push(match tc.draw(crate::ints(0_u8, 9)) {
             0 => Step::NextDay,
             1 => Step::Relabel { by: tc.draw(who()) },
-            2 | 3 => Step::Declare {
+            2 => Step::Emergency {
+                who: tc.draw(who()),
+            },
+            3..=5 => Step::Declare {
                 by: tc.draw(who()),
                 next: Rules {
+                    helpers: tc.draw(gs::booleans()),
                     suspended_count: tc.draw(gs::booleans()),
                     clerks_keep: tc.draw(gs::booleans()),
                     free: tc.draw(gs::booleans()).then(|| tc.draw(who())),
                 },
             },
-            _ => {
-                let day = || {
-                    let at = tc.draw(crate::ints(
-                        FIRST_DAY.saturating_sub(2),
-                        FIRST_DAY.saturating_add(4),
-                    ));
-                    tc.draw(gs::booleans()).then_some(at)
-                };
-                let (from, until) = (day(), day());
-                Step::Change {
-                    by: tc.draw(who()),
-                    of: tc.draw(who()),
-                    to: Member {
-                        keeper: tc.draw(gs::booleans()),
-                        active: tc.draw(gs::booleans()),
-                        from,
-                        until,
-                    },
-                }
-            }
+            _ => Step::Change {
+                by: tc.draw(who()),
+                helper: tc.draw(gs::booleans()),
+                of: tc.draw(who()),
+                to: some_member(&tc),
+            },
         });
     }
+    let told = check_steps(helpers, &steps).map(|_moves| ());
     assert_eq!(
-        check_steps(&steps).map_err(|error| error.to_string()),
+        told.map_err(|error| error.to_string()),
         Ok(()),
-        "{steps:?}"
+        "{helpers:?} {steps:?}"
     );
 }

@@ -9,6 +9,8 @@ mod quantity_support;
 mod cell_identity;
 #[path = "../tests/companion.rs"]
 mod companion;
+#[path = "../tests/declared_members.rs"]
+mod declared_members;
 #[path = "../tests/exact_values.rs"]
 mod exact_values;
 #[path = "../tests/kept_counts.rs"]

@@ -5,7 +5,8 @@ use norn_ir::{
 };
 
 use crate::Diagnostic;
-use crate::entity_instance::{EffectiveKind, EffectiveObjectType};
+use crate::carried_markings::{CarriedMarkings, MarkingContracts};
+use crate::entity_instance::{EffectiveKind, EffectiveObjectType, EffectiveProperty};
 use crate::entity_scopes::ScopedViews;
 
 #[derive(Clone, Copy)]
@@ -36,11 +37,18 @@ impl Holds {
     }
 }
 
+fn is_blank(at: char) -> bool {
+    at.is_whitespace() || at == '\u{feff}'
+}
+
 fn distinct(values: &[String]) -> bool {
     let mut seen = BTreeSet::new();
-    values
-        .iter()
-        .all(|value| !value.is_empty() && value.trim() == value && seen.insert(value))
+    values.iter().all(|value| {
+        !value.is_empty()
+            && value.trim_matches(is_blank) == value
+            && !value.chars().any(char::is_control)
+            && seen.insert(value)
+    })
 }
 
 fn declaration_faults(root: &MembershipRoot) -> Vec<(&'static str, &'static str)> {
@@ -52,13 +60,16 @@ fn declaration_faults(root: &MembershipRoot) -> Vec<(&'static str, &'static str)
         if values.is_empty() {
             faults.push((pointer, "the list is empty, so nobody could have access"));
         } else if !distinct(values) {
-            faults.push((pointer, "a value is blank, padded or repeated"));
+            faults.push((
+                pointer,
+                "a value is blank, padded or repeated, or has a control character",
+            ));
         }
     }
     if !distinct(&root.without_record) {
         faults.push((
             "/payload/withoutRecord",
-            "a caller is blank, padded or repeated",
+            "a caller is blank, padded or repeated, or has a control character",
         ));
     }
     if norn_core::temporal::validate_timezone(&root.timezone).is_err() {
@@ -70,10 +81,17 @@ fn declaration_faults(root: &MembershipRoot) -> Vec<(&'static str, &'static str)
     faults
 }
 
+fn unusable(property: &EffectiveProperty, carried: &CarriedMarkings) -> bool {
+    property.is_computed()
+        || !property.markings.is_empty()
+        || !carried.whole.is_empty()
+        || carried.property(property.id.as_str()).next().is_some()
+}
+
 fn property_faults(
     artifact: &ArtifactEnvelope,
     root: &MembershipRoot,
-    held: &EffectiveObjectType,
+    (held, carried): (&EffectiveObjectType, &CarriedMarkings),
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let mut check = |id: &PropertyId, holds: Holds, values: &[String], pointer: &str| {
@@ -90,8 +108,7 @@ fn property_faults(
             ));
             return;
         };
-        if property.is_computed() || !property.markings.is_empty() || !holds.accepts(&property.kind)
-        {
+        if unusable(property, carried) || !holds.accepts(&property.kind) {
             out.push(Diagnostic::artifact_error(
                 "membership.admission.property_kind",
                 format!(
@@ -137,6 +154,43 @@ fn property_faults(
     out
 }
 
+fn narrower_faults(
+    artifact: &ArtifactEnvelope,
+    root: &MembershipRoot,
+    (views, contracts): (&ScopedViews<'_>, &MarkingContracts),
+) -> Vec<Diagnostic> {
+    let object_type = root.object_type.as_str();
+    let mut faults = BTreeSet::new();
+    for view in views.every() {
+        let catalog = view.catalog();
+        for name in catalog.target_types(object_type).unwrap_or_default() {
+            let Some(Ok(held)) = catalog.object_type_named(&name) else {
+                continue;
+            };
+            let carried = contracts.carried_by(&name);
+            let faulty = root.properties().filter(|id| {
+                held.property(id.as_str())
+                    .is_some_and(|property| unusable(property, &carried))
+            });
+            faults.extend(faulty.map(|id| (name.clone(), id.as_str().to_owned())));
+        }
+    }
+    faults
+        .into_iter()
+        .filter(|(name, _property)| name != object_type)
+        .map(|(name, property)| {
+            Diagnostic::artifact_error(
+                "membership.admission.property_kind",
+                format!(
+                    "a membership property has a kind the declaration cannot use: {property:?} must be stored without a marking in {name} as well, because its records are records of {object_type}"
+                ),
+                artifact,
+                "/payload/objectType",
+            )
+        })
+        .collect()
+}
+
 fn review_evidence(artifact: &ArtifactEnvelope) -> Option<String> {
     let payload = artifact.payload.to_json_value();
     [
@@ -172,10 +226,11 @@ fn evidence_faults(
     base: &[ArtifactEnvelope],
     views: &ScopedViews<'_>,
 ) -> Vec<Diagnostic> {
-    let overlap = |at: &ArtifactEnvelope, root: &MembershipRoot, subject: &str| {
-        let catalog = views.known(at).catalog();
-        let of = |name: &str| catalog.target_types(name).unwrap_or_default();
-        !of(root.object_type.as_str()).is_disjoint(&of(subject))
+    let overlap = |root: &MembershipRoot, subject: &str| {
+        views.every().into_iter().any(|view| {
+            let of = |name: &str| view.catalog().target_types(name).unwrap_or_default();
+            !of(root.object_type.as_str()).is_disjoint(&of(subject))
+        })
     };
     let fault = |at: &ArtifactEnvelope, subject: &str, pointer: &str| {
         Diagnostic::artifact_error(
@@ -196,7 +251,7 @@ fn evidence_faults(
                 .filter(|_review| with_own)
                 .chain(&installed)
                 .map(|(_action, subject)| subject.as_str())
-                .filter(|subject| overlap(at, &root, subject))
+                .filter(|subject| overlap(&root, subject))
                 .collect();
             out.extend(
                 subjects
@@ -208,7 +263,7 @@ fn evidence_faults(
     let place = format!("{}/action/review/subjectType", crate::v2_ext::SLOT);
     for (_declaration, root) in declared(base) {
         for (action, subject) in &own {
-            if overlap(action, &root, subject) {
+            if overlap(&root, subject) {
                 out.push(fault(action, subject, &place));
             }
         }
@@ -238,6 +293,8 @@ pub(crate) fn check_set(
             "/kind",
         ));
     }
+    let contracts =
+        MarkingContracts::of_artifacts(base.iter().chain(artifacts)).unwrap_or_default();
     for (artifact, root) in declared(artifacts).chain(declared(base)) {
         for (pointer, detail) in declaration_faults(&root) {
             out.push(Diagnostic::artifact_error(
@@ -252,7 +309,11 @@ pub(crate) fn check_set(
             .catalog()
             .object_type_named(root.object_type.as_str())
         {
-            Some(Ok(held)) => out.extend(property_faults(artifact, &root, held)),
+            Some(Ok(held)) => {
+                let carried = contracts.carried_by(root.object_type.as_str());
+                out.extend(property_faults(artifact, &root, (held, &carried)));
+                out.extend(narrower_faults(artifact, &root, (views, &contracts)));
+            }
             Some(Err(_)) => {}
             None => out.push(Diagnostic::artifact_error(
                 "membership.admission.unknown_type",

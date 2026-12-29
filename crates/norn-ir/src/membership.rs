@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
+use crate::calendar::{civil_from_days, days_from_civil};
 use crate::members::IrVersion01;
-use crate::{ObjectTypeName, PropertyId, RuntimeObject, RuntimeValue};
+use crate::{
+    ArtifactEnvelope, ArtifactKind, ObjectTypeName, PropertyId, RuntimeObject, RuntimeValue,
+};
 
 crate::members::ir_types! {
     #[doc = " Who may use this workspace: a caller needs a current record of the"]
@@ -41,10 +44,21 @@ crate::members::ir_types! {
 }
 
 fn is_day(text: &str) -> bool {
-    text.len() == 10
+    let spelled = text.len() == 10
         && text.bytes().enumerate().all(|(index, byte)| match index {
             4 | 7 => byte == b'-',
             _ => byte.is_ascii_digit(),
+        });
+    let day = || {
+        let year = text.get(..4)?.parse::<i64>().ok()?;
+        let month = text.get(5..7)?.parse::<u32>().ok()?;
+        Some((year, month, text.get(8..)?.parse::<u32>().ok()?))
+    };
+    spelled
+        && day().is_some_and(|(year, month, day)| {
+            year > 0
+                && days_from_civil(year, month, day).and_then(civil_from_days)
+                    == Some((year, month, day))
         })
 }
 
@@ -75,6 +89,17 @@ fn bounded(
 }
 
 impl MembershipRoot {
+    pub fn declared_in(artifacts: &[ArtifactEnvelope]) -> Result<Option<Self>, (String, String)> {
+        artifacts
+            .iter()
+            .find(|artifact| artifact.kind() == ArtifactKind::Membership)
+            .map(|artifact| {
+                let declared = artifact.payload.to_json_value().decode::<Self>();
+                declared.map_err(|error| (artifact.artifact_id.clone(), error))
+            })
+            .transpose()
+    }
+
     pub fn properties(&self) -> impl Iterator<Item = &PropertyId> {
         [&self.subject, &self.status, &self.keepers.property]
             .into_iter()

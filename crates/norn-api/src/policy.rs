@@ -246,8 +246,12 @@ pub(crate) fn at_startup<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
+pub(crate) fn is_starting() -> bool {
+    STARTING.with(std::cell::Cell::get)
+}
+
 pub(crate) fn has_person() -> bool {
-    !STARTING.with(std::cell::Cell::get)
+    !is_starting()
         && ACTIVE_ACTOR.with(|slot| {
             slot.borrow()
                 .as_ref()
