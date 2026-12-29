@@ -1187,7 +1187,9 @@ def rekeyed_admission(replay, scopes, backend, unit_id, admission):
     return {**replay, "units": updated_units, "key": aggregate}, updated_scopes
 
 
-RUNTIME_CONTROL_KEYS = ("match_runtime", "batch_runtime", "runtime")
+ENGINE_RUNTIME_CONTROL_KEYS = ("runtime",)
+MATCH_RUNTIME_CONTROL_KEYS = ("match_runtime",)
+BATCH_RUNTIME_CONTROL_KEYS = ("batch_runtime",)
 EVOLUTION_ENGINE_RUNTIME_CONTROL_KEYS = ("evolution_engine_runtime",)
 EVOLUTION_CLI_RUNTIME_CONTROL_KEYS = ("evolution_cli_runtime",)
 
@@ -1195,11 +1197,15 @@ EVOLUTION_CLI_RUNTIME_CONTROL_KEYS = ("evolution_cli_runtime",)
 def merge_runtime_controls(
     controls,
     runtime_controls,
+    match_runtime_controls,
+    batch_runtime_controls,
     evolution_engine_runtime_controls,
     evolution_cli_runtime_controls,
 ):
     parts = (
-        ("runtime", runtime_controls, RUNTIME_CONTROL_KEYS),
+        ("runtime", runtime_controls, ENGINE_RUNTIME_CONTROL_KEYS),
+        ("match runtime", match_runtime_controls, MATCH_RUNTIME_CONTROL_KEYS),
+        ("batch runtime", batch_runtime_controls, BATCH_RUNTIME_CONTROL_KEYS),
         ("evolution engine runtime", evolution_engine_runtime_controls, EVOLUTION_ENGINE_RUNTIME_CONTROL_KEYS),
         ("evolution cli runtime", evolution_cli_runtime_controls, EVOLUTION_CLI_RUNTIME_CONTROL_KEYS),
     )
@@ -1223,12 +1229,16 @@ def merge_runtime_controls(
 def combine(folder, revision, base, expected):
     names = ("engine", "lean", "verus", "spock", "controls")
     require("runtime_controls" in expected, "missing runtime controls digest")
+    require("match_runtime_controls" in expected, "missing match runtime controls digest")
+    require("batch_runtime_controls" in expected, "missing batch runtime controls digest")
     require("evolution_engine_runtime_controls" in expected,
             "missing evolution engine runtime controls digest")
     require("evolution_cli_runtime_controls" in expected,
             "missing evolution cli runtime controls digest")
     files = {name: folder / (name + ".json") for name in names}
     files["runtime_controls"] = folder / "runtime-controls.json"
+    files["match_runtime_controls"] = folder / "match-runtime-controls.json"
+    files["batch_runtime_controls"] = folder / "batch-runtime-controls.json"
     files["evolution_engine_runtime_controls"] = folder / "evolution-engine-runtime-controls.json"
     files["evolution_cli_runtime_controls"] = folder / "evolution-cli-runtime-controls.json"
     digests = {name: digest(file) for name, file in files.items()}
@@ -1238,6 +1248,8 @@ def combine(folder, revision, base, expected):
     controls = merge_runtime_controls(
         controls,
         read(files["runtime_controls"]),
+        read(files["match_runtime_controls"]),
+        read(files["batch_runtime_controls"]),
         read(files["evolution_engine_runtime_controls"]),
         read(files["evolution_cli_runtime_controls"]),
     )
@@ -1638,39 +1650,39 @@ class ReportTest(unittest.TestCase):
         reject(lambda: check_lean({**synthetic_lean, "checked_declarations": ["unrelated"]}, policy), "irrelevant")
         reject(lambda: check_lean({**synthetic_lean, "modules": {}}, policy), "missing modules")
         formal = {"policy_sha256": "abc", "controls": {}}
-        runtime = {"policy_sha256": "abc", "match_runtime": {"a": 1}, "batch_runtime": {"b": 2},
-                   "runtime": {"c": 3}}
+        runtime = {"policy_sha256": "abc", "runtime": {"c": 3}}
+        match_runtime = {"policy_sha256": "abc", "match_runtime": {"a": 1}}
+        batch_runtime = {"policy_sha256": "abc", "batch_runtime": {"b": 2}}
         evo_engine = {"policy_sha256": "abc", "evolution_engine_runtime": {"d": 4}}
         evo_cli = {"policy_sha256": "abc", "evolution_cli_runtime": {"e": 5}}
-        merged = merge_runtime_controls(formal, runtime, evo_engine, evo_cli)
+        merged = merge_runtime_controls(formal, runtime, match_runtime, batch_runtime, evo_engine, evo_cli)
         self.assertEqual(merged["runtime"], {"c": 3})
+        self.assertEqual(merged["match_runtime"], {"a": 1})
+        self.assertEqual(merged["batch_runtime"], {"b": 2})
         self.assertEqual(merged["evolution_engine_runtime"], {"d": 4})
         self.assertEqual(merged["evolution_cli_runtime"], {"e": 5})
-        reject(lambda: merge_runtime_controls(formal, {**runtime, "policy_sha256": "def"}, evo_engine, evo_cli),
-               "policy mismatch")
-        reject(lambda: merge_runtime_controls(formal, runtime, {**evo_engine, "policy_sha256": "def"}, evo_cli),
-               "evolution engine policy mismatch")
-        reject(lambda: merge_runtime_controls(formal, runtime, evo_engine, {**evo_cli, "policy_sha256": "def"}),
-               "evolution cli policy mismatch")
-        reject(lambda: merge_runtime_controls({**formal, "runtime": {}}, runtime, evo_engine, evo_cli),
-               "duplicate runtime")
-        reject(lambda: merge_runtime_controls({**formal, "evolution_engine_runtime": {}}, runtime, evo_engine, evo_cli),
-               "duplicate evolution engine runtime")
-        reject(lambda: merge_runtime_controls({**formal, "evolution_cli_runtime": {}}, runtime, evo_engine, evo_cli),
-               "duplicate evolution cli runtime")
-        reject(lambda: merge_runtime_controls(formal, {**runtime, "evolution_engine_runtime": {}}, evo_engine, evo_cli),
-               "foreign evolution engine in runtime")
-        reject(lambda: merge_runtime_controls(formal, runtime, {**evo_engine, "evolution_cli_runtime": {}}, evo_cli),
-               "foreign evolution cli in evolution engine")
-        reject(lambda: merge_runtime_controls(formal, runtime, evo_engine, {**evo_cli, "runtime": {}}),
-               "foreign runtime in evolution cli")
-        reject(lambda: merge_runtime_controls(formal, {"policy_sha256": "abc", "match_runtime": {}}, evo_engine, evo_cli),
-               "missing runtime")
-        reject(lambda: merge_runtime_controls(formal, runtime, {"policy_sha256": "abc"}, evo_cli),
-               "missing evolution engine runtime")
-        reject(lambda: merge_runtime_controls(formal, runtime, evo_engine, {"policy_sha256": "abc"}),
-               "missing evolution cli runtime")
+        all_reports = [runtime, match_runtime, batch_runtime, evo_engine, evo_cli]
+        all_entry_keys = ("runtime", "match_runtime", "batch_runtime",
+                          "evolution_engine_runtime", "evolution_cli_runtime")
+        for idx, entry_key in enumerate(all_entry_keys):
+            bad_policy = list(all_reports)
+            bad_policy[idx] = {**all_reports[idx], "policy_sha256": "def"}
+            reject(lambda bp=bad_policy: merge_runtime_controls(formal, *bp), f"policy mismatch {entry_key}")
+            reject(lambda k=entry_key: merge_runtime_controls({**formal, k: {}}, *all_reports),
+                   f"duplicate {entry_key}")
+            foreign_key = all_entry_keys[(idx + 1) % len(all_entry_keys)]
+            bad_foreign = list(all_reports)
+            bad_foreign[idx] = {**all_reports[idx], foreign_key: {}}
+            reject(lambda bf=bad_foreign: merge_runtime_controls(formal, *bf),
+                   f"foreign {foreign_key} in {entry_key}")
+            missing_entry = list(all_reports)
+            missing_entry[idx] = {"policy_sha256": "abc"}
+            reject(lambda me=missing_entry: merge_runtime_controls(formal, *me),
+                   f"missing {entry_key}")
         for key, filename, missing_msg in (
+            ("runtime_controls", "runtime-controls.json", "missing runtime controls digest"),
+            ("match_runtime_controls", "match-runtime-controls.json", "missing match runtime controls digest"),
+            ("batch_runtime_controls", "batch-runtime-controls.json", "missing batch runtime controls digest"),
             ("evolution_engine_runtime_controls", "evolution-engine-runtime-controls.json",
              "missing evolution engine runtime controls digest"),
             ("evolution_cli_runtime_controls", "evolution-cli-runtime-controls.json",
@@ -1685,6 +1697,8 @@ class ReportTest(unittest.TestCase):
                     "spock.json": "{}",
                     "controls.json": json.dumps(formal),
                     "runtime-controls.json": json.dumps(runtime),
+                    "match-runtime-controls.json": json.dumps(match_runtime),
+                    "batch-runtime-controls.json": json.dumps(batch_runtime),
                     "evolution-engine-runtime-controls.json": json.dumps(evo_engine),
                     "evolution-cli-runtime-controls.json": json.dumps(evo_cli),
                 }
@@ -1695,6 +1709,8 @@ class ReportTest(unittest.TestCase):
                     "spock": digest(folder / "spock.json"),
                     "controls": digest(folder / "controls.json"),
                     "runtime_controls": digest(folder / "runtime-controls.json"),
+                    "match_runtime_controls": digest(folder / "match-runtime-controls.json"),
+                    "batch_runtime_controls": digest(folder / "batch-runtime-controls.json"),
                     "evolution_engine_runtime_controls": digest(folder / "evolution-engine-runtime-controls.json"),
                     "evolution_cli_runtime_controls": digest(folder / "evolution-cli-runtime-controls.json"),
                 }
@@ -1782,10 +1798,11 @@ class TestSpockPins(unittest.TestCase):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if len(args) != 9:
+    if len(args) != 11:
         raise SystemExit(
             "usage: report.py FOLDER REVISION BASE VERUS SPOCK CONTROLS "
-            "RUNTIME_CONTROLS EVOLUTION_ENGINE_RUNTIME_CONTROLS EVOLUTION_CLI_RUNTIME_CONTROLS"
+            "RUNTIME_CONTROLS MATCH_RUNTIME_CONTROLS BATCH_RUNTIME_CONTROLS "
+            "EVOLUTION_ENGINE_RUNTIME_CONTROLS EVOLUTION_CLI_RUNTIME_CONTROLS"
         )
     (
         folder,
@@ -1795,6 +1812,8 @@ if __name__ == "__main__":
         spock,
         controls,
         runtime_controls,
+        match_runtime_controls,
+        batch_runtime_controls,
         evolution_engine_runtime_controls,
         evolution_cli_runtime_controls,
     ) = args
@@ -1803,6 +1822,8 @@ if __name__ == "__main__":
         "spock": spock,
         "controls": controls,
         "runtime_controls": runtime_controls,
+        "match_runtime_controls": match_runtime_controls,
+        "batch_runtime_controls": batch_runtime_controls,
         "evolution_engine_runtime_controls": evolution_engine_runtime_controls,
         "evolution_cli_runtime_controls": evolution_cli_runtime_controls,
     }
