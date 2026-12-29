@@ -413,6 +413,28 @@ impl<'a> TypeCatalog<'a> {
         object_type: &ObjectTypeName,
         submitted: &JsonObject,
     ) -> Result<JsonObject, EffectiveValuesError> {
+        self.object_values_with(object_type, submitted, |_, error| Err(error))
+    }
+
+    pub fn normalized_object_values(
+        &self,
+        object_type: &ObjectTypeName,
+        submitted: &JsonObject,
+    ) -> Result<(JsonObject, BTreeMap<String, EffectiveValuesError>), EffectiveValuesError> {
+        let mut beyond = BTreeMap::new();
+        let values = self.object_values_with(object_type, submitted, |name, error| {
+            beyond.insert(name.to_owned(), error);
+            Ok(())
+        })?;
+        Ok((values, beyond))
+    }
+
+    fn object_values_with(
+        &self,
+        object_type: &ObjectTypeName,
+        submitted: &JsonObject,
+        mut beyond: impl FnMut(&str, EffectiveValuesError) -> Result<(), EffectiveValuesError>,
+    ) -> Result<JsonObject, EffectiveValuesError> {
         let mut values = submitted.clone();
         let Some(effective) = self.effective_model()?.object_types.get(object_type) else {
             return Ok(values);
@@ -423,10 +445,46 @@ impl<'a> TypeCatalog<'a> {
                 continue;
             }
             let name = property.id.as_str();
-            let value = effective_value(property, submitted.get(name), &value_limits)?;
+            let (value, own) = normalized_value(property, submitted.get(name), &value_limits)?;
+            if let Some(error) = own {
+                beyond(name, error)?;
+            }
             values.insert(name.to_owned(), value);
         }
         Ok(values)
+    }
+
+    pub fn check_written_values(
+        &self,
+        object_type: &ObjectTypeName,
+        values: &JsonObject,
+        written: impl Fn(&str) -> bool,
+    ) -> Result<(), EffectiveValuesError> {
+        let Some(effective) = self.effective_model()?.object_types.get(object_type) else {
+            return Ok(());
+        };
+        let value_limits = norn_ir::ResourceLimitProfile::norn_limits_v1().value_limits();
+        for property in &effective.properties {
+            let name = property.id.as_str();
+            if property.is_computed() || !written(name) {
+                continue;
+            }
+            let value = effective_value(property, values.get(name), &value_limits)?;
+            if value.is_null() && self.needs_value(object_type, name) {
+                return Err(EffectiveValuesError::Required {
+                    property: name.to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn needs_value(&self, object_type: &ObjectTypeName, property: &str) -> bool {
+        self.lineage(object_type)
+            .iter()
+            .rev()
+            .find_map(|owner| self.effective_type(owner)?.property(property))
+            .is_some_and(|field| !field.nullable)
     }
 
     pub(crate) fn is_owned_child_type(&self, object_type: &ObjectTypeName) -> bool {
@@ -820,6 +878,8 @@ pub enum EffectiveValuesError {
     },
     #[error("effective property `{property}` exceeds bound: {reason}")]
     ValueBound { property: String, reason: String },
+    #[error("effective property `{property}` needs a value")]
+    Required { property: String },
     #[error(transparent)]
     ViewRefused(#[from] norn_checker::EffectiveViewRefused),
 }
@@ -836,6 +896,15 @@ fn effective_value(
     submitted: Option<&RuntimeValue>,
     limits: &norn_ir::ValueLimits,
 ) -> Result<RuntimeValue, EffectiveValuesError> {
+    let (value, beyond) = normalized_value(property, submitted, limits)?;
+    beyond.map_or(Ok(value), Err)
+}
+
+fn normalized_value(
+    property: &EffectiveProperty,
+    submitted: Option<&RuntimeValue>,
+    limits: &norn_ir::ValueLimits,
+) -> Result<(RuntimeValue, Option<EffectiveValuesError>), EffectiveValuesError> {
     let name = property.id.as_str();
     let value = match submitted {
         Some(value) => value.clone(),
@@ -851,13 +920,17 @@ fn effective_value(
     let value = property_codec::decode(kind, &encoded)
         .map_err(|error| property_codec_error(name, error))?;
     let value = property.canonical_runtime_value(&value);
-    property
-        .check_value_bounds(&value, limits)
-        .map_err(|error| EffectiveValuesError::ValueBound {
-            property: name.to_owned(),
-            reason: error.to_string(),
-        })?;
-    Ok(value)
+    let Err(violation) = property.check_value_bounds(&value, limits) else {
+        return Ok((value, None));
+    };
+    let error = EffectiveValuesError::ValueBound {
+        property: name.to_owned(),
+        reason: violation.to_string(),
+    };
+    if property.check_general_bounds(&value, limits).is_err() {
+        return Err(error);
+    }
+    Ok((value, Some(error)))
 }
 
 fn property_codec_error(property: &str, error: PropertyCodecError) -> EffectiveValuesError {

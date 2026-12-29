@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 
 use norn_core::{Abs, EvalExit, ValidatedInputs, Value, eval};
 use norn_ir::v2::claims::{BindingMode, ClaimDelta, ClaimRef};
@@ -17,8 +18,8 @@ use norn_kernel::action_commit::v2_exec::claim_key;
 use norn_kernel::action_commit::v2_lcwa::{SliceCoverage, UnknownPolicy};
 use norn_kernel::{
     ACTION_CALL_TYPE, ActionCallAttribution, ActionCallRecord, ActionDerivedValue, CellHost,
-    ClaimBinding, FactKey, FactMutation, FactState, FactVersion, FactWrite, KeyScope, Refusable,
-    Refusal, RefusalCategory, TypeCatalog,
+    ClaimBinding, DecisionRefusal, FactKey, FactMutation, FactState, FactVersion, FactWrite,
+    KeyScope, Refusable, Refusal, RefusalCategory, TypeCatalog,
 };
 use serde::{Deserialize, Serialize};
 
@@ -329,6 +330,7 @@ fn run<H: CellHost + ?Sized>(
     } else {
         admit_with_laws(&plan, &grants, &write_laws)?
     };
+    check_written(action, catalog, &after, &rows)?;
     let preview = mask_preview(action, preview, masked);
     let writes = build_writes(
         ctx.host,
@@ -570,9 +572,8 @@ fn check_named(
         let row = rows.get(binding).ok_or_else(internal)?;
         let name = &row.key.object_type;
         let kept = |id: &str| {
-            let mut writes = action.def.writes.iter();
             let stored = row.state.values.as_ref();
-            !writes.any(|write| write.binding == binding && write.property.as_str() == id)
+            !writes_field(action, binding, id)
                 && stored.is_some_and(|stored| stored.get(id) == values.get(id))
         };
         let declared = defs.core_references.get(name);
@@ -600,6 +601,35 @@ fn check_named(
                 "a named property is outside its contract",
             )));
         }
+    }
+    Ok(())
+}
+
+fn writes_field(action: &Action, binding: &str, property: &str) -> bool {
+    let mut writes = action.def.writes.iter();
+    writes.any(|write| write.binding == binding && write.property.as_str() == property)
+}
+
+fn check_written(
+    action: &Action,
+    catalog: Option<&TypeCatalog<'_>>,
+    after: &BTreeMap<&str, RuntimeObject>,
+    rows: &BTreeMap<&str, &Bound>,
+) -> Result<(), Box<RefusalV2>> {
+    let Some(catalog) = catalog else {
+        return Ok(());
+    };
+    for (&binding, values) in after {
+        let row = rows.get(binding).ok_or_else(internal)?;
+        let exists = row.state.exists();
+        catalog
+            .check_written_values(&row.key.object_type, values, |id| {
+                !exists || writes_field(action, binding, id)
+            })
+            .map_err(|error| {
+                let reason = format!("{}: {error}", row.key);
+                refuse(DecisionRefusal::<Infallible>::InvalidOutput { reason }.refusal())
+            })?;
     }
     Ok(())
 }

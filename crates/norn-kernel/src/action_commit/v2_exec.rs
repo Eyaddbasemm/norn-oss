@@ -972,7 +972,8 @@ where
             let Some(after) = pending.get_mut(&key) else {
                 continue;
             };
-            review::check_correction(catalog, &policy.evidence_fields, first, after)?;
+            let changes = (&*after, written_props.get(&key));
+            review::check_correction(catalog, &policy.evidence_fields, first, changes)?;
             let moved = transitions(policy, call, first, after)?;
             for row in rows {
                 gate.check(&row.name, &row.key, Some(&authorized(row, after, &moved)))?;
@@ -1013,9 +1014,10 @@ where
             (&mut fact_writes, &mut events, &mut link_writes),
         )?;
         policy.check_named(catalog, &pending, |key, id, value| {
-            let unwritten = written_props
-                .get(key)
-                .is_some_and(|props| !props.contains(id));
+            let unwritten = !owned.rows.iter().any(|row| row.key == *key)
+                && written_props
+                    .get(key)
+                    .is_some_and(|props| !props.contains(id));
             let stored = || {
                 bound
                     .iter()
@@ -1067,6 +1069,24 @@ where
         let mut laws = after.laws(&bound, &framed, now_ms)?;
         laws.extend(after.laws(&owned.rows, &rules::Framed::new(), now_ms)?);
         let admitted = plan(&laws, &snapshot, &summaries.main)?;
+        for (key, values) in &after.pending {
+            let carried = |row: &&Bound| row.key == *key && row.state.exists();
+            let kept = written_props.get(key).filter(|_| {
+                written.iter().any(carried) && !owned.rows.iter().any(|row| row.key == *key)
+            });
+            catalog
+                .check_written_values(&key.object_type, values, |id| {
+                    kept.is_none_or(|props| props.contains(id))
+                })
+                .map_err(|error| {
+                    ActionRefusal::Decision(DecisionRefusal::from_commit(
+                        crate::cell_host::CommitError::<H::Error>::EffectiveValues {
+                            key: key.clone(),
+                            reason: error.to_string(),
+                        },
+                    ))
+                })?;
+        }
         Ok((
             accepted,
             fact_writes,
