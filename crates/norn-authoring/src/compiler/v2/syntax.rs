@@ -44,6 +44,7 @@ pub(super) enum Builder {
     View,
     Goal,
     Lexicon,
+    Membership,
 }
 
 pub(super) struct Record {
@@ -330,6 +331,7 @@ impl Scope {
             "view" => Some(Builder::View),
             "goal" => Some(Builder::Goal),
             "lexicon" => Some(Builder::Lexicon),
+            "membership" => Some(Builder::Membership),
             _ => None,
         }
     }
@@ -448,6 +450,13 @@ impl Scope {
 
     pub(super) fn timezone(&self) -> Option<&str> {
         self.timezone.as_deref()
+    }
+
+    pub(super) fn strings(&self, input: P<Node>) -> Result<Vec<String>, CompileError> {
+        self.list(input)?
+            .into_iter()
+            .map(|item| self.string(item).map(str::to_owned))
+            .collect()
     }
 
     pub(super) fn string(&self, input: P<Node>) -> Result<&'static str, CompileError> {

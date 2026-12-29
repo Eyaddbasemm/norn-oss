@@ -1956,6 +1956,34 @@
     "fix": "Fix the vendor-qualified mapping's sparse source contract under /extensions to match the vendor contract schema."
   },
   {
+    "code": "membership.admission.property_kind",
+    "fix": "Name a stored text property for the caller, a stored text or enum property for the status and the keepers, and stored date properties for the first and last day."
+  },
+  {
+    "code": "membership.admission.several_declarations",
+    "fix": "Keep one membership declaration in the workspace and remove the others from the set."
+  },
+  {
+    "code": "membership.admission.unknown_property",
+    "fix": "Name a property that the membership object type declares or inherits."
+  },
+  {
+    "code": "membership.admission.unknown_type",
+    "fix": "Add the named object type to the set, or name one that is installed."
+  },
+  {
+    "code": "membership.admission.unknown_value",
+    "fix": "Use a value that the enum property declares, spelled exactly."
+  },
+  {
+    "code": "membership.validation.invalid_declaration",
+    "fix": "Fill the reported list with distinct, unpadded values, and use an IANA time zone name."
+  },
+  {
+    "code": "membership.validation.invalid_payload",
+    "fix": "Write the membership payload with exactly the fields of its schema."
+  },
+  {
     "code": "metric.validation.complexity_limit",
     "fix": "Reduce the reported declaration or traversal footprint to the selected profile limit and check the complete set again."
   },

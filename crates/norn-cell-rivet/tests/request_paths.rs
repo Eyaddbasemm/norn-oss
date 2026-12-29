@@ -13,6 +13,7 @@ use norn_cell_rivet::services::{GitHosting, StorageServices};
 use rivetkit::client::{Client, ClientConfig};
 use serde_json::{Value, json};
 
+const ADMISSION: &str = "/v2/cell/admission";
 const PROJECTIONS: &str = "/v2/search/projections";
 const SCOPE: &str = "orgId=o&environmentId=e";
 const NOT_PLAIN: &str = "the path is not in its plain form";
@@ -78,7 +79,7 @@ async fn a_route_is_known_by_its_plain_path_only() -> Result<()> {
     let address = start(every_service()).await?;
     tokio::task::spawn_blocking(move || -> Result<()> {
         let templates = ROUTE_TABLE.iter().map(|route| route.template);
-        for template in templates.chain([PROJECTIONS]) {
+        for template in templates.chain([ADMISSION, PROJECTIONS]) {
             let path = template.replace(['{', '}'], "");
             let (status, body) = ask(address, "GET", &format!("{path}?{SCOPE}"))?;
             if ["/healthz", "/readyz"].contains(&path.as_str()) {
@@ -89,6 +90,9 @@ async fn a_route_is_known_by_its_plain_path_only() -> Result<()> {
             {
                 assert_eq!(status, 403, "{path}: {body}");
                 assert!(body.contains("authz.denied"), "{path}: {body}");
+            } else if path == ADMISSION {
+                assert_eq!(status, 404, "{path}: {body}");
+                assert!(body.contains("route.not_found"), "{path}: {body}");
             } else {
                 assert_eq!((status, &body), (200, &path));
             }
@@ -101,11 +105,13 @@ async fn a_route_is_known_by_its_plain_path_only() -> Result<()> {
                 assert_refused(address, "GET", &target, NOT_PLAIN)?;
             }
         }
-        for (at, letter) in PROJECTIONS.char_indices().skip(1) {
-            let (before, after) = PROJECTIONS.split_at(at);
-            let rest = after.strip_prefix(letter).unwrap_or_default();
-            let target = format!("{before}%{:02X}{rest}?{SCOPE}", u32::from(letter));
-            assert_refused(address, "POST", &target, NOT_PLAIN)?;
+        for path in [ADMISSION, PROJECTIONS] {
+            for (at, letter) in path.char_indices().skip(1) {
+                let (before, after) = path.split_at(at);
+                let rest = after.strip_prefix(letter).unwrap_or_default();
+                let target = format!("{before}%{:02X}{rest}?{SCOPE}", u32::from(letter));
+                assert_refused(address, "POST", &target, NOT_PLAIN)?;
+            }
         }
         Ok(())
     })
@@ -174,6 +180,7 @@ async fn path_and_query_are_checked_before_anything_is_answered() -> Result<()> 
             ("GET", "/readyz", 503),
             ("OPTIONS", "/v1/definitions", 204),
             ("POST", "/v2/search/query", 404),
+            ("GET", ADMISSION, 404),
         ] {
             assert_eq!(ask(address, method, path)?.0, plain, "{method} {path}");
             assert_refused(address, method, &format!("/{path}"), NOT_PLAIN)?;

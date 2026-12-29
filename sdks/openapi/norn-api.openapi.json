@@ -4385,7 +4385,8 @@
           "law",
           "defined_concept",
           "labels",
-          "model"
+          "model",
+          "membership"
         ]
       },
       "NornIrArtifactLifecycle": {

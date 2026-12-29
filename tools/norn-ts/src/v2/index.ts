@@ -37,6 +37,7 @@ export type {
   LinkSpec,
   Marked,
   MatchArm,
+  MembershipDef,
   NamingSeries,
   NoOverlapDef,
   ObjectBindings,

@@ -35,7 +35,7 @@ use crate::label_routes::{
 use crate::object_query::ObjectQueryParams;
 use crate::object_routes::{get_object_query, get_queried_object};
 use crate::pack_registry::{CompiledPack, global_pack_registry};
-use crate::policy::{LocalActor, PolicyEngine, PolicyObjectAccess, with_actor};
+use crate::policy::{LocalActor, PolicyEngine, PolicyObjectAccess, admitted_request, with_actor};
 use crate::privacy::{
     DisclosedDocument, DisclosedObjectQueryPage, DisclosedQueriedObject, NornRevealRequest,
     NornRevealed, reveal, serialize_disclosed,
@@ -153,7 +153,7 @@ impl HttpResponse {
 
 pub struct CellRuntime<E: SqlEngine> {
     host: DevHost<E>,
-    clock: ManualClock,
+    clock: Arc<ManualClock>,
     policy: PolicyEngine,
     trusted_base: Option<TrustedBase>,
     issue_disclosure: Option<Arc<dyn IssueDisclosure>>,
@@ -426,8 +426,10 @@ impl<E: SqlEngine> CellRuntime<E> {
         } else {
             policy.refresh(&store)?;
         }
-        let mut host =
-            DevHost::from_store(store, scope, echo_payload)?.with_authorizer(policy.clone());
+        let clock = Arc::new(ManualClock::at(clock_ms));
+        let mut host = DevHost::from_store(store, scope, echo_payload)?
+            .with_authorizer(policy.clone())
+            .with_clock(Arc::clone(&clock));
         if let Some(pack) = compiled_pack {
             host = host.with_compiled_pack(pack);
         }
@@ -436,7 +438,7 @@ impl<E: SqlEngine> CellRuntime<E> {
         }
         Ok(Self {
             host,
-            clock: ManualClock::at(clock_ms),
+            clock,
             policy,
             trusted_base: None,
             issue_disclosure: None,
@@ -648,6 +650,23 @@ impl<E: SqlEngine> CellRuntime<E> {
             global_pack_registry().retire(&replaced);
         }
         Ok(applied)
+    }
+
+    pub fn open_in_emergency(
+        &self,
+        person: &str,
+        operator: &str,
+        reason: &str,
+    ) -> Result<norn_cell::EmergencyAccess, Refusal> {
+        self.host.open_for((person, operator, reason))
+    }
+
+    pub fn admission(&self, actor: Option<&LocalActor>) -> Result<HttpResponse, Refusal> {
+        let actor = actor
+            .filter(|actor| actor.verified && actor.is_valid())
+            .ok_or_else(crate::authz::read_denied)?;
+        with_actor(Some(actor), || self.host.cell().map(drop))?;
+        Ok(HttpResponse::json(200, "{}".to_owned()))
     }
 
     pub fn project_batch(
@@ -1019,6 +1038,10 @@ impl<E: SqlEngine> CellRuntime<E> {
                 HttpResponse::method_not_allowed("GET")
             };
         }
+        let _admitted = match admitted_request(actor, || self.host.admit_request()) {
+            Ok(admitted) => admitted,
+            Err(refusal) => return HttpResponse::refusal(&refusal),
+        };
         let params = parse_query(&req.query);
         let scope = ScopeQuery {
             org_id: params.get("orgId").cloned(),

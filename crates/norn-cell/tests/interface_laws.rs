@@ -354,6 +354,7 @@ fn shelf_model(artifacts: &Value, stated: &StatedMarkings) -> TestResult<Model> 
         binding_indexes: Vec::new(),
         law_artifacts: Vec::new(),
         setting_artifacts: Vec::new(),
+        membership: None,
     };
     Ok(Model::from_snapshot(&snapshot, stated)?)
 }
