@@ -88,7 +88,7 @@ impl<E: SqlEngine> HostStore<E> {
             file: self.conn.external_data_version()?,
             head: crate::export_journal::head_hash(&self.conn)?,
         };
-        if !only_added(&self.conn, root, held, &now)? {
+        if held.read_at.is_none() && !only_added(&self.conn, root, held, &now)? {
             *held = HeldTexts::default();
         }
         held.read_at = None;
