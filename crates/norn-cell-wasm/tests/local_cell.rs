@@ -1325,3 +1325,244 @@ fn wasm_refusal_message_propagates_plain_copy_protects_visibility_and_fails_clos
     }
     Ok(())
 }
+
+fn null_filter_row(
+    secret_val: Option<&str>,
+    include_secret_null: bool,
+    static_balance: Option<RuntimeValue>,
+) -> wasm::Row {
+    let mut values = BTreeMap::from([
+        ("currency".into(), RuntimeValue::String("USD".into())),
+        ("explicit_null".into(), RuntimeValue::Null),
+    ]);
+    let mut markings = BTreeMap::from([
+        (String::new(), BTreeSet::new()),
+        ("currency".into(), BTreeSet::new()),
+        ("explicit_null".into(), BTreeSet::new()),
+    ]);
+    if let Some(secret) = secret_val {
+        values.insert("secret_val".into(), RuntimeValue::String(secret.into()));
+        markings.insert("secret_val".into(), BTreeSet::from(["pii.secret".into()]));
+    }
+    if include_secret_null {
+        values.insert("secret_null".into(), RuntimeValue::Null);
+        markings.insert("secret_null".into(), BTreeSet::from(["pii.secret".into()]));
+    }
+    if let Some(balance) = static_balance {
+        values.insert("expected_balance".into(), balance);
+        markings.insert("expected_balance".into(), BTreeSet::new());
+    }
+    wasm::Row {
+        object_type: norn_ir::ObjectTypeName("treasury.CashDrawer".into()),
+        key: "d-null".into(),
+        version: 1,
+        values: Some(values),
+        markings,
+    }
+}
+
+fn run_drawer_query(
+    defs_json: &str,
+    defs: &Definitions,
+    policies: &Policies,
+    key: &SigningKey,
+    row: &wasm::Row,
+    clearance: &[&str],
+    filter: &Value,
+) -> Res<wasm::Answer> {
+    let principal = Principal {
+        subject: "sam".into(),
+        kind: "user".into(),
+        roles: vec!["supervisor".into()],
+        clearance: clearance
+            .iter()
+            .map(|id| norn_ir::MarkingId((*id).to_owned()))
+            .collect(),
+    };
+    let token = policies.issue(
+        defs,
+        &principal,
+        &msg("begin_count", "q-null"),
+        Grant {
+            now_ms: 10,
+            ttl_ms: 20,
+            nonce: "q-null-nonce".into(),
+            key,
+        },
+    )?;
+    let snapshot = wasm::Snapshot {
+        principal,
+        rows: vec![row.clone()],
+        consumed: BTreeSet::new(),
+        now_ms: 10,
+        scope_key: SCOPE.into(),
+        version: 1,
+        unpredictable: false,
+    };
+    let local = LocalCell::load(defs_json, &serde_json::to_string(&snapshot)?)?;
+    let query: wasm::Query = serde_json::from_value(json!({
+        "objectType": "treasury.CashDrawer",
+        "keys": [row.key],
+        "where": filter
+    }))?;
+    Ok(local.query_with_token(&query, Some(&token), 10))
+}
+
+#[test]
+fn where_null_rejects_absent_and_withheld_fields_and_preserves_non_interference() -> Res {
+    let key = SigningKey::from_bytes(&[19; 32]);
+    let (definitions, policies) = fixture(&key);
+    let mut bundle: Value = from_str(&definitions)?;
+    bundle["markings"]
+        .as_array_mut()
+        .ok_or("markings")?
+        .push(json!({
+            "id": "pii.secret",
+            "label": "pii.secret",
+            "severity": "high",
+            "category": "privacy",
+            "mask": { "kind": "redacted" }
+        }));
+    let defs_json = bundle.to_string();
+    let defs = Definitions::from_json(&defs_json)?;
+
+    let row_a = null_filter_row(Some("alpha"), true, Some(RuntimeValue::Null));
+    let row_b = null_filter_row(
+        Some("beta"),
+        false,
+        Some(RuntimeValue::String("1000.00".into())),
+    );
+    let row_c = null_filter_row(None, false, None);
+
+    let q = |row: &wasm::Row, clearance: &[&str], filter: &Value| {
+        run_drawer_query(&defs_json, &defs, &policies, &key, row, clearance, filter)
+    };
+    for (filter, expected_rows) in [
+        (json!({"explicit_null": null}), 1_usize),
+        (json!({"absent_field": null}), 0_usize),
+        (json!({"secret_val": null}), 0_usize),
+        (json!({"secret_null": null}), 0_usize),
+        (json!({"secret_val": "alpha"}), 0_usize),
+        (json!({"expected_balance": null}), 0_usize),
+        (json!({"expected_balance": "1000.00"}), 0_usize),
+        (json!({"currency": "USD"}), 1_usize),
+    ] {
+        let ans_a = q(&row_a, &[], &filter)?;
+        let ans_b = q(&row_b, &[], &filter)?;
+        let ans_c = q(&row_c, &[], &filter)?;
+        assert_eq!(ans_a.rows.len(), expected_rows);
+        assert_eq!(ans_a, ans_b);
+        assert_eq!(ans_b, ans_c);
+    }
+
+    let pii = ["pii.secret"];
+    let blind = ["treasury.blind_count"];
+    for (row, clearance, filter, expected_rows) in [
+        (&row_a, &pii[..], json!({"secret_null": null}), 1_usize),
+        (&row_a, &pii, json!({"secret_val": "alpha"}), 1_usize),
+        (&row_a, &pii, json!({"secret_val": null}), 0_usize),
+        (&row_a, &pii, json!({"expected_balance": null}), 0_usize),
+        (&row_a, &blind, json!({"expected_balance": null}), 1_usize),
+        (&row_b, &blind, json!({"expected_balance": null}), 0_usize),
+        (&row_c, &blind, json!({"expected_balance": null}), 0_usize),
+        (&row_a, &pii, json!({"absent_field": null}), 0_usize),
+    ] {
+        assert_eq!(q(row, clearance, &filter)?.rows.len(), expected_rows);
+    }
+    Ok(())
+}
+
+#[test]
+fn sixty_five_hidden_markings_do_not_hide_visible_marked_field() -> Res {
+    let key = SigningKey::from_bytes(&[23; 32]);
+    let (definitions, policies) = fixture(&key);
+    let mut bundle: Value = from_str(&definitions)?;
+    let markings = bundle["markings"].as_array_mut().ok_or("markings")?;
+    markings.push(json!({
+        "id": "pii.allowed",
+        "label": "pii.allowed",
+        "severity": "low",
+        "category": "privacy",
+        "mask": { "kind": "redacted" }
+    }));
+    let hidden_ids: BTreeSet<String> = (0_u32..65_u32)
+        .map(|i| format!("pii.hidden.{i:02}"))
+        .collect();
+    for id in &hidden_ids {
+        markings.push(json!({
+            "id": id,
+            "label": id,
+            "severity": "high",
+            "category": "privacy",
+            "mask": { "kind": "redacted" }
+        }));
+    }
+    let defs_json = bundle.to_string();
+    let defs = Definitions::from_json(&defs_json)?;
+    let principal = Principal {
+        subject: "sam".into(),
+        kind: "user".into(),
+        roles: vec!["supervisor".into()],
+        clearance: vec![norn_ir::MarkingId("pii.allowed".to_owned())],
+    };
+    let token = policies.issue(
+        &defs,
+        &principal,
+        &msg("begin_count", "q-wide"),
+        Grant {
+            now_ms: 10,
+            ttl_ms: 20,
+            nonce: "q-wide-nonce".into(),
+            key: &key,
+        },
+    )?;
+    let row_plain = wasm::Row {
+        object_type: norn_ir::ObjectTypeName("treasury.CashDrawer".into()),
+        key: "d-wide".into(),
+        version: 1,
+        values: Some(BTreeMap::from([("z".into(), RuntimeValue::Null)])),
+        markings: BTreeMap::from([
+            (String::new(), BTreeSet::new()),
+            ("z".into(), BTreeSet::from(["pii.allowed".into()])),
+        ]),
+    };
+    let mut row_with_hidden = row_plain.clone();
+    if let Some(vals) = row_with_hidden.values.as_mut() {
+        vals.insert("a".into(), RuntimeValue::String("secret".into()));
+    }
+    row_with_hidden.markings.insert("a".into(), hidden_ids);
+    let run = |row: wasm::Row, filter: Value| -> Res<wasm::Answer> {
+        let snapshot = wasm::Snapshot {
+            principal: principal.clone(),
+            rows: vec![row],
+            consumed: BTreeSet::new(),
+            now_ms: 10,
+            scope_key: SCOPE.into(),
+            version: 1,
+            unpredictable: false,
+        };
+        let local = LocalCell::load(&defs_json, &serde_json::to_string(&snapshot)?)?;
+        let query: wasm::Query = serde_json::from_value(json!({
+            "objectType": "treasury.CashDrawer",
+            "keys": ["d-wide"],
+            "where": filter
+        }))?;
+        Ok(local.query_with_token(&query, Some(&token), 10))
+    };
+    for (filter, expected_rows) in [
+        (json!({"z": null}), 1_usize),
+        (json!({}), 1_usize),
+        (json!({"a": null}), 0_usize),
+    ] {
+        let plain = run(row_plain.clone(), filter.clone())?;
+        let wide = run(row_with_hidden.clone(), filter)?;
+        assert_eq!(plain.rows.len(), expected_rows);
+        assert_eq!(plain, wide);
+        if expected_rows == 1 {
+            let found = wide.rows.first().ok_or("row")?;
+            assert_eq!(found.values.get("z"), Some(&RuntimeValue::Null));
+            assert!(!found.values.contains_key("a"));
+        }
+    }
+    Ok(())
+}

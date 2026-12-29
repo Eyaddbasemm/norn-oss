@@ -1,9 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use norn_checker::ifc::v2::lattice::LabelCatalog;
+use norn_checker::ifc::v2::query_match::{
+    ClassifiedFields, MarkingTable, RowField, filter_matches_runtime_terms, into_runtime_value,
+    owned_runtime_query_value, runtime_filter_terms,
+};
+use norn_checker::ifc::v2::query_match_core::project_row;
 use norn_ir::v2::claims::ClaimRef;
 use norn_ir::v2::label::LabelSet;
-use norn_ir::{MarkingId, ObjectTypeName, RuntimeObject, RuntimeValue};
+use norn_ir::{MarkingId, ObjectTypeName, RuntimeObject};
 use norn_kernel::FactKey;
 use serde::{Deserialize, Serialize};
 
@@ -78,18 +83,28 @@ pub(crate) fn answer(
         };
     };
     let limit = query.limit.unwrap_or(usize::MAX);
+    let filter_terms = runtime_filter_terms(&query.filter);
     let mut rows = Vec::new();
     let mut push = |row: &Row| {
         if rows.len() >= limit {
             return false;
         }
-        if let Some(mut shown) = visible(defs, row, &clearance_label)
-            && matches(&shown, &query.filter)
+        if let Some((raw_fields, clearance)) = row_fields(defs, row, &clearance_label)
+            && filter_matches_runtime_terms(&raw_fields, &filter_terms, &clearance)
         {
+            let mut values: RuntimeObject = project_row(raw_fields, &clearance)
+                .into_iter()
+                .map(|p| (p.key, into_runtime_value(p.value)))
+                .collect();
             if let Some(select) = &query.select {
-                shown.values.retain(|name, _| select.contains(name));
+                values.retain(|name, _| select.contains(name));
             }
-            rows.push(shown);
+            rows.push(QueryRow {
+                object_type: row.object_type.clone(),
+                key: row.key.clone(),
+                version: row.version,
+                values,
+            });
         }
         rows.len() < limit
     };
@@ -115,12 +130,6 @@ pub(crate) fn answer(
     }
 }
 
-fn matches(row: &QueryRow, filter: &RuntimeObject) -> bool {
-    filter
-        .iter()
-        .all(|(name, want)| row.values.get(name).unwrap_or(&RuntimeValue::Null) == want)
-}
-
 fn markings_flow<I>(catalog: &LabelCatalog, markings: I, clearance: &LabelSet) -> bool
 where
     I: IntoIterator<Item = MarkingId>,
@@ -131,43 +140,44 @@ where
         .is_ok_and(|required| catalog.flows_to(&required, clearance))
 }
 
-fn visible(defs: &Definitions, row: &Row, clearance: &LabelSet) -> Option<QueryRow> {
-    let runtime_cleared = |property: &str| {
-        row.markings.get(property).is_some_and(|marked| {
-            markings_flow(
-                &defs.catalog,
-                marked.iter().cloned().map(MarkingId),
-                clearance,
-            )
-        })
-    };
-    let static_cleared = |property: &str| {
-        defs.properties
-            .get(&(row.object_type.clone(), property.to_owned()))
-            .is_none_or(|ids| {
-                defs.catalog
-                    .label(ids)
-                    .is_ok_and(|required| defs.catalog.flows_to(&required, clearance))
-            })
-    };
-    let values = row.values.as_ref().filter(|_| runtime_cleared(""))?;
-    let values = values
+fn row_fields(defs: &Definitions, row: &Row, clearance: &LabelSet) -> Option<ClassifiedFields> {
+    if !row_is_cleared(defs, row, clearance) {
+        return None;
+    }
+    let values = row.values.as_ref()?;
+    let mut table = MarkingTable::new();
+    let raw_fields = values
         .iter()
-        .filter(|(name, _)| runtime_cleared(name.as_str()) && static_cleared(name.as_str()))
         .map(|(name, value)| {
+            let runtime_markings = row
+                .markings
+                .get(name)
+                .map(|marked| table.encode_strs(marked.iter().map(String::as_str)));
+            let static_markings = Some(
+                defs.properties
+                    .get(&(row.object_type.clone(), name.clone()))
+                    .map_or_else(Vec::new, |ids| {
+                        table.encode_strs(ids.iter().map(MarkingId::as_str))
+                    }),
+            );
             let shown = defs
                 .types
                 .get(&(row.object_type.clone(), name.clone()))
                 .map_or_else(|| value.clone(), |ty| wire_typed(ty, value));
-            (name.clone(), shown)
+            RowField {
+                key: name.clone(),
+                value: Some(owned_runtime_query_value(shown)),
+                runtime_markings,
+                static_markings,
+            }
         })
         .collect();
-    Some(QueryRow {
-        object_type: row.object_type.clone(),
-        key: row.key.clone(),
-        version: row.version,
-        values,
-    })
+    let clearance_table = table.clearance_table(|id| {
+        defs.catalog
+            .label([&MarkingId(id.to_owned())])
+            .is_ok_and(|required| defs.catalog.flows_to(&required, clearance))
+    });
+    Some((raw_fields, clearance_table))
 }
 
 fn row_is_cleared(defs: &Definitions, row: &Row, clearance: &LabelSet) -> bool {
