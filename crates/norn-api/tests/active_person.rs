@@ -25,7 +25,9 @@ use norn_api::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest, LocalC
 use norn_api::scope::CellScope;
 use norn_cell::engine::{NativeEngine, SqlEngine, SqlValue};
 use norn_cell::engine_release::{EngineStamp, MEMBERSHIP_VERSION, StoredVersion, stored_version};
-use norn_cell::{CellError, EmergencyAccess, FactWriteRow, ObjectRecord, StoreOptions, day_in};
+use norn_cell::{
+    CellError, CommitBatch, EmergencyAccess, FactWriteRow, ObjectRecord, StoreOptions, day_in,
+};
 use norn_checker::{EntityArtifactSetContext, check_artifact_set};
 use norn_ir::{ArtifactEnvelope, RuntimeValue};
 use norn_kernel::authz::{AccessRequest, ActorKind};
@@ -34,6 +36,7 @@ use serde_json::{Value, json};
 
 use crate::carried_markings::{Failure, filled, kept, opened};
 use crate::cell_fixture::{demo_query, demo_scope, put_row, writes};
+use crate::later_markings::installed_as_given;
 use crate::query_support::governed::commit_owned;
 
 const MEMBER: &str = "sample.Member";
@@ -353,9 +356,8 @@ fn only_a_record_in_force_opens_the_workspace() -> Result<(), Failure> {
     Ok(())
 }
 
-fn narrower_members() -> Result<Vec<Value>, Failure> {
+fn reviewed_members() -> Result<Vec<Value>, Failure> {
     let mut documents = documents()?;
-    documents.retain(|document| document["kind"] != "action");
     for document in &mut documents {
         if document["kind"] == "membership" || document["name"] == "Member" {
             document["scope"] = json!({"orgId": "org_demo"});
@@ -366,7 +368,6 @@ fn narrower_members() -> Result<Vec<Value>, Failure> {
         }
     }
     let rules = rules_of(&mut documents)?;
-    rules.retain(|rule| rule["ruleId"] != "from_scan");
     let mut read = rules
         .iter()
         .find(|rule| rule["resourceType"] == "sample.Card")
@@ -376,6 +377,23 @@ fn narrower_members() -> Result<Vec<Value>, Failure> {
     read["ruleId"] = json!("read_members");
     rules.push(read);
     Ok(documents)
+}
+
+fn narrower_members() -> Result<Vec<Value>, Failure> {
+    let mut documents = reviewed_members()?;
+    documents.retain(|document| document["kind"] != "action");
+    rules_of(&mut documents)?.retain(|rule| rule["ruleId"] != "from_scan");
+    Ok(documents)
+}
+
+fn declared_after(
+    stored: &Path,
+    documents: &[Value],
+    members: &CommitBatch,
+) -> Result<(), Failure> {
+    let (_declared, others) = documents.split_last().ok_or("no declaration")?;
+    filled(stored, others, members)?;
+    installed_as_given(stored, documents, 20)
 }
 
 #[test]
@@ -401,30 +419,30 @@ fn an_account_with_a_record_of_its_own_never_follows_its_responsible_person() ->
                 let _none = values.insert("graph".to_owned(), "one".into());
             }
             rows.push(row);
-            let allowed = object_type == MEMBER && held.counts();
-            accounts.push((key(&name, Some("kept")), allowed));
+            accounts.push((key(&name, Some("kept")), held.counts()));
         }
     }
     let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
     let members = writes(demo_scope().key(), time, rows);
-    let with = directory.path().join("with.sqlite");
-    let without = directory.path().join("without.sqlite");
+    let [with, without, reviewed] =
+        ["with", "without", "reviewed"].map(|name| directory.path().join(format!("{name}.sqlite")));
     filled(&with, &documents, &members)?;
     filled(&without, undeclared, &members)?;
+    declared_after(&reviewed, &reviewed_members()?, &members)?;
     let (installed, planning) = (opened(&with, &[])?, opened(&without, &[])?);
+    let reviewing = opened(&reviewed, &[])?;
+    let cards = ("GET", "/v1/objects/sample.Card");
     for (account, allowed) in &accounts {
         let who = &account.user_id;
-        let told = asked(
-            &installed,
-            Some(account),
-            ("GET", "/v1/objects/sample.Card"),
-        );
-        let wanted = if *allowed {
-            (200, Value::Null)
-        } else {
-            (403, json!("authz.no_active_access"))
-        };
-        assert_eq!(told, wanted, "{who}");
+        let set_aside = who.starts_with("service:scan-");
+        for (runtime, opens) in [(&installed, *allowed), (&reviewing, *allowed && !set_aside)] {
+            let wanted = if opens {
+                (200, Value::Null)
+            } else {
+                (403, json!("authz.no_active_access"))
+            };
+            assert_eq!(asked(runtime, Some(account), cards), wanted, "{who}");
+        }
         let (status, plan) = planned(&planning, account, std::slice::from_ref(declared));
         let wanted = if *allowed {
             (200, Value::Null)
@@ -517,16 +535,19 @@ fn only_a_record_of_the_declared_type_ends_the_first_setup() -> Result<(), Failu
             &writes(demo_scope().key(), time, vec![card()]),
         )?;
         let mut kind = MEMBER;
+        let mut deleted = 0_usize;
         for saved in &order {
-            let row = Held::ACTIVE.row("m1", "user:reader")?;
+            let id = format!("m{deleted}");
+            let row = Held::ACTIVE.row(&id, "user:reader")?;
             let row = match saved {
                 Saved::Member => row,
                 Saved::Scan => as_scan(row),
                 Saved::Deleted => FactWriteRow::Delete {
                     object_type: kind.to_owned(),
-                    key: "m1".to_owned(),
+                    key: id,
                 },
             };
+            deleted = deleted.saturating_add(usize::from(*saved == Saved::Deleted));
             kind = if *saved == Saved::Scan { SCAN } else { MEMBER };
             time = time.saturating_add(10);
             let batch = writes(demo_scope().key(), time, vec![row]);
@@ -647,6 +668,7 @@ impl SqlEngine for Counting {
 enum Current {
     Nothing,
     InForce,
+    Narrower,
     SetAside,
     Damaged,
 }
@@ -660,7 +682,11 @@ struct Kept {
 
 impl Kept {
     fn documents(self) -> Result<Vec<Value>, Failure> {
-        let mut documents = narrower_members()?;
+        let mut documents = if self.current == Current::SetAside {
+            reviewed_members()?
+        } else {
+            narrower_members()?
+        };
         if !self.split {
             return Ok(documents);
         }
@@ -708,7 +734,7 @@ impl Kept {
             rows.push(row(*held, &format!("m{at}"), at % 2 == 1)?);
         }
         if self.current != Current::Nothing {
-            let narrower = self.current == Current::SetAside;
+            let narrower = matches!(self.current, Current::Narrower | Current::SetAside);
             rows.push(row(Held::ACTIVE, self.key(), narrower)?);
         }
         Ok(rows)
@@ -719,7 +745,12 @@ impl Kept {
         let stored = directory.path().join("sample.sqlite");
         let time = DEFAULT_LOCAL_CLOCK_MS.saturating_add(10);
         let members = writes(demo_scope().key(), time, self.rows(ended)?);
-        filled(&stored, &self.documents()?, &members)?;
+        let documents = self.documents()?;
+        if self.current == Current::SetAside {
+            declared_after(&stored, &documents, &members)?;
+        } else {
+            filled(&stored, &documents, &members)?;
+        }
         let count = Rc::new(Cell::new(0));
         let engine = Counting {
             inner: NativeEngine::open(&stored, StoreOptions::default())?,
@@ -756,6 +787,7 @@ fn ended_records_change_neither_the_answer_nor_the_number_of_queries() -> Result
     let situations = [
         (Current::Nothing, closed.clone(), closed.clone()),
         (Current::InForce, (200, Value::Null), (200, Value::Null)),
+        (Current::Narrower, (200, Value::Null), (200, Value::Null)),
         (Current::SetAside, closed.clone(), closed.clone()),
         (Current::Damaged, closed, (500, json!("host.error"))),
     ];

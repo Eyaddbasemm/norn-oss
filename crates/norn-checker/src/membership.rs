@@ -199,11 +199,11 @@ fn narrower_faults(
                 continue;
             };
             let carried = contracts.carried_by(&name);
-            let faulty = root.properties().filter(|id| {
+            let unfit = root.properties().filter(|id| {
                 held.property(id.as_str())
                     .is_some_and(|property| unusable(property, &carried))
             });
-            faults.extend(faulty.map(|id| (name.clone(), id.as_str().to_owned())));
+            faults.extend(unfit.map(|id| (name.clone(), id.as_str().to_owned())));
         }
     }
     faults

@@ -561,7 +561,11 @@ fn only_in_form(documents: &[Value], undeclared: &BTreeSet<&str>) -> Result<Vec<
 }
 
 #[cfg(feature = "native")]
-fn installed_as_given(stored: &Path, documents: &[Value], tick: u64) -> Result<(), Failure> {
+pub(crate) fn installed_as_given(
+    stored: &Path,
+    documents: &[Value],
+    tick: u64,
+) -> Result<(), Failure> {
     let artifacts: Vec<norn_ir::ArtifactEnvelope> = serde_json::from_value(json!(documents))?;
     let model = norn_api::kernel_set::serving_model(&artifacts)?;
     let canonical = norn_ir::RuntimeValue::from_json(json!(documents))?.canonical_json()?;
