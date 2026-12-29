@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 
@@ -15,7 +16,8 @@ import impact
 import replay_keys
 
 from controls import (BRIDGES, CAS, COMPOSITIONS, CONTROLS, COUNTER, HISTORY, LOCAL_COMPOSITIONS, POLICY, REPLAY,
-                      RESOLUTION, ROOT, batch_material, bridge_material, check_bridge_queries, match_material, mutate,
+                      RESOLUTION, ROOT, batch_material, bridge_material, check_bridge_queries,
+                      evolution_cli_runtime_material, evolution_engine_runtime_material, match_material, mutate,
                       runtime_material, sha)
 
 sys.path.insert(0, str(ROOT / "verification/assurance"))
@@ -834,10 +836,15 @@ def check_lean(lean, policy):
 def check_controls(controls, units):
     require(controls.get("match_runtime") == match_material()[0], "missing or stale match runtime controls")
     require(controls.get("batch_runtime") == batch_material()[0], "missing or stale batch runtime controls")
+    require(controls.get("evolution_engine_runtime") == evolution_engine_runtime_material()[0],
+            "missing or stale evolution engine runtime controls")
+    require(controls.get("evolution_cli_runtime") == evolution_cli_runtime_material()[0],
+            "missing or stale evolution cli runtime controls")
     require(controls["policy_sha256"] == digest(POLICY), "stale negative controls")
     require(controls.get("runtime") == runtime_material()[0], "missing or stale runtime mutations")
-    require(set(BRIDGES) == {"grid", "fields", "search", "versions"} and controls["handoffs"] == {
-        key: bridge_material(key)[0] for key in BRIDGES}, "missing or stale handoff proof")
+    require(set(BRIDGES) == {"grid", "fields", "search", "versions", "evolution_source", "evolution_execution"}
+            and controls["handoffs"] == {key: bridge_material(key)[0] for key in BRIDGES},
+            "missing or stale handoff proof")
     require(set(LOCAL_COMPOSITIONS) == {"catalogue", "overflow", "booking", "checked_batch", "noninterference"} and controls.get("local_compositions") == {
         key: bridge_material(key)[0] for key in LOCAL_COMPOSITIONS}, "missing or stale domain composition")
     require(controls["modules"].keys() == {item[2] for item in CONTROLS}, "unbound mutation input")
@@ -922,6 +929,12 @@ def check_controls(controls, units):
                  "booking_nonvacuous_fair_expiry"}
             <= resolution["theorem_statements"].keys(),
             "unbound reservation decision or booking conservation theorem")
+    evolution = units["crates/norn-kernel/src/limits_core.rs"]
+    require({"SliceMeterCore::new", "SliceMeterCore::admit_record",
+             "order_engine_storage", "admit_engine_release", "check_envelope_bound"}
+            <= evolution["executable_contracts"].keys()
+            and "release_window_upgrade_invalidates_older_storage" in evolution["theorem_statements"],
+            "unbound evolution release or execution bounds theorem")
     for name, law, module, function, before, after in CONTROLS:
         source = (ROOT / module).read_bytes()
         mutant, _ = mutate(source.decode(), function, before, after)
@@ -1135,10 +1148,14 @@ def progress(engine, units, controls):
         "faults": {
             "rejected": len(controls["controls"]) + len(controls["match_runtime"]["rejected_mutants"])
                         + len(controls["batch_runtime"]["rejected_mutants"])
+                        + len(controls["evolution_engine_runtime"]["rejected_mutants"])
+                        + len(controls["evolution_cli_runtime"]["rejected_mutants"])
                         + len(controls["runtime"]["rejected_mutants"]) + sum(len(item["rejected_mutants"])
                        for group in ("handoffs", "local_compositions") for item in controls[group].values()),
             "required": len(CONTROLS) + len(match_material()[0]["rejected_mutants"])
                         + len(batch_material()[0]["rejected_mutants"])
+                        + len(evolution_engine_runtime_material()[0]["rejected_mutants"])
+                        + len(evolution_cli_runtime_material()[0]["rejected_mutants"])
                         + len(runtime_material()[0]["rejected_mutants"]) + sum(len(faults) for bridge in COMPOSITIONS.values()
                                            for _, faults in bridge.queries.values()),
             "evidence": "sampled",
@@ -1171,28 +1188,59 @@ def rekeyed_admission(replay, scopes, backend, unit_id, admission):
 
 
 RUNTIME_CONTROL_KEYS = ("match_runtime", "batch_runtime", "runtime")
+EVOLUTION_ENGINE_RUNTIME_CONTROL_KEYS = ("evolution_engine_runtime",)
+EVOLUTION_CLI_RUNTIME_CONTROL_KEYS = ("evolution_cli_runtime",)
 
 
-def merge_runtime_controls(controls, runtime_controls):
-    require(runtime_controls.get("policy_sha256") == controls.get("policy_sha256"),
-            "mismatched runtime control policy")
-    require(not any(key in controls for key in RUNTIME_CONTROL_KEYS),
+def merge_runtime_controls(
+    controls,
+    runtime_controls,
+    evolution_engine_runtime_controls,
+    evolution_cli_runtime_controls,
+):
+    parts = (
+        ("runtime", runtime_controls, RUNTIME_CONTROL_KEYS),
+        ("evolution engine runtime", evolution_engine_runtime_controls, EVOLUTION_ENGINE_RUNTIME_CONTROL_KEYS),
+        ("evolution cli runtime", evolution_cli_runtime_controls, EVOLUTION_CLI_RUNTIME_CONTROL_KEYS),
+    )
+    all_keys = tuple(key for _, _, keys in parts for key in keys)
+    require(not any(key in controls for key in all_keys),
             "duplicate runtime control entries")
-    require(all(key in runtime_controls for key in RUNTIME_CONTROL_KEYS),
-            "incomplete runtime control entries")
-    return {**controls, **{key: runtime_controls[key] for key in RUNTIME_CONTROL_KEYS}}
+    merged = {**controls}
+    for label, report, keys in parts:
+        require(report.get("policy_sha256") == controls.get("policy_sha256"),
+                f"mismatched {label} control policy")
+        other_keys = tuple(key for key in all_keys if key not in keys)
+        require(not any(key in report for key in other_keys),
+                f"unexpected foreign runtime control entries in {label} report")
+        require(all(key in report for key in keys),
+                f"incomplete {label} control entries")
+        for key in keys:
+            merged[key] = report[key]
+    return merged
 
 
 def combine(folder, revision, base, expected):
     names = ("engine", "lean", "verus", "spock", "controls")
     require("runtime_controls" in expected, "missing runtime controls digest")
+    require("evolution_engine_runtime_controls" in expected,
+            "missing evolution engine runtime controls digest")
+    require("evolution_cli_runtime_controls" in expected,
+            "missing evolution cli runtime controls digest")
     files = {name: folder / (name + ".json") for name in names}
     files["runtime_controls"] = folder / "runtime-controls.json"
+    files["evolution_engine_runtime_controls"] = folder / "evolution-engine-runtime-controls.json"
+    files["evolution_cli_runtime_controls"] = folder / "evolution-cli-runtime-controls.json"
     digests = {name: digest(file) for name, file in files.items()}
     for name, pinned in expected.items():
         require(digests[name] == pinned, f"wrong job output for {name}")
     engine, lean, verus, spock, controls = [read(files[name]) for name in names]
-    controls = merge_runtime_controls(controls, read(files["runtime_controls"]))
+    controls = merge_runtime_controls(
+        controls,
+        read(files["runtime_controls"]),
+        read(files["evolution_engine_runtime_controls"]),
+        read(files["evolution_cli_runtime_controls"]),
+    )
     check_binding(engine, revision)
     policy = read(POLICY)
     require(policy == engine["review"]["policy"], "policy differs across tools")
@@ -1379,6 +1427,10 @@ def combine(folder, revision, base, expected):
     reject(lambda: check_controls({**controls, "match_runtime": {}}, units), "missing match runtime controls")
     reject(lambda: check_controls({**controls, "runtime": {}}, units), "missing runtime mutations")
     reject(lambda: check_controls({**controls, "batch_runtime": {}}, units), "missing batch controls")
+    reject(lambda: check_controls({**controls, "evolution_engine_runtime": {}}, units),
+           "missing evolution engine runtime controls")
+    reject(lambda: check_controls({**controls, "evolution_cli_runtime": {}}, units),
+           "missing evolution cli runtime controls")
     first_unit = CONTROLS[0][2]
     first_check = scopes[first_unit]["check"]
     first_pins = read(ROOT / impact.OBLIGATIONS)[first_unit]
@@ -1472,6 +1524,8 @@ def combine(folder, revision, base, expected):
         "partial_handoff_checks": handoffs, "local_compositions": local_compositions, "progress": totals,
         "runtime_mutations": controls["runtime"], "match_runtime": controls["match_runtime"],
         "batch_runtime": controls["batch_runtime"],
+        "evolution_engine_runtime": controls["evolution_engine_runtime"],
+        "evolution_cli_runtime": controls["evolution_cli_runtime"],
         "open_providers": open_providers,
         "source_versions": source_versions,
         "marking_storage": {
@@ -1584,12 +1638,76 @@ class ReportTest(unittest.TestCase):
         reject(lambda: check_lean({**synthetic_lean, "checked_declarations": ["unrelated"]}, policy), "irrelevant")
         reject(lambda: check_lean({**synthetic_lean, "modules": {}}, policy), "missing modules")
         formal = {"policy_sha256": "abc", "controls": {}}
-        runtime = {"policy_sha256": "abc", "match_runtime": {"a": 1}, "batch_runtime": {"b": 2}, "runtime": {"c": 3}}
-        merged = merge_runtime_controls(formal, runtime)
+        runtime = {"policy_sha256": "abc", "match_runtime": {"a": 1}, "batch_runtime": {"b": 2},
+                   "runtime": {"c": 3}}
+        evo_engine = {"policy_sha256": "abc", "evolution_engine_runtime": {"d": 4}}
+        evo_cli = {"policy_sha256": "abc", "evolution_cli_runtime": {"e": 5}}
+        merged = merge_runtime_controls(formal, runtime, evo_engine, evo_cli)
         self.assertEqual(merged["runtime"], {"c": 3})
-        reject(lambda: merge_runtime_controls(formal, {**runtime, "policy_sha256": "def"}), "policy mismatch")
-        reject(lambda: merge_runtime_controls({**formal, "runtime": {}}, runtime), "duplicate runtime")
-        reject(lambda: merge_runtime_controls(formal, {"policy_sha256": "abc", "match_runtime": {}}), "missing runtime")
+        self.assertEqual(merged["evolution_engine_runtime"], {"d": 4})
+        self.assertEqual(merged["evolution_cli_runtime"], {"e": 5})
+        reject(lambda: merge_runtime_controls(formal, {**runtime, "policy_sha256": "def"}, evo_engine, evo_cli),
+               "policy mismatch")
+        reject(lambda: merge_runtime_controls(formal, runtime, {**evo_engine, "policy_sha256": "def"}, evo_cli),
+               "evolution engine policy mismatch")
+        reject(lambda: merge_runtime_controls(formal, runtime, evo_engine, {**evo_cli, "policy_sha256": "def"}),
+               "evolution cli policy mismatch")
+        reject(lambda: merge_runtime_controls({**formal, "runtime": {}}, runtime, evo_engine, evo_cli),
+               "duplicate runtime")
+        reject(lambda: merge_runtime_controls({**formal, "evolution_engine_runtime": {}}, runtime, evo_engine, evo_cli),
+               "duplicate evolution engine runtime")
+        reject(lambda: merge_runtime_controls({**formal, "evolution_cli_runtime": {}}, runtime, evo_engine, evo_cli),
+               "duplicate evolution cli runtime")
+        reject(lambda: merge_runtime_controls(formal, {**runtime, "evolution_engine_runtime": {}}, evo_engine, evo_cli),
+               "foreign evolution engine in runtime")
+        reject(lambda: merge_runtime_controls(formal, runtime, {**evo_engine, "evolution_cli_runtime": {}}, evo_cli),
+               "foreign evolution cli in evolution engine")
+        reject(lambda: merge_runtime_controls(formal, runtime, evo_engine, {**evo_cli, "runtime": {}}),
+               "foreign runtime in evolution cli")
+        reject(lambda: merge_runtime_controls(formal, {"policy_sha256": "abc", "match_runtime": {}}, evo_engine, evo_cli),
+               "missing runtime")
+        reject(lambda: merge_runtime_controls(formal, runtime, {"policy_sha256": "abc"}, evo_cli),
+               "missing evolution engine runtime")
+        reject(lambda: merge_runtime_controls(formal, runtime, evo_engine, {"policy_sha256": "abc"}),
+               "missing evolution cli runtime")
+        for key, filename, missing_msg in (
+            ("evolution_engine_runtime_controls", "evolution-engine-runtime-controls.json",
+             "missing evolution engine runtime controls digest"),
+            ("evolution_cli_runtime_controls", "evolution-cli-runtime-controls.json",
+             "missing evolution cli runtime controls digest"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                payloads = {
+                    "engine.json": json.dumps({"binding": {"revision": "deadbeef"}}),
+                    "lean.json": "{}",
+                    "verus.json": "{}",
+                    "spock.json": "{}",
+                    "controls.json": json.dumps(formal),
+                    "runtime-controls.json": json.dumps(runtime),
+                    "evolution-engine-runtime-controls.json": json.dumps(evo_engine),
+                    "evolution-cli-runtime-controls.json": json.dumps(evo_cli),
+                }
+                for name, content in payloads.items():
+                    (folder / name).write_text(content)
+                expected = {
+                    "verus": digest(folder / "verus.json"),
+                    "spock": digest(folder / "spock.json"),
+                    "controls": digest(folder / "controls.json"),
+                    "runtime_controls": digest(folder / "runtime-controls.json"),
+                    "evolution_engine_runtime_controls": digest(folder / "evolution-engine-runtime-controls.json"),
+                    "evolution_cli_runtime_controls": digest(folder / "evolution-cli-runtime-controls.json"),
+                }
+                with self.assertRaisesRegex(ValueError, missing_msg):
+                    combine(folder, "deadbeef", "base", {k: v for k, v in expected.items() if k != key})
+                with self.assertRaisesRegex(ValueError, f"wrong job output for {key}"):
+                    combine(folder, "deadbeef", "base", {**expected, key: "0" * 64})
+                (folder / filename).write_text("{corrupt")
+                with self.assertRaises(json.JSONDecodeError):
+                    combine(folder, "deadbeef", "base", {**expected, key: digest(folder / filename)})
+                (folder / filename).unlink()
+                with self.assertRaises(FileNotFoundError):
+                    combine(folder, "deadbeef", "base", expected)
 
 
 class TestSpockPins(unittest.TestCase):
@@ -1664,14 +1782,29 @@ class TestSpockPins(unittest.TestCase):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if len(args) != 7:
-        raise SystemExit("usage: report.py FOLDER REVISION BASE VERUS SPOCK CONTROLS RUNTIME_CONTROLS")
-    folder, revision, base, verus, spock, controls, runtime_controls = args
+    if len(args) != 9:
+        raise SystemExit(
+            "usage: report.py FOLDER REVISION BASE VERUS SPOCK CONTROLS "
+            "RUNTIME_CONTROLS EVOLUTION_ENGINE_RUNTIME_CONTROLS EVOLUTION_CLI_RUNTIME_CONTROLS"
+        )
+    (
+        folder,
+        revision,
+        base,
+        verus,
+        spock,
+        controls,
+        runtime_controls,
+        evolution_engine_runtime_controls,
+        evolution_cli_runtime_controls,
+    ) = args
     expected = {
         "verus": verus,
         "spock": spock,
         "controls": controls,
         "runtime_controls": runtime_controls,
+        "evolution_engine_runtime_controls": evolution_engine_runtime_controls,
+        "evolution_cli_runtime_controls": evolution_cli_runtime_controls,
     }
     report = combine(Path(folder), revision, base, expected)
     print(json.dumps(report, indent=2, sort_keys=True))

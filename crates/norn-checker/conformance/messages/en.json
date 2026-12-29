@@ -2174,6 +2174,15 @@
     "sealing.upgrade.monotonic_violation": {
       "message": "base upgrades cannot weaken or remove an existing seal without kernel migration authority"
     },
+    "setting.dates.never_in_force": {
+      "message": "a setting version ends on or before the day it starts, so any rule that reads the setting will refuse: {$detail}"
+    },
+    "setting.dates.overlap": {
+      "message": "two versions of a setting are in force on the same day, so any rule that reads the setting will refuse: {$detail}"
+    },
+    "setting.dates.unreadable": {
+      "message": "a setting's date can't be read, so any definition change that keeps it is refused: {$detail}"
+    },
     "setting.validation.invalid_payload": {
       "message": "SettingIR payload is invalid at {$path}: {$detail}"
     },

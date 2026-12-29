@@ -139,13 +139,13 @@ pub use sealed_fields::{
 };
 pub use shown_seal::{SealBinding, SealPurpose, ShownSeal};
 pub use store::{
-    AtomicBackfillSpan, CommitBatch, CommitOutcome, CommitPoint, Consumption,
-    DefinitionInstallRecord, DefinitionReadmission, DroppedMarking, EffectRow, EmergencyAccess,
-    FactWriteRow, GuardedError, HostStore, InstalledDefinitionInput, InstalledDefinitionSet,
-    JournalMode, LinkChange, LinkedRow, MAIN_WORLD, MOST_LINKS_COUNTED, MarkingChanges,
-    MarkingDeclassification, MarkingReveal, OpenedReport, OpenedReports, OutboxCommand,
-    QuantityIntentPin, Receipt, ReceiptBody, ReceiptQuantityRequests, ReceiptQuantityResults,
-    RefusedAcceptance, SavesGoal, StoreOptions, TimerEntry, WrittenRow,
+    AtomicBackfillSpan, CommitBatch, CommitOutcome, CommitPoint, Consumption, CopiedMarkings,
+    DefinitionInstallRecord, DefinitionReadmission, DroppedMarking, EarlierSet, EffectRow,
+    EmergencyAccess, FactWriteRow, FlowWalk, GuardedError, HostStore, InstalledDefinitionInput,
+    InstalledDefinitionSet, JournalMode, LinkChange, LinkedRow, MAIN_WORLD, MOST_LINKS_COUNTED,
+    MarkingChanges, MarkingDeclassification, MarkingReveal, NewlyMarked, OpenedReport,
+    OpenedReports, OutboxCommand, QuantityIntentPin, Receipt, ReceiptBody, ReceiptQuantityRequests,
+    ReceiptQuantityResults, RefusedAcceptance, SavesGoal, StoreOptions, TimerEntry, WrittenRow,
 };
 
 #[cfg(feature = "native")]

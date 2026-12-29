@@ -31,6 +31,9 @@ mod recovery;
 mod restore;
 #[path = "../tests/saved_input.rs"]
 mod saved_input;
+#[cfg(feature = "native")]
+#[path = "../tests/setting_dates.rs"]
+mod setting_dates;
 #[path = "../tests/sql_engine.rs"]
 mod sql_engine;
 #[path = "../tests/transparency.rs"]
