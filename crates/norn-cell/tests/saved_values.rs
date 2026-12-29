@@ -29,6 +29,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Cell = SqliteCell<FactEvent, JsonObject, JsonObject>;
 
 const BIN: &str = "stock.Bin";
+const CRATE: &str = "stock.Crate";
 const PLACE: &str = "stock.Place";
 const WORDS: &str = "stock.words";
 const RESTRICTED: &str = "stock.restricted";
@@ -111,6 +112,43 @@ const HELD: [Held; 5] = [
     Held::Text(OTHER),
 ];
 
+fn object(object: Value) -> Value {
+    json!({"entityVersion": "2.0", "extensions": {V2_EXTENSION_SLOT: {"laws": []}},
+        "objectType": object})
+}
+
+fn documents(entities: Vec<Value>) -> Vec<Value> {
+    let entities = entities.into_iter().enumerate();
+    entities
+        .map(|(at, payload)| {
+            json!({
+                "artifactId": format!("stock.part-{at}.entity"), "kind": "entity",
+                "irVersion": "0.1", "namespace": "stock", "name": format!("part-{at}"),
+                "version": "1.0.0", "lifecycle": "draft", "scope": {}, "dependencies": [],
+                "provenance": {"source": "authoring_sdk"}, "payload": payload
+            })
+        })
+        .collect()
+}
+
+fn installing(definitions: &[Value], at: u64) -> TestResult<(Model, InstalledDefinitionInput)> {
+    let members = |pointer: &'static str| {
+        let documents = definitions.iter();
+        documents.filter_map(move |document| document.pointer(pointer).cloned())
+    };
+    let mut types = members("/payload/objectType")
+        .map(from_value)
+        .collect::<Result<Vec<ObjectTypeDef>, _>>()?;
+    types.extend(norn_cell::kernel_record_types_recording_claim_deltas());
+    let shared = members("/payload/propertyTypes")
+        .map(from_value::<Vec<PropertyTypeDef>>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let model = Model::from_definitions(&types, &shared.concat())?;
+    let set = RuntimeValue::from_json(json!(definitions))?.canonical_json()?;
+    let input = install_input(String::from_utf8(set)?, format!("{at:064x}"), json!({}), at);
+    Ok((model, input))
+}
+
 impl Form {
     fn drawn(tc: &TestCase) -> TestResult<Self> {
         let (place, tightened) = *PLACES
@@ -164,11 +202,9 @@ impl Form {
             "markings": [RESTRICTED]});
         held["constraints"]["nullable"] = json!(!tight || self.tightened == Tightened::Length);
         let fields = json!([held, {"id": "note", "type": {"kind": "integer"},
-            "constraints": {"nullable": true}}]);
+            "constraints": {"nullable": true}, "markings": [RESTRICTED]}]);
         let shared = json!({"name": WORDS, "type": {"kind": "text"},
             "constraints": length});
-        let slot = json!({V2_EXTENSION_SLOT: {"laws": []}});
-        let object = |object: Value| json!({"entityVersion": "2.0", "extensions": slot, "objectType": object});
         let mut entities = vec![
             json!({"entityVersion": "2.0", "markings": [{"id": RESTRICTED, "label": "Restricted",
                 "severity": "high", "category": "restricted", "mask": {"kind": "redacted"}}]}),
@@ -188,36 +224,7 @@ impl Form {
     }
 
     fn definitions(self, tight: bool) -> Vec<Value> {
-        let entities = self.entities(tight).into_iter().enumerate();
-        entities
-            .map(|(at, payload)| {
-                json!({
-                    "artifactId": format!("stock.part-{at}.entity"), "kind": "entity",
-                    "irVersion": "0.1", "namespace": "stock", "name": format!("part-{at}"),
-                    "version": "1.0.0", "lifecycle": "draft", "scope": {}, "dependencies": [],
-                    "provenance": {"source": "authoring_sdk"}, "payload": payload
-                })
-            })
-            .collect()
-    }
-
-    fn installing(self, tight: bool, at: u64) -> TestResult<(Model, InstalledDefinitionInput)> {
-        let definitions = self.definitions(tight);
-        let members = |pointer: &'static str| {
-            let documents = definitions.iter();
-            documents.filter_map(move |document| document.pointer(pointer).cloned())
-        };
-        let mut types = members("/payload/objectType")
-            .map(from_value)
-            .collect::<Result<Vec<ObjectTypeDef>, _>>()?;
-        types.extend(norn_cell::kernel_record_types_recording_claim_deltas());
-        let shared = members("/payload/propertyTypes")
-            .map(from_value::<Vec<PropertyTypeDef>>)
-            .collect::<Result<Vec<_>, _>>()?;
-        let model = Model::from_definitions(&types, &shared.concat())?;
-        let set = RuntimeValue::from_json(json!(definitions))?.canonical_json()?;
-        let input = install_input(String::from_utf8(set)?, format!("{at:064x}"), json!({}), at);
-        Ok((model, input))
+        documents(self.entities(tight))
     }
 
     fn row(self, held: Held) -> TestResult<BTreeMap<String, RuntimeValue>> {
@@ -229,7 +236,7 @@ impl Form {
     }
 
     fn store(self, path: &Path, rows: &[(&str, Held)]) -> TestResult<HostStore> {
-        let (first, input) = self.installing(false, 1)?;
+        let (first, input) = installing(&self.definitions(false), 1)?;
         let mut store = HostStore::open(path, first.clone(), StoreOptions::default())?;
         store.bind("scope", SCOPE)?;
         store.install_definitions(first, input, Some(0), SCOPE)?;
@@ -242,7 +249,7 @@ impl Form {
             batch.events.push(self.created(key, *held)?);
         }
         store.commit(&batch)?;
-        let (second, input) = self.installing(true, 3)?;
+        let (second, input) = installing(&self.definitions(true), 3)?;
         with_earlier_install_checks(|| {
             store.install_definitions(second.clone(), input, Some(1), SCOPE)
         })?;
@@ -260,9 +267,7 @@ impl Form {
 }
 
 fn cell(store: HostStore) -> TestResult<Cell> {
-    let mut cell: Cell = SqliteCell::new(store, SCOPE, |_| JsonObject::new())?;
-    cell.advance_to(LogicalTime::from_millis(NOW_MS));
-    Ok(cell)
+    Ok(SqliteCell::new(store, SCOPE, |_| JsonObject::new())?)
 }
 
 fn stock_definition(id: &str) -> TestResult<Value> {
@@ -275,7 +280,7 @@ fn stock_definition(id: &str) -> TestResult<Value> {
         .ok_or("no such definition")?)
 }
 
-fn saving(given: Held, confidential: bool) -> TestResult<ActionRoot> {
+fn saving(given: Held, confidential: bool) -> TestResult<Value> {
     let mut action = stock_definition("stock.pick.action")?["payload"].take();
     let form = &mut action["extensions"][V2_EXTENSION_SLOT];
     form["refusals"] = json!([]);
@@ -317,7 +322,7 @@ fn saving(given: Held, confidential: bool) -> TestResult<ActionRoot> {
     if confidential {
         stated["confidentialOutcome"] = json!([RESTRICTED]);
     }
-    Ok(from_value(action)?)
+    Ok(action)
 }
 
 type Told = Result<String, Refusal>;
@@ -325,25 +330,39 @@ type Told = Result<String, Refusal>;
 fn save(
     cell: &mut Cell,
     form: Form,
-    action: &ActionRoot,
-    (bin, qty): (&str, i64),
+    action: &Value,
+    (bin, qty): (&str, u64),
 ) -> TestResult<[Told; 2]> {
-    let mut artifacts: Vec<ArtifactEnvelope> = from_value(json!(form.definitions(true)))?;
-    artifacts.push(from_value(stock_definition("stock.floor.policy")?)?);
+    let mut definitions = form.definitions(true);
     if form.evidence {
         let mut review = stock_definition("stock.pick.action")?;
         review["payload"]["extensions"][V2_EXTENSION_SLOT]["action"]["review"] = json!({
             "subjectType": BIN, "graphProperty": "held",
             "keys": {"bin": "subject"}, "inputs": {"qty": "reading"}, "confirmations": {}
         });
-        artifacts.push(from_value(review)?);
+        definitions.push(review);
     }
+    ask(cell, definitions, action, (bin, json!({"qty": qty})))
+}
+
+fn ask(
+    cell: &mut Cell,
+    mut definitions: Vec<Value>,
+    action: &Value,
+    (bin, given): (&str, Value),
+) -> TestResult<[Told; 2]> {
+    definitions.push(stock_definition("stock.floor.policy")?);
+    let artifacts: Vec<ArtifactEnvelope> = from_value(json!(definitions))?;
+    let action: ActionRoot = from_value(action.clone())?;
+    let qty = given["qty"].as_u64().ok_or("no quantity")?;
+    let now = LogicalTime::from_millis(NOW_MS.saturating_add(qty));
+    cell.advance_to(now);
     let policy = V2Policy::from_artifacts(&artifacts)?;
     let caller = Allow(&policy);
     let model = cell.owner().model().clone();
     let catalog = model.action_catalog();
     let request = ActionCall {
-        action,
+        action: &action,
         action_artifact_id: "stock.pick.action",
         action_version: "1.0.0",
         scope: BTreeMap::from([
@@ -352,13 +371,13 @@ fn save(
         ]),
         actor: "user:picker".to_owned(),
         approved_intent: None,
-        input: from_value(json!({"ids": {"bin": bin}, "input": {"qty": qty}}))?,
+        input: from_value(json!({"ids": {"bin": bin}, "input": given}))?,
         idempotency_key: format!("pick-{bin}-{qty}"),
         object_type: None,
         trace: None,
         turn: DecisionTurn {
             id: format!("turn-{bin}-{qty}"),
-            now: LogicalTime::from_millis(NOW_MS),
+            now,
             world: World::Main,
             consumes: None,
         },
@@ -381,6 +400,22 @@ fn save(
     ])
 }
 
+type Kept = [Option<RuntimeValue>; 2];
+
+fn kept(cell: &Cell, bin: &str) -> TestResult<Kept> {
+    let record = cell.owner().read().object("main", BIN, bin)?;
+    let values = record.ok_or("no record")?.values;
+    Ok(["note", "held"].map(|field| values.get(field).filter(|value| !value.is_null()).cloned()))
+}
+
+impl Form {
+    fn expected(self, note: i64, held: Held) -> TestResult<Kept> {
+        let held = self.value(held).filter(|value| !value.is_null());
+        let held = held.map(RuntimeValue::from_json).transpose()?;
+        Ok([Some(RuntimeValue::from(note)), held])
+    }
+}
+
 fn checked_answers(
     form: Form,
     held: [Held; 2],
@@ -388,13 +423,21 @@ fn checked_answers(
     confidential: bool,
 ) -> TestResult<([[Told; 2]; 2], bool)> {
     let action = saving(given, confidential)?;
+    let accepted = given == Held::Missing || (form.accepts(given) && !form.evidence);
     let answer = |held: Held| -> TestResult<[Told; 2]> {
         let folder = tempfile::tempdir()?;
         let store = form.store(&folder.path().join("cell.sqlite"), &[("bin", held)])?;
-        save(&mut cell(store)?, form, &action, ("bin", 1))
+        let mut cell = cell(store)?;
+        let told = save(&mut cell, form, &action, ("bin", 1))?;
+        let expected = match (accepted, given) {
+            (false, _) => form.expected(0, held)?,
+            (true, Held::Missing) => form.expected(1, held)?,
+            (true, given) => form.expected(1, given)?,
+        };
+        assert_eq!(kept(&cell, "bin")?, expected, "{form:?} {held:?} {given:?}");
+        Ok(told)
     };
     let [left, right] = held;
-    let accepted = given == Held::Missing || (form.accepts(given) && !form.evidence);
     Ok(([answer(left)?, answer(right)?], accepted))
 }
 
@@ -543,14 +586,15 @@ fn assert_changes_refused(source: &Path, form: Form, held: Held) -> TestResult {
 fn check_restores(form: Form, held: Held) -> TestResult {
     let folder = tempfile::tempdir()?;
     let source = folder.path().join("source.sqlite");
-    let mut cell = cell(form.store(&source, &[("bin", held), ("other", Held::Text(SHORT))])?)?;
+    let store = form.store(&source, &[("bin", held), ("other", Held::Text(SHORT))])?;
+    let mut original = cell(store)?;
     let action = saving(Held::Missing, false)?;
-    let [asked, saved] = save(&mut cell, form, &action, ("bin", 1))?;
+    let [asked, saved] = save(&mut original, form, &action, ("bin", 1))?;
     assert!(asked.is_ok() && saved.is_ok(), "{asked:?} {saved:?}");
-    let store = cell.owner();
+    let store = original.owner();
     let record = store.export_record(4)?.ok_or("no record of the save")?;
-    let kept = record.storage_version.effective() == KEPT_VALUES_VERSION;
-    assert_eq!(kept, !form.accepts(held), "{form:?} {held:?}");
+    let raised = record.storage_version.effective() == KEPT_VALUES_VERSION;
+    assert_eq!(raised, !form.accepts(held), "{form:?} {held:?}");
     let before = image(store)?;
     let model = store.model().clone();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -558,7 +602,7 @@ fn check_restores(form: Form, held: Held) -> TestResult {
         .build()?;
     let mut exporter = Exporter::local(&folder.path().join("export"))?;
     runtime.block_on(export_all(store, &mut exporter));
-    drop(cell);
+    drop(original);
     let [from_export, from_cell] =
         ["from-export.sqlite", "from-cell.sqlite"].map(|name| folder.path().join(name));
     runtime.block_on(restore_with_source_identity(
@@ -573,8 +617,12 @@ fn check_restores(form: Form, held: Held) -> TestResult {
         let restored = HostStore::open(target, model.clone(), StoreOptions::default())?;
         assert_eq!(image(&restored)?, before, "{form:?} {held:?}");
         assert_eq!(restored.export_record(4)?.as_ref(), Some(&record));
+        let mut restored = cell(restored)?;
+        let [asked, saved] = save(&mut restored, form, &action, ("bin", 2))?;
+        assert!(asked.is_ok() && saved.is_ok(), "{asked:?} {saved:?}");
+        assert_eq!(kept(&restored, "bin")?, form.expected(2, held)?);
     }
-    if kept {
+    if raised {
         assert_changes_refused(&source, form, held)?;
     }
     Ok(())
@@ -656,6 +704,105 @@ fn a_creation_is_proven_only_by_the_values_it_saved() {
             ] {
                 let checked = check_creations(form, held).map_err(|error| error.to_string());
                 assert_eq!(checked, Ok(()), "{form:?} {held:?}");
+            }
+        }
+    }
+}
+
+fn with_crates(tightened: Option<Tightened>) -> Vec<Value> {
+    let limits = match tightened {
+        None => json!({"nullable": true}),
+        Some(Tightened::Length) => json!({"nullable": true, "maxLength": LONGEST}),
+        Some(Tightened::Required) => json!({"nullable": false}),
+    };
+    let whole = json!({"kind": "integer"});
+    let text = json!({"kind": "text"});
+    documents(vec![
+        object(json!({"name": CRATE, "properties": [
+            {"id": "row_id", "type": text}, {"id": "position", "type": whole},
+            {"id": "mark", "type": whole}, {"id": "held", "type": text, "constraints": limits}
+        ]})),
+        object(json!({"name": BIN,
+            "properties": [{"id": "note", "type": whole, "constraints": {"nullable": true}}],
+            "links": [{"id": "crates", "target": CRATE,
+                "cardinality": {"from": "one", "to": "many"}}],
+            "ownedCollections": [{"id": "crates", "childType": CRATE, "rowIdProperty": "row_id",
+                "orderingKey": "position", "cascadeOnParentDelete": true, "maxRows": 3}]
+        })),
+    ])
+}
+
+fn saving_crates(given: Held) -> TestResult<(Value, Value)> {
+    let text = json!({"kind": "text", "maxBytes": 64});
+    let mut members = json!({"mark": {"kind": "int", "lo": 0, "hi": 9}});
+    let mut row = json!({"mark": 1});
+    match given {
+        Held::Missing => {}
+        Held::Empty => {
+            members["held"] = json!({"kind": "option", "inner": text});
+            row["held"] = Value::Null;
+        }
+        Held::Text(given) => {
+            members["held"] = text;
+            row["held"] = json!(given);
+        }
+    }
+    let mut action = saving(Held::Missing, false)?;
+    let stated = &mut action["extensions"][V2_EXTENSION_SLOT]["action"];
+    stated["inputSchema"]["crates"] = json!({"kind": "list", "maxLen": 3,
+        "elem": {"kind": "record", "members": members}});
+    stated["ownedRows"] = json!([{"binding": "bin", "collection": "crates",
+        "childType": CRATE, "input": "crates"}]);
+    Ok((action, row))
+}
+
+fn check_crates(tightened: Tightened, given: Held, again: bool) -> TestResult {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let (action, row) = saving_crates(given)?;
+    let input = |qty: u64| ("bin", json!({"qty": qty, "crates": [row]}));
+    let (first, install) = installing(&with_crates(None), 1)?;
+    let mut store = HostStore::open(&path, first.clone(), StoreOptions::default())?;
+    store.bind("scope", SCOPE)?;
+    store.install_definitions(first, install, Some(0), SCOPE)?;
+    let bin = BTreeMap::from([("note".to_owned(), RuntimeValue::from(0_i64))]);
+    store.commit(&writes_batch(SCOPE, 2, vec![put_row(BIN, "bin", bin)]))?;
+    if again {
+        let mut before = cell(store)?;
+        let [asked, saved] = ask(&mut before, with_crates(None), &action, input(1))?;
+        assert!(asked.is_ok() && saved.is_ok(), "{asked:?} {saved:?}");
+        drop(before);
+        let (first, _) = installing(&with_crates(None), 1)?;
+        store = HostStore::open(&path, first, StoreOptions::default())?;
+    }
+    let tight = with_crates(Some(tightened));
+    let (second, install) = installing(&tight, NOW_MS.saturating_add(2))?;
+    with_earlier_install_checks(|| {
+        store.install_definitions(second.clone(), install, Some(1), SCOPE)
+    })?;
+    drop(store);
+    let mut cell = cell(HostStore::open(&path, second, StoreOptions::default())?)?;
+    let before = image(cell.owner())?;
+    let [asked, saved] = ask(&mut cell, tight, &action, input(3))?;
+    let accepted = match tightened {
+        Tightened::Length => given != Held::Text(LONG),
+        Tightened::Required => given == Held::Text(LONG),
+    };
+    assert_eq!(asked.is_ok(), accepted, "{asked:?}");
+    assert_eq!(saved.is_ok(), accepted, "{saved:?}");
+    assert_eq!(asked.err(), saved.err());
+    assert_eq!(image(cell.owner())? != before, accepted);
+    Ok(())
+}
+
+#[test]
+fn an_action_gives_every_row_it_owns_values_within_their_limits() {
+    for tightened in [Tightened::Length, Tightened::Required] {
+        for given in [Held::Missing, Held::Empty, Held::Text(LONG)] {
+            for again in [false, true] {
+                let checked =
+                    check_crates(tightened, given, again).map_err(|error| error.to_string());
+                assert_eq!(checked, Ok(()), "{tightened:?} {given:?} {again}");
             }
         }
     }
