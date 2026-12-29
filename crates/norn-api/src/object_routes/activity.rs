@@ -711,7 +711,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
             for (object_type, ids) in &mut written {
                 ids.retain(|id| {
                     let answer = answers.get(object_type, id);
-                    if answer == Some(true) {
+                    if answer.is_some() {
                         sure.insert(((*object_type).to_owned(), (*id).to_owned()));
                     }
                     answer.is_none()
