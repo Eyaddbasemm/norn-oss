@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use object_store::memory::InMemory;
 use object_store::{ObjectStore, ObjectStoreExt as _};
-use tempfile::TempDir;
 
 use super::GitLakeError;
 use super::hash::{
@@ -624,9 +623,8 @@ async fn concurrent_push_cas_conflict_returns_ref_conflict() {
 #[tokio::test]
 async fn lsm_compaction_and_cold_restart_after_cache_wipe() {
     let storage: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let cache_dir = TempDir::new().unwrap();
     let config = GitRepoConfig::new("acme", "prod", "lsm");
-    let cache = DisposablePackCache::new_disk(cache_dir.path().to_path_buf(), 4_194_304).unwrap();
+    let cache = DisposablePackCache::new_memory(4_194_304);
     let store = DisaggregatedGitStore::with_cache(Arc::clone(&storage), config.clone(), cache);
 
     let mut parent: Option<GitOid> = None;
@@ -671,9 +669,7 @@ async fn lsm_compaction_and_cold_restart_after_cache_wipe() {
 
     store.cache().wipe().unwrap();
     assert_eq!(store.cache().used_bytes(), 0);
-    let cold_dir = TempDir::new().unwrap();
-    let cold_cache =
-        DisposablePackCache::new_disk(cold_dir.path().to_path_buf(), 4_194_304).unwrap();
+    let cold_cache = DisposablePackCache::new_memory(4_194_304);
     let cold_store = DisaggregatedGitStore::with_cache(Arc::clone(&storage), config, cold_cache);
 
     let cold_pack = extract_sideband_pack(&cold_store.upload_pack(&clone_req).await.unwrap());
