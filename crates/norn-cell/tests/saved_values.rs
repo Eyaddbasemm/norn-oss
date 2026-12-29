@@ -87,6 +87,7 @@ struct Form {
     tightened: Tightened,
     inherited: bool,
     evidence: bool,
+    noted: bool,
 }
 
 const PLACES: [(Place, Tightened); 5] = [
@@ -159,6 +160,7 @@ impl Form {
             tightened,
             inherited: tc.draw(hegel::generators::booleans()),
             evidence: tc.draw(hegel::generators::booleans()),
+            noted: tc.draw(hegel::generators::booleans()),
         })
     }
 
@@ -228,7 +230,10 @@ impl Form {
     }
 
     fn row(self, held: Held) -> TestResult<BTreeMap<String, RuntimeValue>> {
-        let mut row = BTreeMap::from([("note".to_owned(), RuntimeValue::from(0_i64))]);
+        let mut row = BTreeMap::new();
+        if self.noted {
+            row.insert("note".to_owned(), RuntimeValue::from(0_i64));
+        }
         if let Some(value) = self.value(held) {
             row.insert("held".to_owned(), RuntimeValue::from_json(value)?);
         }
@@ -409,10 +414,10 @@ fn kept(cell: &Cell, bin: &str) -> TestResult<Kept> {
 }
 
 impl Form {
-    fn expected(self, note: i64, held: Held) -> TestResult<Kept> {
+    fn expected(self, note: Option<i64>, held: Held) -> TestResult<Kept> {
         let held = self.value(held).filter(|value| !value.is_null());
         let held = held.map(RuntimeValue::from_json).transpose()?;
-        Ok([Some(RuntimeValue::from(note)), held])
+        Ok([note.map(RuntimeValue::from), held])
     }
 }
 
@@ -430,9 +435,9 @@ fn checked_answers(
         let mut cell = cell(store)?;
         let told = save(&mut cell, form, &action, ("bin", 1))?;
         let expected = match (accepted, given) {
-            (false, _) => form.expected(0, held)?,
-            (true, Held::Missing) => form.expected(1, held)?,
-            (true, given) => form.expected(1, given)?,
+            (false, _) => form.expected(form.noted.then_some(0), held)?,
+            (true, Held::Missing) => form.expected(Some(1), held)?,
+            (true, given) => form.expected(Some(1), given)?,
         };
         assert_eq!(kept(&cell, "bin")?, expected, "{form:?} {held:?} {given:?}");
         Ok(told)
@@ -620,7 +625,7 @@ fn check_restores(form: Form, held: Held) -> TestResult {
         let mut restored = cell(restored)?;
         let [asked, saved] = save(&mut restored, form, &action, ("bin", 2))?;
         assert!(asked.is_ok() && saved.is_ok(), "{asked:?} {saved:?}");
-        assert_eq!(kept(&restored, "bin")?, form.expected(2, held)?);
+        assert_eq!(kept(&restored, "bin")?, form.expected(Some(2), held)?);
     }
     if raised {
         assert_changes_refused(&source, form, held)?;
@@ -690,12 +695,13 @@ fn check_creations(form: Form, held: [Held; 2]) -> TestResult {
 #[test]
 fn a_creation_is_proven_only_by_the_values_it_saved() {
     for (place, tightened) in PLACES {
-        for inherited in [false, true] {
+        for (inherited, noted) in [(false, false), (false, true), (true, false), (true, true)] {
             let form = Form {
                 place,
                 tightened,
                 inherited,
                 evidence: false,
+                noted,
             };
             for held in [
                 [Held::Text(LONG), Held::Text(OTHER)],
