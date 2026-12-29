@@ -6,7 +6,14 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from controls import parse_mode, resolve_norn_cell_library
+from controls import (
+    EVOLUTION_CLI_PROFILE,
+    EVOLUTION_ENGINE_PROFILE,
+    RUNTIME_PROFILE,
+    _cargo_test_command,
+    parse_mode,
+    resolve_norn_cell_library,
+)
 
 
 def artifact(name, *filenames):
@@ -97,6 +104,33 @@ class ParseModeTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 parse_mode(invalid)
+
+
+class CargoTestCommandTests(unittest.TestCase):
+    def test_profile_parameter_and_no_run_flag(self):
+        self.assertEqual(RUNTIME_PROFILE, "dev")
+        self.assertEqual(EVOLUTION_ENGINE_PROFILE, "dev")
+        self.assertIsNone(EVOLUTION_CLI_PROFILE)
+        self.assertEqual(
+            _cargo_test_command(("-p", "norn-cell", "--lib"), Path("/tmp/t"), profile="dev", no_run=True),
+            ["cargo", "test", "--profile", "dev", "--no-run", "--locked", "-p", "norn-cell", "--lib", "--target-dir", "/tmp/t"],
+        )
+        self.assertEqual(
+            _cargo_test_command(
+                ("-p", "norn-cell", "--lib"),
+                Path("/tmp/t"),
+                profile="dev",
+                tests=["a::b"],
+            ),
+            [
+                "cargo", "test", "--profile", "dev", "--locked", "-p", "norn-cell", "--lib",
+                "--target-dir", "/tmp/t", "--", "--exact", "a::b",
+            ],
+        )
+        self.assertEqual(
+            _cargo_test_command(("-p", "norn-cli", "--bin", "norn"), Path("/tmp/t"), profile=None, no_run=True),
+            ["cargo", "test", "--no-run", "--locked", "-p", "norn-cli", "--bin", "norn", "--target-dir", "/tmp/t"],
+        )
 
 
 if __name__ == "__main__":
