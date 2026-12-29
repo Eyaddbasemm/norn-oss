@@ -3456,6 +3456,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "norn-git-lake"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "norn-canonical",
+ "object_store 0.14.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "norn-ir"
 version = "0.1.0"
 dependencies = [
