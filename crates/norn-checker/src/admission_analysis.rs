@@ -9,7 +9,12 @@ use serde_json::{Value, json};
 
 use crate::entity_scopes::{ScopedViews, scope_key};
 
-fn analyze<A: Borrow<ArtifactEnvelope>>(candidates: &[A], base: &[A], pool: &[A]) -> Value {
+fn analyze<A: Borrow<ArtifactEnvelope>>(
+    candidates: &[A],
+    base: &[A],
+    pool: &[A],
+    setting_dates: &[Value],
+) -> Value {
     let (anchoring, structural, ontology_lint) = entity_reports(candidates, base, pool);
     json!({
         "redTeam": crate::red_team::analyze_red_team(pool.iter().map(Borrow::borrow)).to_json_value(),
@@ -18,6 +23,7 @@ fn analyze<A: Borrow<ArtifactEnvelope>>(candidates: &[A], base: &[A], pool: &[A]
         "governance": {"status": "no_declared_facts"},
         "dependencyMarkings": crate::markings::dependency_markings(pool),
         "ontologyLint": ontology_lint,
+        "settingDates": {"count": setting_dates.len(), "findings": setting_dates},
         "derivedChecks": []
     })
 }
@@ -213,18 +219,21 @@ pub fn scope_reports(
     };
     if roots.is_empty() {
         return vec![
-            json!({"scope": norn_ir::ScopeRef::default(), "checks":analyze::<ArtifactEnvelope>(&[],&[],&[])}),
+            json!({"scope": norn_ir::ScopeRef::default(), "checks":analyze::<ArtifactEnvelope>(&[], &[], &[], &[])}),
         ];
     }
     let views = ScopedViews::new(artifacts, base, registry);
     let representatives: BTreeMap<_, _> = roots.iter().map(|a| (scope_key(&a.scope), a)).collect();
+    let all: Vec<_> = base.iter().chain(artifacts).collect();
+    let mut setting_dates = crate::setting_dates::findings(&all);
     representatives
         .into_values()
         .map(|artifact| {
             let view = views.known(artifact);
+            let setting_dates = std::mem::take(&mut setting_dates);
             json!({
                 "scope": artifact.scope,
-                "checks": analyze(view.candidates(), view.installed(), view.pool()),
+                "checks": analyze(view.candidates(), view.installed(), view.pool(), &setting_dates),
             })
         })
         .collect()

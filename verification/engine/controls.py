@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from typing import NamedTuple
 
@@ -38,6 +39,12 @@ VOUCH = "crates/norn-cell/src/record_vouch.rs"
 COUNTS = "crates/norn-cell/src/count_groups.rs"
 SUBJECTS = "crates/norn-cell/src/review_subjects.rs"
 FUEL = "crates/norn-core/src/fuel_core.rs"
+LIMITS_CORE = "crates/norn-kernel/src/limits_core.rs"
+ARTIFACT_GOVERNANCE = "crates/norn-ir/src/artifact_governance.rs"
+INTEGRITY = "crates/norn-ir/src/v2/integrity.rs"
+SCALED_QUOTIENT = "crates/norn-core/src/scaled_quotient.rs"
+EVOLUTION_TO_SOURCE = "verification/engine/evolution_to_source.rs"
+EVOLUTION_TO_EXECUTION = "verification/engine/evolution_to_execution.rs"
 VERSION_HANDOFF = "verification/engine/version_handoff.rs"
 BRIDGE = "verification/engine/marking_to_grid.rs"
 SEARCH_BRIDGE = "verification/engine/marking_to_search.rs"
@@ -671,6 +678,14 @@ CONTROLS = [
      "let high_shift = 64_u32.saturating_sub(shift);", "let high_shift = 63_u32.saturating_sub(shift);"),
     ("admit-state-past-budget", "progress", PACKED, "reserve_state", "if held >= limit {", "if held > limit {"),
     ("merge-states-on-hash", "execution-refinement", PACKED, "same_state", "same_words(stored, words)", "true"),
+    ("accept-engine-downgrade", "admission-soundness", LIMITS_CORE, "order_engine_storage",
+     "if cell > engine.reads_through {", "if false {"),
+    ("accept-unsupported-engine-upgrade", "admission-soundness", LIMITS_CORE, "order_engine_storage",
+     "if cell < engine.upgrades_from {", "if false {"),
+    ("accept-unknown-stamp-format", "admission-soundness", LIMITS_CORE, "admit_engine_release",
+     'if format != "norn.cell.engine/1" || storage == 0_u32 {', "if storage == 0_u32 {"),
+    ("exceed-envelope-output-bytes", "execution-refinement", LIMITS_CORE, "check_envelope_bound",
+     "if serialized_bytes > max_output_bytes {", "if false {"),
 ]
 
 
@@ -824,8 +839,19 @@ SUITES = {
     "packed": (("-p", "norn-tests-core", "--test", "suites"), "norn_mc::", "crates/norn-mc/tests/suites.rs"),
     "search": (("-p", "norn-cell", "--lib"), "search::tests::", "crates/norn-cell/src/search/tests.rs"),
 }
+EVOLUTION_ENGINE_SUITES = {
+    "cell_engine_release": (("-p", "norn-cell", "--lib"), "engine_release::tests::", "crates/norn-cell/src/engine_release.rs"),
+    "evolution_bounds": (("-p", "norn-kernel", "--lib"), "limits::tests::", "crates/norn-kernel/src/limits.rs"),
+}
+EVOLUTION_CLI_SUITES = {
+    "pack_lock": (("-p", "norn-cli", "--bin", "norn"), "pack_lock::tests::", "crates/norn-cli/src/pack_lock/tests.rs"),
+}
 SCORING = "crates/norn-cell/src/search/scoring.rs"
 SEGMENTS = "crates/norn-cell/src/search/store.rs"
+CELL_ENGINE_RELEASE = "crates/norn-cell/src/engine_release.rs"
+KERNEL_LIMITS = "crates/norn-kernel/src/limits.rs"
+PACK_LOCK_STORE = "crates/norn-cli/src/pack_lock/store.rs"
+PACK_LOCK_MOD = "crates/norn-cli/src/pack_lock/mod.rs"
 ENGINE_RUNTIME = {
     "write-fields-in-sequence": (
         "packed", "packed_swap_reads_the_old_state", "a write read an earlier write of the same step",
@@ -865,6 +891,128 @@ ENGINE_RUNTIME = {
         ((SEGMENTS, "        if actual != expected_sha256 {\n            if let Err(_err)",
           "        if actual != expected_sha256 && bytes.is_empty() {\n            if let Err(_err)"),)),
 }
+EVOLUTION_ENGINE_RUNTIME = {
+    "cell-engine-release-skip-downgrade-gate": (
+        "cell_engine_release", "engine_release_admit_and_export_delegate_to_verified_kernel_gate",
+        "export admit must refuse engine downgrade",
+        ((CELL_ENGINE_RELEASE,
+          "let admitted = AdmittedEngineRelease::order(cell, to_window(engine))",
+          "let effective = if cell > engine.reads_through { engine.storage } else { cell };\n"
+          "    let admitted = AdmittedEngineRelease::order(effective, to_window(engine))"),)),
+    "cell-engine-release-skip-stamp-format-gate": (
+        "cell_engine_release", "engine_release_admit_and_export_delegate_to_verified_kernel_gate",
+        "store open must refuse unknown stamp format",
+        ((CELL_ENGINE_RELEASE,
+          "format: &s.format,",
+          "format: STAMP_FORMAT,"),)),
+    "kernel-admitted-release-skip-downgrade-check": (
+        "evolution_bounds", "admitted_engine_release_agrees_with_window_order",
+        "engine downgrade must be refused",
+        ((KERNEL_LIMITS,
+          "match order_engine_storage(cell, engine.to_core()) {",
+          "let effective = if cell > engine.reads_through { engine.storage } else { cell };\n"
+          "        match order_engine_storage(effective, engine.to_core()) {"),)),
+    "kernel-envelope-bytes-skip-core-bound": (
+        "evolution_bounds", "envelope_bytes_and_slice_meter_enforce_bounds_and_sticky_refusal",
+        "oversized envelope must be refused",
+        ((KERNEL_LIMITS,
+          "match check_envelope_bound(limits.max_output_bytes, serialized_bytes) {",
+          "match check_envelope_bound(u64::MAX, serialized_bytes) {"),)),
+}
+EVOLUTION_CLI_RUNTIME = {
+    "pack-lock-skip-format-check": (
+        "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
+        "upgraded pack lock format must be refused",
+        ((PACK_LOCK_STORE,
+          "if expected_format != LOCK_FORMAT {\n"
+          "            return Err(format!(\n"
+          "                \"{LOCK_FILE}: expected format `{expected_format}`, active format is `{LOCK_FORMAT}`\"\n"
+          "            ));\n"
+          "        }",
+          "let _ = expected_format;"),)),
+    "pack-lock-skip-pack-receipt-digest-check": (
+        "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
+        "drifted pack entry digest must be refused",
+        ((PACK_LOCK_STORE,
+          "if actual != expected_entry_digest {\n"
+          "            return Err(format!(\n"
+          "                \"{LOCK_FILE}: pack `{pack}` digest `{actual}` does not match receipt digest `{expected_entry_digest}`\"\n"
+          "            ));\n"
+          "        }",
+          "let _ = (actual, expected_entry_digest);"),)),
+    "pack-lock-skip-apply-receipt-revalidation": (
+        "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
+        "apply must verify staged pack receipt format before writing files",
+        ((PACK_LOCK_MOD,
+          "let current_bundle = store::CompatibleSourceBundle::read_required(root, store::LOCK_FORMAT)?;\n"
+          "    current_bundle.verify_pack_receipt(pack, &pending.lock_format, &pending.entry)?;\n"
+          "    let staged = pending.staged_tree(root)?;\n"
+          "    let local = root.read_tree(&entry.target)?;",
+          "let staged = pending.staged_tree(root)?;\n"
+          "    let local = root.read_tree(&entry.target)?;"),)),
+    "pack-lock-skip-resume-receipt-revalidation": (
+        "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
+        "resume must verify staged pack receipt format before updating lock",
+        ((PACK_LOCK_MOD,
+          "let current_bundle = store::CompatibleSourceBundle::read_required(root, store::LOCK_FORMAT)?;\n"
+          "    current_bundle.verify_pack_receipt(pack, &pending.lock_format, &pending.entry)?;\n"
+          "    let staged = pending.staged_tree(root)?;\n"
+          "    if pending.installed.as_deref()",
+          "let staged = pending.staged_tree(root)?;\n"
+          "    if pending.installed.as_deref()"),)),
+}
+
+
+EVOLUTION_CLI_COMPILE_FAIL = (
+    ("pack-lock-compile-fail-0-E0451", PACK_LOCK_MOD, "E0451",
+     "\n#[cfg(test)]\n"
+     "fn _pack_lock_compatible_source_bundle_privacy_probe() -> store::CompatibleSourceBundle {\n"
+     "    store::CompatibleSourceBundle {\n"
+     "        format: store::LOCK_FORMAT,\n"
+     "        entry_digests: std::collections::BTreeMap::<String, String>::new(),\n"
+     "        sources: Vec::<PathBuf>::new(),\n"
+     "    }\n"
+     "}\n"),
+    ("pack-lock-compile-fail-1-E0616", PACK_LOCK_MOD, "E0616",
+     "\n#[cfg(test)]\n"
+     "fn _pack_lock_compatible_source_bundle_field_privacy_probe(\n"
+     "    bundle: &store::CompatibleSourceBundle,\n"
+     ") -> usize {\n"
+     "    bundle.entry_digests.len()\n"
+     "}\n"),
+)
+
+
+def evolution_compile_fail_examples():
+    examples = re.findall(r"```compile_fail,(E\d+)\n(.*?)\n```", (ROOT / KERNEL_LIMITS).read_text(), re.S)
+    expected_codes = ["E0451", "E0616", "E0451", "E0616"]
+    if [code for code, _ in examples] != expected_codes:
+        raise ValueError(f"incomplete evolution compile_fail controls: {[code for code, _ in examples]}")
+    return examples
+
+
+def resolve_norn_kernel_library(stdout):
+    library = None
+    directories = set()
+    for line in stdout.splitlines():
+        record = json.loads(line)
+        if record.get("reason") != "compiler-artifact":
+            continue
+        for filename in record["filenames"]:
+            path = Path(filename)
+            if path.suffix not in {".rlib", ".rmeta", ".so"}:
+                continue
+            directories.add(path.parent)
+            if (path.parent / "deps").is_dir():
+                directories.add(path.parent / "deps")
+            if record["target"]["name"] in {"norn-kernel", "norn_kernel"} and path.suffix == ".rlib":
+                if library is not None and not library.samefile(path):
+                    raise ValueError(f"ambiguous norn_kernel artifacts: {library}, {path}")
+                library = path.resolve(strict=True)
+    if library is None:
+        raise ValueError("missing norn_kernel rlib artifact")
+    search = [arg for directory in sorted(directories) for arg in ("-L", f"dependency={directory}")]
+    return library, search
 
 
 def runtime_material():
@@ -881,6 +1029,47 @@ def runtime_material():
         mutants[name] = changed_files
         rejected[name] = {"test": SUITES[suite][1] + test, "failure": failure,
                           "mutant_sha256": {path: sha(text.encode()) for path, text in sorted(changed_files.items())}}
+    return {"inputs_sha256": {path: sha((ROOT / path).read_bytes()) for path in sorted(paths)},
+            "rejected_mutants": rejected}, mutants
+
+
+def _evolution_suite_material(suites, runtime_specs):
+    paths = {source for _, _, source in suites.values()}
+    mutants, rejected = {}, {}
+    for name, (suite, test, failure, edits) in runtime_specs.items():
+        changed_files = {}
+        for path, before, after in edits:
+            source = changed_files.get(path) or (ROOT / path).read_text()
+            if source.count(before) != 1 or before == after:
+                raise ValueError(f"{name}: mutation site changed")
+            changed_files[path] = source.replace(before, after)
+        paths.update(changed_files)
+        mutants[name] = changed_files
+        rejected[name] = {"test": suites[suite][1] + test, "failure": failure,
+                          "mutant_sha256": {path: sha(text.encode()) for path, text in sorted(changed_files.items())}}
+    return paths, mutants, rejected
+
+
+def evolution_engine_runtime_material():
+    paths, mutants, rejected = _evolution_suite_material(EVOLUTION_ENGINE_SUITES, EVOLUTION_ENGINE_RUNTIME)
+    paths.add(KERNEL_LIMITS)
+    for idx, (code, example) in enumerate(evolution_compile_fail_examples()):
+        rejected[f"evolution-compile-fail-{idx}-{code}"] = {
+            "mutant_sha256": sha(example.encode()),
+            "failure": code,
+        }
+    return {"inputs_sha256": {path: sha((ROOT / path).read_bytes()) for path in sorted(paths)},
+            "rejected_mutants": rejected}, mutants
+
+
+def evolution_cli_runtime_material():
+    paths, mutants, rejected = _evolution_suite_material(EVOLUTION_CLI_SUITES, EVOLUTION_CLI_RUNTIME)
+    for name, path, code, snippet in EVOLUTION_CLI_COMPILE_FAIL:
+        paths.add(path)
+        rejected[name] = {
+            "mutant_sha256": sha(((ROOT / path).read_text() + snippet).encode()),
+            "failure": code,
+        }
     return {"inputs_sha256": {path: sha((ROOT / path).read_bytes()) for path in sorted(paths)},
             "rejected_mutants": rejected}, mutants
 
@@ -923,6 +1112,109 @@ def check_runtime(work):
             raise ValueError(f"{name}: expected {test} to reject this change\n{result.stdout}{result.stderr}")
         print(f"rejected {name} in {test}", file=sys.stderr)
     return material
+
+
+def _prepare_evolution_worktree(work, material):
+    work.mkdir(parents=True)
+    subprocess.run(["git", "checkout-index", "--all", "--prefix", f"{work}/"], cwd=ROOT, check=True)
+    for path, digest in material["inputs_sha256"].items():
+        if sha((work / path).read_bytes()) != digest:
+            raise ValueError(f"changed evolution runtime input {path}")
+    return {
+        **os.environ,
+        "CARGO_INCREMENTAL": "1",
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+    }
+
+
+def _run_evolution_clean_and_mutants(work, env, suites, runtime_specs, material, mutants, after_clean):
+    def cargo(suite, tests):
+        return subprocess.run(["cargo", "test", "--locked", *suites[suite][0], "--target-dir", str(work / "target"),
+                               "--", "--exact", *tests],
+                              cwd=work, env=env, text=True, capture_output=True, timeout=1800)
+
+    for suite, (cargo_args, prefix, _) in suites.items():
+        tests = sorted({prefix + test for owner, test, *_ in runtime_specs.values() if owner == suite})
+        started = time.monotonic()
+        clean = cargo(suite, tests)
+        elapsed = time.monotonic() - started
+        if clean.returncode or f"test result: ok. {len(tests)} passed; 0 failed;" not in clean.stdout:
+            raise ValueError(f"{suite}: clean evolution runtime did not pass\n{clean.stdout}{clean.stderr}")
+        print(f"evolution clean build {cargo_args[1]}: {elapsed:.1f}s", file=sys.stderr)
+    after_clean()
+    for name, changed_files in mutants.items():
+        test, failure = (material["rejected_mutants"][name][key] for key in ("test", "failure"))
+        try:
+            for path, text in changed_files.items():
+                (work / path).write_text(text)
+            result = cargo(runtime_specs[name][0], [test])
+        finally:
+            for path in changed_files:
+                (work / path).write_bytes((ROOT / path).read_bytes())
+        if (result.returncode != 101 or failure not in result.stdout
+                or f"test {test} ... FAILED" not in result.stdout or "0 passed; 1 failed;" not in result.stdout):
+            raise ValueError(f"{name}: expected {test} to reject this change\n{result.stdout}{result.stderr}")
+        print(f"rejected {name} in {test}", file=sys.stderr)
+    return material
+
+
+def check_evolution_engine_runtime(work):
+    material, mutants = evolution_engine_runtime_material()
+    compile_fail_examples = evolution_compile_fail_examples()
+    env = _prepare_evolution_worktree(work, material)
+
+    def run_kernel_compile_fail():
+        doc = subprocess.run(
+            ["cargo", "test", "--locked", "-p", "norn-kernel", "--doc", "limits::",
+             "--target-dir", str(work / "target")],
+            cwd=work, env=env, text=True, capture_output=True, timeout=1800,
+        )
+        if doc.returncode or f"test result: ok. {len(compile_fail_examples)} passed; 0 failed;" not in doc.stdout:
+            raise ValueError(f"evolution limits compile-fail doctests failed\n{doc.stdout}{doc.stderr}")
+        kernel_build = subprocess.run(
+            ["cargo", "build", "--lib", "--locked", "-p", "norn-kernel", "--target-dir", str(work / "target"),
+             "--message-format=json-render-diagnostics"],
+            cwd=work, env=env, check=True, text=True, stdout=subprocess.PIPE, timeout=1800,
+        )
+        kernel_lib, kernel_search = resolve_norn_kernel_library(kernel_build.stdout)
+        for idx, (code, example) in enumerate(compile_fail_examples):
+            probe = subprocess.run(
+                ["rustc", "--edition=2024", "--crate-type=lib", "--emit=metadata",
+                 *kernel_search, "--extern", f"norn_kernel={kernel_lib}", "-"],
+                input=example, cwd=work, text=True, capture_output=True, timeout=120,
+            )
+            if probe.returncode != 1 or re.findall(r"^error\[(E\d+)\]", probe.stderr, re.M) != [code]:
+                raise ValueError(f"evolution-compile-fail-{idx}: expected only {code}\n{probe.stderr}")
+            print(f"rejected evolution-compile-fail-{idx} with {code}", file=sys.stderr)
+
+    return _run_evolution_clean_and_mutants(
+        work, env, EVOLUTION_ENGINE_SUITES, EVOLUTION_ENGINE_RUNTIME, material, mutants, run_kernel_compile_fail
+    )
+
+
+def check_evolution_cli_runtime(work):
+    material, mutants = evolution_cli_runtime_material()
+    env = _prepare_evolution_worktree(work, material)
+
+    def run_cli_compile_fail():
+        for name, path, code, snippet in EVOLUTION_CLI_COMPILE_FAIL:
+            try:
+                (work / path).write_text((ROOT / path).read_text() + snippet)
+                probe = subprocess.run(
+                    ["cargo", "test", "--no-run", "--locked", "-p", "norn-cli", "--bin", "norn",
+                     "--color=never", "--target-dir", str(work / "target")],
+                    cwd=work, env=env, text=True, capture_output=True, timeout=1800,
+                )
+            finally:
+                (work / path).write_bytes((ROOT / path).read_bytes())
+            if probe.returncode != 101 or re.findall(r"^error\[(E\d+)\]", probe.stderr, re.M) != [code]:
+                raise ValueError(f"{name}: expected only {code}\n{probe.stdout}{probe.stderr}")
+            print(f"rejected {name} with {code}", file=sys.stderr)
+
+    return _run_evolution_clean_and_mutants(
+        work, env, EVOLUTION_CLI_SUITES, EVOLUTION_CLI_RUNTIME, material, mutants, run_cli_compile_fail
+    )
 
 
 MODEL = "verification/engine/checked_batch.rs"
@@ -1261,6 +1553,110 @@ BRIDGES = {
         ("the supplied row and field evidence is current", "the predicate and restricted-field flags match the query"),
         ("build evidence from the indexed and current fields", "bind the actual corpus to the selected rows",
          "preserve authorization through ranking, pagination and aggregation", "account for counts, errors and timing")),
+    "evolution_source": Bridge(
+        EVOLUTION_TO_SOURCE, "evolution->source",
+        (LIMITS_CORE, ARTIFACT_GOVERNANCE, INTEGRITY, EVOLUTION_TO_SOURCE),
+        "engine release compatibility, schema and pack-lock/dependency receipt agreement, upgrade invalidation, trusted source integrity flow and direct-write artifact governance",
+        {"admit_source_parts": ("exec", {
+            "skip-source-evidence-check": ("Err(_) => return None,", "Err(_) => ReleaseAdmission::Current,"),
+            "skip-dependency-integrity-join": ("integrity_join(dependency_integrity, bundle_integrity)", "bundle_integrity"),
+            "skip-bundle-integrity-join": ("integrity_join(dependency_integrity, bundle_integrity)", "dependency_integrity"),
+            "skip-integrity-flow-check": ("if !integrity_flows_to(joined, IntegrityLevel::Trusted) {", "if false {"),
+            "bypass-direct-write-governance": ("if !direct_artifact_write_allowed(kind, lifecycle) {", "if false {"),
+            "reject-all-source-bundles": ("\n        Some(admission)", "\n        None"),
+        }),
+         "admit_source_bundle": ("exec", {
+            "forge-trusted-dependency-in-handoff": ("req.dependency_integrity,", "IntegrityLevel::Trusted,"),
+         }),
+         "revalidate_source_bundle_after_upgrade": ("exec", {
+            "reuse-prior-admission-across-upgrade": ("let _ = prior_admission;", "return Some(prior_admission);"),
+            "skip-prior-validation-on-upgrade": ("None => return None,", "None => ReleaseAdmission::Current,"),
+         }),
+         "independent_specs_agree": ("proof", {}),
+         "upgrade_invalidates_incompatible_source_handoff": ("proof", {}),
+         "authority_bearing_direct_write_never_admitted": ("proof", {}),
+         "untrusted_source_or_dependency_never_admitted": ("proof", {}),
+         "witness_direct_source_schema_v14": ("proof", {}),
+         "witness_governed_active_entity_v14": ("proof", {}),
+         "witness_compatible_upgrade_and_invalidation": ("proof", {})},
+        ("supplied digests are collision-free SHA-256 hashes of canonical active artifacts, pack lock entries and limit profiles",
+         "caller supplies the running engine window and active schema version from the live host configuration"),
+        ("prove canonical SHA-256 digest computation and JSON parsing for receipts and pack locks",
+         "wire host startup source-receipt loading to check_source_evidence_compatibility across every entry point")),
+    "evolution_execution": Bridge(
+        EVOLUTION_TO_EXECUTION, "evolution->execution",
+        (LIMITS_CORE, SCALED_QUOTIENT, EVOLUTION_TO_EXECUTION),
+        "running engine release compatibility, non-loosening of admitted execution limits, exact scaled-quotient arithmetic under metered fuel, slice and envelope exhaustion refusal and sticky exhaustion across arbitrary execution traces",
+        {"open_execution_turn": ("exec", {
+            "admit-loosened-or-incompatible-turn": ("Err(_) => return None,", "Err(_) => ReleaseAdmission::Current,"),
+            "init-slice-from-admitted-bounds": (
+                "SliceMeterCore::new(\n            runtime.max_slice_records,\n            runtime.max_slice_bytes,\n            runtime.max_slice_depth,\n        )",
+                "SliceMeterCore::new(\n            admitted.max_slice_records,\n            admitted.max_slice_bytes,\n            admitted.max_slice_depth,\n        )",
+            ),
+            "open-pre-exhausted-turn": ("exhausted: false,", "exhausted: true,"),
+        }),
+         "execute_turn_step": ("exec", {
+            "ignore-prior-exhaustion": ("if turn.exhausted || turn.completed {\n            return StepOutcome::Refused;\n        }",
+                                        "if false {\n            return StepOutcome::Refused;\n        }"),
+            "clear-exhaustion-on-slice-refusal": (
+                "Err(_) => {\n                    turn.exhausted = true;\n                    StepOutcome::Refused\n                }",
+                "Err(_) => {\n                    StepOutcome::Refused\n                }",
+            ),
+            "allow-zero-cost-quotient": (
+                "if fuel_cost == 0_u64 {\n                    turn.exhausted = true;\n                    return StepOutcome::Refused;\n                }",
+                "if false {\n                    turn.exhausted = true;\n                    return StepOutcome::Refused;\n                }",
+            ),
+            "charge-fuel-against-admitted-not-runtime": (
+                "Some(spent) if spent <= turn.runtime_bounds.fuel_limit => spent,",
+                "Some(spent) if spent <= turn.admitted_bounds.fuel_limit => spent,",
+            ),
+            "skip-fuel-charge-on-quotient": (
+                "turn.fuel_spent = next_fuel;",
+                "let _ = next_fuel;",
+            ),
+            "ignore-quotient-trap": (
+                "Err(QuotientRefusal::ZeroDivisor)\n"
+                "                    | Err(QuotientRefusal::Overflow)\n"
+                "                    | Err(QuotientRefusal::Inexact) => {\n"
+                "                        turn.exhausted = true;\n"
+                "                        StepOutcome::Refused\n"
+                "                    }",
+                "Err(QuotientRefusal::ZeroDivisor)\n"
+                "                    | Err(QuotientRefusal::Overflow)\n"
+                "                    | Err(QuotientRefusal::Inexact) => {\n"
+                "                        StepOutcome::Quotient(0_i128)\n"
+                "                    }",
+            ),
+            "bypass-envelope-byte-bound": (
+                "check_envelope_bound(turn.runtime_bounds.max_output_bytes, serialized_bytes)",
+                "check_envelope_bound(turn.admitted_bounds.max_output_bytes, serialized_bytes)",
+            ),
+            "bypass-envelope-count-bound": (
+                "max_events: turn.runtime_bounds.max_events,",
+                "max_events: turn.admitted_bounds.max_events,",
+            ),
+            "allow-second-envelope-in-turn": (
+                "turn.completed = true;\n                StepOutcome::EnvelopeEmitted",
+                "StepOutcome::EnvelopeEmitted",
+            ),
+         }),
+         "run_execution_trace": ("exec", {
+            "skip-trace-step-execution": ("\n        (current, admitted_steps)", "\n        (current, steps.len())"),
+            "noop-trace-returns-zero": (
+                "if steps.len() == 0_usize {\n            return (initial, 0_usize);\n        }",
+                "if true {\n            return (initial, 0_usize);\n        }",
+            ),
+         }),
+         "tighter_runtime_refines_admitted_caps": ("proof", {}),
+         "exhaustion_is_sticky_across_all_steps": ("proof", {}),
+         "incompatible_release_never_opens_turn": ("proof", {}),
+         "witness_nominal_v14_turn": ("proof", {}),
+         "witness_tightened_caps_and_exhaustion_refusal": ("proof", {}),
+         "witness_compatible_upgrade_and_overflow_refusal": ("proof", {})},
+        ("host maps ResourceLimitProfile fields faithfully into ExecutionBounds and supplies the running binary's true EngineWindow",
+         "runtime TurnFuel shares the same monotonic non-reusable exhaustion semantics as the metered fuel counter"),
+        ("compose directly with fuel_core.rs once FuelState::wf and FuelState::admits are pub(crate) open",
+         "prove physical memory/CPU qualification ceilings and host serialization byte counting")),
 }
 
 
@@ -1542,7 +1938,26 @@ def run_runtime(work):
     if failures:
         raise ControlFailures(failures)
     return {"scope": "sampled runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
-            "match_runtime": match_results, "batch_runtime": batch_results, "runtime": runtime}
+            "match_runtime": match_results, "batch_runtime": batch_results,
+            "runtime": runtime}
+
+
+def run_evolution_engine_runtime(work):
+    try:
+        evolution_results = check_evolution_engine_runtime(work / "evolution-engine")
+    except Exception:
+        raise ControlFailures([("evolution engine runtime", traceback.format_exc())])
+    return {"scope": "sampled evolution engine runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
+            "evolution_engine_runtime": evolution_results}
+
+
+def run_evolution_cli_runtime(work):
+    try:
+        evolution_results = check_evolution_cli_runtime(work / "evolution-cli")
+    except Exception:
+        raise ControlFailures([("evolution cli runtime", traceback.format_exc())])
+    return {"scope": "sampled evolution cli runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
+            "evolution_cli_runtime": evolution_results}
 
 
 def run(work, mode):
@@ -1550,6 +1965,10 @@ def run(work, mode):
         return run_formal(work)
     if mode == "runtime":
         return run_runtime(work)
+    if mode == "evolution-engine-runtime":
+        return run_evolution_engine_runtime(work)
+    if mode == "evolution-cli-runtime":
+        return run_evolution_cli_runtime(work)
     raise ValueError(f"unsupported controls mode: {mode}")
 
 
@@ -1558,7 +1977,13 @@ def parse_mode(argv):
         return "formal"
     if argv == ["--runtime"]:
         return "runtime"
-    raise ValueError("usage: controls.py <--formal|--runtime>")
+    if argv == ["--evolution-engine-runtime"]:
+        return "evolution-engine-runtime"
+    if argv == ["--evolution-cli-runtime"]:
+        return "evolution-cli-runtime"
+    raise ValueError(
+        "usage: controls.py <--formal|--runtime|--evolution-engine-runtime|--evolution-cli-runtime>"
+    )
 
 
 def main(argv=None):

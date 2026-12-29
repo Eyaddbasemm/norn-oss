@@ -226,6 +226,46 @@ opt-level = 1
 [profile.test.package."*"]
 opt-level = 2
 
+[profile.nightly-test]
+inherits = "test"
+opt-level = 2
+debug = 0
+debug-assertions = true
+overflow-checks = true
+
+[profile.nightly-test.package.norn-canonical]
+opt-level = 2
+
+[profile.nightly-test.package.norn-ir]
+opt-level = 2
+
+[profile.nightly-test.package.norn-expr]
+opt-level = 2
+
+[profile.nightly-test.package.norn-datalog]
+opt-level = 2
+
+[profile.nightly-test.package.norn-authz]
+opt-level = 2
+
+[profile.nightly-test.package.norn-checker]
+opt-level = 2
+
+[profile.nightly-test.package.norn-ui-checker]
+opt-level = 2
+
+[profile.nightly-test.package.norn-kernel]
+opt-level = 2
+
+[profile.nightly-test.package.norn-projections]
+opt-level = 2
+
+[profile.nightly-test.package.norn-api]
+opt-level = 2
+
+[profile.nightly-test.package.norn-cell]
+opt-level = 2
+
 # overflow-checks stay on in release for workspace crates: silent wraparound is
 # never acceptable in kernel/runtime code, while third-party dependencies omit
 # overflow checks for binary size and throughput.

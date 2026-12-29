@@ -27,14 +27,16 @@ pub(crate) fn probe_batch_admission(
     CheckedBatch::verify(origin, submitted, ops, base, evidence, BTreeSet::new()).map(drop)
 }
 pub(crate) use checked::WritePermit;
+mod copied_values;
 pub mod guest;
 mod install;
 mod marking_changes;
 mod optional_fields;
 mod system_write;
 
-pub use install::DefinitionSnapshot;
+pub use copied_values::{CopiedMarkings, EarlierSet, FlowWalk, NewlyMarked};
 pub(crate) use install::preflight_definition_install;
+pub use install::{DefinitionSnapshot, readable_dates};
 pub use marking_changes::{DroppedMarking, MOST_LINKS_COUNTED, MarkingChanges, SavesGoal};
 pub(crate) use marking_changes::{EarlierMarkings, last_version};
 pub(crate) use marking_changes::{
@@ -1105,6 +1107,9 @@ impl<E: SqlEngine> HostStore<E> {
             logical_time: input.installed_at,
             ..CommitBatch::default()
         };
+        let deferred_law_check = false;
+        #[cfg(test)]
+        let deferred_law_check = deferred_law_check || crate::test_door::earlier_install_checks();
         let install = DefinitionInstallContext {
             candidate_model: &store.model,
             input,
@@ -1113,7 +1118,7 @@ impl<E: SqlEngine> HostStore<E> {
             retained: None,
             riding: &[],
             committed: None,
-            deferred_law_check: false,
+            deferred_law_check,
         };
         let fresh_identity = RefCell::new(|| source(&store.conn));
         store

@@ -225,11 +225,17 @@ fn provision_fresh_store<E: SqlEngine>(
     engine: E,
     seal: Option<&PackSeal>,
     scope: &CellScope,
-    base: &[ArtifactEnvelope],
+    (base, app): (&[ArtifactEnvelope], &[Box<RawValue>]),
     clock_ms: u64,
 ) -> Result<HostStore<E>, Refusal> {
     let (model, input) = prepare_base(seal, scope, base, clock_ms)?;
-    HostStore::provision_definitions(engine, model, &input, &scope.key()).map_err(Refusal::host)
+    if !app.is_empty()
+        && let Ok(app) = decode_base_artifacts(app)
+    {
+        norn_cell::store::readable_dates(&[base, &app].concat()).map_err(Refusal::from_compute)?;
+    }
+    HostStore::provision_definitions(engine, model, &input, &scope.key())
+        .map_err(crate::provision::provisioning_refusal)
 }
 
 fn prepare_base(
@@ -307,7 +313,7 @@ fn open_or_provision_store<E: SqlEngine>(
     engine: E,
     seal: Option<&PackSeal>,
     scope: &CellScope,
-    base: &[ArtifactEnvelope],
+    definitions: (&[ArtifactEnvelope], &[Box<RawValue>]),
     clock_ms: u64,
 ) -> Result<(HostStore<E>, Option<Arc<CompiledPack>>), Refusal> {
     if seal.is_none()
@@ -343,7 +349,7 @@ fn open_or_provision_store<E: SqlEngine>(
         let pack = global_pack_registry().get_or_compile(model, &active, &retained);
         return Ok((store, Some(pack)));
     }
-    let store = provision_fresh_store(engine, seal, scope, base, clock_ms)?;
+    let store = provision_fresh_store(engine, seal, scope, definitions, clock_ms)?;
     let pack = intern_active_pack(&store);
     Ok((store, pack))
 }
@@ -380,7 +386,7 @@ impl<E: SqlEngine> CellRuntime<E> {
         packs: &LocalCellPacks<'_>,
         seal: Option<PackSeal>,
     ) -> Result<Self, Refusal> {
-        let runtime = Self::open_base(engine, scope, clock_ms, packs.base_artifacts, seal)?;
+        let runtime = Self::open_base(engine, scope, clock_ms, packs, seal)?;
         runtime.initialize_cell()?;
         runtime.apply_startup_pack(packs.app_artifacts)
     }
@@ -396,13 +402,14 @@ impl<E: SqlEngine> CellRuntime<E> {
         engine: E,
         scope: CellScope,
         clock_ms: u64,
-        artifacts: &[Box<RawValue>],
+        packs: &LocalCellPacks<'_>,
         seal: Option<PackSeal>,
     ) -> Result<Self, Refusal> {
         scope.admit(Some(&scope.org_id), Some(&scope.environment_id))?;
-        let base = decode_base_artifacts(artifacts)?;
+        let base = decode_base_artifacts(packs.base_artifacts)?;
+        let definitions = (base.as_slice(), packs.app_artifacts);
         let (store, compiled_pack) =
-            open_or_provision_store(engine, seal.as_ref(), &scope, &base, clock_ms)?;
+            open_or_provision_store(engine, seal.as_ref(), &scope, definitions, clock_ms)?;
         Self::from_base_store(store, compiled_pack, scope, clock_ms, seal)
     }
 
