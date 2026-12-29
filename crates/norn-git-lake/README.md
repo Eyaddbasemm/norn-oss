@@ -8,7 +8,7 @@ Git storage codecs with an object storage adapter. Ring 1: depends on `norn-cano
 - [manifest](src/manifest.rs): the canonical repository manifest and the push decision types.
 - [store](src/store.rs): packs and manifests in an object store, with a memory cache that can be wiped at any time. A manifest changes only by compare-and-swap.
 
-A pack whose digest differs from its manifest is refused. `PushPolicyJudge` supplies the push decision. This crate carries it out and never reads or writes a cell.
+A pack read as a whole, as in compaction, is refused if it does not match the digest in its manifest. An object read on its own is checked against its object ID, not against the digest of the whole pack. `PushPolicyJudge` supplies the push decision. This crate carries it out and never reads or writes a cell.
 
 ## Features
 
