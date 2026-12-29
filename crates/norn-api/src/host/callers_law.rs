@@ -6,14 +6,17 @@ use norn_cell::{HeldTexts, HostStore, Model};
 use norn_ir::{RuntimeObject, RuntimeValue};
 use norn_kernel::{
     ACTION_CALL_TYPE, CellCommit, CellHost as _, FactKey, FactMutation, FactVersion, FactWrite,
+    LogicalTime,
 };
 use serde_json::json;
 
 use super::DevHost;
-use crate::authz::Authorizer;
+use crate::authz::{AccessRequest, Authorizer, read_denied};
 use crate::policy::{LocalActor, with_actor};
+use crate::refusal::Refusal;
 use crate::scope::demo_scope;
 
+const NOW_MS: u64 = 1_781_568_000_000;
 const TURN: u32 = 40;
 const ROUNDS: usize = 12;
 const SHOWING: usize = 4;
@@ -23,6 +26,9 @@ type Outcome<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 struct Auditor;
 
 impl Authorizer for Auditor {
+    fn authorize(&self, _request: &AccessRequest<'_>) -> Result<(), Refusal> {
+        Err(read_denied())
+    }
     fn audits(&self, _actor: &str) -> bool {
         true
     }
@@ -78,6 +84,7 @@ fn save(host: &DevHost<NativeEngine>, callers: impl Iterator<Item = String>) -> 
         ..CellCommit::empty()
     };
     let mut cell = host.cell().map_err(|refusal| refusal.message)?;
+    cell.advance_to(LogicalTime::from_millis(NOW_MS));
     let _saved = cell.commit(commit).map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -136,7 +143,7 @@ fn complete_while_calls_are_saved(saved_before: u32) -> Outcome<()> {
         }
         Ok(complete)
     };
-    let told = std::thread::scope(|scope| {
+    let told = std::thread::scope(|scope| -> Outcome<usize> {
         let saver = scope.spawn(save_once_in_every_pause);
         let told = read();
         done.store(true, Ordering::Release);

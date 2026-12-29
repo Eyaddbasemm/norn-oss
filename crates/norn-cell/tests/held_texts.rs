@@ -24,7 +24,7 @@ type Saved = BTreeMap<(&'static str, usize), Option<String>>;
 const CALL: &str = "desk.Call";
 const LONG_CALL: &str = "desk.LongCall";
 const NOTE: &str = "desk.Note";
-const WORLDS: [&str; 2] = [MAIN_WORLD, "other"];
+const OTHER: &str = "other";
 const RECORDS: usize = 6;
 const PEOPLE: [&str; 5] = ["ada", "ben", "cleo", "dan", "eve"];
 
@@ -49,9 +49,9 @@ fn model() -> Outcome<Model> {
 }
 
 fn kind(record: usize) -> &'static str {
-    match record.checked_rem(3) {
-        Some(0) => NOTE,
-        Some(1) => LONG_CALL,
+    match record {
+        0 | 3 => NOTE,
+        1 | 4 => LONG_CALL,
         _ => CALL,
     }
 }
@@ -60,6 +60,7 @@ struct Desk {
     store: HostStore<FaultEngine<NativeEngine>>,
     switch: FaultSwitch,
     clock: u64,
+    fresh: usize,
     saved: Saved,
     held: HeldTexts,
 }
@@ -72,6 +73,7 @@ impl Desk {
             store: HostStore::from_engine(engine, model()?)?,
             switch,
             clock: 1,
+            fresh: RECORDS,
             saved: Saved::new(),
             held: HeldTexts::default(),
         })
@@ -79,9 +81,9 @@ impl Desk {
 
     fn save(&mut self, tc: &TestCase) -> Outcome<()> {
         let world = if draw(tc, 0..2_u8) == 0 {
-            WORLDS[1]
+            OTHER
         } else {
-            WORLDS[0]
+            MAIN_WORLD
         };
         let mut rows: BTreeMap<usize, FactWriteRow> = BTreeMap::new();
         for _ in 0..draw(tc, 1..3_usize) {
@@ -100,10 +102,41 @@ impl Desk {
             };
             let _earlier = rows.insert(record, row);
         }
+        self.commit(world, rows.into_values().collect())
+    }
+
+    fn commit(&mut self, world: &str, rows: Vec<FactWriteRow>) -> Outcome<()> {
         self.clock = self.clock.saturating_add(1);
-        let batch =
-            world_writes_batch(world, "example/a", self.clock, rows.into_values().collect());
+        let batch = world_writes_batch(world, "example/a", self.clock, rows);
         let _written = self.store.commit(&batch)?;
+        Ok(())
+    }
+
+    fn save_new(&mut self, world: &'static str) -> Outcome<usize> {
+        let record = self.fresh;
+        self.fresh = self.fresh.saturating_add(1);
+        let by = format!("new{record}");
+        let values = BTreeMap::from([("by".to_owned(), RuntimeValue::String(by.clone()))]);
+        let _before = self.saved.insert((world, record), Some(by));
+        self.commit(world, vec![put_row(CALL, format!("r{record}"), values)])?;
+        Ok(record)
+    }
+
+    fn replace_the_last_read(&mut self, world: &'static str, limit: u32) -> Outcome<()> {
+        let last = self.save_new(world)?;
+        self.read_to_the_end(limit)?;
+        let _gone = self.saved.remove(&(world, last));
+        self.commit(world, vec![delete_row(CALL, format!("r{last}"))])?;
+        let _in_its_place = self.save_new(MAIN_WORLD)?;
+        self.read_to_the_end(limit)
+    }
+
+    fn read_to_the_end(&mut self, limit: u32) -> Outcome<()> {
+        let mut turns = 0_usize;
+        while !self.read(limit)? {
+            turns = turns.saturating_add(1);
+            assert!(turns <= self.saved.len());
+        }
         Ok(())
     }
 
@@ -154,10 +187,9 @@ fn steps_give_the_full_list(tc: &TestCase) -> Outcome<()> {
             }
         }
     }
-    let mut turns = 0_usize;
-    while !desk.read(1)? {
-        turns = turns.saturating_add(1);
-        assert!(turns <= RECORDS.saturating_mul(WORLDS.len()));
+    desk.read_to_the_end(1)?;
+    for world in [OTHER, MAIN_WORLD] {
+        desk.replace_the_last_read(world, draw(tc, 1..8))?;
     }
     Ok(())
 }
