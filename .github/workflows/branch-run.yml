@@ -1,0 +1,430 @@
+name: Paired A/B Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      old_ref:
+        description: Baseline commit SHA or branch to build old binary from
+        required: false
+        default: "cda3eccf904eca7ea7a401884212a468e7ca747b"
+        type: string
+      new_ref:
+        description: Candidate commit SHA or branch to build new binary from
+        required: false
+        default: "852a3e583bfd9d5b0d69146fe600d5593793c63a"
+        type: string
+      rounds:
+        description: Interleaved paired rounds per block (minimum 5 for A/A and 5 for A/B)
+        required: false
+        default: "7"
+        type: string
+      completed_jobs:
+        description: Synthetic completed jobs to seed in baseline store
+        required: false
+        default: "3500"
+        type: string
+      later_jobs:
+        description: Synthetic due-later jobs to seed in baseline store
+        required: false
+        default: "438"
+        type: string
+      ready_jobs:
+        description: Synthetic ready jobs to seed in baseline store
+        required: false
+        default: "438"
+        type: string
+      rivet_engine_version:
+        description: Default pinned @rivetkit/engine-cli-linux-x64-musl version when per-arm overrides are unset (3.1.1 or 3.1.6)
+        required: false
+        default: "3.1.1"
+        type: string
+      old_rivet_engine_version:
+        description: Optional pinned @rivetkit/engine-cli-linux-x64-musl version for old arm and A/A baseline (defaults to rivet_engine_version)
+        required: false
+        default: ""
+        type: string
+      new_rivet_engine_version:
+        description: Optional pinned @rivetkit/engine-cli-linux-x64-musl version for new arm (defaults to rivet_engine_version)
+        required: false
+        default: ""
+        type: string
+      reuse_build_run_id:
+        description: Optional previous paired-bench run ID to reuse paired-bench-bin-old/new artifacts without rebuilding
+        required: false
+        default: ""
+        type: string
+      old_artifact_run_id:
+        description: Optional finished binaries or release run ID providing the old norn-cell-rivet binary directly
+        required: false
+        default: ""
+        type: string
+      old_artifact_name:
+        description: Artifact name in old_artifact_run_id (e.g. result or rivet-release)
+        required: false
+        default: "result"
+        type: string
+      new_artifact_run_id:
+        description: Optional finished binaries or release run ID providing the new norn-cell-rivet binary directly
+        required: false
+        default: ""
+        type: string
+      new_artifact_name:
+        description: Artifact name in new_artifact_run_id (e.g. result or rivet-release)
+        required: false
+        default: "result"
+        type: string
+permissions: {}
+concurrency:
+  group: paired-bench-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    name: paired-bench (build ${{ matrix.arm }})
+    if: ${{ (inputs.reuse_build_run_id || '') == '' && ((inputs.old_artifact_run_id || '') == '' || (inputs.new_artifact_run_id || '') == '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read # Check out public baseline/candidate commits to build release binaries matching release.yml.
+    strategy:
+      fail-fast: true
+      max-parallel: 2
+      matrix:
+        arm: [old, new]
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      TARGET_REF: ${{ matrix.arm == 'old' && (inputs.old_ref || 'cda3eccf904eca7ea7a401884212a468e7ca747b') || (inputs.new_ref || '852a3e583bfd9d5b0d69146fe600d5593793c63a') }}
+    steps:
+      - name: Reclaim runner disk space
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/ghc &
+          sudo rm -rf /usr/local/share/boost /opt/hostedtoolcache/CodeQL &
+          wait
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_REF }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Build release norn-cell-rivet binary (release.yml parity)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bench-bin"
+          (cd crates/norn-cell-rivet && cargo build --locked --release --bin norn-cell-rivet)
+          install -m 755 crates/norn-cell-rivet/target/release/norn-cell-rivet "$RUNNER_TEMP/bench-bin/norn-cell-rivet-${{ matrix.arm }}"
+          (cd "$RUNNER_TEMP/bench-bin" && sha256sum "norn-cell-rivet-${{ matrix.arm }}" > "norn-cell-rivet-${{ matrix.arm }}.sha256")
+          cat "$RUNNER_TEMP/bench-bin/norn-cell-rivet-${{ matrix.arm }}.sha256"
+      - name: Compile public synthetic rooms model once (old arm)
+        if: ${{ matrix.arm == 'old' }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -p norn-cli --bin norn
+          target/debug/norn compile packs/studio-ui/exact/rooms.norn.ts \
+            --org org_bench \
+            --env env_bench \
+            --out "$RUNNER_TEMP/bench-bin/rooms-compiled.json"
+          (cd "$RUNNER_TEMP/bench-bin" && sha256sum rooms-compiled.json > rooms-compiled.json.sha256)
+      - name: Upload built benchmark binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paired-bench-bin-${{ matrix.arm }}
+          path: ${{ runner.temp }}/bench-bin/*
+          retention-days: 3
+          if-no-files-found: error
+
+  bench:
+    name: paired-bench (runner ${{ matrix.runner }})
+    needs: [build]
+    if: ${{ always() && (needs.build.result == 'success' || (needs.build.result == 'skipped' && ((inputs.reuse_build_run_id || '') != '' || ((inputs.old_artifact_run_id || '') != '' && (inputs.new_artifact_run_id || '') != '')))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read # Check out harness script from this branch.
+      actions: read # Allow reusing prebuilt binaries from an earlier branch-run when reuse_build_run_id is set.
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        runner: [0, 1, 2]
+    steps:
+      - name: Reclaim runner disk space
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/ghc &
+          sudo rm -rf /usr/local/share/boost /opt/hostedtoolcache/CodeQL &
+          wait
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Install Effect runtime dependencies for CI scripts
+        working-directory: tools/norn-ts
+        run: bun install --frozen-lockfile --ignore-scripts --backend copyfile
+      - name: Download old and new binaries (this run)
+        if: ${{ (inputs.reuse_build_run_id || '') == '' && ((inputs.old_artifact_run_id || '') == '' || (inputs.new_artifact_run_id || '') == '') }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: paired-bench-bin-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bench-bin
+      - name: Download old and new binaries (reused paired-bench run)
+        if: ${{ (inputs.reuse_build_run_id || '') != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.reuse_build_run_id }}
+          github-token: ${{ github.token }}
+          pattern: paired-bench-bin-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bench-bin
+      - name: Download finished old artifact directly
+        if: ${{ (inputs.reuse_build_run_id || '') == '' && (inputs.old_artifact_run_id || '') != '' && (inputs.new_artifact_run_id || '') != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.old_artifact_run_id }}
+          github-token: ${{ github.token }}
+          name: ${{ inputs.old_artifact_name || 'result' }}
+          path: ${{ runner.temp }}/prebuilt-old
+      - name: Download finished new artifact directly
+        if: ${{ (inputs.reuse_build_run_id || '') == '' && (inputs.old_artifact_run_id || '') != '' && (inputs.new_artifact_run_id || '') != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.new_artifact_run_id }}
+          github-token: ${{ github.token }}
+          name: ${{ inputs.new_artifact_name || 'result' }}
+          path: ${{ runner.temp }}/prebuilt-new
+      - name: Download matching cli-release when using rivet-release artifacts
+        if: ${{ (inputs.reuse_build_run_id || '') == '' && (inputs.old_artifact_run_id || '') != '' && (inputs.old_artifact_name || 'result') == 'rivet-release' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.old_artifact_run_id }}
+          github-token: ${{ github.token }}
+          name: cli-release
+          path: ${{ runner.temp }}/prebuilt-cli
+      - name: Unpack direct finished artifacts and compile synthetic rooms model
+        if: ${{ (inputs.reuse_build_run_id || '') == '' && (inputs.old_artifact_run_id || '') != '' && (inputs.new_artifact_run_id || '') != '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bench-bin"
+          unpack_arm() {
+            local arm="$1"
+            local src="$2"
+            if [ -f "$src/result.tar.gz" ]; then
+              tar -xzf "$src/result.tar.gz" -C "$src"
+              if [ ! -f "$src/status" ]; then
+                echo "::error::prebuilt-$arm result.tar.gz missing status file"
+                exit 1
+              fi
+              local status_val
+              status_val=$(tr -d '\r\n' < "$src/status")
+              if [ "$status_val" != "success" ]; then
+                echo "::error::prebuilt-$arm status is '$status_val' (expected success)"
+                exit 1
+              fi
+            elif [ -f "$src/status" ]; then
+              local status_val
+              status_val=$(tr -d '\r\n' < "$src/status")
+              if [ "$status_val" != "success" ]; then
+                echo "::error::prebuilt-$arm status is '$status_val' (expected success)"
+                exit 1
+              fi
+            fi
+            if [ -f "$src/files/norn-cell-rivet" ]; then
+              install -m 755 "$src/files/norn-cell-rivet" "$RUNNER_TEMP/bench-bin/norn-cell-rivet-$arm"
+            elif [ -f "$src/norn-cell-rivet-linux-x86_64.tar.gz" ]; then
+              if [ -f "$src/SHA256SUMS" ]; then
+                (cd "$src" && sha256sum --check SHA256SUMS)
+              fi
+              tar -xzf "$src/norn-cell-rivet-linux-x86_64.tar.gz" -C "$src" norn-cell-rivet commit.txt
+              install -m 755 "$src/norn-cell-rivet" "$RUNNER_TEMP/bench-bin/norn-cell-rivet-$arm"
+            elif [ -f "$src/norn-cell-rivet" ]; then
+              install -m 755 "$src/norn-cell-rivet" "$RUNNER_TEMP/bench-bin/norn-cell-rivet-$arm"
+            else
+              echo "::error::could not locate norn-cell-rivet in prebuilt-$arm"
+              exit 1
+            fi
+            if [ -f "$src/files/commit.txt" ]; then
+              echo "prebuilt-$arm commit: $(tr -d '\r\n' < "$src/files/commit.txt")"
+            elif [ -f "$src/commit.txt" ]; then
+              echo "prebuilt-$arm commit: $(tr -d '\r\n' < "$src/commit.txt")"
+            fi
+            (cd "$RUNNER_TEMP/bench-bin" && sha256sum "norn-cell-rivet-$arm" > "norn-cell-rivet-$arm.sha256")
+            cat "$RUNNER_TEMP/bench-bin/norn-cell-rivet-$arm.sha256"
+          }
+          unpack_arm old "$RUNNER_TEMP/prebuilt-old"
+          unpack_arm new "$RUNNER_TEMP/prebuilt-new"
+          norn_cli=""
+          for candidate in "$RUNNER_TEMP/prebuilt-old/files/norn" "$RUNNER_TEMP/prebuilt-new/files/norn"; do
+            if [ -f "$candidate" ]; then
+              chmod +x "$candidate"
+              norn_cli="$candidate"
+              break
+            fi
+          done
+          if [ -z "$norn_cli" ] && [ -f "$RUNNER_TEMP/prebuilt-cli/norn-linux-x86_64.tar.gz" ]; then
+            if [ -f "$RUNNER_TEMP/prebuilt-cli/SHA256SUMS" ]; then
+              (cd "$RUNNER_TEMP/prebuilt-cli" && sha256sum --check SHA256SUMS)
+            fi
+            tar -xzf "$RUNNER_TEMP/prebuilt-cli/norn-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/prebuilt-cli" norn
+            chmod +x "$RUNNER_TEMP/prebuilt-cli/norn"
+            norn_cli="$RUNNER_TEMP/prebuilt-cli/norn"
+          fi
+          if [ -z "$norn_cli" ]; then
+            echo "::error::finished artifacts did not include norn CLI to compile rooms.norn.ts"
+            exit 1
+          fi
+          "$norn_cli" compile packs/studio-ui/exact/rooms.norn.ts \
+            --org org_bench \
+            --env env_bench \
+            --out "$RUNNER_TEMP/bench-bin/rooms-compiled.json"
+          (cd "$RUNNER_TEMP/bench-bin" && sha256sum rooms-compiled.json > rooms-compiled.json.sha256)
+      - name: Verify downloaded binary checksums and fetch pinned rivet-engine binaries
+        env:
+          RIVET_ENGINE_VERSION: ${{ inputs.rivet_engine_version || '3.1.1' }}
+          OLD_RIVET_ENGINE_VERSION: ${{ inputs.old_rivet_engine_version || '' }}
+          NEW_RIVET_ENGINE_VERSION: ${{ inputs.new_rivet_engine_version || '' }}
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/bench-bin" && sha256sum --check norn-cell-rivet-old.sha256 norn-cell-rivet-new.sha256 rooms-compiled.json.sha256)
+          chmod +x "$RUNNER_TEMP/bench-bin/norn-cell-rivet-old" "$RUNNER_TEMP/bench-bin/norn-cell-rivet-new"
+          old_ver="${OLD_RIVET_ENGINE_VERSION:-$RIVET_ENGINE_VERSION}"
+          new_ver="${NEW_RIVET_ENGINE_VERSION:-$RIVET_ENGINE_VERSION}"
+          fetch_engine() {
+            local ver="$1"
+            local expected_sha512=""
+            local expected_bin_sha256=""
+            case "$ver" in
+              3.1.1)
+                expected_sha512="sha512-/It+SssM2e8D7t6Qqqt2uID96cEUY2gIAvbTGVFg3vNMLeQ7Bm2TSObcBm1HBQ74Ux18uJQfVfZ7JZFJvOsvbQ=="
+                ;;
+              3.1.6)
+                expected_sha512="sha512-o1ygVtBmo9umNgrtfwyh9rI/3TVe+6V4FAtcP8z6bvZdtD5kCrJXcznYoRnWiA3ZED0ixkkhaqOmgAZOl+BMdA=="
+                expected_bin_sha256="9bf4bbf2103451abc21985bc897e47c9145901b469034ecdd1332dd7ba7ab9cf"
+                ;;
+              *)
+                echo "::error::unpinned rivet-engine version: $ver"
+                exit 1
+                ;;
+            esac
+            local dest="$RUNNER_TEMP/rivet-engine/$ver"
+            if [ -x "$dest/package/rivet-engine" ]; then
+              return 0
+            fi
+            mkdir -p "$dest"
+            local tarball="$dest/engine.tgz"
+            local tarball_url="https://registry.npmjs.org/@rivetkit/engine-cli-linux-x64-musl/-/engine-cli-linux-x64-musl-${ver}.tgz"
+            curl -fsSL "$tarball_url" -o "$tarball"
+            local actual_sha512
+            actual_sha512="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w 0)"
+            if [ "$actual_sha512" != "$expected_sha512" ]; then
+              echo "::error::rivet-engine ($ver) sha512 mismatch: expected $expected_sha512 got $actual_sha512"
+              exit 1
+            fi
+            tar -xzf "$tarball" -C "$dest"
+            rm -f "$tarball"
+            local bin="$dest/package/rivet-engine"
+            chmod +x "$bin"
+            if [ -n "$expected_bin_sha256" ]; then
+              local actual_bin_sha256
+              actual_bin_sha256=$(sha256sum "$bin" | awk '{print $1}')
+              if [ "$actual_bin_sha256" != "$expected_bin_sha256" ]; then
+                echo "::error::rivet-engine ($ver) binary sha256 mismatch: expected $expected_bin_sha256 got $actual_bin_sha256"
+                exit 1
+              fi
+            fi
+            echo "verified rivet-engine $ver: $("$bin" --version)"
+          }
+          fetch_engine "$old_ver"
+          fetch_engine "$new_ver"
+          echo "old_engine_bin=$RUNNER_TEMP/rivet-engine/${old_ver}/package/rivet-engine" >> "$GITHUB_ENV"
+          echo "new_engine_bin=$RUNNER_TEMP/rivet-engine/${new_ver}/package/rivet-engine" >> "$GITHUB_ENV"
+          echo "old_engine_version=$old_ver" >> "$GITHUB_ENV"
+          echo "new_engine_version=$new_ver" >> "$GITHUB_ENV"
+      - name: Run paired interleaved A/A and A/B synthetic benchmark on this runner
+        env:
+          ROUNDS: ${{ inputs.rounds || '7' }}
+          COMPLETED_JOBS: ${{ inputs.completed_jobs || '3500' }}
+          LATER_JOBS: ${{ inputs.later_jobs || '438' }}
+          READY_JOBS: ${{ inputs.ready_jobs || '438' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bench-out"
+          bun scripts/ci/paired-bench.ts run \
+            --workload scripts/ci/paired-bench-rivet-agent.ts \
+            --old-bin "$RUNNER_TEMP/bench-bin/norn-cell-rivet-old" \
+            --new-bin "$RUNNER_TEMP/bench-bin/norn-cell-rivet-new" \
+            --rounds "$ROUNDS" \
+            --order alternating \
+            --runner-id "runner-${{ matrix.runner }}" \
+            --workload-arg --old-engine-bin --workload-arg "$old_engine_bin" \
+            --workload-arg --new-engine-bin --workload-arg "$new_engine_bin" \
+            --workload-arg --old-engine-version --workload-arg "$old_engine_version" \
+            --workload-arg --new-engine-version --workload-arg "$new_engine_version" \
+            --workload-arg --model --workload-arg "$RUNNER_TEMP/bench-bin/rooms-compiled.json" \
+            --workload-arg --completed --workload-arg "$COMPLETED_JOBS" \
+            --workload-arg --later --workload-arg "$LATER_JOBS" \
+            --workload-arg --ready --workload-arg "$READY_JOBS" \
+            --workload-arg --min-free-gib --workload-arg "5" \
+            --out "$RUNNER_TEMP/bench-out/runner-${{ matrix.runner }}.json"
+          df -h /
+      - name: Upload runner paired benchmark JSON
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paired-bench-runner-${{ matrix.runner }}
+          path: ${{ runner.temp }}/bench-out/runner-${{ matrix.runner }}.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  report:
+    name: paired-bench (aggregate)
+    needs: [bench]
+    if: ${{ always() && needs.bench.result != 'cancelled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Install Effect runtime dependencies for CI scripts
+        working-directory: tools/norn-ts
+        run: bun install --frozen-lockfile --ignore-scripts --backend copyfile
+      - name: Download all runner paired benchmark results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: paired-bench-runner-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/bench-runners
+      - name: Aggregate within-runner ratios and evaluate against A/A noise floor
+        run: |
+          set -euo pipefail
+          bun scripts/ci/paired-bench.ts aggregate \
+            --in-dir "$RUNNER_TEMP/bench-runners" \
+            --out "$RUNNER_TEMP/bench-report/paired-bench-report.json"
+      - name: Upload aggregated paired benchmark report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paired-bench-report
+          path: ${{ runner.temp }}/bench-report/paired-bench-report.json
+          retention-days: 14
+          if-no-files-found: ignore
