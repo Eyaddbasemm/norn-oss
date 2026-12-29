@@ -7,7 +7,7 @@ use norn_ir::v2::core::RulePayloadV3;
 use norn_ir::{ArtifactEnvelope, RuntimeValue, ScopeRef};
 use norn_kernel::action_commit::v2_exec::V2Policy;
 use norn_kernel::action_commit::v2_row_laws::{RowSettings, evaluate_row_law};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const KEYS: [&str; 2] = ["demo.rate", "demo.limit"];
@@ -43,23 +43,24 @@ impl Version {
 
     fn definition(self, key: &str, at: usize) -> ArtifactEnvelope {
         let day = |day: u32| format!("2026-01-{day:02}");
-        let mut scope = json!({});
+        let mut scope = Map::new();
         if self.org {
-            scope["orgId"] = json!("org_demo");
+            scope.insert("orgId".to_owned(), json!("org_demo"));
         }
         if let Some(place) = self.place {
-            scope["environmentId"] = json!(place);
+            scope.insert("environmentId".to_owned(), json!(place));
         }
         let mut payload = json!({"settingVersion": "0.1", "settingKey": key,
             "valueType": "text", "value": "closed", "effectiveFrom": day(self.from),
             "review": {"state": "active"}, "scopeRequired": []});
         if let Some(to) = self.to {
-            payload["effectiveTo"] = json!(day(to));
+            let fields = payload.as_object_mut().unwrap();
+            fields.insert("effectiveTo".to_owned(), json!(day(to)));
         }
         definition(
             "setting",
             &format!("{}{at}", key.trim_start_matches("demo.")),
-            &scope,
+            &Value::Object(scope),
             &payload,
         )
     }
