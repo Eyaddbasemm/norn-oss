@@ -169,7 +169,7 @@ pub(crate) fn findings<A: Borrow<ArtifactEnvelope>>(pool: &[A]) -> Vec<Value> {
             )
         }));
         found.extend(in_force.iter().enumerate().filter_map(|(at, later)| {
-            let mut before = in_force.iter().take(at).rev();
+            let mut before = in_force.iter().take(at).rev().take(1);
             let earlier = before.find(|earlier| earlier.meets(later))?;
             Some(finding(
                 codes::OVERLAP,
