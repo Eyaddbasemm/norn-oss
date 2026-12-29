@@ -17,7 +17,7 @@ import {
 import net from "node:net"
 import { dirname, join, resolve } from "node:path"
 import tls from "node:tls"
-import { median } from "./paired-bench.ts"
+import { OVER_5S_WAIT_MS, median, percentile } from "./paired-bench.ts"
 
 const ORG = "org_bench"
 const ENV = "env_bench"
@@ -25,7 +25,24 @@ const SPACE = "space1"
 const ROOM = "room1"
 const AGENT_ID = "agent1"
 const FILL_THREAD = "thread_fill"
-const BENCH_THREADS = Array.from({ length: 20 }, (_, i) => `thread_b_${i}`)
+const DEFAULT_BENCH_THREADS = 40
+
+function makeBenchThreads(count: number): readonly string[] {
+  return Array.from({ length: Math.max(DEFAULT_BENCH_THREADS, count) }, (_, i) => `thread_b_${i}`)
+}
+
+export const ALL_MEASUREMENT_GROUPS = [
+  "agent",
+  "cell",
+  "scheduled",
+  "concurrent",
+  "cold_open",
+  "upgrade",
+  "memory",
+  "disk",
+] as const
+
+export type MeasurementGroup = (typeof ALL_MEASUREMENT_GROUPS)[number]
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 const nowNs = () => process.hrtime.bigint()
@@ -35,6 +52,109 @@ function parseFlag(argv: readonly string[], flag: string): string | undefined {
   const idx = argv.indexOf(flag)
   if (idx === -1 || idx + 1 >= argv.length) return undefined
   return argv[idx + 1]
+}
+
+export function parseMeasurementGroups(raw: string | undefined): readonly MeasurementGroup[] {
+  const trimmed = (raw ?? "all").trim()
+  if (trimmed === "" || trimmed === "all") return [...ALL_MEASUREMENT_GROUPS]
+  const allowed = new Set<string>(ALL_MEASUREMENT_GROUPS)
+  const selected = new Set<MeasurementGroup>()
+  for (const part of trimmed.split(",")) {
+    const token = part.trim()
+    if (!token) continue
+    if (!allowed.has(token)) {
+      throw new Error(`step parse-measurements failed (unknown group ${token})`)
+    }
+    selected.add(token as MeasurementGroup)
+  }
+  if (selected.size === 0) {
+    throw new Error("step parse-measurements failed (empty group list)")
+  }
+  return ALL_MEASUREMENT_GROUPS.filter(g => selected.has(g))
+}
+
+export function metricsForGroups(groups: readonly MeasurementGroup[]): readonly string[] {
+  const set = new Set<MeasurementGroup>(groups)
+  const out: string[] = []
+  if (set.has("cold_open")) out.push("cold_open_ms")
+  if (set.has("cell")) {
+    out.push(
+      "record_write_median_ms",
+      "record_write_p95_ms",
+      "record_read_median_ms",
+      "record_read_p95_ms",
+      "record_list_median_ms",
+      "record_list_p95_ms",
+    )
+  }
+  if (set.has("agent")) {
+    out.push(
+      "wake_median_ms",
+      "wake_p95_ms",
+      "claim_median_ms",
+      "claim_p95_ms",
+      "status_median_ms",
+      "status_p95_ms",
+    )
+  }
+  if (set.has("scheduled")) {
+    out.push("scheduled_action_median_ms", "scheduled_action_p95_ms")
+  }
+  if (set.has("concurrent")) {
+    out.push(
+      "concurrent_read_median_ms",
+      "concurrent_read_p95_ms",
+      "concurrent_read_max_ms",
+      "concurrent_write_median_ms",
+      "concurrent_write_p95_ms",
+      "concurrent_write_max_ms",
+    )
+  }
+  if (set.has("upgrade")) {
+    out.push("upgrade_first_start_ms", "upgrade_second_start_ms")
+  }
+  if (set.has("memory")) {
+    out.push("engine_rss_rest_mib", "cell_rss_rest_mib", "engine_rss_load_mib", "cell_rss_load_mib")
+  }
+  if (set.has("disk")) {
+    out.push("store_disk_after_mib")
+  }
+  return out
+}
+
+export function parseEngineVersionOutput(output: string): string {
+  const match = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(output)
+  if (!match) {
+    throw new Error("step engine-version-check failed (unparseable version)")
+  }
+  return match[1]!
+}
+
+function readObservedEngineVersion(engineBin: string): string {
+  const res = spawnSync(engineBin, ["--version"], { encoding: "utf8", timeout: 15_000 })
+  if (res.status !== 0) {
+    throw new Error(`step engine-version-check failed (exit ${String(res.status)})`)
+  }
+  return parseEngineVersionOutput(`${res.stdout}\n${res.stderr}`)
+}
+
+export function parseProcStatusVmRssMiB(statusText: string): number {
+  const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(statusText)
+  if (!match) {
+    throw new Error("step memory-sample failed (missing VmRSS)")
+  }
+  const kb = Number.parseInt(match[1]!, 10)
+  if (!Number.isFinite(kb) || kb <= 0) {
+    throw new Error("step memory-sample failed (invalid VmRSS)")
+  }
+  return kb / 1024
+}
+
+function readProcessRssMiB(pid: number | undefined): number {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) {
+    throw new Error("step memory-sample failed (missing pid)")
+  }
+  return parseProcStatusVmRssMiB(readFileSync(`/proc/${pid}/status`, "utf8"))
 }
 
 function getFreeDiskGiB(path: string): number {
@@ -47,7 +167,7 @@ function getFreeDiskGiB(path: string): number {
 function assertDiskBudget(path: string, minFreeGiB: number, label: string): number {
   const free = getFreeDiskGiB(path)
   if (!Number.isFinite(free) || free < minFreeGiB) {
-    throw new Error(`disk budget exceeded at ${label}: free=${free.toFixed(2)} GiB < min=${minFreeGiB.toFixed(2)} GiB`)
+    throw new Error(`step disk-budget-${label} failed`)
   }
   return free
 }
@@ -76,6 +196,10 @@ function dirBytes(root: string): number {
   return total
 }
 
+function storeBytes(workDir: string): number {
+  return dirBytes(join(workDir, "log")) + dirBytes(join(workDir, "objects"))
+}
+
 export interface ArmEngineConfig {
   readonly oldEngineBin: string
   readonly newEngineBin: string
@@ -84,23 +208,23 @@ export interface ArmEngineConfig {
 export interface SampleArmState {
   readonly oldEngineBin: string
   readonly newEngineBin: string
+  readonly rawDir: string
+  readonly rawLakeDir: string
   readonly warmOldDir: string
   readonly warmNewDir: string
   readonly warmOldLakeDir: string
   readonly warmNewLakeDir: string
 }
 
-export function resolveArmEngineBins(
-  opts: {
-    readonly oldEngineBin?: string
-    readonly newEngineBin?: string
-    readonly engineBin?: string
-    readonly envEngineBin?: string
-  },
-): ArmEngineConfig {
+export function resolveArmEngineBins(opts: {
+  readonly oldEngineBin?: string
+  readonly newEngineBin?: string
+  readonly engineBin?: string
+  readonly envEngineBin?: string
+}): ArmEngineConfig {
   const oldEngineBin = opts.oldEngineBin ?? opts.engineBin ?? opts.envEngineBin
   if (!oldEngineBin) {
-    throw new Error("missing --old-engine-bin or --engine-bin")
+    throw new Error("step resolve-engine-bins failed (missing --old-engine-bin)")
   }
   const newEngineBin = opts.newEngineBin ?? oldEngineBin
   return {
@@ -112,12 +236,13 @@ export function resolveArmEngineBins(
 export function selectArmContext(
   arm: string,
   state: SampleArmState,
-): { readonly engineBin: string; readonly snapshotDir: string; readonly lakeSnapshotDir: string } {
-  if (arm === "new") {
+): { readonly engineBin: string; readonly snapshotDir: string; readonly lakeSnapshotDir: string; readonly isNew: boolean } {
+  if (arm === "new" || arm === "new_a" || arm === "new_b") {
     return {
       engineBin: state.newEngineBin,
       snapshotDir: state.warmNewDir,
       lakeSnapshotDir: state.warmNewLakeDir,
+      isNew: true,
     }
   }
   if (arm === "old" || arm === "old_a" || arm === "old_b") {
@@ -125,9 +250,10 @@ export function selectArmContext(
       engineBin: state.oldEngineBin,
       snapshotDir: state.warmOldDir,
       lakeSnapshotDir: state.warmOldLakeDir,
+      isNew: false,
     }
   }
-  throw new Error(`unknown benchmark arm: ${arm}`)
+  throw new Error(`step select-arm failed (unknown arm ${arm})`)
 }
 
 function sha256File(path: string): string {
@@ -186,7 +312,7 @@ export function cloneSnapshot(src: string, dst: string): void {
 
 function runOpenSsl(args: readonly string[]): void {
   const r = spawnSync("openssl", [...args], { encoding: "utf8" })
-  if (r.status !== 0) throw new Error(`openssl failed: ${r.stderr}`)
+  if (r.status !== 0) throw new Error(`step cert-generation failed (exit ${String(r.status)})`)
 }
 
 function ensureCert(certDir: string): { readonly caPath: string; readonly keyPath: string; readonly certPath: string } {
@@ -254,7 +380,11 @@ function ensureCert(certDir: string): { readonly caPath: string; readonly keyPat
   return { caPath, keyPath, certPath }
 }
 
-function startTlsProxy(targetPort: number, keyPath: string, certPath: string): Promise<{ readonly server: tls.Server; readonly port: number }> {
+function startTlsProxy(
+  targetPort: number,
+  keyPath: string,
+  certPath: string,
+): Promise<{ readonly server: tls.Server; readonly port: number }> {
   return new Promise((resolvePromise, rejectPromise) => {
     const server = tls.createServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, clientSock => {
       const up = net.connect(targetPort, "127.0.0.1")
@@ -267,11 +397,11 @@ function startTlsProxy(targetPort: number, keyPath: string, certPath: string): P
       clientSock.on("error", closeBoth)
       up.on("error", closeBoth)
     })
-    server.on("error", rejectPromise)
+    server.on("error", () => rejectPromise(new Error("step tls-proxy-start failed")))
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address()
       if (!addr || typeof addr === "string") {
-        rejectPromise(new Error("failed to bind TLS proxy"))
+        rejectPromise(new Error("step tls-proxy-bind failed"))
         return
       }
       resolvePromise({ server, port: addr.port })
@@ -285,13 +415,13 @@ function freePort(): Promise<number> {
     s.listen(0, "127.0.0.1", () => {
       const addr = s.address()
       if (!addr || typeof addr === "string") {
-        s.close(() => rejectPromise(new Error("failed to allocate free port")))
+        s.close(() => rejectPromise(new Error("step port-alloc failed")))
         return
       }
       const { port } = addr
       s.close(() => resolvePromise(port))
     })
-    s.on("error", rejectPromise)
+    s.on("error", () => rejectPromise(new Error("step port-alloc failed")))
   })
 }
 
@@ -319,7 +449,14 @@ function makeAuth() {
           env: ENV,
           role: "admin",
           amr: "password",
-          domainRoles: ["room_creator", "room_steward", "room_spaces", "room_memberships", "room_writers"],
+          domainRoles: [
+            "room_creator",
+            "room_steward",
+            "room_spaces",
+            "room_memberships",
+            "room_writers",
+            "bench_runner",
+          ],
           attributes: {
             room_spaces: [SPACE],
             room_memberships: [ROOM],
@@ -333,19 +470,27 @@ function makeAuth() {
   return { jwksPort: jwksServer.port, token, stop: () => jwksServer.stop(true) }
 }
 
-async function waitUntil<T>(label: string, fn: () => Promise<T | false | null | undefined>, timeoutMs = 60_000): Promise<T> {
+async function waitUntil<T>(
+  step: string,
+  fn: () => Promise<T | false | null | undefined>,
+  timeoutMs = 60_000,
+): Promise<T> {
   const end = Date.now() + timeoutMs
   for (;;) {
     try {
       const v = await fn()
       if (v) return v
     } catch {}
-    if (Date.now() > end) throw new Error(`timeout waiting for ${label}`)
-    await sleep(150)
+    if (Date.now() > end) throw new Error(`step ${step} timed out`)
+    await sleep(50)
   }
 }
 
-async function stopProc(proc: ReturnType<typeof spawn>, sig: NodeJS.Signals = "SIGTERM", timeoutMs = 15_000): Promise<void> {
+async function stopProc(
+  proc: ReturnType<typeof spawn>,
+  sig: NodeJS.Signals = "SIGTERM",
+  timeoutMs = 15_000,
+): Promise<void> {
   const exited = () => proc.exitCode !== null || proc.signalCode !== null
   if (exited()) return
   proc.kill(sig)
@@ -416,7 +561,7 @@ async function startStack(opts: {
     },
   })
 
-  await waitUntil("rivet-engine /health", async () => (await fetch(`${endpointHttp}/health`)).ok)
+  await waitUntil("rivet-engine-health", async () => (await fetch(`${endpointHttp}/health`)).ok)
 
   const proxy = await startTlsProxy(enginePort, opts.keyPath, opts.certPath)
   const caPath = join(dirname(opts.certPath), "ca.crt")
@@ -441,10 +586,16 @@ async function startStack(opts: {
   })
 
   const baseUrl = `http://127.0.0.1:${listenPort}`
-  await waitUntil("norn-cell-rivet /healthz", async () => (await fetch(`${baseUrl}/healthz`)).ok)
-  await waitUntil("norn-cell-rivet /readyz", async () => (await fetch(`${baseUrl}/readyz`)).ok, 60_000)
+  await waitUntil("cell-healthz", async () => (await fetch(`${baseUrl}/healthz`)).ok)
+  await waitUntil("cell-readyz", async () => (await fetch(`${baseUrl}/readyz`)).ok, 60_000)
 
-  const reqJson = async (method: string, path: string, body?: unknown, allowStatuses: readonly number[] = [200, 202]) => {
+  const reqJson = async (
+    step: string,
+    method: string,
+    path: string,
+    body?: unknown,
+    allowStatuses: readonly number[] = [200, 202],
+  ) => {
     const sep = path.includes("?") ? "&" : "?"
     const url = `${baseUrl}${path}${sep}orgId=${ORG}&environmentId=${ENV}`
     let retries = 0
@@ -472,11 +623,11 @@ async function startStack(opts: {
         continue
       }
       if (!allowStatuses.includes(r.status)) {
-        throw new Error(`${method} ${path} -> ${r.status}: ${text.slice(0, 600)}`)
+        throw new Error(`step ${step} failed (http ${r.status})`)
       }
       return { status: r.status, json: json ?? {}, retries }
     }
-    throw new Error(`retries exhausted for ${method} ${path}`)
+    throw new Error(`step ${step} failed (retries exhausted)`)
   }
 
   let stopped = false
@@ -488,7 +639,12 @@ async function startStack(opts: {
     await Promise.race([new Promise<void>(res => proxy.server.close(() => res())), sleep(1000)])
   }
 
-  return { reqJson, stop }
+  const readRss = () => ({
+    engineMiB: readProcessRssMiB(engineProc.pid),
+    cellMiB: readProcessRssMiB(runnerProc.pid),
+  })
+
+  return { reqJson, stop, readRss }
 }
 
 function loadModelArtifacts(modelPath: string): unknown[] {
@@ -512,90 +668,69 @@ function loadModelArtifacts(modelPath: string): unknown[] {
   })
 }
 
-async function initCellAndRooms(stack: Awaited<ReturnType<typeof startStack>>, modelPath: string): Promise<void> {
-  const artifacts = loadModelArtifacts(modelPath)
-  const plan = await stack.reqJson("POST", "/v1/cell/definitions:plan", { artifacts })
+function parseInstantMs(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value
+  if (typeof value === "string" && value.length > 0) {
+    const parsed = Date.parse(value)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
+async function initCellAndModels(
+  stack: Awaited<ReturnType<typeof startStack>>,
+  modelPath: string,
+  timerModelPath: string | undefined,
+  seedRecords: number,
+  benchThreads: readonly string[],
+  rawDir: string,
+  resolvedState: string,
+  minFreeGiB: number,
+): Promise<void> {
+  const artifacts = [
+    ...loadModelArtifacts(modelPath),
+    ...(timerModelPath ? loadModelArtifacts(timerModelPath) : []),
+  ]
+  const plan = await stack.reqJson("definitions-plan", "POST", "/v1/cell/definitions:plan", { artifacts })
   const expectedVersion = (plan.json.activeVersion ?? plan.json.version ?? 1) as number
-  await stack.reqJson("POST", "/v1/cell/definitions:apply", { artifacts, expectedVersion })
-  await stack.reqJson("POST", "/v2/actions/rooms.create_space", {
+  await stack.reqJson("definitions-apply", "POST", "/v1/cell/definitions:apply", { artifacts, expectedVersion })
+  await stack.reqJson("seed-space", "POST", "/v2/actions/rooms.create_space", {
     ids: { space: SPACE },
     input: { id: SPACE, title: "Bench Space" },
     idempotencyKey: "bench-create-space1",
   })
-  await stack.reqJson("POST", "/v2/actions/rooms.create_room", {
+  await stack.reqJson("seed-room", "POST", "/v2/actions/rooms.create_room", {
     ids: { space: SPACE, room: ROOM },
     input: { id: ROOM, title: "Bench Room", mode: "room" },
     idempotencyKey: "bench-create-room1",
   })
-  for (const tid of [FILL_THREAD, ...BENCH_THREADS]) {
-    await stack.reqJson("POST", "/v2/actions/rooms.post", {
+  for (const tid of [FILL_THREAD, ...benchThreads]) {
+    await stack.reqJson("seed-thread", "POST", "/v2/actions/rooms.post", {
       ids: { room: ROOM, thread: tid },
       input: { id: tid, title: tid },
       idempotencyKey: `bench-create-thread-${tid}`,
     })
   }
-  await stack.reqJson("POST", "/v2/agents/register", {
+  const logEvery = seedRecords >= 2000 ? 1000 : 250
+  for (let i = 0; i < seedRecords; i++) {
+    const rid = `seed_rec_${i}`
+    await stack.reqJson("seed-record", "POST", "/v2/actions/rooms.post", {
+      ids: { room: ROOM, thread: rid },
+      input: { id: rid, title: `record-${i}` },
+      idempotencyKey: `bench-seed-rec-${i}`,
+    })
+    if ((i + 1) % logEvery === 0 || i + 1 === seedRecords) {
+      const free = assertDiskBudget(resolvedState, minFreeGiB, `seed-rec-${i + 1}`)
+      console.error(
+        `[prepare] records=${i + 1}/${seedRecords} storeMiB=${(storeBytes(rawDir) / 1048576).toFixed(1)} freeGiB=${free.toFixed(1)}`,
+      )
+    }
+  }
+  await stack.reqJson("seed-agent-register", "POST", "/v2/agents/register", {
     agent_id: AGENT_ID,
     room_id: ROOM,
     mode: { kind: "workspace" },
   })
-}
-
-async function runOpsOnStack(stack: Awaited<ReturnType<typeof startStack>>, tag: string) {
-  const wakeMs: number[] = []
-  const deliveryIds: string[] = []
-  let wakeRetries = 0
-  for (let i = 0; i < BENCH_THREADS.length; i++) {
-    const t0 = nowNs()
-    const res = await stack.reqJson("POST", "/v2/agents/wakes", {
-      task: { room_id: ROOM, thread_id: BENCH_THREADS[i], agent_id: AGENT_ID, revision: 1 },
-      delivery_key: `bench-${tag}-${i}`,
-      fork_id: null,
-      due_ms: 1,
-    })
-    wakeMs.push(msSince(t0))
-    wakeRetries += res.retries
-    const deliveryId = res.json.delivery_id
-    if (typeof deliveryId !== "string" || deliveryId.length === 0) {
-      throw new Error(`missing delivery_id on wake ${i}`)
-    }
-    deliveryIds.push(deliveryId)
-  }
-  const claimMs: number[] = []
-  let claimRetries = 0
-  for (let i = 0; i < BENCH_THREADS.length; i++) {
-    const t0 = nowNs()
-    const res = await stack.reqJson("POST", "/v2/agents/leases/claim", {
-      task: { room_id: ROOM, thread_id: BENCH_THREADS[i], agent_id: AGENT_ID, revision: 1 },
-      delivery_id: deliveryIds[i],
-      ttl_ms: 60_000,
-    })
-    claimMs.push(msSince(t0))
-    claimRetries += res.retries
-    if (!res.json.dispatch) {
-      throw new Error(`missing dispatch on claim ${i}`)
-    }
-  }
-  const statusMs: number[] = []
-  let statusRetries = 0
-  for (let i = 0; i < BENCH_THREADS.length; i++) {
-    const t0 = nowNs()
-    const res = await stack.reqJson("GET", "/v2/agents/status")
-    statusMs.push(msSince(t0))
-    statusRetries += res.retries
-  }
-  return {
-    metrics: {
-      wake_ms: median(wakeMs),
-      claim_ms: median(claimMs),
-      status_ms: median(statusMs),
-    },
-    retries: {
-      wake_ms: wakeRetries,
-      claim_ms: claimRetries,
-      status_ms: statusRetries,
-    },
-  }
 }
 
 async function prepareWarmSnapshot(
@@ -611,7 +746,7 @@ async function prepareWarmSnapshot(
     readonly certPath: string
     readonly keyPath: string
   },
-): Promise<Record<string, unknown>> {
+): Promise<number> {
   rmSync(dstDir, { recursive: true, force: true })
   rmSync(dstLakeDir, { recursive: true, force: true })
   if (opts.fullCopy) {
@@ -630,10 +765,97 @@ async function prepareWarmSnapshot(
     keyPath: opts.keyPath,
   })
   try {
-    const st = await stack.reqJson("GET", "/v2/agents/status")
-    return st.json
+    await stack.reqJson("warm-cell-read", "GET", `/v1/objects/rooms.WorkThread/thread_b_0`)
+    await stack.reqJson("warm-agent-status", "GET", "/v2/agents/status")
   } finally {
     await stack.stop(false)
+  }
+  return storeBytes(dstDir)
+}
+
+interface WaitTracker {
+  record(step: string, ms: number): void
+  summary(): { readonly maxWaitMs: number; readonly over5sWaits: readonly { readonly step: string; readonly maxMs: number; readonly count: number }[] }
+}
+
+function createWaitTracker(): WaitTracker {
+  let maxWaitMs = 0
+  const overMap = new Map<string, { maxMs: number; count: number }>()
+  return {
+    record(step: string, ms: number) {
+      if (ms > maxWaitMs) maxWaitMs = ms
+      if (ms > OVER_5S_WAIT_MS) {
+        const cur = overMap.get(step)
+        if (cur) {
+          cur.count += 1
+          if (ms > cur.maxMs) cur.maxMs = ms
+        } else {
+          overMap.set(step, { maxMs: ms, count: 1 })
+        }
+      }
+    },
+    summary() {
+      const over5sWaits = [...overMap.entries()].map(([step, info]) => ({
+        step,
+        maxMs: info.maxMs,
+        count: info.count,
+      }))
+      return { maxWaitMs, over5sWaits }
+    },
+  }
+}
+
+async function runScheduledActionOps(
+  stack: Awaited<ReturnType<typeof startStack>>,
+  tag: string,
+  count: number,
+  waits: WaitTracker,
+): Promise<{ readonly medianMs: number; readonly p95Ms: number; readonly retries: number }> {
+  const lags: number[] = []
+  let retries = 0
+  const batchSize = 5
+  for (let start = 0; start < count; start += batchSize) {
+    const batchIds: string[] = []
+    const end = Math.min(count, start + batchSize)
+    for (let i = start; i < end; i++) {
+      const tid = `tm_${tag}_${i}`
+      const t0 = nowNs()
+      const res = await stack.reqJson("scheduled-arm", "POST", "/v2/actions/bench.arm", {
+        ids: { item: tid },
+        input: { timer_id: tid },
+        idempotencyKey: `bench-arm-${tid}`,
+      })
+      waits.record("scheduled-arm", msSince(t0))
+      retries += res.retries
+      batchIds.push(tid)
+    }
+    for (const tid of batchIds) {
+      const firedRecord = await waitUntil(
+        "scheduled-fire",
+        async () => {
+          const r = await stack.reqJson("scheduled-poll", "GET", `/v1/objects/bench.BenchTimer/${tid}`)
+          retries += r.retries
+          const values = r.json.values as Record<string, unknown> | undefined
+          if (!values || values.status !== "fired") return false
+          return values
+        },
+        30_000,
+      )
+      const scheduledMs = parseInstantMs(firedRecord.scheduled_at)
+      const firedMs = parseInstantMs(firedRecord.fired_at)
+      if (scheduledMs === null || firedMs === null) {
+        throw new Error("step scheduled-timestamp failed")
+      }
+      const dueMs = scheduledMs + 1000
+      const lagMs = Math.max(1, firedMs - dueMs)
+      lags.push(lagMs)
+      waits.record("scheduled-lag", lagMs)
+    }
+  }
+  return {
+    medianMs: median(lags),
+    p95Ms: percentile(lags, 0.95),
+    retries,
   }
 }
 
@@ -646,13 +868,21 @@ async function main(): Promise<void> {
     const oldBin = parseFlag(args, "--old-bin")
     const newBin = parseFlag(args, "--new-bin")
     const stateDir = parseFlag(args, "--state-dir")
-    const oldEngineVersion = parseFlag(args, "--old-engine-version") ?? ""
-    const newEngineVersion = parseFlag(args, "--new-engine-version") ?? oldEngineVersion
+    const requestedOldEngineVersion = parseFlag(args, "--old-engine-version") ?? ""
+    const requestedNewEngineVersion = parseFlag(args, "--new-engine-version") ?? requestedOldEngineVersion
     const modelPath = parseFlag(args, "--model") ?? process.env.BENCH_MODEL_PATH
-    const completed = Number.parseInt(parseFlag(args, "--completed") ?? "1600", 10)
-    const later = Number.parseInt(parseFlag(args, "--later") ?? "200", 10)
-    const ready = Number.parseInt(parseFlag(args, "--ready") ?? "200", 10)
+    const timerModelPath = parseFlag(args, "--timer-model")
+    const completed = Number.parseInt(parseFlag(args, "--completed") ?? "1200", 10)
+    const later = Number.parseInt(parseFlag(args, "--later") ?? "150", 10)
+    const ready = Number.parseInt(parseFlag(args, "--ready") ?? "150", 10)
+    const seedRecords = Number.parseInt(parseFlag(args, "--seed-records") ?? "200", 10)
+    const opsPerSample = Number.parseInt(parseFlag(args, "--ops-per-sample") ?? "40", 10)
+    const scheduledOpsPerSample = Number.parseInt(parseFlag(args, "--scheduled-ops") ?? "20", 10)
+    const concurrentReaders = Number.parseInt(parseFlag(args, "--concurrent-readers") ?? "8", 10)
+    const concurrentOpsPerClient = Number.parseInt(parseFlag(args, "--concurrent-ops") ?? "40", 10)
     const minFreeGiB = Number(parseFlag(args, "--min-free-gib") ?? "5")
+    const groups = parseMeasurementGroups(parseFlag(args, "--measurements"))
+    const groupSet = new Set<MeasurementGroup>(groups)
 
     const { oldEngineBin, newEngineBin } = resolveArmEngineBins({
       oldEngineBin: parseFlag(args, "--old-engine-bin"),
@@ -662,14 +892,24 @@ async function main(): Promise<void> {
     })
 
     if (!oldBin || !newBin || !stateDir || !modelPath) {
-      throw new Error(
-        "usage: paired-bench-rivet-agent.ts prepare --old-bin <p> --new-bin <p> --state-dir <d> --old-engine-bin <p> [--new-engine-bin <p>] --model <p>",
-      )
+      throw new Error("step prepare-args failed")
+    }
+    if (groupSet.has("scheduled") && !timerModelPath) {
+      throw new Error("step prepare-args failed (scheduled measurement requires --timer-model)")
+    }
+
+    const observedOldEngineVersion = readObservedEngineVersion(oldEngineBin)
+    const observedNewEngineVersion = readObservedEngineVersion(newEngineBin)
+    if (requestedOldEngineVersion && observedOldEngineVersion !== requestedOldEngineVersion) {
+      throw new Error("step old-engine-version-check failed (mismatch)")
+    }
+    if (requestedNewEngineVersion && observedNewEngineVersion !== requestedNewEngineVersion) {
+      throw new Error("step new-engine-version-check failed (mismatch)")
     }
 
     const resolvedState = resolve(stateDir)
     mkdirSync(resolvedState, { recursive: true })
-    assertDiskBudget(resolvedState, minFreeGiB, "prepare:start")
+    assertDiskBudget(resolvedState, minFreeGiB, "prepare-start")
     const certs = ensureCert(join(resolvedState, "certs"))
     const auth = makeAuth()
     const rawDir = join(resolvedState, "raw")
@@ -696,34 +936,44 @@ async function main(): Promise<void> {
         keyPath: certs.keyPath,
       })
       const fillTask = { room_id: ROOM, thread_id: FILL_THREAD, agent_id: AGENT_ID, revision: 1 }
+      const benchThreads = makeBenchThreads(opsPerSample)
       try {
-        await initCellAndRooms(stack, resolve(modelPath))
+        await initCellAndModels(
+          stack,
+          resolve(modelPath),
+          timerModelPath ? resolve(timerModelPath) : undefined,
+          seedRecords,
+          benchThreads,
+          rawDir,
+          resolvedState,
+          minFreeGiB,
+        )
         for (let i = 0; i < completed; i++) {
-          const wk = await stack.reqJson("POST", "/v2/agents/wakes", {
+          const wk = await stack.reqJson("seed-agent-wake", "POST", "/v2/agents/wakes", {
             task: fillTask,
             delivery_key: `seed-c-${i}`,
             fork_id: null,
             due_ms: 1,
           })
-          const cl = await stack.reqJson("POST", "/v2/agents/leases/claim", {
+          const cl = await stack.reqJson("seed-agent-claim", "POST", "/v2/agents/leases/claim", {
             task: fillTask,
             delivery_id: wk.json.delivery_id,
             ttl_ms: 3_600_000,
           })
-          await stack.reqJson("POST", "/v2/agents/proposals", {
+          await stack.reqJson("seed-agent-propose", "POST", "/v2/agents/proposals", {
             dispatch: cl.json.dispatch,
             content: `done-${i}`,
           })
           if ((i + 1) % 250 === 0 || i + 1 === completed) {
-            const free = assertDiskBudget(resolvedState, minFreeGiB, `seed:${i + 1}`)
+            const free = assertDiskBudget(resolvedState, minFreeGiB, `seed-${i + 1}`)
             console.error(
-              `[prepare] completed=${i + 1}/${completed} rawMiB=${(dirBytes(rawDir) / 1048576).toFixed(1)} freeGiB=${free.toFixed(1)}`,
+              `[prepare] completed=${i + 1}/${completed} storeMiB=${(storeBytes(rawDir) / 1048576).toFixed(1)} freeGiB=${free.toFixed(1)}`,
             )
           }
         }
         const futureMs = Date.now() + 86_400_000
         for (let i = 0; i < later; i++) {
-          await stack.reqJson("POST", "/v2/agents/wakes", {
+          await stack.reqJson("seed-agent-later", "POST", "/v2/agents/wakes", {
             task: fillTask,
             delivery_key: `seed-l-${i}`,
             fork_id: null,
@@ -731,19 +981,20 @@ async function main(): Promise<void> {
           })
         }
         for (let i = 0; i < ready; i++) {
-          await stack.reqJson("POST", "/v2/agents/wakes", {
+          await stack.reqJson("seed-agent-ready", "POST", "/v2/agents/wakes", {
             task: fillTask,
             delivery_key: `seed-r-${i}`,
             fork_id: null,
             due_ms: 1,
           })
         }
-        await stack.reqJson("GET", "/v2/agents/status")
+        await stack.reqJson("seed-agent-status", "GET", "/v2/agents/status")
       } finally {
         await stack.stop(false)
       }
 
-      const warmOldStatus = await prepareWarmSnapshot(rawDir, warmOldDir, rawLakeDir, warmOldLakeDir, {
+      const rawStoreBytes = storeBytes(rawDir)
+      const warmOldBytes = await prepareWarmSnapshot(rawDir, warmOldDir, rawLakeDir, warmOldLakeDir, {
         engineBin: oldEngineBin,
         binPath: resolve(oldBin),
         fullCopy: false,
@@ -751,7 +1002,7 @@ async function main(): Promise<void> {
         certPath: certs.certPath,
         keyPath: certs.keyPath,
       })
-      const warmNewStatus = await prepareWarmSnapshot(rawDir, warmNewDir, rawLakeDir, warmNewLakeDir, {
+      const warmNewBytes = await prepareWarmSnapshot(rawDir, warmNewDir, rawLakeDir, warmNewLakeDir, {
         engineBin: newEngineBin,
         binPath: resolve(newBin),
         fullCopy: true,
@@ -759,36 +1010,52 @@ async function main(): Promise<void> {
         certPath: certs.certPath,
         keyPath: certs.keyPath,
       })
+
+      const metrics = metricsForGroups(groups)
       const meta = {
-        totalJobs: completed + later + ready,
-        completed,
-        later,
-        ready,
-        oldEngineVersion,
-        newEngineVersion,
+        groups,
+        completedJobs: completed,
+        laterJobs: later,
+        readyJobs: ready,
+        seedRecords,
+        opsPerSample,
+        scheduledOpsPerSample,
+        concurrentReaders,
+        concurrentOpsPerClient,
+        requestedOldEngineVersion,
+        observedOldEngineVersion,
+        requestedNewEngineVersion,
+        observedNewEngineVersion,
         oldEngineSha256,
         newEngineSha256,
-        rawDirMiB: Number((dirBytes(rawDir) / 1048576).toFixed(1)),
+        rawStoreMiB: Number((rawStoreBytes / 1048576).toFixed(2)),
+        warmOldStoreMiB: Number((warmOldBytes / 1048576).toFixed(2)),
+        warmNewStoreMiB: Number((warmNewBytes / 1048576).toFixed(2)),
         freeGiBAfterPrepare: Number(getFreeDiskGiB(resolvedState).toFixed(2)),
         seedElapsedSec: Number((msSince(t0) / 1000).toFixed(1)),
-        warmOldStatus,
-        warmNewStatus,
       }
       writeFileSync(
         join(resolvedState, "state.json"),
         JSON.stringify({
           oldEngineBin,
           newEngineBin,
-          certs,
+          rawDir,
+          rawLakeDir,
           warmOldDir,
           warmNewDir,
           warmOldLakeDir,
           warmNewLakeDir,
+          certs,
+          groups,
+          opsPerSample,
+          scheduledOpsPerSample,
+          concurrentReaders,
+          concurrentOpsPerClient,
           minFreeGiB,
           meta,
         }),
       )
-      process.stdout.write(`${JSON.stringify({ metrics: ["wake_ms", "claim_ms", "status_ms"], meta })}\n`)
+      process.stdout.write(`${JSON.stringify({ metrics, meta })}\n`)
     } finally {
       auth.stop()
     }
@@ -802,39 +1069,381 @@ async function main(): Promise<void> {
     const round = parseFlag(args, "--round") ?? "0"
     const stateDir = parseFlag(args, "--state-dir")
     if (!arm || !binPath || !stateDir) {
-      throw new Error("usage: paired-bench-rivet-agent.ts sample --arm <arm> --bin <p> --state-dir <d> --round <r>")
+      throw new Error("step sample-args failed")
     }
     const resolvedState = resolve(stateDir)
     const state = JSON.parse(readFileSync(join(resolvedState, "state.json"), "utf8")) as SampleArmState & {
       readonly certs: { readonly caPath: string; readonly keyPath: string; readonly certPath: string }
+      readonly groups: readonly MeasurementGroup[]
+      readonly opsPerSample: number
+      readonly scheduledOpsPerSample: number
+      readonly concurrentReaders: number
+      readonly concurrentOpsPerClient: number
       readonly minFreeGiB: number
     }
-    assertDiskBudget(resolvedState, state.minFreeGiB, `sample:${block}:${arm}:r${round}`)
+    assertDiskBudget(resolvedState, state.minFreeGiB, `sample-${block}-${arm}-r${round}`)
     const selected = selectArmContext(arm, state)
-    const runDir = mkdtempSync(join(resolvedState, `run-${block}-${arm}-r${round}-`))
-    const runLakeDir = join(runDir, "lake")
+    const groupSet = new Set<MeasurementGroup>(state.groups)
+    const metrics: Record<string, number> = {}
+    const retries: Record<string, number> = {}
+    const waits = createWaitTracker()
+    const tag = `${block}-${arm}-r${round}`
     const auth = makeAuth()
+
+    const benchThreads = makeBenchThreads(state.opsPerSample)
+
     try {
-      cloneSnapshot(selected.snapshotDir, runDir)
-      copySnapshotFull(selected.lakeSnapshotDir, runLakeDir)
-      const stack = await startStack({
-        engineBin: selected.engineBin,
-        binPath: resolve(binPath),
-        workDir: runDir,
-        lakeDir: runLakeDir,
-        auth,
-        certPath: state.certs.certPath,
-        keyPath: state.certs.keyPath,
-      })
-      try {
-        const result = await runOpsOnStack(stack, `${block}-${arm}-r${round}`)
-        process.stdout.write(`${JSON.stringify(result)}\n`)
-      } finally {
-        await stack.stop(false)
+      if (groupSet.has("upgrade") || groupSet.has("disk")) {
+        const upgradeDir = mkdtempSync(join(resolvedState, `upg-${tag}-`))
+        const upgradeLakeDir = mkdtempSync(join(resolvedState, `upg-lake-${tag}-`))
+        try {
+          copySnapshotFull(state.rawDir, upgradeDir)
+          copySnapshotFull(state.rawLakeDir, upgradeLakeDir)
+
+          const tFirst = nowNs()
+          const firstStack = await startStack({
+            engineBin: selected.engineBin,
+            binPath: resolve(binPath),
+            workDir: upgradeDir,
+            lakeDir: upgradeLakeDir,
+            auth,
+            certPath: state.certs.certPath,
+            keyPath: state.certs.keyPath,
+          })
+          let firstRetries = 0
+          try {
+            const r1 = await firstStack.reqJson("upgrade-first-cell-read", "GET", `/v1/objects/rooms.WorkThread/${benchThreads[0]}`)
+            const r2 = await firstStack.reqJson("upgrade-first-agent-status", "GET", "/v2/agents/status")
+            firstRetries = r1.retries + r2.retries
+          } finally {
+            const firstMs = msSince(tFirst)
+            if (groupSet.has("upgrade")) {
+              metrics.upgrade_first_start_ms = firstMs
+              retries.upgrade_first_start_ms = firstRetries
+            }
+            waits.record("upgrade-first-start", firstMs)
+            await firstStack.stop(false)
+          }
+
+          if (groupSet.has("disk")) {
+            metrics.store_disk_after_mib = Math.max(0.01, storeBytes(upgradeDir) / 1048576)
+            retries.store_disk_after_mib = 0
+          }
+
+          if (groupSet.has("upgrade")) {
+            const tSecond = nowNs()
+            const secondStack = await startStack({
+              engineBin: selected.engineBin,
+              binPath: resolve(binPath),
+              workDir: upgradeDir,
+              lakeDir: upgradeLakeDir,
+              auth,
+              certPath: state.certs.certPath,
+              keyPath: state.certs.keyPath,
+            })
+            let secondRetries = 0
+            try {
+              const r1 = await secondStack.reqJson("upgrade-second-cell-read", "GET", `/v1/objects/rooms.WorkThread/${benchThreads[0]}`)
+              const r2 = await secondStack.reqJson("upgrade-second-agent-status", "GET", "/v2/agents/status")
+              secondRetries = r1.retries + r2.retries
+            } finally {
+              const secondMs = msSince(tSecond)
+              metrics.upgrade_second_start_ms = secondMs
+              retries.upgrade_second_start_ms = secondRetries
+              waits.record("upgrade-second-start", secondMs)
+              await secondStack.stop(false)
+            }
+          }
+        } finally {
+          rmSync(upgradeDir, { recursive: true, force: true })
+          rmSync(upgradeLakeDir, { recursive: true, force: true })
+        }
       }
+
+      const needsWarmStack =
+        groupSet.has("cold_open") ||
+        groupSet.has("cell") ||
+        groupSet.has("agent") ||
+        groupSet.has("scheduled") ||
+        groupSet.has("concurrent") ||
+        groupSet.has("memory")
+
+      if (needsWarmStack) {
+        const runDir = mkdtempSync(join(resolvedState, `run-${tag}-`))
+        const runLakeDir = mkdtempSync(join(resolvedState, `run-lake-${tag}-`))
+        try {
+          cloneSnapshot(selected.snapshotDir, runDir)
+          copySnapshotFull(selected.lakeSnapshotDir, runLakeDir)
+          const stack = await startStack({
+            engineBin: selected.engineBin,
+            binPath: resolve(binPath),
+            workDir: runDir,
+            lakeDir: runLakeDir,
+            auth,
+            certPath: state.certs.certPath,
+            keyPath: state.certs.keyPath,
+          })
+          try {
+            const tCold = nowNs()
+            const coldRes = await stack.reqJson(
+              "cold-open",
+              "GET",
+              `/v1/objects/rooms.WorkThread/${benchThreads[0]}`,
+            )
+            const coldMs = msSince(tCold)
+            waits.record("cold-open", coldMs)
+            if (groupSet.has("cold_open")) {
+              metrics.cold_open_ms = coldMs
+              retries.cold_open_ms = coldRes.retries
+            }
+
+            let enginePeakLoadMiB = 0
+            let cellPeakLoadMiB = 0
+            if (groupSet.has("memory")) {
+              const rest = stack.readRss()
+              metrics.engine_rss_rest_mib = rest.engineMiB
+              metrics.cell_rss_rest_mib = rest.cellMiB
+              retries.engine_rss_rest_mib = 0
+              retries.cell_rss_rest_mib = 0
+              enginePeakLoadMiB = rest.engineMiB
+              cellPeakLoadMiB = rest.cellMiB
+            }
+            const sampleRssPeak = () => {
+              if (!groupSet.has("memory")) return
+              try {
+                const cur = stack.readRss()
+                if (cur.engineMiB > enginePeakLoadMiB) enginePeakLoadMiB = cur.engineMiB
+                if (cur.cellMiB > cellPeakLoadMiB) cellPeakLoadMiB = cur.cellMiB
+              } catch {}
+            }
+
+            if (groupSet.has("cell")) {
+              const n = state.opsPerSample
+              const writeMs: number[] = []
+              const writtenIds: string[] = []
+              let writeRetries = 0
+              for (let i = 0; i < n; i++) {
+                const recId = `rec_${tag}_${i}`
+                const t0 = nowNs()
+                const r = await stack.reqJson("cell-record-write", "POST", "/v2/actions/rooms.post", {
+                  ids: { room: ROOM, thread: recId },
+                  input: { id: recId, title: `bench-${i}` },
+                  idempotencyKey: `bench-write-${recId}`,
+                })
+                const dt = msSince(t0)
+                writeMs.push(dt)
+                waits.record("cell-record-write", dt)
+                writeRetries += r.retries
+                writtenIds.push(recId)
+              }
+              const readMs: number[] = []
+              let readRetries = 0
+              for (let i = 0; i < n; i++) {
+                const t0 = nowNs()
+                const r = await stack.reqJson(
+                  "cell-record-read",
+                  "GET",
+                  `/v1/objects/rooms.WorkThread/${writtenIds[i]}`,
+                )
+                const dt = msSince(t0)
+                readMs.push(dt)
+                waits.record("cell-record-read", dt)
+                readRetries += r.retries
+                if (r.json.id !== writtenIds[i]) {
+                  throw new Error("step cell-record-read failed (unexpected id)")
+                }
+              }
+              const listMs: number[] = []
+              let listRetries = 0
+              for (let i = 0; i < n; i++) {
+                const t0 = nowNs()
+                const r = await stack.reqJson("cell-record-list", "GET", "/v1/objects/rooms.WorkThread?limit=50")
+                const dt = msSince(t0)
+                listMs.push(dt)
+                waits.record("cell-record-list", dt)
+                listRetries += r.retries
+                if (!Array.isArray(r.json.records) || r.json.records.length === 0) {
+                  throw new Error("step cell-record-list failed (empty page)")
+                }
+              }
+              metrics.record_write_median_ms = median(writeMs)
+              metrics.record_write_p95_ms = percentile(writeMs, 0.95)
+              retries.record_write_median_ms = writeRetries
+              retries.record_write_p95_ms = writeRetries
+              metrics.record_read_median_ms = median(readMs)
+              metrics.record_read_p95_ms = percentile(readMs, 0.95)
+              retries.record_read_median_ms = readRetries
+              retries.record_read_p95_ms = readRetries
+              metrics.record_list_median_ms = median(listMs)
+              metrics.record_list_p95_ms = percentile(listMs, 0.95)
+              retries.record_list_median_ms = listRetries
+              retries.record_list_p95_ms = listRetries
+              sampleRssPeak()
+            }
+
+            if (groupSet.has("agent")) {
+              const n = state.opsPerSample
+              const wakeMs: number[] = []
+              const deliveryIds: string[] = []
+              let wakeRetries = 0
+              for (let i = 0; i < n; i++) {
+                const t0 = nowNs()
+                const res = await stack.reqJson("agent-wake", "POST", "/v2/agents/wakes", {
+                  task: { room_id: ROOM, thread_id: benchThreads[i], agent_id: AGENT_ID, revision: 1 },
+                  delivery_key: `bench-${tag}-${i}`,
+                  fork_id: null,
+                  due_ms: 1,
+                })
+                const dt = msSince(t0)
+                wakeMs.push(dt)
+                waits.record("agent-wake", dt)
+                wakeRetries += res.retries
+                const deliveryId = res.json.delivery_id
+                if (typeof deliveryId !== "string" || deliveryId.length === 0) {
+                  throw new Error("step agent-wake failed (missing delivery_id)")
+                }
+                deliveryIds.push(deliveryId)
+              }
+              const claimMs: number[] = []
+              let claimRetries = 0
+              for (let i = 0; i < n; i++) {
+                const t0 = nowNs()
+                const res = await stack.reqJson("agent-claim", "POST", "/v2/agents/leases/claim", {
+                  task: { room_id: ROOM, thread_id: benchThreads[i], agent_id: AGENT_ID, revision: 1 },
+                  delivery_id: deliveryIds[i],
+                  ttl_ms: 60_000,
+                })
+                const dt = msSince(t0)
+                claimMs.push(dt)
+                waits.record("agent-claim", dt)
+                claimRetries += res.retries
+                if (!res.json.dispatch) {
+                  throw new Error("step agent-claim failed (missing dispatch)")
+                }
+              }
+              const statusMs: number[] = []
+              let statusRetries = 0
+              for (let i = 0; i < n; i++) {
+                const t0 = nowNs()
+                const res = await stack.reqJson("agent-status", "GET", "/v2/agents/status")
+                const dt = msSince(t0)
+                statusMs.push(dt)
+                waits.record("agent-status", dt)
+                statusRetries += res.retries
+              }
+              metrics.wake_median_ms = median(wakeMs)
+              metrics.wake_p95_ms = percentile(wakeMs, 0.95)
+              retries.wake_median_ms = wakeRetries
+              retries.wake_p95_ms = wakeRetries
+              metrics.claim_median_ms = median(claimMs)
+              metrics.claim_p95_ms = percentile(claimMs, 0.95)
+              retries.claim_median_ms = claimRetries
+              retries.claim_p95_ms = claimRetries
+              metrics.status_median_ms = median(statusMs)
+              metrics.status_p95_ms = percentile(statusMs, 0.95)
+              retries.status_median_ms = statusRetries
+              retries.status_p95_ms = statusRetries
+              sampleRssPeak()
+            }
+
+            if (groupSet.has("scheduled")) {
+              const sched = await runScheduledActionOps(stack, tag, state.scheduledOpsPerSample, waits)
+              metrics.scheduled_action_median_ms = sched.medianMs
+              metrics.scheduled_action_p95_ms = sched.p95Ms
+              retries.scheduled_action_median_ms = sched.retries
+              retries.scheduled_action_p95_ms = sched.retries
+              sampleRssPeak()
+            }
+
+            if (groupSet.has("concurrent")) {
+              const readerCount = state.concurrentReaders
+              const opsEach = state.concurrentOpsPerClient
+              const readDurations: number[] = []
+              const writeDurations: number[] = []
+              let readRetries = 0
+              let writeRetries = 0
+              let polling = true
+              const rssPoller = (async () => {
+                while (polling) {
+                  sampleRssPeak()
+                  await sleep(100)
+                }
+              })()
+              try {
+                const readerTasks = Array.from({ length: readerCount }, (_, rIdx) =>
+                  (async () => {
+                    for (let i = 0; i < opsEach; i++) {
+                      const target = benchThreads[(rIdx + i) % benchThreads.length]
+                      const t0 = nowNs()
+                      const res = await stack.reqJson(
+                        "concurrent-read",
+                        "GET",
+                        `/v1/objects/rooms.WorkThread/${target}`,
+                      )
+                      const dt = msSince(t0)
+                      readDurations.push(dt)
+                      waits.record("concurrent-read", dt)
+                      readRetries += res.retries
+                    }
+                  })(),
+                )
+                const writerTask = (async () => {
+                  for (let i = 0; i < opsEach; i++) {
+                    const recId = `conc_${tag}_${i}`
+                    const t0 = nowNs()
+                    const res = await stack.reqJson("concurrent-write", "POST", "/v2/actions/rooms.post", {
+                      ids: { room: ROOM, thread: recId },
+                      input: { id: recId, title: `conc-${i}` },
+                      idempotencyKey: `bench-conc-${recId}`,
+                    })
+                    const dt = msSince(t0)
+                    writeDurations.push(dt)
+                    waits.record("concurrent-write", dt)
+                    writeRetries += res.retries
+                  }
+                })()
+                await Promise.all([...readerTasks, writerTask])
+              } finally {
+                polling = false
+                await rssPoller
+              }
+              sampleRssPeak()
+              metrics.concurrent_read_median_ms = median(readDurations)
+              metrics.concurrent_read_p95_ms = percentile(readDurations, 0.95)
+              metrics.concurrent_read_max_ms = Math.max(...readDurations)
+              retries.concurrent_read_median_ms = readRetries
+              retries.concurrent_read_p95_ms = readRetries
+              retries.concurrent_read_max_ms = readRetries
+              metrics.concurrent_write_median_ms = median(writeDurations)
+              metrics.concurrent_write_p95_ms = percentile(writeDurations, 0.95)
+              metrics.concurrent_write_max_ms = Math.max(...writeDurations)
+              retries.concurrent_write_median_ms = writeRetries
+              retries.concurrent_write_p95_ms = writeRetries
+              retries.concurrent_write_max_ms = writeRetries
+            }
+
+            if (groupSet.has("memory")) {
+              sampleRssPeak()
+              metrics.engine_rss_load_mib = enginePeakLoadMiB
+              metrics.cell_rss_load_mib = cellPeakLoadMiB
+              retries.engine_rss_load_mib = 0
+              retries.cell_rss_load_mib = 0
+            }
+          } finally {
+            await stack.stop(false)
+          }
+        } finally {
+          rmSync(runDir, { recursive: true, force: true })
+          rmSync(runLakeDir, { recursive: true, force: true })
+        }
+      }
+
+      const waitSummary = waits.summary()
+      process.stdout.write(
+        `${JSON.stringify({ metrics, retries, maxWaitMs: waitSummary.maxWaitMs, over5sWaits: waitSummary.over5sWaits })}\n`,
+      )
     } finally {
       auth.stop()
-      rmSync(runDir, { recursive: true, force: true })
     }
     return
   }
@@ -847,12 +1456,13 @@ async function main(): Promise<void> {
     return
   }
 
-  throw new Error(`unknown subcommand: ${String(cmd)}`)
+  throw new Error("step dispatch failed (unknown subcommand)")
 }
 
 if (import.meta.main) {
   main().catch(err => {
-    console.error(err instanceof Error ? err.message : String(err))
+    const msg = err instanceof Error ? err.message : "step benchmark failed"
+    console.error(msg.startsWith("step ") ? msg : "step benchmark failed")
     process.exit(1)
   })
 }
