@@ -31,7 +31,8 @@ impl SettingVersion {
         self.from <= on && self.to.is_none_or(|to| on < to)
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
         let before = |a: &Self, b: &Self| a.to.is_some_and(|to| to <= b.from);
         !before(self, other) && !before(other, self)
     }

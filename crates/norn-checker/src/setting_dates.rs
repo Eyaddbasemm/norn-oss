@@ -2,8 +2,10 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
 use norn_core::{SettingVersion, Settings, Value as CoreValue, utc_day};
-use norn_ir::{ArtifactEnvelope, ArtifactPayload, SettingRoot};
+use norn_ir::{ArtifactEnvelope, ArtifactPayload, ScopeRef, SettingRoot};
 use serde_json::{Value, json};
+
+use crate::entity_scopes::scopes_overlap;
 
 const SHOWN_CHARACTERS: usize = 64;
 const CONSEQUENCE: &str = "Dates are compared by whole UTC day, and effectiveTo is the first day the version no longer applies. Any rule that reads this setting will refuse until this is corrected";
@@ -65,6 +67,7 @@ pub fn unreadable(artifacts: &[ArtifactEnvelope]) -> Vec<String> {
 
 struct Dated<'a> {
     artifact_id: &'a str,
+    scope: &'a ScopeRef,
     root: SettingRoot,
     version: SettingVersion,
 }
@@ -82,9 +85,14 @@ impl<'a> Dated<'a> {
         };
         Some(Self {
             artifact_id: &artifact.artifact_id,
+            scope: &artifact.scope,
             root,
             version,
         })
+    }
+
+    fn meets(&self, other: &Self) -> bool {
+        scopes_overlap(self.scope, other.scope) && self.version.overlaps(&other.version)
     }
 
     fn period(&self) -> String {
@@ -160,26 +168,23 @@ pub(crate) fn findings<A: Borrow<ArtifactEnvelope>>(pool: &[A]) -> Vec<Value> {
                 ),
             )
         }));
-        found.extend(in_force.windows(2).filter_map(|pair| {
-            let [earlier, later] = pair else {
-                return None;
-            };
-            refused([earlier, later]).then(|| {
-                finding(
-                    codes::OVERLAP,
-                    earlier.artifact_id,
-                    if earlier.version.to.is_some() {
-                        "effectiveTo"
-                    } else {
-                        "effectiveFrom"
-                    },
-                    &format!(
-                        "setting {key}: {} and {} overlap. {CONSEQUENCE}",
-                        earlier.period(),
-                        later.period()
-                    ),
-                )
-            })
+        found.extend(in_force.iter().enumerate().filter_map(|(at, later)| {
+            let mut before = in_force.iter().take(at).rev();
+            let earlier = before.find(|earlier| earlier.meets(later))?;
+            Some(finding(
+                codes::OVERLAP,
+                earlier.artifact_id,
+                if earlier.version.to.is_some() {
+                    "effectiveTo"
+                } else {
+                    "effectiveFrom"
+                },
+                &format!(
+                    "setting {key}: {} and {} overlap. {CONSEQUENCE}",
+                    earlier.period(),
+                    later.period()
+                ),
+            ))
         }));
     }
     found

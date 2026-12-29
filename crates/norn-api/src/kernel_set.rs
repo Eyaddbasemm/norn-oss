@@ -9,6 +9,8 @@ use norn_ui_checker::check_artifact_set_with_receipt;
 use serde::Deserialize as _;
 
 mod accepted;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod setting_warnings;
 
 #[cfg(test)]
 pub(crate) use accepted::installed_advice;
