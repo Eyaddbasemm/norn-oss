@@ -31,7 +31,7 @@ impl AddedFieldReason {
                 "the default the original had for it isn't known, because a later commit removes its type or can't be read"
             }
             Self::Unreadable => "the default the original has for it can't be read",
-            Self::Absent => "the original doesn't have it",
+            Self::Absent => "the original doesn't have it with the type the definition needs",
             Self::Changed => {
                 "the original's default for it doesn't mean the same as the definition's"
             }
@@ -160,11 +160,15 @@ pub(crate) fn table_names(model: &Model) -> BTreeSet<String> {
 
 pub(crate) fn read_tables(
     engine: &impl SqlEngine,
-    names: &BTreeSet<String>,
+    model: &Model,
 ) -> Result<BTreeMap<String, TableDefaults>, CellError> {
-    let mut found: BTreeMap<_, _> = names
-        .iter()
-        .map(|name| (name.clone(), TableDefaults::new()))
+    let declared: BTreeMap<_, _> = tables(model)
+        .into_iter()
+        .map(|named| (named.table, named.columns))
+        .collect();
+    let mut found: BTreeMap<_, _> = declared
+        .keys()
+        .map(|table| ((*table).to_owned(), TableDefaults::new()))
         .collect();
     for row in engine.query(
         "SELECT t.name, c.name, c.type, c.dflt_value \
@@ -173,12 +177,33 @@ pub(crate) fn read_tables(
         params![],
     )? {
         let row = SqlRow(row);
-        if let Some(table) = found.get_mut(&row.get::<String>(0)?) {
-            let stored = ColumnDefault {
-                sql_type: row.get(2)?,
-                default: row.get(3)?,
-            };
-            table.insert(row.get(1)?, stored);
+        let (stored_table, stored_column): (String, String) = (row.get(0)?, row.get(1)?);
+        let stored = ColumnDefault {
+            sql_type: row.get(2)?,
+            default: row.get(3)?,
+        };
+        let Some((table, columns)) = declared.get_key_value(stored_table.as_str()) else {
+            continue;
+        };
+        let field = columns.iter().find_map(|column| {
+            let name = column.column.as_deref()?;
+            (name == stored_column).then_some((name, column.encoding))
+        });
+        if let Some((name, encoding)) = field {
+            let numeric = matches!(encoding, ValueEncoding::Integer | ValueEncoding::Boolean);
+            if !crate::marking_evidence::same_migrated_column(
+                table,
+                name,
+                numeric,
+                &stored_table,
+                &stored_column,
+                &stored.sql_type,
+            ) {
+                continue;
+            }
+        }
+        if let Some(stated) = found.get_mut(*table) {
+            stated.insert(stored_column, stored);
         }
     }
     Ok(found)
@@ -298,7 +323,7 @@ impl ReplayedDefaults {
         let Some(originals) = &self.originals else {
             return Ok(());
         };
-        let restored = read_tables(engine, &table_names(model))?;
+        let restored = read_tables(engine, model)?;
         let nothing = TableDefaults::new();
         for named in tables(model) {
             if self.dropped(named.table, |commit| commit > self.cut) {

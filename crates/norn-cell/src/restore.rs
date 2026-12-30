@@ -282,15 +282,16 @@ fn stated_tables(
     cut: u64,
 ) -> Result<StatedTables, RestoreError> {
     let prefix = first_records(records, cut)?;
-    let names = table_names(&latest_model(prefix)?);
+    let model = latest_model(prefix)?;
     let recorded = records
         .last()
         .map(|record| record.receipt.body.definitions_version);
     let active = crate::read::active_definition_version(engine).ok();
     if recorded != active.map(Option::unwrap_or_default) {
-        return Ok(names.into_iter().map(|name| (name, None)).collect());
+        let names = table_names(&model).into_iter();
+        return Ok(names.map(|name| (name, None)).collect());
     }
-    let mut tables: StatedTables = read_tables(engine, &names)?
+    let mut tables: StatedTables = read_tables(engine, &model)?
         .into_iter()
         .map(|(name, columns)| (name, Some(columns)))
         .collect();

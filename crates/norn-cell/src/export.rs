@@ -615,7 +615,7 @@ impl<S: ExportStorage> StorageExporter<S> {
             self.staged = Some((next, end));
             return Ok(published_head);
         }
-        self.publish(next.clone()).await?;
+        self.write_manifest(next.clone()).await?;
         Ok(next)
     }
 
@@ -638,7 +638,7 @@ impl<S: ExportStorage> StorageExporter<S> {
         let (hash, bytes) = ColumnDefaults::new(&head.head_hash, tables).stored()?;
         self.put_once(&column_defaults::key(&hash)?, bytes).await?;
         head.column_defaults = Some(hash);
-        self.publish(head.clone()).await?;
+        self.write_manifest(head.clone()).await?;
         Ok(head)
     }
 
@@ -682,7 +682,7 @@ impl<S: ExportStorage> StorageExporter<S> {
         Ok(())
     }
 
-    async fn publish(&mut self, next: ExportManifest) -> Result<(), ExportError> {
+    async fn write_manifest(&mut self, next: ExportManifest) -> Result<(), ExportError> {
         if !self
             .storage
             .put(MANIFEST_PATH, next.bytes()?, false)

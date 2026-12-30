@@ -27,7 +27,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const SCOPE: &str = "org_demo/dev";
 const ITEM: &str = "restore.Item";
 const OTHER: &str = "restore.Other";
-const AMOUNT: &str = "restore.Amount";
+const AMOUNT: &str = "restore.amount";
 const ITEM_TABLE: &str = "o:restore.Item";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +101,7 @@ const KINDS: &[Kind] = &[
     ),
     kind(
         "size",
-        r#"{"kind":"ref","name":"restore.Amount"}"#,
+        r#"{"kind":"ref","name":"restore.amount"}"#,
         r#""82.25""#,
         Earlier::Restorable,
     ),
@@ -614,7 +614,7 @@ fn histories() -> Vec<Vec<Step>> {
         vec![
             Step::Save,
             Step::SaveAnother,
-            Step::Add(held.clone(), true),
+            Step::Add(held, true),
             Step::Save,
         ],
         vec![
@@ -944,6 +944,7 @@ enum Change {
     UnknownKey,
     DefaultLeftOut,
     ClaimsEmpty,
+    AnotherType,
     LeavesOutColumn,
     LeavesOutTable,
     Unnamed,
@@ -962,6 +963,7 @@ const CHANGES: &[(Change, Option<&str>)] = &[
     (Change::UnknownKey, Some("can't be read")),
     (Change::DefaultLeftOut, Some("can't be read")),
     (Change::ClaimsEmpty, None),
+    (Change::AnotherType, None),
     (Change::LeavesOutColumn, None),
     (Change::LeavesOutTable, None),
     (Change::Unnamed, None),
@@ -1006,6 +1008,14 @@ fn change_list(export: &Path, foreign: &Path, change: Change) -> TestResult {
             *column = json!({"type": "INTEGER", "default": null});
             name_list(export, &list)?;
         }
+        Change::AnotherType => {
+            for (field, sql_type) in [("amount", "INTEGER"), ("count", "TEXT")] {
+                let column = column_of(item_columns(&mut list)?, field)?;
+                let stated = column.as_object_mut().ok_or("the column isn't an object")?;
+                stated.insert("type".to_owned(), json!(sql_type));
+            }
+            name_list(export, &list)?;
+        }
         Change::LeavesOutColumn => {
             item_columns(&mut list)?.retain(|name, _| !name.ends_with(":amount"));
             name_list(export, &list)?;
@@ -1042,6 +1052,7 @@ fn a_restore_takes_only_the_list_its_manifest_names() -> TestResult {
         assert_eq!(target.exists(), restored.is_ok(), "{change:?}");
         let fields: &[&str] = match change {
             Change::ClaimsEmpty => &["count"],
+            Change::AnotherType => &["amount", "count"],
             Change::LeavesOutColumn | Change::Unnamed => &["amount"],
             Change::LeavesOutTable => &["amount", "count", "title"],
             Change::Nothing
@@ -1099,12 +1110,17 @@ impl Interrupted {
 }
 
 impl ExportStorage for &Interrupted {
-    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.objects()?.get(key).cloned())
+    fn get(&self, key: &str) -> impl Future<Output = Result<Option<Vec<u8>>, String>> + Send {
+        std::future::ready(self.objects().map(|objects| objects.get(key).cloned()))
     }
 
-    async fn put(&self, key: &str, bytes: Vec<u8>, create_only: bool) -> Result<bool, String> {
-        self.write(key, bytes, create_only)
+    fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        create_only: bool,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        std::future::ready(self.write(key, bytes, create_only))
     }
 }
 
