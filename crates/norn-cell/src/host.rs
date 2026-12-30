@@ -1184,7 +1184,7 @@ where
                 )));
             }
             crate::link_guard::check_commit_link_slots(reader, &commit)?;
-            if let Publication::V2(admitted) = &admission {
+            if let Publication::V2(admitted) = admission {
                 v2_commit::hold_claim_fences(reader, &commit, admitted.fences())?;
                 admitted.check_publication(&commit, |key| {
                     version_of(reader, key).map_err(CommitError::Host)
