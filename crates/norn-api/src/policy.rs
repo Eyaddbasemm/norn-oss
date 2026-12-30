@@ -149,8 +149,15 @@ impl LocalActor {
                 ActorKind::User => self.responsible.is_none(),
                 ActorKind::Service => {
                     let method = self.auth_method.as_deref();
-                    (matches!(method, Some("api_key" | LEGACY_STATIC_KEY_AUTH_METHOD))
-                        || (!self.verified && method == Some("local")))
+                    (matches!(
+                        method,
+                        Some(
+                            "api_key"
+                                | "workload_oidc"
+                                | "client_credentials"
+                                | LEGACY_STATIC_KEY_AUTH_METHOD
+                        )
+                    ) || (!self.verified && method == Some("local")))
                         && self.attributes.is_empty()
                         && self.represents.is_none()
                 }
@@ -886,7 +893,9 @@ impl Authorizer for PolicyEngine {
                 actor.has_any(&["member", "admin", "owner"])
             }
             Operation::Decide { roles, .. } => {
-                !actor.is_legacy_static_key() && actor.roles.iter().any(|held| roles.contains(held))
+                actor.actor_kind == ActorKind::User
+                    && !actor.is_legacy_static_key()
+                    && actor.roles.iter().any(|held| roles.contains(held))
             }
         };
         if allowed { Ok(()) } else { Err(read_denied()) }
