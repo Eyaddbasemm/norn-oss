@@ -16,8 +16,8 @@ use norn_kernel::cell_host::JsonObject;
 use norn_kernel::{
     ActionAuthorizer, ActionAuthzRequest, ActionCall, ActionDenial, ActionOutcome,
     ActionReadAuthzRequest, ActionReadTypeAuthzRequest, CellCommit, CellHost as _, DecisionTurn,
-    FactEvent, FactKey, FactMutation, FactVersion, FactWrite, LogicalTime, TypeCatalog, World,
-    commit_action,
+    FactEvent, FactKey, FactMutation, FactState, FactVersion, FactWrite, LogicalTime, TypeCatalog,
+    World, commit_action,
 };
 use serde_json::{Value, from_value, json};
 use tempfile::TempDir;
@@ -698,7 +698,24 @@ enum Save {
     Note,
 }
 
-type Answers = Vec<(Case, String, FactVersion)>;
+impl Case {
+    fn given(self) -> (&'static str, i64) {
+        match self.save {
+            Save::Count(count) => ("on_hand", count),
+            Save::Note => ("note", 1),
+        }
+    }
+
+    fn values(self, accepted: bool) -> JsonObject {
+        let held = [("on_hand", self.held), ("limit", LIMIT), ("note", 0)];
+        held.into_iter()
+            .chain(accepted.then(|| self.given()))
+            .map(|(field, value)| (field.to_owned(), value.into()))
+            .collect()
+    }
+}
+
+type Answers = Vec<(Case, String, FactState)>;
 
 fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
@@ -748,11 +765,9 @@ fn answers(declared: Declared, against: Against) -> TestResult<Answers> {
         .enumerate()
         .map(|(index, case)| (format!("bin-{index}"), case))
         .collect();
-    let rows = cases.iter().map(|(bin, case)| {
-        let held = [("on_hand", case.held), ("limit", LIMIT), ("note", 0)];
-        let values = held.map(|(field, value)| (field.to_owned(), RuntimeValue::from(value)));
-        put_row(BIN, bin.as_str(), BTreeMap::from(values))
-    });
+    let rows = cases
+        .iter()
+        .map(|(bin, case)| put_row(BIN, bin.as_str(), case.values(false)));
     store.commit(&writes_batch(SCOPE, 2, rows.collect()))?;
     drop(store);
     let governed = model(&definitions, json!([]))?;
@@ -763,10 +778,7 @@ fn answers(declared: Declared, against: Against) -> TestResult<Answers> {
     let catalog = model.action_catalog();
     let mut answers = Answers::new();
     for (bin, case) in cases {
-        let (field, value) = match case.save {
-            Save::Count(count) => ("on_hand", count),
-            Save::Note => ("note", 1),
-        };
+        let (field, value) = case.given();
         let (action, access) = setting_one_field(field, case.confidential)?;
         let mut artifacts = artifacts.clone();
         artifacts.push(access);
@@ -778,13 +790,13 @@ fn answers(declared: Declared, against: Against) -> TestResult<Answers> {
         let asked = (bin.as_str(), value);
         let answer = pick(&mut cell, &catalog, (&action, &caller), asked)?;
         let answer = told(answer, &declared.law());
-        let version = cell.load(&FactKey::new(BIN, bin))?.version;
-        answers.push((case, answer, version));
+        let saved = cell.load(&FactKey::new(BIN, bin))?;
+        answers.push((case, answer, saved));
     }
     Ok(answers)
 }
 
-fn expected(case: Case) -> (bool, &'static str) {
+fn expected(case: Case) -> (bool, u64, &'static str) {
     let kept = match case.save {
         Save::Count(count) => count <= LIMIT,
         Save::Note => true,
@@ -794,13 +806,13 @@ fn expected(case: Case) -> (bool, &'static str) {
         Save::Note => case.against == Against::Setting,
     };
     if decided && !case.cleared && !case.confidential {
-        (false, "ifc.v2.uncleared")
+        (false, 1, "ifc.v2.uncleared")
     } else if kept {
-        (true, "saved ")
-    } else if case.cleared {
-        (false, "the rule")
+        (true, 2, "saved ")
     } else {
-        (false, "saved ")
+        let version = if case.confidential { 2 } else { 1 };
+        let told = if case.cleared { "the rule" } else { "saved " };
+        (false, version, told)
     }
 }
 
@@ -810,13 +822,15 @@ fn an_action_answers_the_same_wherever_its_rule_is_declared() -> TestResult {
         let mut first: Option<Answers> = None;
         for declared in DECLARED {
             let answers = answers(declared, against)?;
-            let mut notes: Vec<&(Case, String, FactVersion)> = Vec::new();
+            let mut notes: Vec<&(Case, String, FactState)> = Vec::new();
             for answered in &answers {
-                let (case, answer, version) = answered;
-                let (saved, told) = expected(*case);
+                let (case, answer, saved) = answered;
+                let (accepted, version, told) = expected(*case);
                 assert!(answer.starts_with(told), "{declared:?} {answers:?}");
-                let expected = FactVersion(if saved { 2 } else { 1 });
-                assert_eq!(*version, expected, "{declared:?} {answers:?}");
+                let expected = FactVersion(version);
+                assert_eq!(saved.version, expected, "{declared:?} {answers:?}");
+                let expected = Some(case.values(accepted));
+                assert_eq!(saved.values, expected, "{declared:?} {case:?}");
                 if case.save == Save::Note {
                     let same = notes.iter().find(|(note, ..)| note.cleared == case.cleared);
                     if let Some((_, other, _)) = same {
