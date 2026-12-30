@@ -32,6 +32,7 @@ const BIN: &str = "stock.Bin";
 const CRATE: &str = "stock.Crate";
 const PLACE: &str = "stock.Place";
 const WORDS: &str = "stock.words";
+const MARK: &str = "stock.mark";
 const RESTRICTED: &str = "stock.restricted";
 const SCOPE: &str = "org_demo/dev";
 const NOW_MS: u64 = 10_000;
@@ -466,12 +467,11 @@ fn a_save_answers_the_same_whatever_an_unchanged_field_holds(tc: TestCase) {
     assert!(answers.is_ok(), "{drawn:?} {answers:?}");
     if let Ok(([left, right], accepted)) = answers {
         assert_eq!(left, right, "{drawn:?} {confidential}");
-        if !confidential {
-            let [asked, saved] = left;
-            assert_eq!(asked.is_ok(), accepted, "{drawn:?} {asked:?}");
-            assert_eq!(saved.is_ok(), accepted, "{drawn:?} {saved:?}");
-            assert_eq!(asked.err(), saved.err(), "{drawn:?}");
-        }
+        let [asked, saved] = left;
+        let answered = accepted || confidential;
+        assert_eq!(asked.is_ok(), answered, "{drawn:?} {asked:?}");
+        assert_eq!(saved.is_ok(), answered, "{drawn:?} {saved:?}");
+        assert_eq!(asked.err(), saved.err(), "{drawn:?}");
     }
 }
 
@@ -714,18 +714,33 @@ fn a_creation_is_proven_only_by_the_values_it_saved() {
     }
 }
 
-fn with_crates(tightened: Option<Tightened>) -> Vec<Value> {
-    let limits = match tightened {
-        None => json!({"nullable": true}),
-        Some(Tightened::Length) => json!({"nullable": true, "maxLength": LONGEST}),
-        Some(Tightened::Required) => json!({"nullable": false}),
+#[derive(Clone, Copy, Debug)]
+enum Crates {
+    Open,
+    Held(Tightened),
+    MarkUpTo(u8),
+}
+
+fn with_crates(crates: Crates) -> Vec<Value> {
+    let limits = match crates {
+        Crates::Open | Crates::MarkUpTo(_) => json!({"nullable": true}),
+        Crates::Held(Tightened::Length) => json!({"nullable": true, "maxLength": LONGEST}),
+        Crates::Held(Tightened::Required) => json!({"nullable": false}),
     };
+    let highest = match crates {
+        Crates::Open | Crates::Held(_) => json!({}),
+        Crates::MarkUpTo(highest) => json!({"max": highest.to_string()}),
+    };
+    let mark = json!({"kind": "ref", "name": MARK});
     let whole = json!({"kind": "integer"});
     let text = json!({"kind": "text"});
     documents(vec![
+        json!({"entityVersion": "2.0", "propertyTypes": [
+            {"name": MARK, "type": whole, "constraints": highest}
+        ]}),
         object(&json!({"name": CRATE, "properties": [
             {"id": "row_id", "type": text}, {"id": "position", "type": whole},
-            {"id": "mark", "type": whole}, {"id": "held", "type": text, "constraints": limits}
+            {"id": "mark", "type": mark}, {"id": "held", "type": text, "constraints": limits}
         ]})),
         object(&json!({"name": BIN,
             "properties": [{"id": "note", "type": whole, "constraints": {"nullable": true}}],
@@ -761,12 +776,12 @@ fn saving_crates(given: Held) -> TestResult<(Value, Value)> {
     Ok((action, row))
 }
 
-fn check_crates(tightened: Tightened, given: Held, again: bool) -> TestResult {
+fn check_crates(crates: Crates, given: Held, again: bool) -> TestResult {
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("cell.sqlite");
     let (action, row) = saving_crates(given)?;
     let input = |qty: u64| ("bin", json!({"qty": qty, "crates": [row]}));
-    let (first, install) = installing(&with_crates(None), 1)?;
+    let (first, install) = installing(&with_crates(Crates::Open), 1)?;
     let mut store = HostStore::open(&path, first.clone(), StoreOptions::default())?;
     store.bind("scope", SCOPE)?;
     store.install_definitions(first, install, Some(0), SCOPE)?;
@@ -774,13 +789,13 @@ fn check_crates(tightened: Tightened, given: Held, again: bool) -> TestResult {
     store.commit(&writes_batch(SCOPE, 2, vec![put_row(BIN, "bin", bin)]))?;
     if again {
         let mut before = cell(store)?;
-        let [asked, saved] = ask(&mut before, with_crates(None), &action, input(1))?;
+        let [asked, saved] = ask(&mut before, with_crates(Crates::Open), &action, input(1))?;
         assert!(asked.is_ok() && saved.is_ok(), "{asked:?} {saved:?}");
         drop(before);
-        let (first, _) = installing(&with_crates(None), 1)?;
+        let (first, _) = installing(&with_crates(Crates::Open), 1)?;
         store = HostStore::open(&path, first, StoreOptions::default())?;
     }
-    let tight = with_crates(Some(tightened));
+    let tight = with_crates(crates);
     let (second, install) = installing(&tight, NOW_MS.saturating_add(2))?;
     with_earlier_install_checks(|| {
         store.install_definitions(second.clone(), install, Some(1), SCOPE)
@@ -789,9 +804,11 @@ fn check_crates(tightened: Tightened, given: Held, again: bool) -> TestResult {
     let mut cell = cell(HostStore::open(&path, second, StoreOptions::default())?)?;
     let before = image(cell.owner())?;
     let [asked, saved] = ask(&mut cell, tight, &action, input(3))?;
-    let accepted = match tightened {
-        Tightened::Length => given != Held::Text(LONG),
-        Tightened::Required => given == Held::Text(LONG),
+    let accepted = match crates {
+        Crates::Open => true,
+        Crates::Held(Tightened::Length) => given != Held::Text(LONG),
+        Crates::Held(Tightened::Required) => given == Held::Text(LONG),
+        Crates::MarkUpTo(highest) => highest > 0,
     };
     assert_eq!(asked.is_ok(), accepted, "{asked:?}");
     assert_eq!(saved.is_ok(), accepted, "{saved:?}");
@@ -802,12 +819,16 @@ fn check_crates(tightened: Tightened, given: Held, again: bool) -> TestResult {
 
 #[test]
 fn an_action_gives_every_row_it_owns_values_within_their_limits() {
-    for tightened in [Tightened::Length, Tightened::Required] {
+    for crates in [
+        Crates::Held(Tightened::Length),
+        Crates::Held(Tightened::Required),
+        Crates::MarkUpTo(0),
+        Crates::MarkUpTo(1),
+    ] {
         for given in [Held::Missing, Held::Empty, Held::Text(LONG)] {
             for again in [false, true] {
-                let checked =
-                    check_crates(tightened, given, again).map_err(|error| error.to_string());
-                assert_eq!(checked, Ok(()), "{tightened:?} {given:?} {again}");
+                let checked = check_crates(crates, given, again).map_err(|error| error.to_string());
+                assert_eq!(checked, Ok(()), "{crates:?} {given:?} {again}");
             }
         }
     }

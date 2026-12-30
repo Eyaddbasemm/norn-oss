@@ -3,6 +3,7 @@ use std::convert::Infallible;
 use norn_ir::{InterfaceDef, InvariantOwner, ObjectTypeDef};
 use norn_kernel::{
     CellCommit, CellHost as _, CommitError, FactKey, FactMutation, FactVersion, FactWrite,
+    TypeCatalog,
 };
 use norn_testkit::cell_host::MemoryCell;
 use serde_json::{Value, json};
@@ -371,5 +372,46 @@ fn a_law_on_a_computed_field_follows_the_fields_it_is_computed_from() -> Res {
         0,
     );
     assert!(refused_by_law(&new), "{new:?}");
+    Ok(())
+}
+
+#[test]
+fn a_text_over_its_limit_is_kept_only_when_it_stays_the_same() -> Res {
+    let limited = |limits: Value| -> Res<Vec<ObjectTypeDef>> {
+        Ok(vec![serde_json::from_value(
+            json!({"name": ASSET, "properties": [
+                {"id": "note", "type": {"kind": "text"}, "constraints": limits}
+            ]}),
+        )?])
+    };
+    let values = |text: &str| norn_ir::RuntimeObject::from([("note".to_owned(), text.into())]);
+    let note = |text: &str| FactMutation::Put {
+        values: values(text),
+    };
+    let saved = "abcdefgh";
+    for given in ["abcd", saved, "abcdefgi"] {
+        for new in [false, true] {
+            let mut cell = Cell::new(|_| ()).with_types(limited(json!({}))?);
+            if !new {
+                write(&mut cell, 0, note(saved))?;
+            }
+            let mut cell = cell.with_types(limited(json!({"maxLength": 5}))?);
+            let answer = write(&mut cell, u64::from(!new), note(given));
+            let kept = given == "abcd" || (given == saved && !new);
+            assert_eq!(answer.is_ok(), kept, "{given} {new} {answer:?}");
+            let refused = matches!(answer, Err(CommitError::EffectiveValues { .. }));
+            assert_eq!(refused, !kept, "{given} {new} {answer:?}");
+        }
+    }
+    let types = limited(json!({"maxLength": 5}))?;
+    let catalog = TypeCatalog::new(&types);
+    let asset = norn_ir::ObjectTypeName(ASSET.to_owned());
+    let (_, over) = catalog.normalized_object_values(&asset, &values(saved))?;
+    assert!(over.contains_key("note"));
+    let limits = norn_ir::ResourceLimitProfile::norn_limits_v1().value_limits();
+    let longest = usize::try_from(limits.hard_string_max_chars)?;
+    let longer = "a".repeat(longest.saturating_add(1));
+    let general = catalog.normalized_object_values(&asset, &values(&longer));
+    assert!(general.is_err());
     Ok(())
 }
