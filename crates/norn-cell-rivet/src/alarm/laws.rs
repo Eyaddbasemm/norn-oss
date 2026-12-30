@@ -10,7 +10,8 @@ use super::*;
 
 const EPOCH_MS: i64 = 1_000_000;
 const BUSY_LIVES: u64 = 600;
-const SEEDS: u64 = 800;
+const RESTED_LIVES: u64 = 800;
+const SEEDS: u64 = 1_000;
 const LONGEST_WAIT_MS: i64 = 60_000;
 
 struct Dice(u64);
@@ -85,6 +86,7 @@ struct Facts {
     broken: bool,
     trouble: Trouble,
     asking: bool,
+    waited_out: bool,
     entered: usize,
     arrived: usize,
     armed_before_arrival: usize,
@@ -105,6 +107,7 @@ struct Facts {
 
 struct World {
     kind: Kind,
+    shaky: bool,
     start: Instant,
     gate: Arc<RwLock<()>>,
     slot: Arc<Mutex<Option<Opened>>>,
@@ -113,9 +116,10 @@ struct World {
 }
 
 impl World {
-    fn new(kind: Kind) -> Self {
+    fn new(kind: Kind, shaky: bool) -> Self {
         Self {
             kind,
+            shaky,
             start: Instant::now(),
             gate: Arc::default(),
             slot: Arc::default(),
@@ -142,6 +146,7 @@ impl World {
     async fn database(&self) -> Result<()> {
         let _shared = self.gate.read().await;
         sleep(Duration::from_millis(1)).await;
+        self.check_watch_stopped();
         let mut facts = self.facts();
         if facts.broken {
             facts.trouble = Trouble::Fresh;
@@ -178,6 +183,16 @@ impl World {
         if facts.handling == 0 {
             facts.failed_at = None;
             facts.failures = 0;
+        }
+    }
+
+    fn check_watch_stopped(&self) {
+        let facts = self.facts();
+        let watch = facts.watcher.is_some() && facts.watcher == try_id();
+        let left = watch && facts.stage == Stage::Asleep && !facts.waited_out;
+        drop(facts);
+        if left {
+            self.problem("falling asleep doesn't wait for the watch");
         }
     }
 
@@ -383,6 +398,7 @@ impl Drop for Handling {
 #[derive(Clone, Copy)]
 struct Turn {
     on_its_way: Duration,
+    refused_for: Duration,
     queue: Duration,
     length: Duration,
     in_transaction: bool,
@@ -400,6 +416,7 @@ impl Turn {
         };
         Self {
             on_its_way: Duration::ZERO,
+            refused_for: Duration::ZERO,
             queue: if dice.chance(4) {
                 dice.wait(20_000)
             } else {
@@ -414,12 +431,18 @@ impl Turn {
 
     const GENTLE: Self = Self {
         on_its_way: Duration::ZERO,
+        refused_for: Duration::ZERO,
         queue: Duration::ZERO,
         length: Duration::from_millis(5),
         in_transaction: false,
         fails: false,
         dropped_after: None,
     };
+}
+
+async fn answer_again(world: Arc<World>, after: Duration) {
+    sleep(after).await;
+    world.facts().broken = false;
 }
 
 async fn handle(world: Arc<World>, turn: Turn, delivery: Delivery) -> Result<Option<i64>> {
@@ -445,6 +468,11 @@ async fn handle(world: Arc<World>, turn: Turn, delivery: Delivery) -> Result<Opt
     if turn.fails || worked.is_err() {
         facts.failures = facts.failures.saturating_add(1);
         facts.failed_at = Some(ended);
+        if !turn.refused_for.is_zero() {
+            facts.broken = true;
+            drop(facts);
+            tokio::spawn(answer_again(Arc::clone(&world), turn.refused_for));
+        }
         return Err(anyhow!("the handler fails"));
     }
     facts.orders.retain(|at| *at > now);
@@ -529,6 +557,9 @@ async fn run_timer(world: Arc<World>, alarm: Arc<Alarm>, seed: u64) {
         };
         if slow && dice.chance(2) {
             turn.on_its_way = dice.wait(400);
+        }
+        if world.shaky && !gentle {
+            turn.refused_for = dice.wait(3_000);
         }
         let entered = Entered::new(&world);
         wakes.spawn(run_wake(
@@ -843,15 +874,16 @@ async fn fall_asleep(world: &Arc<World>, alarm: &Arc<Alarm>, tally: &mut Tally) 
     let slot_free = world.slot.try_lock().is_ok();
     let paused = alarm.known.paused_until();
     let host = Model(Arc::clone(world));
-    let _handed = alarm.before_sleep_on(&host).await;
+    let handed = timeout(Duration::from_secs(60), alarm.before_sleep_on(&host)).await;
     let ended = world.time();
+    let took = ended.saturating_sub(begun);
     let mut facts = world.facts();
     facts.stage = Stage::Asleep;
+    facts.waited_out = took >= 3_000;
     let (told, engine, stored) = (facts.told.clone(), facts.engine, facts.row);
     drop(facts);
     let overdue = row.is_some_and(|row| row.at <= begun);
-    let took = ended.saturating_sub(begun);
-    if took > 4_000 {
+    if handed.is_err() || took > 4_000 {
         world.problem("falling asleep takes longer than its limit");
     }
     if told.len() > 1 || told.iter().any(|(when, at)| at <= when) {
@@ -894,6 +926,7 @@ async fn come_back(world: &Arc<World>, seed: u64, tally: &mut Tally) -> Result<(
     let engine = {
         let mut facts = world.facts();
         facts.stage = Stage::Back;
+        facts.waited_out = false;
         facts.timer = None;
         facts.asking = false;
         facts.watcher = None;
@@ -935,7 +968,7 @@ async fn one_life(seed: u64, tally: &mut Tally) -> Result<Vec<(i64, &'static str
     } else {
         Kind::Cell
     };
-    let world = Arc::new(World::new(kind));
+    let world = Arc::new(World::new(kind, seed > RESTED_LIVES));
     let alarm = Arc::<Alarm>::default();
     start(&world, &alarm).await?;
     let mut tasks = JoinSet::new();
