@@ -139,7 +139,7 @@ impl Actor for CellActor {
     async fn on_sleep(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
         let handed = self.alarm.before_sleep(&ctx).await;
         self.cell.evict_and_shrink(&handed).await;
-        Ok(())
+        handed.told()
     }
 
     async fn on_fetch_response(

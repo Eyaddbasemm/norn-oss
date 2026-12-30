@@ -2106,8 +2106,7 @@ impl Actor for AgentActor {
     }
 
     async fn on_sleep(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
-        let _handed = self.alarm.before_sleep(&ctx).await;
-        Ok(())
+        self.alarm.before_sleep(&ctx).await.told()
     }
 
     async fn on_fetch_response(

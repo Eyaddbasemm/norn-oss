@@ -80,42 +80,6 @@ impl Tables {
         }
         Ok(())
     }
-
-    async fn exists(&self, db: &SqliteDb) -> Result<bool> {
-        if self.0.load(Ordering::Acquire) {
-            return Ok(true);
-        }
-        let found = db
-            .query(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('_norn_host_alarm', '_norn_host_scope')",
-                None,
-            )
-            .await?;
-        let both = integer(found.rows.first().and_then(|row| row.first())) == Some(2);
-        if both {
-            self.0.store(true, Ordering::Release);
-        }
-        Ok(both)
-    }
-
-    async fn row(&self, db: &SqliteDb) -> Result<Option<Row>> {
-        if !self.exists(db).await? {
-            return Ok(None);
-        }
-        let result = db
-            .query(
-                "SELECT at, retries, generation FROM _norn_host_alarm WHERE id = 1",
-                None,
-            )
-            .await?;
-        Ok(result.rows.first().and_then(|row| {
-            Some(Row {
-                at: integer(row.first())?,
-                retries: integer(row.get(1))?,
-                generation: integer(row.get(2))?,
-            })
-        }))
-    }
 }
 
 struct RivetHost<A: Actor> {
@@ -137,26 +101,16 @@ impl<A: Actor> AlarmHost for RivetHost<A> {
     }
 
     async fn row(&self) -> Result<Option<Row>> {
-        self.tables.row(self.ctx.sql()).await
+        Alarm::row(&self.tables, self.ctx.sql()).await
     }
 
     async fn write(&self, at: i64, retries: i64) -> Result<i64> {
         self.tables.ensure(self.ctx.sql()).await?;
-        let result = self
-            .ctx
-            .sql()
-            .execute(
-                "INSERT INTO _norn_host_alarm (id, at, retries, generation) VALUES (1, ?1, ?2, 1)
-                 ON CONFLICT (id) DO UPDATE SET at = excluded.at, retries = excluded.retries, generation = generation + 1
-                 RETURNING generation",
-                Some(vec![BindParam::Integer(at), BindParam::Integer(retries)]),
-            )
-            .await?;
-        integer(result.rows.first().and_then(|row| row.first())).context("the alarm generation")
+        Alarm::write(self.ctx.sql(), at, retries).await
     }
 
     async fn clear(&self) -> Result<bool> {
-        if !self.tables.exists(self.ctx.sql()).await? {
+        if !Alarm::exists(&self.tables, self.ctx.sql()).await? {
             return Ok(false);
         }
         self.ctx
@@ -194,8 +148,15 @@ impl Drop for Alarm {
 }
 
 #[derive(Debug)]
-#[doc = "`pub struct HandedOver(())`"]
-pub struct HandedOver(());
+#[must_use]
+#[doc = "`pub struct HandedOver(Result<()>)`"]
+pub struct HandedOver(Result<()>);
+
+impl HandedOver {
+    pub(crate) fn told(self) -> Result<()> {
+        self.0
+    }
+}
 
 pub(crate) enum Arming {
     Settled,
@@ -221,6 +182,7 @@ async fn watch<H, W, Wanted>(
     W: Fn() -> Wanted + Send + Sync,
     Wanted: Future<Output = Result<Option<i64>>> + Send,
 {
+    let mut failing = false;
     loop {
         let now = host.now();
         let wait = known
@@ -241,8 +203,13 @@ async fn watch<H, W, Wanted>(
         let Some(alarm) = alarm.upgrade() else {
             return;
         };
-        if let Err(error) = alarm.look(&host, &wanted).await {
-            tracing::warn!(%error, "failed arming the stored wake again");
+        let looked = alarm.look(&host, &wanted).await;
+        let was_failing = std::mem::replace(&mut failing, looked.is_err());
+        if let Err(error) = looked {
+            let line = format!("failed arming the stored wake again: {error:#}");
+            if let Some(line) = crate::ignored_rule::at_open(!was_failing, &line) {
+                tracing::warn!("{line}");
+            }
         }
         known.pause_after_look(host.now());
     }
@@ -273,6 +240,54 @@ fn integer(value: Option<&ColumnValue>) -> Option<i64> {
 }
 
 impl Alarm {
+    async fn exists(tables: &Tables, db: &SqliteDb) -> Result<bool> {
+        if tables.0.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let found = db
+            .query(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('_norn_host_alarm', '_norn_host_scope')",
+                None,
+            )
+            .await?;
+        let both = integer(found.rows.first().and_then(|row| row.first())) == Some(2);
+        if both {
+            tables.0.store(true, Ordering::Release);
+        }
+        Ok(both)
+    }
+
+    async fn row(tables: &Tables, db: &SqliteDb) -> Result<Option<Row>> {
+        if !Self::exists(tables, db).await? {
+            return Ok(None);
+        }
+        let result = db
+            .query(
+                "SELECT at, retries, generation FROM _norn_host_alarm WHERE id = 1",
+                None,
+            )
+            .await?;
+        Ok(result.rows.first().and_then(|row| {
+            Some(Row {
+                at: integer(row.first())?,
+                retries: integer(row.get(1))?,
+                generation: integer(row.get(2))?,
+            })
+        }))
+    }
+
+    async fn write(db: &SqliteDb, at: i64, retries: i64) -> Result<i64> {
+        let result = db
+            .execute(
+                "INSERT INTO _norn_host_alarm (id, at, retries, generation) VALUES (1, ?1, ?2, 1)
+                 ON CONFLICT (id) DO UPDATE SET at = excluded.at, retries = excluded.retries, generation = generation + 1
+                 RETURNING generation",
+                Some(vec![BindParam::Integer(at), BindParam::Integer(retries)]),
+            )
+            .await?;
+        integer(result.rows.first().and_then(|row| row.first())).context("the alarm generation")
+    }
+
     fn request(&self, at: i64) {
         let mut requested = self
             .requested
@@ -336,20 +351,13 @@ impl Alarm {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(watch) = watch
-            && tokio::time::timeout(WATCH_WAIT, watch).await.is_err()
-        {
-            tracing::warn!("sleep begins while the stored wake is still being armed");
+        if let Some(watch) = watch {
+            let _ended = tokio::time::timeout(WATCH_WAIT, watch).await;
         }
-        if let Some(at) = self.known.wake_from_sleep(host.now()) {
-            match host.wake_at(at) {
-                Ok(()) => tracing::info!(at, "sleep begins with a wake to come back for"),
-                Err(error) => {
-                    tracing::warn!(%error, at, "failed asking for a wake before sleep");
-                }
-            }
-        }
-        HandedOver(())
+        let Some(at) = self.known.wake_from_sleep(host.now()) else {
+            return HandedOver(Ok(()));
+        };
+        HandedOver(host.wake_at(at).context("ask for a wake before sleep"))
     }
 
     pub(crate) async fn saving<T, U, E, Arm, Fut>(
@@ -425,7 +433,7 @@ impl Alarm {
     #[doc = "`pub async fn get<A: Actor>(&self, ctx: &Ctx<A>) -> Result<Option<i64>>`\n\n# Errors\n\n`Result<Option<i64>>`"]
     pub async fn get<A: Actor>(&self, ctx: &Ctx<A>) -> Result<Option<i64>> {
         let _held = self.lock.lock().await;
-        Ok(self.tables.row(ctx.sql()).await?.map(|row| row.at))
+        Ok(Self::row(&self.tables, ctx.sql()).await?.map(|row| row.at))
     }
 
     #[doc = "`pub async fn is_set(&self) -> bool`"]
@@ -625,8 +633,7 @@ impl Alarm {
                 Err(error)
             }
             (Some(error), Err(unkept)) => {
-                tracing::warn!(error = %unkept, "failed keeping the next try of a wake");
-                Err(error)
+                Err(error.context(format!("the next try of a wake isn't stored: {unkept:#}")))
             }
         }
     }
@@ -741,7 +748,7 @@ impl Alarm {
     #[doc = "`pub async fn scope<A: Actor>(&self, ctx: &Ctx<A>) -> Result<Option<String>>`\n\n# Errors\n\n`Result<Option<String>>`"]
     pub async fn scope<A: Actor>(&self, ctx: &Ctx<A>) -> Result<Option<String>> {
         let _held = self.lock.lock().await;
-        if !self.tables.exists(ctx.sql()).await? {
+        if !Self::exists(&self.tables, ctx.sql()).await? {
             return Ok(None);
         }
         let result = ctx
@@ -776,7 +783,7 @@ impl Alarm {
     #[doc = "`pub async fn forget_scope<A: Actor>(&self, ctx: &Ctx<A>) -> Result<()>`\n\n# Errors\n\n`Result<()>`"]
     pub async fn forget_scope<A: Actor>(&self, ctx: &Ctx<A>) -> Result<()> {
         let _held = self.lock.lock().await;
-        if !self.tables.exists(ctx.sql()).await? {
+        if !Self::exists(&self.tables, ctx.sql()).await? {
             return Ok(());
         }
         ctx.sql()
