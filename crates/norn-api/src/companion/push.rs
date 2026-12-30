@@ -201,6 +201,11 @@ pub fn assert_zero_payload_wire_frame(json_frame: &str) -> Result<ZeroPayloadWak
     {
         return Err(PushRefusal::WakeFrameAuditFailed);
     }
+    let canonical_bytes = norn_ir::canonical::canonical_json_exact_of(&wakeup)
+        .map_err(|_err| PushRefusal::WakeFrameAuditFailed)?;
+    if json_frame.as_bytes() != canonical_bytes.as_slice() {
+        return Err(PushRefusal::WakeFrameAuditFailed);
+    }
     Ok(wakeup)
 }
 
@@ -524,7 +529,7 @@ pub fn validate_push_endpoint(
     Ok(parsed)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PushSubscriptionStore {
     policy: PushRelayPolicy,
     actors: BTreeMap<String, ActorPushStatus>,

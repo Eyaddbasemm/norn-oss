@@ -82,7 +82,7 @@ impl PasskeyPublicKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct RegisteredPasskey {
     credential_id: String,
     actor_id: String,

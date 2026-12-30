@@ -106,6 +106,10 @@ fn setup_push_and_verify_wakeup(
     let wire_frame = dispatch.frame_json();
     let audited_wakeup =
         assert_zero_payload_wire_frame(wire_frame).map_err(|err| format!("{err:?}"))?;
+    assert_eq!(
+        assert_zero_payload_wire_frame(&format!(" {wire_frame} ")),
+        Err(PushRefusal::WakeFrameAuditFailed)
+    );
     assert_eq!(audited_wakeup.cell_id(), CELL_ID);
     assert_eq!(
         audited_wakeup.event_kind(),

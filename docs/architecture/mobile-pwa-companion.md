@@ -52,8 +52,8 @@ Third-party push relays (browser vendors or external relays) are untrusted trans
 
 Structural privacy and safety guarantees enforced in `crates/norn-api/src/companion/push.rs`:
 
-- **Closed schema (`#[serde(deny_unknown_fields)]`):** Only the six fields above are accepted. `event_kind` is a closed enum (`approval_requested`, `alert_raised`, `briefing_ready`). `cell_id` and `wake_id` accept only opaque ASCII token characters (`[a-zA-Z0-9_-]`, max 64 bytes) and never carry domain record keys, titles, amounts, or actor names.
-- **Wire-frame serialization audit:** `ZeroPayloadWakeup::to_zero_payload_json` and `assert_zero_payload_wire_frame` enforce the exact 6-key set and a hard 256-byte frame cap before any dispatch is prepared or sent.
+- **Closed schema (`#[serde(deny_unknown_fields)]`):** Only the six fields above are accepted. `event_kind` is a closed enum (`approval_requested`, `alert_raised`, `briefing_ready`). `cell_id` and `wake_id` are structurally restricted to ASCII token characters (`[a-zA-Z0-9_-]`, 1..=64 bytes), and cell callers must mint opaque generated identifiers rather than domain record keys, titles, amounts, or actor names.
+- **Wire-frame serialization audit:** `ZeroPayloadWakeup::to_zero_payload_json` and `assert_zero_payload_wire_frame` enforce the exact 6-key set, exact canonical JSON byte equality, and a hard 256-byte frame cap before any dispatch is prepared or sent.
 - **SSRF and key validation:** `PushSubscriptionRegistration` rejects non-HTTPS schemes, credentials, fragments, non-443 ports, loopback/private/link-local/CGNAT/ULA/IPv4-mapped IPv6 addresses, single-label hosts, and `.internal`/`.local`/`.localhost`/`.arpa` suffixes. `keys.p256dh` must decode to a valid uncompressed 65-byte NIST P-256 curve point (`0x04 || X || Y`) and `keys.auth` must decode to 16 non-zero bytes.
 - **Immediate revocation and suspension:** Subscriptions are bound to `(authenticated_actor_id, device_id, revocation_epoch, device_generation)`. Calling `revoke_device` removes the subscription and advances the device generation so in-flight dispatches fail `verify_dispatch_fresh` even if the same device re-registers. Calling `suspend_actor` advances the actor's epoch and immediately purges all active subscriptions.
 
@@ -100,6 +100,6 @@ Cryptographic checks enforced in `crates/norn-api/src/companion/webauthn.rs`:
 | `VerifiedStepUpApproval` private-field sealing | Implemented | Structural (`compile_fail` doctest) | `crates/norn-api/src/companion/webauthn.rs` |
 | WebAuthn UP/UV flags (256 states) and `signCount` monotonicity (25 pairs) | Implemented | Exhaustive finite | `crates/norn-api/src/companion/tests.rs` |
 | WebAuthn ES256 (DER + raw) and Ed25519 verification, replay, expiry, tampering | Implemented | Sampled (Hegel properties + integration suite) | `crates/norn-api/src/companion/tests.rs`, `crates/norn-api/tests/companion.rs` |
-| `ZeroPayloadWakeup` 6-field schema, size cap, and SSRF endpoint matrix | Implemented | Structural + exhaustive finite | `crates/norn-api/src/companion/push.rs` |
+| `ZeroPayloadWakeup` 6-field schema, canonical byte equality, size cap, and literal SSRF endpoint matrix | Implemented | Structural + exhaustive finite | `crates/norn-api/src/companion/push.rs` |
 | Device revocation generation and actor suspension invalidation | Implemented | Sampled (Hegel properties + integration suite) | `crates/norn-api/src/companion/tests.rs`, `crates/norn-api/tests/companion.rs` |
-| Cell HTTP routes, durable passkey/push tables, RFC 8291 push client, PWA service worker | Planned | Unknown | Not yet wired into `norn-api` router or `norn-cell` SQLite schema |
+| Cell HTTP routes, durable passkey/push tables, RFC 8291 push client, DNS-rebinding fetch checks, PWA service worker | Planned | Unknown | Not yet wired into `norn-api` router or `norn-cell` SQLite schema |
