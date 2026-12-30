@@ -15,11 +15,13 @@ mod core_units;
 mod decision;
 #[path = "incremental.rs"]
 mod incremental;
+mod inherited_rules;
 #[path = "support/ir_fixture.rs"]
 mod ir_fixture;
 mod law_preservation;
 mod law_proofs;
 mod osi_interchange;
+mod presence_reads;
 mod quantity_ledger;
 mod quantity_ledger_properties;
 mod sod_typed_paths;

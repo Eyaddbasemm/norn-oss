@@ -5,6 +5,7 @@ mod connector_binding;
 pub(crate) mod count;
 pub use count::validate_count_contract;
 pub mod coverage;
+mod created_records;
 mod endorsements;
 pub use endorsements::{ActionEndorsement, action_endorsements};
 mod flow_text;
@@ -14,6 +15,7 @@ pub mod interfaces;
 pub use fuel::rule_fuel_risks;
 pub mod law_flow;
 pub mod link_fields;
+pub mod made_links;
 mod obligations;
 mod presentation;
 mod prose;
@@ -32,13 +34,14 @@ use norn_ir::access::{
 };
 use norn_ir::entity_v2::object::{ObjectTypeName, PropertyId};
 use norn_ir::marking_wire::{EntityMarkings, Unreadable};
+use norn_ir::v2::closure::{LawPolicy, UnknownPolicy};
 use norn_ir::v2::core::{
     CoreProgram, Op, ReadPath, ReadSource, RulePayloadV3, TallyFilter, TallyMeasure,
 };
 use norn_ir::v2::idx::{Idx, ValueId};
 use norn_ir::v2::label::{ImplicitRead, IntegrityLevel, LabelExpr, LabelSet, grants_endorse};
 use norn_ir::v2::matching::{Exhaustiveness, HitPolicyV3};
-use norn_ir::{ArtifactEnvelope, DiagnosticSeverity, MarkingId};
+use norn_ir::{ArtifactEnvelope, DiagnosticSeverity, MarkingId, SliceKey};
 use serde_json::Value;
 
 use crate::carried_markings::{CarriedMarkings, MarkingContracts};
@@ -46,6 +49,7 @@ use crate::entity_scopes::ScopedViews;
 use crate::ifc::v2::admission::{ActionFlows, AdmissionRefusal, ProgramFacts};
 use crate::ifc::v2::lattice::LabelCatalog;
 use crate::ifc::v2::summary::{DeclassifyGuard, WriteTarget};
+use crate::inherited_rules::{AddedRules, RuleContracts};
 use crate::{Diagnostic, DiagnosticCode, DiagnosticRemediation, RemediationHint, Span};
 
 pub const EXTENSION_KEY: &str = "norn.v2/1.0.0";
@@ -182,6 +186,13 @@ pub(crate) fn check_scoped(
         }
     }
     for (artifact, payload) in declared.get(candidate_start..).unwrap_or(&[]) {
+        if let Some(object_type) = at(payload, "/objectType/name").as_str() {
+            let mut site = Site {
+                artifact: &artifact.artifact_id,
+                out: &mut out,
+            };
+            world.unread_rules(&mut site, object_type, base);
+        }
         if !is_v2_candidate(artifact, payload) {
             continue;
         }
@@ -268,6 +279,35 @@ impl GovernedLaw {
             decoded,
         }
     }
+
+    fn added_to(object_type: &str, payload: RulePayloadV3) -> Self {
+        let on_unknown_require_approval = matches!(
+            payload.on_unknown,
+            LawPolicy::Explicit(UnknownPolicy::RequireApproval)
+        );
+        let trigger = payload
+            .slice
+            .iter()
+            .find(|entry| matches!(entry.key, SliceKey::TriggerObject))
+            .map_or_else(String::new, |entry| entry.name.clone());
+        let mut slice_aliases: BTreeMap<String, String> = payload
+            .slice
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.object_type.as_str().to_owned()))
+            .collect();
+        if let Some(on) = slice_aliases.get_mut(&trigger) {
+            object_type.clone_into(on);
+        }
+        Self {
+            on_unknown_require_approval,
+            decoded: Some(DecodedGovernedLaw {
+                payload,
+                trigger,
+                slice_aliases,
+                total: OnceCell::new(),
+            }),
+        }
+    }
 }
 
 impl DecodedGovernedLaw {
@@ -296,6 +336,7 @@ struct GoverningLaw<'a> {
     object_type: &'a str,
     law: &'a DecodedGovernedLaw,
     decides: bool,
+    presence: BTreeSet<ReadPath>,
 }
 
 struct World {
@@ -308,6 +349,8 @@ struct World {
     undeclared: BTreeMap<String, Vec<(String, MarkingId)>>,
     actions: BTreeMap<String, Value>,
     governed: BTreeMap<String, Vec<GovernedLaw>>,
+    added: BTreeMap<String, AddedRules>,
+    rules: RuleContracts,
     compared: BTreeSet<String>,
     policies: BTreeMap<String, Grants>,
     declassifies: BTreeMap<String, Grants>,
@@ -353,6 +396,22 @@ impl Audit<'_> {
             endorse_granted: self.grants.keys().any(|marking| grants_endorse(marking)),
         }
     }
+}
+
+fn add_inherited<'a>(
+    rules: &RuleContracts,
+    objects: impl Iterator<Item = &'a String>,
+    governed: &mut BTreeMap<String, Vec<GovernedLaw>>,
+) -> BTreeMap<String, AddedRules> {
+    let mut each = BTreeMap::new();
+    for name in objects {
+        let mut added = rules.added_to(&ObjectTypeName(name.clone()));
+        let held = governed.entry(name.clone()).or_default();
+        let laws = std::mem::take(&mut added.rules).into_iter();
+        held.extend(laws.map(|rule| GovernedLaw::added_to(name, rule)));
+        each.insert(name.clone(), added);
+    }
+    each
 }
 
 fn compared_types<'a>(
@@ -430,6 +489,8 @@ impl World {
                 }
             }
         }
+        let rules = RuleContracts::readable(declared.iter().map(|(artifact, _)| *artifact));
+        let added = add_inherited(&rules, objects.keys(), &mut governed);
         let catalog = LabelCatalog::new(markings.values());
         let every = catalog.label(markings.keys()).unwrap_or_default();
         let mut entities = Vec::new();
@@ -472,6 +533,8 @@ impl World {
             undeclared,
             actions,
             governed,
+            added,
+            rules,
             compared,
             policies,
             declassifies,
@@ -480,9 +543,10 @@ impl World {
 
     fn governing(
         &self,
-        action: &Value,
+        (payload, action): (&Value, &Value),
         writes: &law_flow::Writes,
     ) -> (Vec<ImplicitRead>, Vec<(String, LabelSet)>) {
+        let created = created_records::covered(self, payload, action);
         let (mut out, mut laws) = (Vec::new(), BTreeMap::<String, LabelSet>::new());
         for governing in self.governing_laws(action, writes) {
             if !governing.decides {
@@ -492,17 +556,23 @@ impl World {
                 binding,
                 object_type,
                 law,
+                presence,
                 ..
             } = governing;
             let mut read = LabelSet::default();
             each_op(&law.payload.program, &mut |op| {
-                if let Op::Read { path } | Op::Exists { path } = op {
+                if let Op::Read { path } | Op::Exists { path } = op
+                    && !presence.contains(path)
+                {
                     let label = law
                         .reads_written(path, binding, writes)
                         .map_or_else(
                             || self.read(&law.slice_aliases, path),
                             |write| {
                                 let row = self.row(object_type).ok()?;
+                                if created.contains(binding) && matches!(op, Op::Read { .. }) {
+                                    return Some(write.label.clone());
+                                }
                                 Some(self.catalog.join(&row, &write.label))
                             },
                         )
@@ -538,11 +608,17 @@ impl World {
                 let governs = (law.trigger.as_str(), binding);
                 let decides = !(law_flow::framed(core, governs, writes, &shape)
                     || law_flow::holds(core, governs, writes, &shape) && law.is_total());
+                let presence = if decides && law.is_total() {
+                    law_flow::only_presence(core, governs, writes, &shape)
+                } else {
+                    BTreeSet::new()
+                };
                 governing.push(GoverningLaw {
                     binding,
                     object_type,
                     law,
                     decides,
+                    presence,
                 });
             }
         }
@@ -693,7 +769,7 @@ impl World {
             .collect();
         let writes = self.writes(&action_programs, &admitted, &aliases, &audit);
         action_timers::check(self, site, action_id, action, &writes);
-        let (governing, laws) = self.governing(action, &writes);
+        let (governing, laws) = self.governing((payload, action), &writes);
         let mut state = confidential_outcome::ActionIfc::default();
         for (program, cached) in action_programs.iter().zip(admitted) {
             self.check_program(
@@ -982,6 +1058,32 @@ impl World {
                 format!(
                     "/object{}: the norn.v2 form of {} {}",
                     unread.place, site.artifact, unread.reason
+                ),
+            );
+        }
+    }
+
+    fn has_complete_rules(&self, object_type: &str) -> bool {
+        self.added
+            .get(object_type)
+            .is_none_or(AddedRules::is_complete)
+    }
+
+    fn unread_rules(&self, site: &mut Site<'_>, object_type: &str, base: &[ArtifactEnvelope]) {
+        let Some(added) = self.added.get(object_type) else {
+            return;
+        };
+        let in_base = |owner: &str| base.iter().any(|held| held.artifact_id == owner);
+        let repeated = added.repeated.iter().filter(|held| in_base(&held.owner));
+        let unread = added.unread.iter().chain(repeated);
+        let artifact = site.artifact;
+        for unread in unread.filter(|unread| unread.owner != artifact) {
+            site.push(
+                codes::CORE_ADMIT,
+                "/payload/objectType",
+                format!(
+                    "{object_type}: the rule at {} of {} could not be checked: {}",
+                    unread.place, unread.owner, unread.reason
                 ),
             );
         }

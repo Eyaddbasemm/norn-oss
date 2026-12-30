@@ -161,9 +161,12 @@ impl World {
             declassify: audit.guard(&approved),
             schema: &self.schema(core, aliases),
         };
-        let summary = facts.summarize(&self.catalog, &flows).summary;
+        let report = facts.summarize(&self.catalog, &flows);
+        let summary = &report.summary;
         let written = summary.writes.iter().map(|site| (&site.label, None));
-        let released = summary.declassify.iter().map(|site| {
+        let used = summary.declassify.iter();
+        let used = used.filter(|site| report.written_releases.contains(&site.at));
+        let released = used.map(|site| {
             let named = canonical_declassify_rule(&site.rule);
             (&site.from, named.map(|(marking, _)| marking))
         });
@@ -257,6 +260,10 @@ impl World {
         writes: &law_flow::Writes,
         found: &BTreeMap<Field, Written>,
     ) -> Option<Vec<Comparing>> {
+        let mut written = law_flow::written(action).into_iter();
+        if written.any(|(_, object_type)| !self.has_complete_rules(object_type)) {
+            return None;
+        }
         let mut comparing = Vec::new();
         for governing in self.governing_laws(action, writes) {
             let GoverningLaw {
@@ -264,6 +271,7 @@ impl World {
                 object_type,
                 law,
                 decides,
+                ..
             } = governing;
             let mut paths = BTreeSet::new();
             each_op(&law.payload.program, &mut |op| {
