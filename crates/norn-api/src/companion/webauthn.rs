@@ -1,0 +1,925 @@
+use std::collections::BTreeMap;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
+use http::StatusCode;
+use p256::ecdsa::{
+    DerSignature as P256DerSignature, Signature as P256Signature, VerifyingKey as P256VerifyingKey,
+    signature::Verifier as _,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::companion::{constant_time_eq, is_sha256_hex, is_valid_actor_id};
+use crate::refusal::{Refusal, RefusalCategory};
+
+pub const CHALLENGE_NONCE_BYTES: usize = 32;
+pub const DEFAULT_CHALLENGE_TTL_MS: u64 = 120_000;
+pub const MAX_CHALLENGE_TTL_MS: u64 = 300_000;
+pub const MIN_AUTHENTICATOR_DATA_BYTES: usize = 37;
+pub const FLAG_UP: u8 = 0x01;
+pub const FLAG_UV: u8 = 0x04;
+pub const WEBAUTHN_GET_TYPE: &str = "webauthn.get";
+
+const MAX_PENDING_CHALLENGES: usize = 4096;
+const MAX_IDENTIFIER_LEN: usize = 256;
+const MAX_RP_ID_LEN: usize = 253;
+const MAX_ORIGIN_LEN: usize = 512;
+const MAX_CLIENT_DATA_BYTES: usize = 4096;
+const MAX_AUTH_DATA_BYTES: usize = 16_384;
+const MAX_SIGNATURE_BYTES: usize = 128;
+const CHALLENGE_ID_DOMAIN: &[u8] = b"norn.stepup.challenge-id/1\0";
+const EVIDENCE_DIGEST_DOMAIN: &[u8] = b"norn.stepup.evidence/1\0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyStatus {
+    Active,
+    Revoked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasskeyPublicKey {
+    Es256(P256VerifyingKey),
+    Ed25519(Ed25519VerifyingKey),
+}
+
+impl PasskeyPublicKey {
+    pub fn from_es256_sec1(bytes: &[u8]) -> Result<Self, StepUpRefusal> {
+        let key = P256VerifyingKey::from_sec1_bytes(bytes)
+            .map_err(|_err| StepUpRefusal::InvalidPublicKey)?;
+        Ok(Self::Es256(key))
+    }
+
+    pub fn from_es256_xy(x: &[u8; 32], y: &[u8; 32]) -> Result<Self, StepUpRefusal> {
+        let mut sec1 = [0_u8; 65];
+        if let Some(prefix) = sec1.first_mut() {
+            *prefix = 0x04;
+        }
+        if let Some(x_dst) = sec1.get_mut(1..33) {
+            x_dst.copy_from_slice(x);
+        }
+        if let Some(y_dst) = sec1.get_mut(33..65) {
+            y_dst.copy_from_slice(y);
+        }
+        Self::from_es256_sec1(&sec1)
+    }
+
+    pub fn from_ed25519_bytes(bytes: &[u8; 32]) -> Result<Self, StepUpRefusal> {
+        let key = Ed25519VerifyingKey::from_bytes(bytes)
+            .map_err(|_err| StepUpRefusal::InvalidPublicKey)?;
+        if key.is_weak() {
+            return Err(StepUpRefusal::InvalidPublicKey);
+        }
+        Ok(Self::Ed25519(key))
+    }
+
+    #[must_use]
+    pub const fn cose_algorithm(&self) -> i32 {
+        match self {
+            Self::Es256(_) => -7,
+            Self::Ed25519(_) => -8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredPasskey {
+    credential_id: String,
+    actor_id: String,
+    rp_id: String,
+    public_key: PasskeyPublicKey,
+    sign_count: u32,
+    status: PasskeyStatus,
+}
+
+impl RegisteredPasskey {
+    pub fn register(
+        credential_id: impl Into<String>,
+        actor_id: impl Into<String>,
+        rp_id: impl Into<String>,
+        public_key: PasskeyPublicKey,
+        initial_sign_count: u32,
+    ) -> Result<Self, StepUpRefusal> {
+        let credential_id = credential_id.into();
+        let actor_id = actor_id.into();
+        let rp_id = rp_id.into();
+        if !is_valid_identifier(&credential_id) {
+            return Err(StepUpRefusal::InvalidCredentialId);
+        }
+        if !is_valid_actor_id(&actor_id) {
+            return Err(StepUpRefusal::InvalidActorId);
+        }
+        if !is_valid_rp_id(&rp_id) {
+            return Err(StepUpRefusal::InvalidRpId);
+        }
+        Ok(Self {
+            credential_id,
+            actor_id,
+            rp_id,
+            public_key,
+            sign_count: initial_sign_count,
+            status: PasskeyStatus::Active,
+        })
+    }
+
+    pub const fn revoke(&mut self) {
+        self.status = PasskeyStatus::Revoked;
+    }
+
+    #[must_use]
+    pub fn credential_id(&self) -> &str {
+        &self.credential_id
+    }
+
+    #[must_use]
+    pub fn actor_id(&self) -> &str {
+        &self.actor_id
+    }
+
+    #[must_use]
+    pub fn rp_id(&self) -> &str {
+        &self.rp_id
+    }
+
+    #[must_use]
+    pub const fn public_key(&self) -> &PasskeyPublicKey {
+        &self.public_key
+    }
+
+    #[must_use]
+    pub const fn sign_count(&self) -> u32 {
+        self.sign_count
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> PasskeyStatus {
+        self.status
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepUpChallengeRequest {
+    pub actor_id: String,
+    pub proposal_digest: String,
+    pub action_id: String,
+    pub rp_id: String,
+    pub expected_origin: String,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepUpChallenge {
+    challenge_id: String,
+    challenge: String,
+    actor_id: String,
+    proposal_digest: String,
+    action_id: String,
+    rp_id: String,
+    expected_origin: String,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+impl StepUpChallenge {
+    #[must_use]
+    pub fn challenge_id(&self) -> &str {
+        &self.challenge_id
+    }
+
+    #[must_use]
+    pub fn challenge(&self) -> &str {
+        &self.challenge
+    }
+
+    #[must_use]
+    pub fn actor_id(&self) -> &str {
+        &self.actor_id
+    }
+
+    #[must_use]
+    pub fn proposal_digest(&self) -> &str {
+        &self.proposal_digest
+    }
+
+    #[must_use]
+    pub fn action_id(&self) -> &str {
+        &self.action_id
+    }
+
+    #[must_use]
+    pub fn rp_id(&self) -> &str {
+        &self.rp_id
+    }
+
+    #[must_use]
+    pub fn expected_origin(&self) -> &str {
+        &self.expected_origin
+    }
+
+    #[must_use]
+    pub const fn issued_at_ms(&self) -> u64 {
+        self.issued_at_ms
+    }
+
+    #[must_use]
+    pub const fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAuthnAssertion {
+    pub challenge_id: String,
+    pub credential_id: String,
+    pub client_data_json_b64: String,
+    pub authenticator_data_b64: String,
+    pub signature_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepUpAuditEvidence {
+    pub actor_id: String,
+    pub credential_id: String,
+    pub proposal_digest: String,
+    pub action_id: String,
+    pub verified_at_ms: u64,
+    pub sign_count: u32,
+    pub auth_evidence_digest: String,
+}
+
+#[doc = r#"```compile_fail,E0451
+use norn_api::companion::VerifiedStepUpApproval;
+
+let _forged = VerifiedStepUpApproval {
+    actor_id: "user:approver".to_owned(),
+    credential_id: "cred-1".to_owned(),
+    proposal_digest: "0".repeat(64),
+    action_id: "proposal.approve".to_owned(),
+    verified_at_ms: 1,
+    sign_count: 1,
+    auth_evidence_digest: "0".repeat(64),
+};
+```"#]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedStepUpApproval {
+    actor_id: String,
+    credential_id: String,
+    proposal_digest: String,
+    action_id: String,
+    verified_at_ms: u64,
+    sign_count: u32,
+    auth_evidence_digest: String,
+}
+
+impl VerifiedStepUpApproval {
+    #[must_use]
+    pub fn actor_id(&self) -> &str {
+        &self.actor_id
+    }
+
+    #[must_use]
+    pub fn credential_id(&self) -> &str {
+        &self.credential_id
+    }
+
+    #[must_use]
+    pub fn proposal_digest(&self) -> &str {
+        &self.proposal_digest
+    }
+
+    #[must_use]
+    pub fn action_id(&self) -> &str {
+        &self.action_id
+    }
+
+    #[must_use]
+    pub const fn verified_at_ms(&self) -> u64 {
+        self.verified_at_ms
+    }
+
+    #[must_use]
+    pub const fn sign_count(&self) -> u32 {
+        self.sign_count
+    }
+
+    #[must_use]
+    pub fn auth_evidence_digest(&self) -> &str {
+        &self.auth_evidence_digest
+    }
+
+    #[must_use]
+    pub fn matches_approval(&self, actor_id: &str, proposal_digest: &str, action_id: &str) -> bool {
+        self.actor_id == actor_id
+            && constant_time_eq(self.proposal_digest.as_bytes(), proposal_digest.as_bytes())
+            && self.action_id == action_id
+    }
+
+    #[must_use]
+    pub fn to_audit_evidence(&self) -> StepUpAuditEvidence {
+        StepUpAuditEvidence {
+            actor_id: self.actor_id.clone(),
+            credential_id: self.credential_id.clone(),
+            proposal_digest: self.proposal_digest.clone(),
+            action_id: self.action_id.clone(),
+            verified_at_ms: self.verified_at_ms,
+            sign_count: self.sign_count,
+            auth_evidence_digest: self.auth_evidence_digest.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepUpRefusal {
+    EntropyUnavailable,
+    InvalidActorId,
+    InvalidActionId,
+    InvalidProposalDigest,
+    InvalidCredentialId,
+    InvalidPublicKey,
+    InvalidRpId,
+    InvalidOrigin,
+    InvalidTtl,
+    TimestampOverflow,
+    InvalidNonce,
+    ChallengeCollision,
+    ChallengeStoreFull,
+    ChallengeUnknownOrConsumed,
+    ChallengeExpired,
+    ChallengeNotYetValid,
+    ActorMismatch,
+    CredentialMismatch,
+    CredentialRevoked,
+    RpIdMismatch,
+    ProposalDigestMismatch,
+    ActionMismatch,
+    MalformedClientData,
+    InvalidAssertionType,
+    ChallengeMismatch,
+    OriginMismatch,
+    CrossOriginNotAllowed,
+    MalformedAuthenticatorData,
+    RpIdHashMismatch,
+    UserPresenceRequired,
+    UserVerificationRequired,
+    MalformedSignature,
+    InvalidSignature,
+    SignCountRollback { stored: u32, received: u32 },
+}
+
+impl StepUpRefusal {
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EntropyUnavailable => "companion.step_up.entropy_unavailable",
+            Self::InvalidActorId => "companion.step_up.invalid_actor_id",
+            Self::InvalidActionId => "companion.step_up.invalid_action_id",
+            Self::InvalidProposalDigest => "companion.step_up.invalid_proposal_digest",
+            Self::InvalidCredentialId => "companion.step_up.invalid_credential_id",
+            Self::InvalidPublicKey => "companion.step_up.invalid_public_key",
+            Self::InvalidRpId => "companion.step_up.invalid_rp_id",
+            Self::InvalidOrigin => "companion.step_up.invalid_origin",
+            Self::InvalidTtl => "companion.step_up.invalid_ttl",
+            Self::TimestampOverflow => "companion.step_up.timestamp_overflow",
+            Self::InvalidNonce => "companion.step_up.invalid_nonce",
+            Self::ChallengeCollision => "companion.step_up.challenge_collision",
+            Self::ChallengeStoreFull => "companion.step_up.challenge_store_full",
+            Self::ChallengeUnknownOrConsumed => "companion.step_up.challenge_unknown_or_consumed",
+            Self::ChallengeExpired => "companion.step_up.challenge_expired",
+            Self::ChallengeNotYetValid => "companion.step_up.challenge_not_yet_valid",
+            Self::ActorMismatch => "companion.step_up.actor_mismatch",
+            Self::CredentialMismatch => "companion.step_up.credential_mismatch",
+            Self::CredentialRevoked => "companion.step_up.credential_revoked",
+            Self::RpIdMismatch => "companion.step_up.rp_id_mismatch",
+            Self::ProposalDigestMismatch => "companion.step_up.proposal_digest_mismatch",
+            Self::ActionMismatch => "companion.step_up.action_mismatch",
+            Self::MalformedClientData => "companion.step_up.malformed_client_data",
+            Self::InvalidAssertionType => "companion.step_up.invalid_assertion_type",
+            Self::ChallengeMismatch => "companion.step_up.challenge_mismatch",
+            Self::OriginMismatch => "companion.step_up.origin_mismatch",
+            Self::CrossOriginNotAllowed => "companion.step_up.cross_origin_not_allowed",
+            Self::MalformedAuthenticatorData => "companion.step_up.malformed_authenticator_data",
+            Self::RpIdHashMismatch => "companion.step_up.rp_id_hash_mismatch",
+            Self::UserPresenceRequired => "companion.step_up.user_presence_required",
+            Self::UserVerificationRequired => "companion.step_up.user_verification_required",
+            Self::MalformedSignature => "companion.step_up.malformed_signature",
+            Self::InvalidSignature => "companion.step_up.invalid_signature",
+            Self::SignCountRollback { .. } => "companion.step_up.sign_count_rollback",
+        }
+    }
+}
+
+impl From<StepUpRefusal> for Refusal {
+    fn from(value: StepUpRefusal) -> Self {
+        let code = value.code();
+        match value {
+            StepUpRefusal::EntropyUnavailable => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code,
+                "step-up challenge entropy unavailable",
+                "the cell could not read cryptographic randomness for a step-up challenge",
+            )
+            .with_category(RefusalCategory::Internal),
+            StepUpRefusal::ChallengeStoreFull => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                code,
+                "pending step-up challenge capacity reached",
+                "wait for existing challenges to expire or complete before minting another",
+            )
+            .with_category(RefusalCategory::Limit),
+            StepUpRefusal::ChallengeCollision
+            | StepUpRefusal::ChallengeUnknownOrConsumed
+            | StepUpRefusal::ChallengeExpired
+            | StepUpRefusal::ChallengeNotYetValid
+            | StepUpRefusal::SignCountRollback { .. } => Self::new(
+                StatusCode::CONFLICT,
+                code,
+                "step-up approval challenge rejected",
+                "mint a fresh step-up challenge with an uncloned authenticator",
+            )
+            .with_category(RefusalCategory::Conflict),
+            StepUpRefusal::InvalidActorId
+            | StepUpRefusal::InvalidActionId
+            | StepUpRefusal::InvalidProposalDigest
+            | StepUpRefusal::InvalidCredentialId
+            | StepUpRefusal::InvalidPublicKey
+            | StepUpRefusal::InvalidRpId
+            | StepUpRefusal::InvalidOrigin
+            | StepUpRefusal::InvalidTtl
+            | StepUpRefusal::TimestampOverflow
+            | StepUpRefusal::InvalidNonce
+            | StepUpRefusal::MalformedClientData
+            | StepUpRefusal::InvalidAssertionType
+            | StepUpRefusal::MalformedAuthenticatorData
+            | StepUpRefusal::MalformedSignature => Self::new(
+                StatusCode::BAD_REQUEST,
+                code,
+                "malformed step-up approval payload",
+                "supply valid WebAuthn assertion and challenge parameters",
+            )
+            .with_category(RefusalCategory::Invalid),
+            StepUpRefusal::ActorMismatch
+            | StepUpRefusal::CredentialMismatch
+            | StepUpRefusal::CredentialRevoked
+            | StepUpRefusal::RpIdMismatch
+            | StepUpRefusal::ProposalDigestMismatch
+            | StepUpRefusal::ActionMismatch
+            | StepUpRefusal::ChallengeMismatch
+            | StepUpRefusal::OriginMismatch
+            | StepUpRefusal::CrossOriginNotAllowed
+            | StepUpRefusal::RpIdHashMismatch
+            | StepUpRefusal::UserPresenceRequired
+            | StepUpRefusal::UserVerificationRequired
+            | StepUpRefusal::InvalidSignature => Self::new(
+                StatusCode::FORBIDDEN,
+                code,
+                "step-up passkey verification refused",
+                "complete user-verified WebAuthn authentication bound to this proposal and origin",
+            )
+            .with_category(RefusalCategory::Permission),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CollectedClientData {
+    #[serde(rename = "type")]
+    ceremony_type: String,
+    challenge: String,
+    origin: String,
+    #[serde(default, rename = "crossOrigin")]
+    cross_origin: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+pub struct ChallengeStore {
+    pending: BTreeMap<String, StepUpChallenge>,
+}
+
+impl ChallengeStore {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn prune_expired(&mut self, now_ms: u64) -> usize {
+        let before = self.pending.len();
+        self.pending
+            .retain(|_id, challenge| challenge.expires_at_ms > now_ms);
+        before.saturating_sub(self.pending.len())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mint_challenge(
+        &mut self,
+        request: &StepUpChallengeRequest,
+        now_ms: u64,
+    ) -> Result<StepUpChallenge, StepUpRefusal> {
+        let mut nonce = [0_u8; CHALLENGE_NONCE_BYTES];
+        crate::actions::v2::entropy(&mut nonce)
+            .map_err(|_err| StepUpRefusal::EntropyUnavailable)?;
+        self.mint_challenge_with_nonce(nonce, request, now_ms)
+    }
+
+    pub fn mint_challenge_with_nonce(
+        &mut self,
+        nonce: [u8; CHALLENGE_NONCE_BYTES],
+        request: &StepUpChallengeRequest,
+        now_ms: u64,
+    ) -> Result<StepUpChallenge, StepUpRefusal> {
+        if nonce == [0_u8; CHALLENGE_NONCE_BYTES] {
+            return Err(StepUpRefusal::InvalidNonce);
+        }
+        if !is_valid_actor_id(&request.actor_id) {
+            return Err(StepUpRefusal::InvalidActorId);
+        }
+        if !is_sha256_hex(&request.proposal_digest) {
+            return Err(StepUpRefusal::InvalidProposalDigest);
+        }
+        if !is_valid_identifier(&request.action_id) {
+            return Err(StepUpRefusal::InvalidActionId);
+        }
+        if !is_valid_rp_id(&request.rp_id) {
+            return Err(StepUpRefusal::InvalidRpId);
+        }
+        if !is_valid_origin_for_rp_id(&request.expected_origin, &request.rp_id) {
+            return Err(StepUpRefusal::InvalidOrigin);
+        }
+        if request.ttl_ms == 0 || request.ttl_ms > MAX_CHALLENGE_TTL_MS {
+            return Err(StepUpRefusal::InvalidTtl);
+        }
+        let expires_at_ms = now_ms
+            .checked_add(request.ttl_ms)
+            .ok_or(StepUpRefusal::TimestampOverflow)?;
+
+        let _pruned = self.prune_expired(now_ms);
+        if self.pending.len() >= MAX_PENDING_CHALLENGES {
+            return Err(StepUpRefusal::ChallengeStoreFull);
+        }
+
+        let challenge_id = derive_challenge_id(&nonce);
+        if self.pending.contains_key(&challenge_id) {
+            return Err(StepUpRefusal::ChallengeCollision);
+        }
+
+        let challenge = StepUpChallenge {
+            challenge_id: challenge_id.clone(),
+            challenge: URL_SAFE_NO_PAD.encode(nonce),
+            actor_id: request.actor_id.clone(),
+            proposal_digest: request.proposal_digest.clone(),
+            action_id: request.action_id.clone(),
+            rp_id: request.rp_id.clone(),
+            expected_origin: request.expected_origin.clone(),
+            issued_at_ms: now_ms,
+            expires_at_ms,
+        };
+        let _replaced = self.pending.insert(challenge_id, challenge.clone());
+        Ok(challenge)
+    }
+
+    pub fn verify_assertion(
+        &mut self,
+        authenticated_actor_id: &str,
+        expected_proposal_digest: &str,
+        expected_action_id: &str,
+        credential: &mut RegisteredPasskey,
+        assertion: &WebAuthnAssertion,
+        now_ms: u64,
+    ) -> Result<VerifiedStepUpApproval, StepUpRefusal> {
+        if credential.actor_id != authenticated_actor_id {
+            return Err(StepUpRefusal::ActorMismatch);
+        }
+        if credential.credential_id != assertion.credential_id {
+            return Err(StepUpRefusal::CredentialMismatch);
+        }
+        let Some(existing) = self.pending.get(&assertion.challenge_id) else {
+            return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
+        };
+        if existing.actor_id != authenticated_actor_id {
+            return Err(StepUpRefusal::ActorMismatch);
+        }
+        let Some(challenge) = self.pending.remove(&assertion.challenge_id) else {
+            return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
+        };
+
+        verify_challenge_binding(
+            &challenge,
+            credential,
+            expected_proposal_digest,
+            expected_action_id,
+            now_ms,
+        )?;
+        let client_data_hash = verify_client_data(&assertion.client_data_json_b64, &challenge)?;
+        let (auth_data, sign_count) =
+            verify_authenticator_data(&assertion.authenticator_data_b64, &challenge.rp_id)?;
+
+        let signature_bytes = decode_bounded_b64(
+            &assertion.signature_b64,
+            MAX_SIGNATURE_BYTES,
+            StepUpRefusal::MalformedSignature,
+        )?;
+        let mut signed_payload = Vec::with_capacity(auth_data.len().saturating_add(32));
+        signed_payload.extend_from_slice(&auth_data);
+        signed_payload.extend_from_slice(&client_data_hash);
+
+        verify_signature(&credential.public_key, &signed_payload, &signature_bytes)?;
+
+        if (credential.sign_count > 0 || sign_count > 0) && sign_count <= credential.sign_count {
+            return Err(StepUpRefusal::SignCountRollback {
+                stored: credential.sign_count,
+                received: sign_count,
+            });
+        }
+        credential.sign_count = sign_count;
+
+        let auth_evidence_digest = compute_evidence_digest(
+            &challenge,
+            &credential.credential_id,
+            &auth_data,
+            &client_data_hash,
+            &signature_bytes,
+            now_ms,
+        );
+
+        Ok(VerifiedStepUpApproval {
+            actor_id: challenge.actor_id,
+            credential_id: credential.credential_id.clone(),
+            proposal_digest: challenge.proposal_digest,
+            action_id: challenge.action_id,
+            verified_at_ms: now_ms,
+            sign_count,
+            auth_evidence_digest,
+        })
+    }
+}
+
+fn verify_challenge_binding(
+    challenge: &StepUpChallenge,
+    credential: &RegisteredPasskey,
+    expected_proposal_digest: &str,
+    expected_action_id: &str,
+    now_ms: u64,
+) -> Result<(), StepUpRefusal> {
+    if credential.status == PasskeyStatus::Revoked {
+        return Err(StepUpRefusal::CredentialRevoked);
+    }
+    if now_ms < challenge.issued_at_ms {
+        return Err(StepUpRefusal::ChallengeNotYetValid);
+    }
+    if now_ms >= challenge.expires_at_ms {
+        return Err(StepUpRefusal::ChallengeExpired);
+    }
+    if !constant_time_eq(
+        challenge.proposal_digest.as_bytes(),
+        expected_proposal_digest.as_bytes(),
+    ) {
+        return Err(StepUpRefusal::ProposalDigestMismatch);
+    }
+    if challenge.action_id != expected_action_id {
+        return Err(StepUpRefusal::ActionMismatch);
+    }
+    if credential.rp_id != challenge.rp_id {
+        return Err(StepUpRefusal::RpIdMismatch);
+    }
+    Ok(())
+}
+
+fn verify_client_data(
+    client_data_json_b64: &str,
+    challenge: &StepUpChallenge,
+) -> Result<[u8; 32], StepUpRefusal> {
+    let client_data_bytes = decode_bounded_b64(
+        client_data_json_b64,
+        MAX_CLIENT_DATA_BYTES,
+        StepUpRefusal::MalformedClientData,
+    )?;
+    let client_data_str = std::str::from_utf8(&client_data_bytes)
+        .map_err(|_err| StepUpRefusal::MalformedClientData)?;
+    let client_data: CollectedClientData =
+        serde_json::from_str(client_data_str).map_err(|_err| StepUpRefusal::MalformedClientData)?;
+
+    if client_data.ceremony_type != WEBAUTHN_GET_TYPE {
+        return Err(StepUpRefusal::InvalidAssertionType);
+    }
+    if !constant_time_eq(
+        client_data.challenge.as_bytes(),
+        challenge.challenge.as_bytes(),
+    ) {
+        return Err(StepUpRefusal::ChallengeMismatch);
+    }
+    if client_data.origin != challenge.expected_origin {
+        return Err(StepUpRefusal::OriginMismatch);
+    }
+    if client_data.cross_origin == Some(true) {
+        return Err(StepUpRefusal::CrossOriginNotAllowed);
+    }
+    Ok(Sha256::digest(&client_data_bytes).into())
+}
+
+fn verify_authenticator_data(
+    authenticator_data_b64: &str,
+    rp_id: &str,
+) -> Result<(Vec<u8>, u32), StepUpRefusal> {
+    let auth_data = decode_bounded_b64(
+        authenticator_data_b64,
+        MAX_AUTH_DATA_BYTES,
+        StepUpRefusal::MalformedAuthenticatorData,
+    )?;
+    if auth_data.len() < MIN_AUTHENTICATOR_DATA_BYTES {
+        return Err(StepUpRefusal::MalformedAuthenticatorData);
+    }
+    let rp_id_hash = auth_data
+        .get(..32)
+        .ok_or(StepUpRefusal::MalformedAuthenticatorData)?;
+    let flags = *auth_data
+        .get(32)
+        .ok_or(StepUpRefusal::MalformedAuthenticatorData)?;
+    let sign_count_bytes: [u8; 4] = auth_data
+        .get(33..37)
+        .ok_or(StepUpRefusal::MalformedAuthenticatorData)?
+        .try_into()
+        .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+    let sign_count = u32::from_be_bytes(sign_count_bytes);
+
+    let expected_rp_id_hash = Sha256::digest(rp_id.as_bytes());
+    if !constant_time_eq(rp_id_hash, expected_rp_id_hash.as_slice()) {
+        return Err(StepUpRefusal::RpIdHashMismatch);
+    }
+    if flags & FLAG_UP == 0 {
+        return Err(StepUpRefusal::UserPresenceRequired);
+    }
+    if flags & FLAG_UV == 0 {
+        return Err(StepUpRefusal::UserVerificationRequired);
+    }
+    Ok((auth_data, sign_count))
+}
+
+fn verify_signature(
+    public_key: &PasskeyPublicKey,
+    signed_payload: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), StepUpRefusal> {
+    match public_key {
+        PasskeyPublicKey::Es256(verifying_key) => {
+            verify_es256(verifying_key, signed_payload, signature_bytes)
+        }
+        PasskeyPublicKey::Ed25519(verifying_key) => {
+            let signature = Ed25519Signature::from_slice(signature_bytes)
+                .map_err(|_err| StepUpRefusal::MalformedSignature)?;
+            verifying_key
+                .verify_strict(signed_payload, &signature)
+                .map_err(|_err| StepUpRefusal::InvalidSignature)
+        }
+    }
+}
+
+fn verify_es256(
+    verifying_key: &P256VerifyingKey,
+    signed_payload: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), StepUpRefusal> {
+    let mut parsed_any = false;
+    if let Ok(der_sig) = P256DerSignature::from_bytes(signature_bytes)
+        && let Ok(sig) = P256Signature::try_from(der_sig)
+    {
+        parsed_any = true;
+        if verifying_key.verify(signed_payload, &sig).is_ok() {
+            return Ok(());
+        }
+    }
+    if signature_bytes.len() == 64
+        && let Ok(sig) = P256Signature::from_slice(signature_bytes)
+    {
+        parsed_any = true;
+        if verifying_key.verify(signed_payload, &sig).is_ok() {
+            return Ok(());
+        }
+    }
+    if parsed_any {
+        Err(StepUpRefusal::InvalidSignature)
+    } else {
+        Err(StepUpRefusal::MalformedSignature)
+    }
+}
+
+fn decode_bounded_b64(
+    encoded: &str,
+    max_decoded_bytes: usize,
+    error: StepUpRefusal,
+) -> Result<Vec<u8>, StepUpRefusal> {
+    let max_encoded_len = max_decoded_bytes
+        .saturating_mul(4)
+        .saturating_div(3)
+        .saturating_add(4);
+    if encoded.is_empty() || encoded.len() > max_encoded_len {
+        return Err(error);
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_err| error.clone())?;
+    if decoded.is_empty() || decoded.len() > max_decoded_bytes {
+        return Err(error);
+    }
+    Ok(decoded)
+}
+
+fn derive_challenge_id(nonce: &[u8; CHALLENGE_NONCE_BYTES]) -> String {
+    let digest = Sha256::new()
+        .chain_update(CHALLENGE_ID_DOMAIN)
+        .chain_update(nonce)
+        .finalize();
+    crate::uploads::hex(digest.as_slice())
+}
+
+fn update_length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn compute_evidence_digest(
+    challenge: &StepUpChallenge,
+    credential_id: &str,
+    auth_data: &[u8],
+    client_data_hash: &[u8],
+    signature_bytes: &[u8],
+    verified_at_ms: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(EVIDENCE_DIGEST_DOMAIN);
+    update_length_prefixed(&mut hasher, challenge.challenge_id.as_bytes());
+    update_length_prefixed(&mut hasher, challenge.actor_id.as_bytes());
+    update_length_prefixed(&mut hasher, credential_id.as_bytes());
+    update_length_prefixed(&mut hasher, challenge.proposal_digest.as_bytes());
+    update_length_prefixed(&mut hasher, challenge.action_id.as_bytes());
+    update_length_prefixed(&mut hasher, challenge.rp_id.as_bytes());
+    update_length_prefixed(&mut hasher, challenge.expected_origin.as_bytes());
+    update_length_prefixed(&mut hasher, auth_data);
+    update_length_prefixed(&mut hasher, client_data_hash);
+    update_length_prefixed(&mut hasher, signature_bytes);
+    hasher.update(verified_at_ms.to_be_bytes());
+    let digest = hasher.finalize();
+    crate::uploads::hex(digest.as_slice())
+}
+
+fn is_valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IDENTIFIER_LEN
+        && value.trim() == value
+        && !value.bytes().any(|byte| byte.is_ascii_control())
+}
+
+fn is_valid_rp_id(rp_id: &str) -> bool {
+    if rp_id.is_empty() || rp_id.len() > MAX_RP_ID_LEN || !rp_id.is_ascii() {
+        return false;
+    }
+    rp_id.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        let valid_edges = bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && bytes
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && valid_edges
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    })
+}
+
+fn is_valid_origin_for_rp_id(expected_origin: &str, rp_id: &str) -> bool {
+    if expected_origin.is_empty() || expected_origin.len() > MAX_ORIGIN_LEN {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(expected_origin) else {
+        return false;
+    };
+    if parsed.origin().ascii_serialization() != expected_origin {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = parsed.host() else {
+        return false;
+    };
+    let scheme_ok = match parsed.scheme() {
+        "https" => true,
+        "http" => host == "localhost" && rp_id == "localhost",
+        _ => false,
+    };
+    if !scheme_ok {
+        return false;
+    }
+    host == rp_id
+        || host
+            .strip_suffix(rp_id)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
