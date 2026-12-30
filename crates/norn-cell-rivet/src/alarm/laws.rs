@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::MutexGuard;
 
 use anyhow::{anyhow, ensure};
@@ -84,6 +85,8 @@ struct Facts {
     trouble: Trouble,
     asking: bool,
     entered: usize,
+    arrived: usize,
+    armed_before_arrival: usize,
     handling: usize,
     failed_at: Option<i64>,
     failures: i64,
@@ -96,7 +99,7 @@ struct Facts {
     requests: Vec<Id>,
     requesting: usize,
     asked_unopened: usize,
-    problems: Vec<String>,
+    problems: Vec<(i64, &'static str)>,
 }
 
 struct World {
@@ -130,9 +133,9 @@ impl World {
             .saturating_add(EPOCH_MS)
     }
 
-    fn problem(&self, what: &str) {
+    fn problem(&self, what: &'static str) {
         let at = self.time().saturating_sub(EPOCH_MS);
-        self.facts().problems.push(format!("{at} ms: {what}"));
+        self.facts().problems.push((at, what));
     }
 
     async fn database(&self) -> Result<()> {
@@ -202,12 +205,15 @@ impl World {
         let now = self.time();
         let mut facts = self.facts();
         let caller = try_id();
-        let waking = facts.entered > 0;
+        let waking = facts.arrived > 0;
         if caller.is_some() && facts.watcher == caller {
             let soon = facts
                 .watch_armed_at
                 .is_some_and(|before| now < before.saturating_add(RETRY_FIRST_MS));
             facts.watch_armed_at = Some(now);
+            if facts.entered > 0 && !waking {
+                facts.armed_before_arrival = facts.armed_before_arrival.saturating_add(1);
+            }
             drop(facts);
             if waking {
                 self.problem("the watch arms while a wake runs or waits");
@@ -308,20 +314,33 @@ impl AlarmHost for Model {
     }
 }
 
-struct Entered(Arc<World>);
+struct Entered {
+    world: Arc<World>,
+    arrived: bool,
+}
 
 impl Entered {
     fn new(world: &Arc<World>) -> Self {
         let mut facts = world.facts();
         facts.entered = facts.entered.saturating_add(1);
-        Self(Arc::clone(world))
+        Self {
+            world: Arc::clone(world),
+            arrived: false,
+        }
+    }
+
+    fn arrive(&mut self) {
+        self.arrived = true;
+        let mut facts = self.world.facts();
+        facts.arrived = facts.arrived.saturating_add(1);
     }
 }
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        let mut facts = self.0.facts();
+        let mut facts = self.world.facts();
         facts.entered = facts.entered.saturating_sub(1);
+        facts.arrived = facts.arrived.saturating_sub(usize::from(self.arrived));
     }
 }
 
@@ -362,6 +381,7 @@ impl Drop for Handling {
 
 #[derive(Clone, Copy)]
 struct Turn {
+    on_its_way: Duration,
     queue: Duration,
     length: Duration,
     in_transaction: bool,
@@ -378,6 +398,7 @@ impl Turn {
             _ => dice.wait(120_000),
         };
         Self {
+            on_its_way: Duration::ZERO,
             queue: if dice.chance(4) {
                 dice.wait(20_000)
             } else {
@@ -391,6 +412,7 @@ impl Turn {
     }
 
     const GENTLE: Self = Self {
+        on_its_way: Duration::ZERO,
         queue: Duration::ZERO,
         length: Duration::from_millis(5),
         in_transaction: false,
@@ -433,8 +455,11 @@ async fn handle(world: Arc<World>, turn: Turn, delivery: Delivery) -> Result<Opt
     Ok(facts.orders.iter().copied().min())
 }
 
-async fn run_wake(world: Arc<World>, alarm: Arc<Alarm>, turn: Turn, entered: Entered) {
-    let _entered = entered;
+async fn run_wake(world: Arc<World>, alarm: Arc<Alarm>, turn: Turn, mut entered: Entered) {
+    if !turn.on_its_way.is_zero() {
+        sleep(turn.on_its_way).await;
+    }
+    entered.arrive();
     let work = async {
         let wake = alarm.enter();
         let slot = match world.kind {
@@ -460,6 +485,7 @@ async fn run_wake(world: Arc<World>, alarm: Arc<Alarm>, turn: Turn, entered: Ent
 }
 
 async fn run_timer(world: Arc<World>, alarm: Arc<Alarm>, seed: u64) {
+    let slow = seed % 2 == 1;
     let mut dice = Dice(seed);
     let mut wakes = JoinSet::new();
     loop {
@@ -495,11 +521,14 @@ async fn run_timer(world: Arc<World>, alarm: Arc<Alarm>, seed: u64) {
         facts.trigger = None;
         let gentle = facts.stage == Stage::Back;
         drop(facts);
-        let turn = if gentle {
+        let mut turn = if gentle {
             Turn::GENTLE
         } else {
             Turn::draw(&mut dice)
         };
+        if slow && dice.chance(2) {
+            turn.on_its_way = dice.wait(400);
+        }
         let entered = Entered::new(&world);
         wakes.spawn(run_wake(
             Arc::clone(&world),
@@ -724,6 +753,7 @@ struct Tally {
     paused: usize,
     came_back: usize,
     asked_unopened: usize,
+    armed_before_arrival: usize,
 }
 
 async fn start(world: &Arc<World>, alarm: &Arc<Alarm>) -> Result<()> {
@@ -882,7 +912,7 @@ async fn come_back(world: &Arc<World>, seed: u64, tally: &mut Tally) -> Result<(
     Ok(())
 }
 
-async fn one_life(seed: u64, tally: &mut Tally) -> Result<()> {
+async fn one_life(seed: u64, tally: &mut Tally) -> Result<Vec<(i64, &'static str)>> {
     let mut dice = Dice(seed);
     let kind = if dice.chance(2) {
         Kind::Agent
@@ -924,20 +954,42 @@ async fn one_life(seed: u64, tally: &mut Tally) -> Result<()> {
     sleep(Duration::from_secs(1)).await;
     drop(alarm);
     come_back(&world, seed.wrapping_mul(7), tally).await?;
-    tally.asked_unopened = tally
-        .asked_unopened
-        .saturating_add(world.facts().asked_unopened);
-    let problems = std::mem::take(&mut world.facts().problems);
-    ensure!(problems.is_empty(), "seed {seed}: {}", problems.join("; "));
-    Ok(())
+    let mut facts = world.facts();
+    tally.asked_unopened = tally.asked_unopened.saturating_add(facts.asked_unopened);
+    tally.armed_before_arrival = tally
+        .armed_before_arrival
+        .saturating_add(facts.armed_before_arrival);
+    Ok(std::mem::take(&mut facts.problems))
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
     let mut tally = Tally::default();
+    let mut found = BTreeMap::<&str, (usize, u64, i64)>::new();
+    let mut failed = Vec::new();
     for seed in 1..=SEEDS {
-        one_life(seed, &mut tally).await?;
+        let problems = one_life(seed, &mut tally).await?;
+        if !problems.is_empty() {
+            failed.push(seed);
+        }
+        for (at, what) in problems {
+            let (times, ..) = found.entry(what).or_insert((0, seed, at));
+            *times = times.saturating_add(1);
+        }
     }
+    let list = found
+        .iter()
+        .map(|(what, (times, seed, at))| {
+            format!("\n{times} times, first in seed {seed} at {at} ms: {what}")
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    ensure!(
+        failed.is_empty(),
+        "{} of {SEEDS} lives have problems, seeds {:?}:{list}\n{tally:?}",
+        failed.len(),
+        failed.iter().take(20).collect::<Vec<_>>()
+    );
     let Tally {
         told,
         silent,
@@ -949,6 +1001,7 @@ async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
         paused,
         came_back,
         asked_unopened,
+        armed_before_arrival,
     } = tally;
     for (what, count) in [
         ("told", told),
@@ -961,6 +1014,7 @@ async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
         ("paused", paused),
         ("came back", came_back),
         ("asked while not open", asked_unopened),
+        ("armed before the wake arrived", armed_before_arrival),
     ] {
         ensure!(count > 0, "no life met this: {what}");
     }
