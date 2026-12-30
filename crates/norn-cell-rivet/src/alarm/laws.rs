@@ -41,6 +41,23 @@ enum Kind {
     Agent,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Awake,
+    FallingAsleep,
+    Asleep,
+    Back,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Trouble {
+    #[default]
+    None,
+    Past,
+    Fresh,
+}
+
 struct Opened;
 
 #[derive(Debug)]
@@ -64,23 +81,20 @@ struct Facts {
     told: Vec<(i64, i64)>,
     orders: Vec<i64>,
     broken: bool,
-    troubled: bool,
+    trouble: Trouble,
     asking: bool,
     entered: usize,
     handling: usize,
     failed_at: Option<i64>,
     failures: i64,
-    murky: bool,
     armed_generation: Option<i64>,
     watcher: Option<Id>,
     watch_armed_at: Option<i64>,
-    watch_ended: bool,
-    asleep: bool,
+    stage: Stage,
     changed_at: i64,
     tried_at: i64,
     requests: Vec<Id>,
     requesting: usize,
-    gentle: bool,
     asked_unopened: usize,
     problems: Vec<String>,
 }
@@ -126,8 +140,7 @@ impl World {
         sleep(Duration::from_millis(1)).await;
         let mut facts = self.facts();
         if facts.broken {
-            facts.troubled = true;
-            facts.murky = true;
+            facts.trouble = Trouble::Fresh;
             return Err(anyhow!("the database refuses"));
         }
         Ok(())
@@ -170,8 +183,8 @@ impl World {
         if facts.watcher.is_none() || facts.watcher != try_id() {
             return;
         }
-        let ended = facts.watch_ended;
-        let early = !facts.troubled
+        let ended = facts.stage == Stage::Asleep;
+        let early = facts.trouble == Trouble::None
             && now > facts.changed_at.saturating_add(1_000)
             && facts
                 .row
@@ -325,7 +338,7 @@ impl Handling {
         let early = facts
             .failed_at
             .is_some_and(|failed| now < failed.saturating_add(RETRY_FIRST_MS));
-        let forgotten = !facts.murky && delivery.retry_count < facts.failures;
+        let forgotten = facts.trouble != Trouble::Fresh && delivery.retry_count < facts.failures;
         drop(facts);
         if twice {
             world.problem("two handlers run at the same time");
@@ -414,7 +427,9 @@ async fn handle(world: Arc<World>, turn: Turn, delivery: Delivery) -> Result<Opt
     facts.orders.retain(|at| *at > now);
     facts.failures = 0;
     facts.failed_at = None;
-    facts.murky = false;
+    if facts.trouble == Trouble::Fresh {
+        facts.trouble = Trouble::Past;
+    }
     Ok(facts.orders.iter().copied().min())
 }
 
@@ -440,8 +455,7 @@ async fn run_wake(world: Arc<World>, alarm: Arc<Alarm>, turn: Turn, entered: Ent
     };
     if timeout(limit, work).await.is_err() {
         let mut facts = world.facts();
-        facts.troubled = true;
-        facts.murky = true;
+        facts.trouble = Trouble::Fresh;
     }
 }
 
@@ -479,7 +493,7 @@ async fn run_timer(world: Arc<World>, alarm: Arc<Alarm>, seed: u64) {
             continue;
         }
         facts.trigger = None;
-        let gentle = facts.gentle;
+        let gentle = facts.stage == Stage::Back;
         drop(facts);
         let turn = if gentle {
             Turn::GENTLE
@@ -543,8 +557,7 @@ async fn save_apart(world: &Arc<World>, call: Call) -> Result<Option<i64>> {
         if call.panics {
             *slot = None;
             let mut facts = worker.facts();
-            facts.troubled = true;
-            facts.murky = true;
+            facts.trouble = Trouble::Fresh;
             return Err(Panicked.into());
         }
         saved
@@ -627,8 +640,7 @@ async fn request(world: Arc<World>, alarm: Arc<Alarm>, call: Call) {
     };
     if timeout(limit, work).await.is_err() {
         let mut facts = world.facts();
-        facts.troubled = true;
-        facts.murky = true;
+        facts.trouble = Trouble::Fresh;
     }
 }
 
@@ -656,7 +668,11 @@ async fn follow(world: Arc<World>, alarm: Arc<Alarm>) {
         let paused = alarm.known.paused_until();
         let busy = world.gate.try_read().is_err() || world.slot.try_lock().is_err();
         let facts = world.facts();
-        if facts.broken || facts.entered > 0 || facts.asleep || busy {
+        if facts.broken
+            || facts.entered > 0
+            || matches!(facts.stage, Stage::FallingAsleep | Stage::Asleep)
+            || busy
+        {
             clear_since = now;
             unlisted = 0;
             continue;
@@ -697,7 +713,7 @@ async fn follow(world: Arc<World>, alarm: Arc<Alarm>) {
 }
 
 #[derive(Debug, Default)]
-struct Seen {
+struct Tally {
     told: usize,
     silent: usize,
     behind_transaction: usize,
@@ -740,7 +756,6 @@ async fn start(world: &Arc<World>, alarm: &Arc<Alarm>) -> Result<()> {
         .map(JoinHandle::id);
     let mut facts = world.facts();
     facts.watcher = watcher;
-    facts.watch_ended = false;
     facts.watch_armed_at = None;
     Ok(())
 }
@@ -769,16 +784,16 @@ async fn live(world: &Arc<World>, alarm: &Arc<Alarm>, dice: &mut Dice, tasks: &m
     }
 }
 
-async fn fall_asleep(world: &Arc<World>, alarm: &Arc<Alarm>, seen: &mut Seen) {
+async fn fall_asleep(world: &Arc<World>, alarm: &Arc<Alarm>, tally: &mut Tally) {
     let begun = world.time();
     let locked = alarm.lock.try_lock().is_err();
     let gated = world.gate.try_read().is_err();
     let (row, waking, calm) = {
         let mut facts = world.facts();
         facts.told.clear();
-        facts.asleep = true;
+        facts.stage = Stage::FallingAsleep;
         let still = facts.entered == 0 && facts.requesting == 0 && !facts.asking;
-        let calm = still && !facts.troubled && !locked && !gated;
+        let calm = still && facts.trouble == Trouble::None && !locked && !gated;
         (facts.row, facts.entered > 0, calm)
     };
     let slot_free = world.slot.try_lock().is_ok();
@@ -787,7 +802,7 @@ async fn fall_asleep(world: &Arc<World>, alarm: &Arc<Alarm>, seen: &mut Seen) {
     let _handed = alarm.before_sleep_on(&host).await;
     let ended = world.time();
     let mut facts = world.facts();
-    facts.watch_ended = true;
+    facts.stage = Stage::Asleep;
     let (told, engine, stored) = (facts.told.clone(), facts.engine, facts.row);
     drop(facts);
     let overdue = row.is_some_and(|row| row.at <= begun);
@@ -815,25 +830,24 @@ async fn fall_asleep(world: &Arc<World>, alarm: &Arc<Alarm>, seen: &mut Seen) {
         world.problem("falling asleep asks for a wake that nobody needs");
     }
     let asked = usize::from(!told.is_empty());
-    seen.told = seen.told.saturating_add(asked);
-    seen.silent = seen.silent.saturating_add(usize::from(told.is_empty()));
+    tally.told = tally.told.saturating_add(asked);
+    tally.silent = tally.silent.saturating_add(usize::from(told.is_empty()));
     for (count, met) in [
-        (&mut seen.behind_transaction, gated),
-        (&mut seen.lock_held, gated && locked),
-        (&mut seen.watch_busy, took >= 3_000),
-        (&mut seen.while_waking, waking),
-        (&mut seen.unknown_only, !overdue),
-        (&mut seen.paused, paused > begun.saturating_add(2_000)),
+        (&mut tally.behind_transaction, gated),
+        (&mut tally.lock_held, gated && locked),
+        (&mut tally.watch_busy, took >= 3_000),
+        (&mut tally.while_waking, waking),
+        (&mut tally.unknown_only, !overdue),
+        (&mut tally.paused, paused > begun.saturating_add(2_000)),
     ] {
         *count = count.saturating_add(asked.min(usize::from(met)));
     }
 }
 
-async fn come_back(world: &Arc<World>, seed: u64, seen: &mut Seen) -> Result<()> {
+async fn come_back(world: &Arc<World>, seed: u64, tally: &mut Tally) -> Result<()> {
     let engine = {
         let mut facts = world.facts();
-        facts.gentle = true;
-        facts.asleep = false;
+        facts.stage = Stage::Back;
         facts.timer = None;
         facts.asking = false;
         facts.watcher = None;
@@ -862,13 +876,13 @@ async fn come_back(world: &Arc<World>, seed: u64, seen: &mut Seen) -> Result<()>
     if left {
         world.problem("an order is never carried out");
     } else if stored {
-        seen.came_back = seen.came_back.saturating_add(1);
+        tally.came_back = tally.came_back.saturating_add(1);
     }
     tasks.shutdown().await;
     Ok(())
 }
 
-async fn one_life(seed: u64, seen: &mut Seen) -> Result<()> {
+async fn one_life(seed: u64, tally: &mut Tally) -> Result<()> {
     let mut dice = Dice(seed);
     let kind = if dice.chance(2) {
         Kind::Agent
@@ -903,14 +917,14 @@ async fn one_life(seed: u64, seen: &mut Seen) -> Result<()> {
     } else {
         None
     };
-    fall_asleep(&world, &alarm, seen).await;
+    fall_asleep(&world, &alarm, tally).await;
     sleep(Duration::from_millis(500)).await;
     tasks.shutdown().await;
     drop(open);
     sleep(Duration::from_secs(1)).await;
     drop(alarm);
-    come_back(&world, seed.wrapping_mul(7), seen).await?;
-    seen.asked_unopened = seen
+    come_back(&world, seed.wrapping_mul(7), tally).await?;
+    tally.asked_unopened = tally
         .asked_unopened
         .saturating_add(world.facts().asked_unopened);
     let problems = std::mem::take(&mut world.facts().problems);
@@ -920,11 +934,11 @@ async fn one_life(seed: u64, seen: &mut Seen) -> Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
-    let mut seen = Seen::default();
+    let mut tally = Tally::default();
     for seed in 1..=SEEDS {
-        one_life(seed, &mut seen).await?;
+        one_life(seed, &mut tally).await?;
     }
-    let Seen {
+    let Tally {
         told,
         silent,
         behind_transaction,
@@ -935,7 +949,7 @@ async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
         paused,
         came_back,
         asked_unopened,
-    } = seen;
+    } = tally;
     for (what, count) in [
         ("told", told),
         ("silent", silent),

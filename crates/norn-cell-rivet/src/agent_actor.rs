@@ -2029,7 +2029,7 @@ impl AgentActor {
                 .map_err(|_err| AgentError::Unavailable)?;
             return answer(200, &status);
         }
-        let save = ctx.sql().transaction(
+        let save = Box::pin(ctx.sql().transaction(
             |tx| async move {
                 let store = Store {
                     actor: self,
@@ -2040,7 +2040,7 @@ impl AgentActor {
                 Ok((response, at))
             },
             SqliteTransactionOptions::default(),
-        );
+        ));
         let refused = |err: &anyhow::Error| err.is::<AgentError>();
         self.alarm
             .saving(save, refused, |(response, at)| async move {
