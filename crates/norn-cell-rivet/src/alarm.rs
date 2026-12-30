@@ -248,6 +248,14 @@ async fn watch<H, W, Wanted>(
     }
 }
 
+pub(crate) fn next_known<R, T>(
+    runtime: Option<&R>,
+    now: T,
+    next: impl FnOnce(&R) -> Option<T>,
+) -> Option<T> {
+    runtime.map_or(Some(now), next)
+}
+
 fn settle(next: Option<i64>, requested: Option<i64>, stored: Option<i64>) -> Option<i64> {
     let at = |value: Option<i64>| value.map(|at| u64::try_from(at).unwrap_or(0));
     norn_kernel::timer_schedule::alarm_after_firing(at(next), at(requested), at(stored))

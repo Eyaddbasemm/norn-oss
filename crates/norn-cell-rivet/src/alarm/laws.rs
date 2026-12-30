@@ -41,6 +41,19 @@ enum Kind {
     Agent,
 }
 
+struct Opened;
+
+#[derive(Debug)]
+struct Panicked;
+
+impl std::fmt::Display for Panicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the call panics after its save")
+    }
+}
+
+impl std::error::Error for Panicked {}
+
 #[derive(Default)]
 struct Facts {
     row: Option<Row>,
@@ -68,6 +81,7 @@ struct Facts {
     requests: Vec<Id>,
     requesting: usize,
     gentle: bool,
+    asked_unopened: usize,
     problems: Vec<String>,
 }
 
@@ -75,7 +89,7 @@ struct World {
     kind: Kind,
     start: Instant,
     gate: Arc<RwLock<()>>,
-    slot: Arc<Mutex<()>>,
+    slot: Arc<Mutex<Option<Opened>>>,
     facts: std::sync::Mutex<Facts>,
     rearmed: Notify,
 }
@@ -375,7 +389,11 @@ impl Turn {
 async fn handle(world: Arc<World>, turn: Turn, delivery: Delivery) -> Result<Option<i64>> {
     let _handling = Handling::new(&world, delivery);
     let slot = match world.kind {
-        Kind::Cell => Some(world.slot.lock().await),
+        Kind::Cell => {
+            let mut slot = world.slot.lock().await;
+            *slot = Some(Opened);
+            Some(slot)
+        }
         Kind::Agent => None,
     };
     let now = world.time();
@@ -485,6 +503,23 @@ enum Ask {
     Look,
 }
 
+#[derive(Clone, Copy)]
+struct Call {
+    ask: Ask,
+    panics: bool,
+    dropped: Option<Duration>,
+}
+
+impl Call {
+    const fn plain(ask: Ask) -> Self {
+        Self {
+            ask,
+            panics: false,
+            dropped: None,
+        }
+    }
+}
+
 async fn save(world: &Arc<World>, ask: Ask) -> Result<Option<i64>> {
     let open = world.transaction(Duration::from_millis(5)).await?;
     match ask {
@@ -499,12 +534,20 @@ async fn save(world: &Arc<World>, ask: Ask) -> Result<Option<i64>> {
     Ok(world.next_order())
 }
 
-async fn save_apart(world: &Arc<World>, ask: Ask) -> Result<Option<i64>> {
-    let slot = Arc::clone(&world.slot).lock_owned().await;
+async fn save_apart(world: &Arc<World>, call: Call) -> Result<Option<i64>> {
+    let mut slot = Arc::clone(&world.slot).lock_owned().await;
     let worker = Arc::clone(world);
     tokio::spawn(async move {
-        let _slot = slot;
-        save(&worker, ask).await
+        *slot = Some(Opened);
+        let saved = save(&worker, call.ask).await;
+        if call.panics {
+            *slot = None;
+            let mut facts = worker.facts();
+            facts.troubled = true;
+            facts.murky = true;
+            return Err(Panicked.into());
+        }
+        saved
     })
     .await?
 }
@@ -553,7 +596,7 @@ impl Drop for Requesting {
     }
 }
 
-async fn request(world: Arc<World>, alarm: Arc<Alarm>, ask: Ask, dropped: Option<Duration>) {
+async fn request(world: Arc<World>, alarm: Arc<Alarm>, call: Call) {
     let _requesting = Requesting::new(&world);
     let work = async {
         let held = match world.kind {
@@ -562,8 +605,8 @@ async fn request(world: Arc<World>, alarm: Arc<Alarm>, ask: Ask, dropped: Option
         };
         let saved = async {
             match world.kind {
-                Kind::Agent => save(&world, ask).await,
-                Kind::Cell => save_apart(&world, ask).await,
+                Kind::Agent => save(&world, call.ask).await,
+                Kind::Cell => save_apart(&world, call).await,
             }
         };
         let (world, alarm) = (&world, &alarm);
@@ -574,10 +617,11 @@ async fn request(world: Arc<World>, alarm: Arc<Alarm>, ask: Ask, dropped: Option
                 Err(_) => ((), Arming::Failed),
             }
         };
-        let _answer = alarm.saving(saved, |_error| true, arm).await;
+        let unsaved = |error: &anyhow::Error| !error.is::<Panicked>();
+        let _answer = alarm.saving(saved, unsaved, arm).await;
         drop(held);
     };
-    let Some(limit) = dropped else {
+    let Some(limit) = call.dropped else {
         work.await;
         return;
     };
@@ -605,6 +649,7 @@ async fn trouble(world: Arc<World>, seed: u64) {
 
 async fn follow(world: Arc<World>, alarm: Arc<Alarm>) {
     let mut clear_since = world.time();
+    let mut unlisted = 0_u32;
     loop {
         sleep(Duration::from_secs(1)).await;
         let now = world.time();
@@ -613,12 +658,27 @@ async fn follow(world: Arc<World>, alarm: Arc<Alarm>) {
         let facts = world.facts();
         if facts.broken || facts.entered > 0 || facts.asleep || busy {
             clear_since = now;
+            unlisted = 0;
             continue;
         }
         clear_since = clear_since.max(facts.tried_at);
         let order = facts.orders.iter().copied().min();
+        let settled = facts.requesting == 0 && !facts.asking && !alarm.known.lost();
+        let unwritten = order.is_some_and(|order| {
+            facts
+                .row
+                .is_none_or(|row| row.retries == 0 && row.at > order.max(now))
+        });
+        unlisted = if world.kind == Kind::Cell && settled && unwritten {
+            unlisted.saturating_add(1)
+        } else {
+            0
+        };
         let due = facts.row.map(|row| row.at).or(order);
         drop(facts);
+        if unlisted == 3 {
+            world.problem("a saved order counts as settled although no row leads to it");
+        }
         let resume = paused.min(clear_since.saturating_add(LONGEST_WAIT_MS));
         let slack = 2_500;
         let row_late = due.is_some_and(|due| {
@@ -647,6 +707,7 @@ struct Seen {
     unknown_only: usize,
     paused: usize,
     came_back: usize,
+    asked_unopened: usize,
 }
 
 async fn start(world: &Arc<World>, alarm: &Arc<Alarm>) -> Result<()> {
@@ -658,9 +719,15 @@ async fn start(world: &Arc<World>, alarm: &Arc<Alarm>) -> Result<()> {
                 if world.kind == Kind::Agent {
                     return Ok(None);
                 }
-                let _slot = world.slot.lock().await;
+                let slot = world.slot.lock().await;
                 world.database().await?;
-                Ok(world.next_order())
+                if slot.is_none() {
+                    let mut facts = world.facts();
+                    facts.asked_unopened = facts.asked_unopened.saturating_add(1);
+                }
+                Ok(next_known(slot.as_ref(), world.time(), |_opened| {
+                    world.next_order()
+                }))
             }
         }
     };
@@ -693,7 +760,12 @@ async fn live(world: &Arc<World>, alarm: &Arc<Alarm>, dice: &mut Dice, tasks: &m
             1 => Some(dice.wait(20_000)),
             _ => None,
         };
-        tasks.spawn(request(Arc::clone(world), Arc::clone(alarm), ask, dropped));
+        let call = Call {
+            ask,
+            panics: world.kind == Kind::Cell && dice.chance(6),
+            dropped,
+        };
+        tasks.spawn(request(Arc::clone(world), Arc::clone(alarm), call));
     }
 }
 
@@ -772,6 +844,7 @@ async fn come_back(world: &Arc<World>, seed: u64, seen: &mut Seen) -> Result<()>
     let wait = engine.map_or(0, |at| at.saturating_sub(world.time()));
     sleep(Duration::from_millis(u64::try_from(wait).unwrap_or(0))).await;
     let stored = world.facts().row.is_some();
+    *world.slot.lock().await = None;
     let alarm = Arc::<Alarm>::default();
     start(world, &alarm).await?;
     let mut tasks = JoinSet::new();
@@ -779,7 +852,7 @@ async fn come_back(world: &Arc<World>, seed: u64, seen: &mut Seen) -> Result<()>
     tasks.spawn(follow(Arc::clone(world), Arc::clone(&alarm)));
     if world.kind == Kind::Cell {
         let next = Arc::clone(world);
-        tasks.spawn(request(next, Arc::clone(&alarm), Ask::Look, None));
+        tasks.spawn(request(next, Arc::clone(&alarm), Call::plain(Ask::Look)));
     }
     sleep(Duration::from_secs(300)).await;
     let now = world.time();
@@ -818,7 +891,11 @@ async fn one_life(seed: u64, seen: &mut Seen) -> Result<()> {
     live(&world, &alarm, &mut dice, &mut tasks).await;
     let open = if dice.chance(2) {
         let ask = Ask::Order(world.time().saturating_add(dice.millis(20_000)));
-        tasks.spawn(request(Arc::clone(&world), Arc::clone(&alarm), ask, None));
+        tasks.spawn(request(
+            Arc::clone(&world),
+            Arc::clone(&alarm),
+            Call::plain(ask),
+        ));
         sleep(dice.wait(16)).await;
         let open = Arc::clone(&world.gate).write_owned().await;
         sleep(dice.wait(14_000)).await;
@@ -833,6 +910,9 @@ async fn one_life(seed: u64, seen: &mut Seen) -> Result<()> {
     sleep(Duration::from_secs(1)).await;
     drop(alarm);
     come_back(&world, seed.wrapping_mul(7), seen).await?;
+    seen.asked_unopened = seen
+        .asked_unopened
+        .saturating_add(world.facts().asked_unopened);
     let problems = std::mem::take(&mut world.facts().problems);
     ensure!(problems.is_empty(), "seed {seed}: {}", problems.join("; "));
     Ok(())
@@ -854,6 +934,7 @@ async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
         unknown_only,
         paused,
         came_back,
+        asked_unopened,
     } = seen;
     for (what, count) in [
         ("told", told),
@@ -865,8 +946,9 @@ async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
         ("unknown only", unknown_only),
         ("paused", paused),
         ("came back", came_back),
+        ("asked while not open", asked_unopened),
     ] {
-        ensure!(count > 0, "no life in which sleep began: {what}");
+        ensure!(count > 0, "no life met this: {what}");
     }
     Ok(())
 }

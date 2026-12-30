@@ -16,7 +16,7 @@ use rivetkit::{Action, Actor, ActorHttpResponse, Ctx, Handler, Request, Response
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::alarm::{Alarm, Arming, WAKE_ACTION};
+use crate::alarm::{Alarm, Arming, WAKE_ACTION, next_known};
 use crate::config::parse_scope_pair;
 use crate::live::{Live, follow};
 use crate::thread::{CellThread, global_ingress_budget};
@@ -263,9 +263,10 @@ impl CellActor {
         let next = self
             .cell
             .call(move |slot| {
-                let runtime = slot.runtime.as_ref()?;
-                let _advanced = runtime.advance_clock_to(now);
-                next_timer_on(runtime, now)
+                next_known(slot.runtime.as_ref(), now, |runtime| {
+                    let _advanced = runtime.advance_clock_to(now);
+                    next_timer_on(runtime, now)
+                })
             })
             .await?;
         Ok(next.map(|at| i64::try_from(at).unwrap_or(i64::MAX)))
