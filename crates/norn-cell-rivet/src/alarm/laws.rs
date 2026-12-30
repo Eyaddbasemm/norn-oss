@@ -11,7 +11,8 @@ use super::*;
 const EPOCH_MS: i64 = 1_000_000;
 const BUSY_LIVES: u64 = 600;
 const RESTED_LIVES: u64 = 800;
-const SEEDS: u64 = 1_000;
+const SHAKY_LIVES: u64 = 1_000;
+const SEEDS: u64 = 1_100;
 const LONGEST_WAIT_MS: i64 = 60_000;
 
 struct Dice(u64);
@@ -93,6 +94,8 @@ struct Facts {
     handling: usize,
     failed_at: Option<i64>,
     failures: i64,
+    rewrites: usize,
+    crossed: usize,
     armed_generation: Option<i64>,
     watcher: Option<Id>,
     watch_armed_at: Option<i64>,
@@ -108,6 +111,7 @@ struct Facts {
 struct World {
     kind: Kind,
     shaky: bool,
+    crossing: bool,
     start: Instant,
     gate: Arc<RwLock<()>>,
     slot: Arc<Mutex<Option<Opened>>>,
@@ -116,10 +120,11 @@ struct World {
 }
 
 impl World {
-    fn new(kind: Kind, shaky: bool) -> Self {
+    fn new(kind: Kind, shaky: bool, crossing: bool) -> Self {
         Self {
             kind,
             shaky,
+            crossing,
             start: Instant::now(),
             gate: Arc::default(),
             slot: Arc::default(),
@@ -299,6 +304,8 @@ impl AlarmHost for Model {
         if request && facts.handling == 0 {
             facts.failed_at = None;
             facts.failures = 0;
+        } else if request {
+            facts.rewrites = facts.rewrites.saturating_add(1);
         }
         Ok(generation)
     }
@@ -367,6 +374,7 @@ impl Handling {
         let now = world.time();
         let mut facts = world.facts();
         facts.handling = facts.handling.saturating_add(1);
+        facts.rewrites = 0;
         facts.watch_armed_at = None;
         facts.tried_at = now;
         let twice = facts.handling > 1;
@@ -429,6 +437,14 @@ impl Turn {
         }
     }
 
+    fn crossed(dice: &mut Dice) -> Self {
+        Self {
+            length: dice.wait(4_000),
+            fails: dice.chance(2),
+            ..Self::GENTLE
+        }
+    }
+
     const GENTLE: Self = Self {
         on_its_way: Duration::ZERO,
         refused_for: Duration::ZERO,
@@ -467,6 +483,7 @@ async fn handle(world: Arc<World>, turn: Turn, delivery: Delivery) -> Result<Opt
     let mut facts = world.facts();
     if turn.fails || worked.is_err() {
         facts.failures = facts.failures.saturating_add(1);
+        facts.crossed = facts.crossed.saturating_add(facts.rewrites.min(1));
         facts.failed_at = Some(ended);
         if !turn.refused_for.is_zero() {
             facts.broken = true;
@@ -552,6 +569,8 @@ async fn run_timer(world: Arc<World>, alarm: Arc<Alarm>, seed: u64) {
         drop(facts);
         let mut turn = if gentle {
             Turn::GENTLE
+        } else if world.crossing {
+            Turn::crossed(&mut dice)
         } else {
             Turn::draw(&mut dice)
         };
@@ -583,6 +602,7 @@ struct Call {
     ask: Ask,
     panics: bool,
     dropped: Option<Duration>,
+    arms_after: Duration,
 }
 
 impl Call {
@@ -591,6 +611,7 @@ impl Call {
             ask,
             panics: false,
             dropped: None,
+            arms_after: Duration::ZERO,
         }
     }
 }
@@ -689,6 +710,9 @@ async fn request(alarm: Arc<Alarm>, call: Call, requesting: Requesting) {
         };
         let (world, alarm) = (&world, &alarm);
         let arm = |next: Option<i64>| async move {
+            if !call.arms_after.is_zero() {
+                sleep(call.arms_after).await;
+            }
             match arm_after(world, alarm, next).await {
                 Ok(()) if next.is_none() && world.kind == Kind::Cell => ((), Arming::NotAsked),
                 Ok(()) => ((), Arming::Settled),
@@ -799,6 +823,7 @@ struct Tally {
     asked_unopened: usize,
     armed_before_arrival: usize,
     nothing_to_do: usize,
+    crossed: usize,
 }
 
 async fn start(world: &Arc<World>, alarm: &Arc<Alarm>) -> Result<()> {
@@ -854,8 +879,24 @@ async fn live(world: &Arc<World>, alarm: &Arc<Alarm>, dice: &mut Dice, tasks: &m
             ask,
             panics: world.kind == Kind::Cell && dice.chance(6),
             dropped,
+            arms_after: Duration::ZERO,
         };
         tasks.spawn(request(Arc::clone(alarm), call, Requesting::new(world)));
+    }
+}
+
+async fn cross(world: &Arc<World>, alarm: &Arc<Alarm>, dice: &mut Dice, tasks: &mut JoinSet<()>) {
+    for _ in 0..4 {
+        let due = world.time().saturating_add(3_000);
+        let first = Call::plain(Ask::Order(due));
+        tasks.spawn(request(Arc::clone(alarm), first, Requesting::new(world)));
+        sleep(dice.wait(900).saturating_add(Duration::from_secs(2))).await;
+        let second = Call {
+            arms_after: dice.wait(3_000),
+            ..Call::plain(Ask::Order(due.saturating_add(dice.millis(1_500))))
+        };
+        tasks.spawn(request(Arc::clone(alarm), second, Requesting::new(world)));
+        sleep(dice.wait(40_000)).await;
     }
 }
 
@@ -963,12 +1004,13 @@ async fn come_back(world: &Arc<World>, seed: u64, tally: &mut Tally) -> Result<(
 
 async fn one_life(seed: u64, tally: &mut Tally) -> Result<Vec<(i64, &'static str)>> {
     let mut dice = Dice(seed);
-    let kind = if dice.chance(2) {
+    let crossing = seed > SHAKY_LIVES;
+    let kind = if dice.chance(2) && !crossing {
         Kind::Agent
     } else {
         Kind::Cell
     };
-    let world = Arc::new(World::new(kind, seed > RESTED_LIVES));
+    let world = Arc::new(World::new(kind, seed > RESTED_LIVES && !crossing, crossing));
     let alarm = Arc::<Alarm>::default();
     start(&world, &alarm).await?;
     let mut tasks = JoinSet::new();
@@ -981,7 +1023,11 @@ async fn one_life(seed: u64, tally: &mut Tally) -> Result<Vec<(i64, &'static str
     if dice.chance(2) {
         tasks.spawn(trouble(Arc::clone(&world), seed.wrapping_mul(5)));
     }
-    live(&world, &alarm, &mut dice, &mut tasks).await;
+    if crossing {
+        cross(&world, &alarm, &mut dice, &mut tasks).await;
+    } else {
+        live(&world, &alarm, &mut dice, &mut tasks).await;
+    }
     if seed > BUSY_LIVES {
         sleep(dice.wait(40_000)).await;
     }
@@ -1011,6 +1057,7 @@ async fn one_life(seed: u64, tally: &mut Tally) -> Result<Vec<(i64, &'static str
     tally.armed_before_arrival = tally
         .armed_before_arrival
         .saturating_add(facts.armed_before_arrival);
+    tally.crossed = tally.crossed.saturating_add(facts.crossed);
     Ok(std::mem::take(&mut facts.problems))
 }
 
@@ -1055,6 +1102,7 @@ async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
         asked_unopened,
         armed_before_arrival,
         nothing_to_do,
+        crossed,
     } = tally;
     for (what, count) in [
         ("told", told),
@@ -1069,6 +1117,7 @@ async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
         ("asked while not open", asked_unopened),
         ("armed before the wake arrived", armed_before_arrival),
         ("asleep with nothing to do", nothing_to_do),
+        ("a request during a failed wake", crossed),
     ] {
         ensure!(count > 0, "no life met this: {what}");
     }
