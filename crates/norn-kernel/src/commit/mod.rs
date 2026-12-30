@@ -793,7 +793,9 @@ fn stored_values<V: CommitView + ?Sized>(
     model: CommitModel<'_, '_>,
     view: &V,
 ) -> Result<Option<norn_ir::RuntimeObject>, CommitError<V::Error>> {
-    let stored = view.object_values(key).map_err(CommitError::Host)?;
+    let stored = view
+        .object_values(model.canonical_key(key).as_fact_key())
+        .map_err(CommitError::Host)?;
     Ok(stored.and_then(|stored| {
         let normalized = model
             .catalog
