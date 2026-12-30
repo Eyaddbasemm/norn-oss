@@ -27,6 +27,7 @@ mod limits_core;
 pub mod naming_series;
 pub mod normative;
 mod observations;
+pub mod pipeline_compose_core;
 pub mod predicate_read;
 pub mod quantity;
 pub mod read_envelope;

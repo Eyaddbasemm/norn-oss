@@ -3,7 +3,7 @@ mod approval;
     dead_code,
     reason = "Verus-verified IFC core retained for nightly proofs"
 )]
-mod ifc_core;
+pub(crate) mod ifc_core;
 mod receipt;
 #[allow(
     clippy::too_many_lines,
@@ -14,6 +14,8 @@ mod series;
 mod types;
 pub mod v2_claims;
 pub mod v2_commit;
+pub(crate) use v2_claims::v2_claims_core;
+pub(crate) use v2_commit::v2_replay_core;
 #[allow(
     clippy::similar_names,
     clippy::too_many_lines,
@@ -88,6 +90,15 @@ where
         Err(ActionRefusal::TargetNotFound) if captured.is_some() => Ok(()),
         result => result.map(|_| ()),
     }
+}
+
+pub fn evaluate_composed_commit(
+    input: &crate::pipeline_compose_core::ComposedCommitInput<'_>,
+) -> Result<
+    crate::pipeline_compose_core::ComposedCommitReceipt,
+    crate::pipeline_compose_core::ComposedCommitRefusal,
+> {
+    crate::pipeline_compose_core::decide_composed_commit(input)
 }
 
 fn host_failure<X>(error: X) -> ActionRefusal<X> {

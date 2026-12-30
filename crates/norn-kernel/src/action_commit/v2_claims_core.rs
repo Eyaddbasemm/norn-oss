@@ -34,7 +34,7 @@ pub(crate) enum KeyRefusal {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn expected_decide(mode: KeyMode, state: KeyState, version: u64) -> Result<u64, KeyRefusal> {
+    pub open(crate) spec fn expected_decide(mode: KeyMode, state: KeyState, version: u64) -> Result<u64, KeyRefusal> {
         match (mode, state) {
             (KeyMode::Consume | KeyMode::Produce | KeyMode::Pin, KeyState::Consumed) => {
                 Err(KeyRefusal::AlreadyConsumed)
@@ -89,6 +89,17 @@ verus! {
         }
     }
 
+    pub open(crate) spec fn expected_alias(first: KeyMode, second: KeyMode) -> Option<KeyRefusal> {
+        match (first, second) {
+            (KeyMode::Pin, KeyMode::Pin) => None,
+            (KeyMode::Consume, KeyMode::Consume) => Some(KeyRefusal::AlreadyConsumed),
+            (KeyMode::Consume, KeyMode::Pin) | (KeyMode::Pin, KeyMode::Consume) => {
+                Some(KeyRefusal::PinnedElsewhere)
+            }
+            _ => Some(KeyRefusal::AlreadyProduced),
+        }
+    }
+
     #[verifier::verify]
     proof fn consumed_claim_has_no_future_successful_spend(ops: Seq<(KeyMode, u64)>)
         ensures successful_consumes(KeyState::Consumed, ops) == 0,
@@ -120,17 +131,6 @@ verus! {
             } else {
                 history_consumes_at_most_once(next, ops.drop_first());
             }
-        }
-    }
-
-    spec fn expected_alias(first: KeyMode, second: KeyMode) -> Option<KeyRefusal> {
-        match (first, second) {
-            (KeyMode::Pin, KeyMode::Pin) => None,
-            (KeyMode::Consume, KeyMode::Consume) => Some(KeyRefusal::AlreadyConsumed),
-            (KeyMode::Consume, KeyMode::Pin) | (KeyMode::Pin, KeyMode::Consume) => {
-                Some(KeyRefusal::PinnedElsewhere)
-            }
-            _ => Some(KeyRefusal::AlreadyProduced),
         }
     }
 

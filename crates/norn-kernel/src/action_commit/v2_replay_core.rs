@@ -91,11 +91,11 @@ pub(crate) enum V2ReplayDecision<R> {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn delta_is_empty(delta: ClaimDeltaShape) -> bool {
+    pub open(crate) spec fn delta_is_empty(delta: ClaimDeltaShape) -> bool {
         delta.consume == 0 && delta.produce == 0 && delta.pin == 0
     }
 
-    spec fn optional_text_eq(left: Option<&str>, right: Option<&str>) -> bool {
+    pub open(crate) spec fn optional_text_eq(left: Option<&str>, right: Option<&str>) -> bool {
         match left {
             Some(a) => match right {
                 Some(b) => a@ == b@,
@@ -105,7 +105,7 @@ verus! {
         }
     }
 
-    spec fn claim_digest_eq(left: ClaimDigest, right: ClaimDigest) -> bool {
+    pub open(crate) spec fn claim_digest_eq(left: ClaimDigest, right: ClaimDigest) -> bool {
         match left {
             ClaimDigest::Unclaimed => match right {
                 ClaimDigest::Unclaimed => true,
@@ -118,13 +118,13 @@ verus! {
         }
     }
 
-    spec fn trace_fields_eq(left: TraceIdentity, right: TraceIdentity) -> bool {
+    pub open(crate) spec fn trace_fields_eq(left: TraceIdentity, right: TraceIdentity) -> bool {
         left.trace_id@ == right.trace_id@
             && optional_text_eq(left.intent_ref, right.intent_ref)
             && optional_text_eq(left.session_digest, right.session_digest)
     }
 
-    spec fn trace_eq<'a, 'b>(
+    pub open(crate) spec fn trace_eq<'a, 'b>(
         left: Option<TraceIdentity<'a>>,
         right: Option<TraceIdentity<'b>>,
     ) -> bool {
@@ -137,7 +137,7 @@ verus! {
         }
     }
 
-    pub(crate) closed spec fn delta_bound_spec(
+    pub open(crate) spec fn delta_bound_spec(
         claimed: ClaimDigest,
         computed: ComputedDigest,
         delta: ClaimDeltaShape,
@@ -151,7 +151,7 @@ verus! {
         }
     }
 
-    spec fn same_call_spec(
+    pub open(crate) spec fn same_call_spec(
         recorded: CallIdentity,
         call: CallIdentity,
         payloads: (&str, &str),
@@ -166,7 +166,7 @@ verus! {
             && payloads.0@ == payloads.1@
     }
 
-    pub(crate) closed spec fn authorized_call_matches(
+    pub open(crate) spec fn authorized_call_matches(
         approved: AuthorizedCall, submitted: AuthorizedCall, inputs: (&str, &str),
     ) -> bool {
         same_call_spec(submitted.identity, approved.identity, inputs)
@@ -192,6 +192,32 @@ verus! {
                 && sources[i as int].1 == expected && live[i as int] == actual && actual != expected,
             SourceCheck::Current => sources.len() == live.len()
                 && source_prefix(sources, live, sources.len() as int),
+        }
+    }
+
+    pub open(crate) spec fn decide_replay_spec<'a, 'b, 'c, R>(
+        call: CallIdentity<'a>,
+        computed: ComputedDigest<'b>,
+        delta: ClaimDeltaShape,
+        stored: StoredCall<'c, R>,
+    ) -> V2ReplayDecision<R> {
+        if !delta_bound_spec(call.claim_binding, computed, delta) {
+            V2ReplayDecision::DeltaDigestUnbound
+        } else {
+            match stored {
+                StoredCall::Empty => V2ReplayDecision::Fresh,
+                StoredCall::Present {
+                    record,
+                    identity,
+                    payloads,
+                } => {
+                    if same_call_spec(identity, call, payloads) {
+                        V2ReplayDecision::Replayed(record)
+                    } else {
+                        V2ReplayDecision::ReplayMismatch
+                    }
+                }
+            }
         }
     }
 
@@ -229,32 +255,6 @@ verus! {
                 record, identity: submitted.identity, payloads: inputs,
             }) == V2ReplayDecision::Replayed(record),
     {}
-
-    pub(crate) closed spec fn decide_replay_spec<'a, 'b, 'c, R>(
-        call: CallIdentity<'a>,
-        computed: ComputedDigest<'b>,
-        delta: ClaimDeltaShape,
-        stored: StoredCall<'c, R>,
-    ) -> V2ReplayDecision<R> {
-        if !delta_bound_spec(call.claim_binding, computed, delta) {
-            V2ReplayDecision::DeltaDigestUnbound
-        } else {
-            match stored {
-                StoredCall::Empty => V2ReplayDecision::Fresh,
-                StoredCall::Present {
-                    record,
-                    identity,
-                    payloads,
-                } => {
-                    if same_call_spec(identity, call, payloads) {
-                        V2ReplayDecision::Replayed(record)
-                    } else {
-                        V2ReplayDecision::ReplayMismatch
-                    }
-                }
-            }
-        }
-    }
 
     #[verifier::verify]
     proof fn unbound_delta_always_refuses<'a, 'b, 'c, R>(

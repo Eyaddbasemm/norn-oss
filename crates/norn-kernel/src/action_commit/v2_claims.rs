@@ -14,6 +14,10 @@ use super::v2_witness::ReplayChecked;
 #[path = "v2_claims_core.rs"]
 mod claims_core;
 
+pub(crate) mod v2_claims_core {
+    pub(crate) use super::claims_core::{KeyMode, KeyRefusal, KeyState, alias, decide};
+}
+
 use claims_core::{KeyMode, KeyRefusal, KeyState, alias, decide};
 
 const CLAIM_DELTA_DOMAIN: &[u8] = b"norn.action.claim-delta.v2\0";

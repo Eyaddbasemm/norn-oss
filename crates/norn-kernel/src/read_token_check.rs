@@ -29,7 +29,7 @@ pub(crate) enum ReadRequirementKind {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn expected_read_token(
+    pub open(crate) spec fn expected_read_token(
         context_matches: bool,
         semantics: ReadSemanticsKind,
         completeness: CompletenessKind,

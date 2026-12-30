@@ -32,6 +32,14 @@ pub(super) use publication::Publication;
 #[path = "v2_replay_core.rs"]
 mod replay_core;
 
+pub(crate) mod v2_replay_core {
+    pub(crate) use super::replay_core::{
+        AuthorizedCall, CallIdentity, ClaimDeltaShape, ClaimDigest, ComputedDigest, SourceCheck,
+        StoredCall, TraceIdentity, V2ReplayDecision, check_publication_sources, decide_v2_replay,
+        reusable_source_version, same_authorized_call,
+    };
+}
+
 use replay_core::{
     CallIdentity, ClaimDeltaShape, ClaimDigest, ComputedDigest, StoredCall, TraceIdentity,
     V2ReplayDecision, claim_delta_bound, decide_v2_replay,

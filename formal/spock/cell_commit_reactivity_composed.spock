@@ -1,0 +1,468 @@
+const NOTIFY_BEFORE_DURABLE: Bool;
+const SKIP_OUTBOX_FENCE: Bool;
+const STALE_OUTBOX_PAYLOAD: Bool;
+const SKIP_RESUMED_REV: Bool;
+const SKIP_LEADER_COMMIT_FENCE: Bool;
+const OVERWRITE_PENDING_OUTBOX: Bool;
+
+type Val = 1..=2;
+type Rev = 0..=2;
+type Bit = 0..=1;
+type OutboxState = | Idle | Queued | InFlight | Dispatched
+type Outcome =
+    | Ready
+    | Staged
+    | Committed
+    | RolledBack
+    | OutboxClaimed
+    | OutboxDispatched
+    | FailedOver
+    | Notified
+    | SubDisconnected
+    | SubResumed
+    | RefusedStorage
+    | RefusedReplay
+    | RefusedIfc
+    | RefusedClaimConflict
+    | RefusedStaleLeader
+    | RefusedStaleOutbox
+    | RefusedVersionConflict
+
+struct State {
+    durable_rev: Int,
+    val1: Int,
+    val2: Int,
+    staged_rev: Int,
+    staged_val: Int,
+    staged_gen: Int,
+    lease_gen: Int,
+    outbox_state: OutboxState,
+    outbox_rev: Int,
+    outbox_val: Int,
+    outbox_gen: Int,
+    last_outbox_rev: Int,
+    last_outbox_val: Int,
+    last_outbox_gen: Int,
+    sub_connected: Bool,
+    sub_rev: Int,
+    sub_val: Int,
+    fenced_stale_outbox: Bool,
+    fenced_stale_leader: Bool,
+    crashed_before_durable: Bool,
+    outcome: Outcome,
+}
+
+fn committed_val(s: State, rev: Int) -> Int {
+    if rev == 1 { s.val1 } else if rev == 2 { s.val2 } else { 0 }
+}
+
+fn alt_val(v: Int) -> Int {
+    if v == 1 { 2 } else { 1 }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            durable_rev: 0,
+            val1: 0,
+            val2: 0,
+            staged_rev: 0,
+            staged_val: 0,
+            staged_gen: 0,
+            lease_gen: 1,
+            outbox_state: Idle,
+            outbox_rev: 0,
+            outbox_val: 0,
+            outbox_gen: 0,
+            last_outbox_rev: 0,
+            last_outbox_val: 0,
+            last_outbox_gen: 0,
+            sub_connected: true,
+            sub_rev: 0,
+            sub_val: 0,
+            fenced_stale_outbox: false,
+            fenced_stale_leader: false,
+            crashed_before_durable: false,
+            outcome: Ready,
+        }
+    }
+
+    action stage_commit(self, value: Val) -> State {
+        require self.staged_rev == 0 && self.durable_rev < 2 && self.outbox_state != Queued;
+        Self {
+            ..self,
+            staged_rev: self.durable_rev + 1,
+            staged_val: value,
+            staged_gen: self.lease_gen,
+            outcome: Staged,
+        }
+    }
+
+    action durable_commit(self) -> State {
+        require self.staged_rev > self.durable_rev;
+        if self.staged_gen != self.lease_gen && !SKIP_LEADER_COMMIT_FENCE {
+            Self {
+                ..self,
+                staged_rev: 0,
+                staged_val: 0,
+                staged_gen: 0,
+                fenced_stale_leader: true,
+                outcome: RefusedStaleLeader,
+            }
+        } else {
+            require OVERWRITE_PENDING_OUTBOX
+                || self.outbox_state == Idle
+                || self.outbox_state == Dispatched;
+            let new_rev = self.staged_rev;
+            let v = self.staged_val;
+            Self {
+                ..self,
+                durable_rev: new_rev,
+                val1: if new_rev == 1 { v } else { self.val1 },
+                val2: if new_rev == 2 { v } else { self.val2 },
+                staged_rev: 0,
+                staged_val: 0,
+                staged_gen: 0,
+                outbox_state: Queued,
+                outbox_rev: new_rev,
+                outbox_val: v,
+                outbox_gen: self.lease_gen,
+                outcome: Committed,
+            }
+        }
+    }
+
+    action crash_rollback(self) -> State {
+        require self.staged_rev > self.durable_rev;
+        Self {
+            ..self,
+            staged_rev: 0,
+            staged_val: 0,
+            staged_gen: 0,
+            crashed_before_durable: if self.durable_rev == 0 { true } else { self.crashed_before_durable },
+            outcome: RolledBack,
+        }
+    }
+
+    action begin_outbox(self) -> State {
+        require self.outbox_state == Queued;
+        Self {
+            ..self,
+            outbox_state: InFlight,
+            outbox_gen: self.lease_gen,
+            outcome: OutboxClaimed,
+        }
+    }
+
+    action complete_outbox(self) -> State {
+        require self.outbox_state == InFlight;
+        if self.outbox_gen < self.lease_gen && !SKIP_OUTBOX_FENCE {
+            Self {
+                ..self,
+                outbox_state: Queued,
+                outbox_gen: self.lease_gen,
+                fenced_stale_outbox: true,
+                outcome: RefusedStaleOutbox,
+            }
+        } else {
+            let dispatched_val = if STALE_OUTBOX_PAYLOAD { alt_val(self.outbox_val) } else { self.outbox_val };
+            Self {
+                ..self,
+                outbox_state: Dispatched,
+                last_outbox_rev: self.outbox_rev,
+                last_outbox_val: dispatched_val,
+                last_outbox_gen: self.outbox_gen,
+                outcome: OutboxDispatched,
+            }
+        }
+    }
+
+    action failover(self) -> State {
+        require self.lease_gen == 1
+            && (self.outbox_state == InFlight || self.staged_rev > self.durable_rev);
+        Self {
+            ..self,
+            lease_gen: 2,
+            outcome: FailedOver,
+        }
+    }
+
+    action notify_live(self) -> State {
+        require self.sub_connected && self.sub_rev < self.durable_rev;
+        let next_rev = self.sub_rev + 1;
+        Self {
+            ..self,
+            sub_rev: next_rev,
+            sub_val: committed_val(self, next_rev),
+            outcome: Notified,
+        }
+    }
+
+    action notify_phantom_staged(self) -> State {
+        require NOTIFY_BEFORE_DURABLE
+            && self.sub_connected
+            && self.staged_rev > self.durable_rev
+            && self.sub_rev == self.durable_rev;
+        Self {
+            ..self,
+            sub_rev: self.staged_rev,
+            sub_val: self.staged_val,
+            outcome: Notified,
+        }
+    }
+
+    action sub_disconnect(self) -> State {
+        require self.sub_connected && self.durable_rev < 2 && self.staged_rev == 0;
+        Self {
+            ..self,
+            sub_connected: false,
+            outcome: SubDisconnected,
+        }
+    }
+
+    action sub_resume(self) -> State {
+        require !self.sub_connected;
+        if SKIP_RESUMED_REV && self.durable_rev >= self.sub_rev + 2 {
+            Self {
+                ..self,
+                sub_connected: true,
+                sub_rev: self.durable_rev,
+                sub_val: committed_val(self, self.durable_rev),
+                outcome: SubResumed,
+            }
+        } else {
+            Self {
+                ..self,
+                sub_connected: true,
+                outcome: SubResumed,
+            }
+        }
+    }
+
+    action refuse_stale_version(self, expected: Rev) -> State {
+        require self.staged_rev == 0
+            && (self.outbox_state == Idle || self.outbox_state == Dispatched)
+            && self.sub_connected
+            && self.sub_rev == self.durable_rev
+            && expected != self.durable_rev;
+        Self { ..self, outcome: RefusedVersionConflict }
+    }
+
+    action refuse_replay_duplicate(self, key_rev: Val) -> State {
+        require self.staged_rev == 0
+            && (self.outbox_state == Idle || self.outbox_state == Dispatched)
+            && self.sub_connected
+            && self.sub_rev == self.durable_rev
+            && key_rev <= self.durable_rev;
+        Self { ..self, outcome: RefusedReplay }
+    }
+
+    action refuse_ifc_clearance(self, required_level: Val, actor_level: Bit) -> State {
+        require self.staged_rev == 0
+            && (self.outbox_state == Idle || self.outbox_state == Dispatched)
+            && self.sub_connected
+            && self.sub_rev == self.durable_rev
+            && required_level > actor_level;
+        Self { ..self, outcome: RefusedIfc }
+    }
+
+    action refuse_claim_conflict(self) -> State {
+        require self.staged_rev == 0
+            && (self.outbox_state == Idle || self.outbox_state == Dispatched)
+            && self.sub_connected
+            && self.sub_rev == self.durable_rev
+            && self.durable_rev >= 1;
+        Self { ..self, outcome: RefusedClaimConflict }
+    }
+
+    action refuse_storage_bound(self, storage_ver: Bit) -> State {
+        require self.staged_rev == 0
+            && (self.outbox_state == Idle || self.outbox_state == Dispatched)
+            && self.sub_connected
+            && self.sub_rev == self.durable_rev
+            && storage_ver == 0;
+        Self { ..self, outcome: RefusedStorage }
+    }
+
+    action next(self) -> State {
+        any {
+            any value: Val { self.stage_commit(value) },
+            self.durable_commit(),
+            self.crash_rollback(),
+            self.begin_outbox(),
+            self.complete_outbox(),
+            self.failover(),
+            self.notify_live(),
+            self.notify_phantom_staged(),
+            self.sub_disconnect(),
+            self.sub_resume(),
+            any expected: Rev { self.refuse_stale_version(expected) },
+            any key_rev: Val { self.refuse_replay_duplicate(key_rev) },
+            any required_level: Val { any actor_level: Bit { self.refuse_ifc_clearance(required_level, actor_level) } },
+            self.refuse_claim_conflict(),
+            any storage_ver: Bit { self.refuse_storage_bound(storage_ver) },
+        }
+    }
+
+    fn no_phantom_notification(self) -> Bool {
+        self.sub_rev <= self.durable_rev
+            && (self.sub_rev == 0 || self.sub_val == committed_val(self, self.sub_rev))
+    }
+
+    fn outbox_and_live_revision_agree(self) -> Bool {
+        self.last_outbox_rev == 0
+            || (self.last_outbox_rev <= self.durable_rev
+                && self.last_outbox_val == committed_val(self, self.last_outbox_rev))
+    }
+
+    fn no_lost_outbox_entry(self) -> Bool {
+        (self.durable_rev > self.last_outbox_rev
+            ==> (self.outbox_state == Queued || self.outbox_state == InFlight))
+            && ((self.outbox_state == Queued || self.outbox_state == InFlight)
+                ==> (self.outbox_rev == self.last_outbox_rev + 1))
+    }
+
+    fn no_stale_outbox_after_failover(self, next: State) -> Bool {
+        (next.outcome == OutboxDispatched) ==> (next.last_outbox_gen == self.lease_gen)
+    }
+
+    fn no_stale_leader_commit(self, next: State) -> Bool {
+        (next.outcome == Committed) ==> (self.staged_gen == self.lease_gen)
+    }
+
+    fn resumed_subscriber_catches_up_without_gap(self, next: State) -> Bool {
+        next.sub_rev >= self.sub_rev && next.sub_rev <= self.sub_rev + 1
+    }
+
+    fn witness_commit_notify_outbox() -> Temporal {
+        possibly(fn(s: State) {
+            s.durable_rev >= 1
+                && s.sub_rev == s.durable_rev
+                && s.last_outbox_rev == s.durable_rev
+                && s.last_outbox_val == s.sub_val
+        })
+    }
+
+    fn witness_failover_fenced_reissue_notify() -> Temporal {
+        possibly(fn(s: State) {
+            s.lease_gen == 2
+                && s.fenced_stale_outbox
+                && s.last_outbox_gen == 2
+                && s.last_outbox_rev >= 1
+                && s.sub_rev == s.last_outbox_rev
+        })
+    }
+
+    fn witness_failover_fenced_stale_leader() -> Temporal {
+        possibly(fn(s: State) {
+            s.lease_gen == 2 && s.fenced_stale_leader && s.outcome == RefusedStaleLeader
+        })
+    }
+
+    fn witness_crash_before_durable_clean() -> Temporal {
+        possibly(fn(s: State) {
+            s.crashed_before_durable
+                && s.durable_rev == 0
+                && s.sub_rev == 0
+                && s.last_outbox_rev == 0
+        })
+    }
+
+    fn witness_refused_stale_version() -> Temporal {
+        possibly(fn(s: State) { s.outcome == RefusedVersionConflict })
+    }
+
+    fn witness_refused_replay() -> Temporal {
+        possibly(fn(s: State) { s.outcome == RefusedReplay })
+    }
+
+    fn witness_refused_ifc() -> Temporal {
+        possibly(fn(s: State) { s.outcome == RefusedIfc })
+    }
+
+    fn witness_refused_claim() -> Temporal {
+        possibly(fn(s: State) { s.outcome == RefusedClaimConflict })
+    }
+
+    fn witness_refused_storage() -> Temporal {
+        possibly(fn(s: State) { s.outcome == RefusedStorage })
+    }
+
+    fn witness_refused_stale_outbox() -> Temporal {
+        possibly(fn(s: State) { s.outcome == RefusedStaleOutbox })
+    }
+}
+
+model composed_safe {
+    const NOTIFY_BEFORE_DURABLE = false;
+    const SKIP_OUTBOX_FENCE = false;
+    const STALE_OUTBOX_PAYLOAD = false;
+    const SKIP_RESUMED_REV = false;
+    const SKIP_LEADER_COMMIT_FENCE = false;
+    const OVERWRITE_PENDING_OUTBOX = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_phantom_notification,
+        State::outbox_and_live_revision_agree,
+        State::no_lost_outbox_entry,
+    ];
+    step_properties = [
+        State::no_stale_outbox_after_failover,
+        State::no_stale_leader_commit,
+        State::resumed_subscriber_catches_up_without_gap,
+    ];
+    deadlock = false;
+}
+
+model composed_paths {
+    ..composed_safe;
+    properties = [
+        State::witness_commit_notify_outbox,
+        State::witness_failover_fenced_reissue_notify,
+        State::witness_failover_fenced_stale_leader,
+        State::witness_crash_before_durable_clean,
+        State::witness_refused_stale_version,
+        State::witness_refused_replay,
+        State::witness_refused_ifc,
+        State::witness_refused_claim,
+        State::witness_refused_storage,
+        State::witness_refused_stale_outbox,
+    ];
+}
+
+model phantom_notify_fault {
+    ..composed_safe;
+    const NOTIFY_BEFORE_DURABLE = true;
+    expect = invariant(State::no_phantom_notification);
+}
+
+model stale_outbox_fault {
+    ..composed_safe;
+    const SKIP_OUTBOX_FENCE = true;
+    expect = step_property(State::no_stale_outbox_after_failover);
+}
+
+model stale_leader_commit_fault {
+    ..composed_safe;
+    const SKIP_LEADER_COMMIT_FENCE = true;
+    expect = step_property(State::no_stale_leader_commit);
+}
+
+model split_brain_payload_fault {
+    ..composed_safe;
+    const STALE_OUTBOX_PAYLOAD = true;
+    expect = invariant(State::outbox_and_live_revision_agree);
+}
+
+model overwrite_pending_outbox_fault {
+    ..composed_safe;
+    const OVERWRITE_PENDING_OUTBOX = true;
+    expect = invariant(State::no_lost_outbox_entry);
+}
+
+model subscriber_gap_fault {
+    ..composed_safe;
+    const SKIP_RESUMED_REV = true;
+    expect = step_property(State::resumed_subscriber_catches_up_without_gap);
+}

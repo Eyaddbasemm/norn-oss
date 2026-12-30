@@ -13,11 +13,11 @@ pub(crate) enum EdgeMarkingsMask {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn mask_subset(sub: u64, sup: u64) -> bool {
+    pub open(crate) spec fn mask_subset(sub: u64, sup: u64) -> bool {
         (sub & !sup) == 0u64
     }
 
-    spec fn expected_link_edge_visible(
+    pub open(crate) spec fn expected_link_edge_visible(
         actor_clearance: u64,
         edge_markings: EdgeMarkingsMask,
         endpoints_visible: bool,
@@ -30,7 +30,7 @@ verus! {
         }
     }
 
-    spec fn expected_create_only_cleared(
+    pub open(crate) spec fn expected_create_only_cleared(
         candidate_markings: u64,
         created_schema_markings: u64,
         actor_clearance: u64,

@@ -372,12 +372,12 @@
     "proof:untrusted_taint_never_reaches_a_trusted_sink": "proof fn untrusted_taint_never_reaches_a_trusted_sink(a: IntegrityLevel)\n        ensures\n            expected_join(IntegrityLevel::Untrusted, a) == IntegrityLevel::Untrusted,\n            expected_join(a, IntegrityLevel::Untrusted) == IntegrityLevel::Untrusted,\n            !expected_flows_to(expected_join(a, IntegrityLevel::Untrusted), IntegrityLevel::Trusted),\n            expected_flows_to(IntegrityLevel::Trusted, a),"
   },
   "crates/norn-kernel/src/action_commit/ifc_core.rs": {
-    "@specification": "2e41e637ed3b3a5e54a04b284b8484ffc893896584e5f8c052358f1c75663512",
+    "@specification": "89115757e89e523e9054af0a58c3c8d72f37ae0432fb00ce30123add6365c480",
     "create_only_cleared_markings": "r => ensures\n    r == expected_create_only_cleared(\n        candidate_markings,\n        created_schema_markings,\n        actor_clearance,\n    ),\n    (r & !created_schema_markings) == 0u64,\n    (r & !actor_clearance) == 0u64,",
     "link_edge_visible": "r => ensures\n    r == expected_link_edge_visible(actor_clearance, edge_markings, endpoints_visible),\n    matches!(edge_markings, EdgeMarkingsMask::Unavailable) ==> !r,\n    !endpoints_visible ==> !r,"
   },
   "crates/norn-kernel/src/action_commit/v2_claims_core.rs": {
-    "@specification": "a1d880fc8ccb0688a859a89918bc85e1cce1151e9bdbd4df8cff324e4e2339ea",
+    "@specification": "bca7649f57ee9a62952012ea7eb5391fdbd77cbfd21374f611d73ce67334032d",
     "alias": "r => ensures\n    r == expected_alias(first, second),\n    r is None ==> first == KeyMode::Pin && second == KeyMode::Pin,",
     "decide": "r => ensures\n    r == expected_decide(mode, state, version),\n    state == KeyState::Consumed ==> r is Err,\n    (r is Ok) && mode == KeyMode::Produce ==> state == KeyState::Absent\n        && version == 0 && r == Ok(0),\n    (r is Ok) && mode != KeyMode::Produce ==> version != 0 && r == Ok(version),",
     "proof:history_consumes_at_most_once": "proof fn history_consumes_at_most_once(state: KeyState, ops: Seq<(KeyMode, u64)>)\n        ensures successful_consumes(state, ops) <= 1,\n        decreases ops.len(),"
@@ -395,7 +395,7 @@
     "slice_complete": "r => ensures r == spec_closed(closure)"
   },
   "crates/norn-kernel/src/action_commit/v2_replay_core.rs": {
-    "@specification": "cb09704bd49dd3330fbbdb6e087649e9263dcb5c36e83c3f7c2be3a819a039c4",
+    "@specification": "7062f39e924f6f782e485b6ded4de741edfedefff63c010fcd5c0277fb2f6cb3",
     "check_publication_sources": "result => ensures\n    publication_check(sources@, live@, result),",
     "claim_delta_bound": "result => ensures\n    result == delta_bound_spec(claimed, computed, delta),",
     "decide_v2_replay": "result => ensures\n    result == decide_replay_spec(*call, computed, delta, stored),",
@@ -455,6 +455,53 @@
     "order_engine_storage": "r => ensures\n    r == storage_order_spec(cell, engine),",
     "proof:release_window_upgrade_invalidates_older_storage": "proof fn release_window_upgrade_invalidates_older_storage(\n        before: EngineWindow,\n        after: EngineWindow,\n        cell: u32,\n    )\n        requires\n            storage_order_spec(cell, before) is Ok,\n            after.upgrades_from > cell || after.reads_through < cell,\n        ensures\n            storage_order_spec(cell, after) is Err,"
   },
+  "crates/norn-kernel/src/pipeline_compose_core.rs": {
+    "@specification": "46aa3cd0d3b76e242538c6d37ce3b25defaf8a3aa84f82f91be6dd66d846beeb",
+    "ComposedCommitReceipt::active_generation": "r => ensures r == self.active_generation_spec()",
+    "ComposedCommitReceipt::claim_fence_version": "r => ensures r == self.claim_fence_version_spec()",
+    "ComposedCommitReceipt::cleared_markings": "r => ensures r == self.cleared_markings_spec()",
+    "ComposedCommitReceipt::committed_version": "r => ensures r == self.committed_version_spec()",
+    "ComposedCommitReceipt::dispatch_attempt": "r => ensures r == self.dispatch_attempt_spec()",
+    "ComposedCommitReceipt::next_backoff_ms": "r => ensures r == self.next_backoff_ms_spec()",
+    "ComposedCommitReceipt::storage_admission": "r => ensures r == self.storage_admission_spec()",
+    "check_claims_stage": "r => ensures r == claims_stage_spec(*input)",
+    "check_read_and_ifc": "r => ensures r == ifc_stage_spec(*input)",
+    "check_replay_and_auth": "r => ensures r == replay_stage_spec(*input)",
+    "check_storage_and_envelope": "r => ensures r == storage_stage_spec(*input)",
+    "check_versions_and_sources": "r => ensures r == versions_stage_spec(*input)",
+    "decide_composed_commit": "r => ensures\n    r == decide_composed_commit_spec(*input),\n    (r is Ok) <==> all_stages_admit_spec(*input),\n    r matches Ok(receipt) ==> receipt_satisfies_contract(*input, receipt),",
+    "engine_window": "r => ensures r == spec_engine_window(window)",
+    "map_claim_refusal": "r => ensures r == spec_map_claim_refusal(refusal)",
+    "map_ifc_refusal": "r => ensures r == spec_map_ifc_refusal(refusal)",
+    "map_replay_refusal": "r => ensures r == spec_map_replay_refusal(refusal)",
+    "map_storage_admission": "r => ensures r == spec_map_admission(admission)",
+    "map_storage_refusal": "r => ensures r == spec_map_storage_refusal(refusal)",
+    "map_version_refusal": "r => ensures r == spec_map_version_refusal(refusal)",
+    "proof:claim_conflict_never_bypassed": "proof fn claim_conflict_never_bypassed<'a>(\n        input: ComposedCommitInput<'a>,\n        conflict: v2_claims_core::KeyRefusal,\n    )\n        requires\n            storage_stage_spec(input) is Ok,\n            replay_stage_spec(input) is None,\n            ifc_stage_spec(input) is Ok,\n            claims_stage_spec(input) == Err(conflict),\n        ensures\n            decide_composed_commit_spec(input) == Err(spec_map_claim_refusal(conflict)),",
+    "proof:clearance_mask_subset_monotone": "proof fn clearance_mask_subset_monotone(\n        bits: u64,\n        clearance_lo: u64,\n        clearance_hi: u64,\n    )\n        requires\n            mask_subset(clearance_lo, clearance_hi),\n            mask_subset(bits, clearance_lo),\n        ensures\n            mask_subset(bits, clearance_hi),\n            (bits & clearance_lo) == (bits & clearance_hi),",
+    "proof:end_to_end_safety": "proof fn end_to_end_safety<'a>(\n        input: ComposedCommitInput<'a>,\n        receipt: ComposedCommitReceipt,\n    )\n        requires\n            decide_composed_commit_spec(input) == Ok(receipt),\n        ensures\n            receipt_satisfies_contract(input, receipt),\n            limits_core::engine_window_valid(spec_engine_window(input.engine)),\n            limits_core::storage_order_spec(\n                input.cell_storage,\n                spec_engine_window(input.engine),\n            ) is Ok,\n            limits_core::envelope_bound_admits(input.max_output_bytes, input.serialized_bytes),\n            v2_replay_core::decide_replay_spec(\n                spec_call(input.submitted_call.identity),\n                spec_computed_digest(input.computed_digest),\n                spec_delta(input.claim_delta),\n                spec_stored_call(input.stored_replay, input.submitted_payload),\n            ) == v2_replay_core::V2ReplayDecision::<u64>::Fresh,\n            ifc_core::expected_link_edge_visible(\n                input.actor_clearance,\n                spec_edge_mask(input.edge_markings),\n                input.endpoints_visibility == EndpointsVisibility::Visible,\n            ),\n            claims_stage_spec(input) == Ok(receipt.claim_fence_version),\n            input.active_generation > 0u64,\n            input.request_generation == input.active_generation,\n            input.current_version == input.expected_version,\n            receipt.committed_version > input.current_version,\n            publication_sources_current_spec(\n                input.publication_sources@,\n                input.live_source_versions@,\n            ),\n            receipt.dispatch_attempt >= 1u32,\n            receipt.next_backoff_ms <= input.retry_cap_ms,",
+    "proof:exact_completeness": "proof fn exact_completeness<'a>(input: ComposedCommitInput<'a>)\n        ensures\n            (decide_composed_commit_spec(input) is Ok) <==> all_stages_admit_spec(input),",
+    "proof:failover_resets_dispatch_attempt_to_one": "proof fn failover_resets_dispatch_attempt_to_one<'a>(\n        input: ComposedCommitInput<'a>,\n        prev_gen: u64,\n        prev_count: u32,\n        receipt: ComposedCommitReceipt,\n    )\n        requires\n            decide_composed_commit_spec(input) == Ok(receipt),\n            input.previous_dispatch == Some((prev_gen, prev_count)),\n            prev_gen != input.active_generation,\n        ensures\n            receipt.dispatch_attempt == 1u32,",
+    "proof:ifc_violation_never_bypassed": "proof fn ifc_violation_never_bypassed<'a>(input: ComposedCommitInput<'a>)\n        requires\n            storage_stage_spec(input) is Ok,\n            replay_stage_spec(input) is None,\n            read_token_spec(input.read_context, input.read_fidelity, input.read_requirement),\n            !ifc_core::expected_link_edge_visible(\n                input.actor_clearance,\n                spec_edge_mask(input.edge_markings),\n                input.endpoints_visibility == EndpointsVisibility::Visible,\n            ),\n        ensures\n            decide_composed_commit_spec(input) == Err(ComposedCommitRefusal::IfcClearanceDenied),",
+    "proof:replay_duplicate_never_bypassed": "proof fn replay_duplicate_never_bypassed<'a>(\n        input: ComposedCommitInput<'a>,\n        committed_version: u64,\n    )\n        requires\n            storage_stage_spec(input) is Ok,\n            v2_replay_core::decide_replay_spec(\n                spec_call(input.submitted_call.identity),\n                spec_computed_digest(input.computed_digest),\n                spec_delta(input.claim_delta),\n                spec_stored_call(input.stored_replay, input.submitted_payload),\n            ) == v2_replay_core::V2ReplayDecision::Replayed(committed_version),\n        ensures\n            decide_composed_commit_spec(input)\n                == Err(ComposedCommitRefusal::ReplayDuplicate { committed_version }),",
+    "proof:stale_version_or_generation_never_bypassed": "proof fn stale_version_or_generation_never_bypassed<'a>(input: ComposedCommitInput<'a>)\n        requires\n            input.active_generation == 0u64\n                || input.request_generation != input.active_generation\n                || input.current_version != input.expected_version,\n        ensures\n            decide_composed_commit_spec(input) is Err,",
+    "proof:witness_open_stages_non_vacuous": "proof fn witness_open_stages_non_vacuous()\n        ensures\n            (1u64 & !3u64) == 0u64,\n            (1u64 & 1u64 & 3u64) == 1u64,\n            limits_core::storage_order_spec(\n                2u32,\n                limits_core::EngineWindow {\n                    storage: 2u32,\n                    reads_through: 3u32,\n                    upgrades_from: 1u32,\n                },\n            ) == Ok(limits_core::ReleaseAdmission::Current),\n            limits_core::envelope_bound_admits(4096u64, 512u64),\n            v2_replay_core::decide_replay_spec(\n                spec_call(spec_witness_call()),\n                v2_replay_core::ComputedDigest::Digest(\"sha256:abc\"),\n                v2_replay_core::ClaimDeltaShape { consume: 1usize, produce: 0usize, pin: 0usize },\n                v2_replay_core::StoredCall::<u64>::Empty,\n            ) == v2_replay_core::V2ReplayDecision::<u64>::Fresh,\n            read_token_spec(ReadContext::Matched, ReadFidelity::ExactComplete, ReadRequirement::Exact),\n            ifc_core::expected_link_edge_visible(3u64, ifc_core::EdgeMarkingsMask::Known(1u64), true),\n            ifc_core::expected_create_only_cleared(1u64, 1u64, 3u64) == 1u64,\n            v2_claims_core::expected_decide(\n                v2_claims_core::KeyMode::Consume,\n                v2_claims_core::KeyState::Live,\n                5u64,\n            ) == Ok(5u64),\n            commit_versions::observation::<u64, ()>(0u64, 5u64, Ok(5u64), Ok(None)),\n            expected_retry_attempt(2u64, Some((1u64, 4u32))) == 1u32,\n            expected_double_backoff(50u64, 500u64) == 100u64,",
+    "to_authorized_call": "r => ensures r == spec_authorized_call(*call)",
+    "to_call": "r => ensures r == spec_call(*call)",
+    "to_claim_digest": "r => ensures r == spec_claim_digest(digest)",
+    "to_claim_mode": "r => ensures r == spec_claim_mode(mode)",
+    "to_claim_state": "r => ensures r == spec_claim_state(state)",
+    "to_computed_digest": "r => ensures r == spec_computed_digest(digest)",
+    "to_context": "r => ensures r == spec_context(context)",
+    "to_delta": "r => ensures r == spec_delta(delta)",
+    "to_edge_mask": "r => ensures r == spec_edge_mask(mask)",
+    "to_fidelity": "r => ensures r == spec_fidelity(fidelity)",
+    "to_requirement": "r => ensures r == spec_requirement(requirement)",
+    "to_stored_call": "r => ensures r == spec_stored_call(*stored, submitted_payload)",
+    "to_trace": "r => ensures r == spec_trace(trace)",
+    "witness_call": "r => ensures r == spec_witness_call()",
+    "witness_composed_commit_admits": "r => ensures r == true"
+  },
   "crates/norn-kernel/src/quantity/resolution_core.rs": {
     "@specification": "fb65a845bf67009085ee87d3b0f89bf2e87ced7b8dbaebe8e6fd67647daf5386",
     "decide": "result => ensures result == expected_decision(status, action, now, deadline, posting_id_valid),",
@@ -476,7 +523,7 @@
     "subtract_remaining": "result => ensures\n        result == expected_subtract_remaining(remaining, selected),\n        result matches Some(rem) ==> rem as int + selected as int == remaining as int\n            && valid_leg_remaining(rem, remaining),"
   },
   "crates/norn-kernel/src/read_token_check.rs": {
-    "@specification": "c3f22c98e243fe8f18dce70071d5caeef88edf546c344fdfc18e7f92db5e1615",
+    "@specification": "2851e27a8cc68dba77559e557c1e20d41f4357bd9e83dc531109dcbaafacea12",
     "accepts": "r => ensures\n    r == (context == ContextMatch::Matched\n        && (requirement == ReadRequirementKind::Any\n            || fidelity == SnapshotFidelity::ExactComplete)),",
     "validate_read_token": "r => ensures\n    r == expected_read_token(context_matches, semantics, completeness, requirement),"
   },
