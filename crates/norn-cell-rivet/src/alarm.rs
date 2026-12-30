@@ -444,9 +444,7 @@ impl Alarm {
     #[doc = "`pub async fn failed_wakes<A: Actor>(&self, ctx: &Ctx<A>) -> Result<u32>`\n\n# Errors\n\n`Result<u32>`"]
     pub async fn failed_wakes<A: Actor>(&self, ctx: &Ctx<A>) -> Result<u32> {
         let _held = self.lock.lock().await;
-        Ok(self
-            .tables
-            .row(ctx.sql())
+        Ok(Self::row(&self.tables, ctx.sql())
             .await?
             .map_or(0, |row| u32::try_from(row.retries).unwrap_or(0)))
     }

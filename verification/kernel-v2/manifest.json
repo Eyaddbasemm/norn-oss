@@ -206,7 +206,7 @@
       "crates/norn-cell/src/due_retry.rs": "df645ad4351fe3bbf4e8124770e4cd5a377362d7a50c07c51726a524dd9f4eb7",
       "crates/norn-cell/src/timer_hold.rs": "6cf5b64da7fb3c8a10e3bbd604d9f7c37d7648fb6519beca6991d5a0a56b8d43",
       "crates/norn-api/src/timer_service.rs": "e5265393c3bc37bad97afea5d7a4cc2d9a3e27c1a5da4159de389ae571e452cd",
-      "crates/norn-cell-rivet/src/alarm.rs": "168aaad0be18d032c548a06125dffbec214cfafff2f956be0f8ad1afc39c3663",
+      "crates/norn-cell-rivet/src/alarm.rs": "bcd2d2153e05376a015c2fe89a8b77335a514b73893c4c280a6f1ded90d9227a",
       "crates/norn-api/src/actions/timers.rs": "24333b29090c01ae20209b10ef3922fb57fcf3d585f0e9678b672198a25fcf65",
       "crates/norn-cell/src/host/helpers.rs": "9a5b619d1696f12da6642ded690a6bc319fb49ca24dc2bed1ef0842c2364adf2",
       "formal/spock/hosted_timers.spock": "70251b7f5d4d33540642c916f17a2e866f99426ee2cee96b08307187e1e350a0"
