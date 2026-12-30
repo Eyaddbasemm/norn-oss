@@ -1552,19 +1552,6 @@ impl<E: SqlEngine> HostStore<E> {
         self.conn.shrink_memory();
     }
 
-    pub fn analytics_tables(&self) -> Result<Vec<crate::analytics::TableSchema>, CellError> {
-        self.model
-            .object_types()
-            .filter(|d| !d.name.as_str().starts_with("norn."))
-            .map(|d| {
-                crate::analytics::table_schema(
-                    d.name.as_str(),
-                    &self.model.query_contract(d.name.as_str())?.properties,
-                )
-            })
-            .collect()
-    }
-
     pub fn verified_head(&self) -> Result<LedgerHead, CellError> {
         self.check_writable()?;
         let checkpoint = self.verified.borrow().clone();

@@ -2,15 +2,12 @@
 
 mod action_sight;
 pub use action_sight::{ActionSight, GivenVersion, KeptSight, RecordSight};
-pub mod analytics;
 pub mod cell_identity;
 pub mod classification;
 mod codec;
-pub mod compose;
 mod compression;
 pub mod compute;
 mod count_groups;
-pub mod dataset_manifest;
 mod definition_scope;
 pub mod disclosure;
 pub use disclosure::CellStore;

@@ -467,13 +467,6 @@ ael.Component("rivet_engine") {
     statement = "Places one actor per cell and commits its SQLite writes to a majority of engine instances."
 }
 
-ael.Component("datafusion_engine") {
-    external = True
-    runtime = "in_process_rust_crate"
-    title = "Apache DataFusion"
-    statement = "Plans and executes read-only analytical queries inside the Norn process."
-}
-
 ael.Component("model_provider") {
     external = True
     title = "Model or OCR provider"
@@ -638,9 +631,9 @@ ael.Component("git_lake") {
 }
 
 ael.Component("olap") {
-    title = "Analytics engine"
-    statement = "Answers governed questions with DataFusion over snapshots of the cell and propagates information-flow labels."
-    uses = [ref.component("cell"), ref.component("checker"), ref.component("core"), ref.component("ir"), ref.component("datafusion_engine")]
+    title = "Governed view engine"
+    statement = "Executes governed Tier-2 views over Arrow snapshots of the cell and propagates information-flow labels."
+    uses = [ref.component("checker"), ref.component("core"), ref.component("ir")]
     forbids = [ael.Forbid(ref.component("api")) { reason = "Hosts call analytics, never the reverse." }]
     satisfies = [ref.requirement("one_company_model")]
     preserves = [ref.invariant("law_2_one_typed_model"), ref.invariant("law_4_fail_closed_ifc")]
@@ -1188,7 +1181,6 @@ impl.Bind(ref.component("test_support")) {
 
 impl.Bind(ref.component("engine_ci")) { owns = [impl.glob("scripts/**"), impl.glob("tools/lint/**"), impl.glob("benchmarks/**")] }
 impl.Bind(ref.component("rivet_engine")) { packages = ["rivetkit"] }
-impl.Bind(ref.component("datafusion_engine")) { packages = ["datafusion"] }
 
 impl.Bind(ref.component("authoring").operation("compile_source")) {
     code = [impl.symbol("compile_source", file = "crates/norn-authoring/src/compiler/v2/mod.rs")]

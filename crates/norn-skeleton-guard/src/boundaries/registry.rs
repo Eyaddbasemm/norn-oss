@@ -40,7 +40,7 @@ pub(super) const CRATES: &[Boundary] = &[
     b("norn-linkage", Zero, &["norn-canonical"], &[], &["serde", "unicode-normalization"]),
     b("norn-match", Zero, &["norn-ir"], &[], &[]),
     b("norn-mc", Zero, &["norn-ir", "norn-core"], &[], &["serde", "serde_json"]),
-    b("norn-olap-datafusion", One, &["norn-cell", "norn-checker", "norn-core", "norn-datalog", "norn-ir", "norn-kernel", "norn-projections"], &[], &[]),
+    b("norn-olap-datafusion", One, &["norn-checker", "norn-core", "norn-ir"], &[], &[]),
     b("norn-pack-lock", One, &[], &[], &[]),
     b("norn-projections", Zero, &["norn-ir"], &[], &[]),
     b("norn-skeleton-guard", Tooling, &[], &[], &[]),
