@@ -9,15 +9,16 @@ pub use directory::{
     canonical_principal_id,
 };
 pub use scim::{
-    SCIM_ERROR_SCHEMA, SCIM_GROUP_SCHEMA, SCIM_LIST_SCHEMA, SCIM_PATCH_SCHEMA, SCIM_USER_SCHEMA,
-    ScimEmail, ScimErrorResponse, ScimGroup, ScimGroupMember, ScimListResponse, ScimMeta, ScimName,
-    ScimPatchOp, ScimPatchOpKind, ScimPatchOperation, ScimUser,
+    MAX_SCIM_PAGE_COUNT, SCIM_ERROR_SCHEMA, SCIM_GROUP_SCHEMA, SCIM_LIST_SCHEMA, SCIM_PATCH_SCHEMA,
+    SCIM_USER_SCHEMA, ScimEmail, ScimErrorResponse, ScimFilter, ScimGroup, ScimGroupMember,
+    ScimListQuery, ScimListResponse, ScimMeta, ScimName, ScimPatchOp, ScimPatchOpKind,
+    ScimPatchOperation, ScimUser,
 };
 pub use scim_auth::{
     BreakGlassRecoveryPolicy, BreakGlassRecoveryWitness, MAX_SCIM_TOKEN_BYTES,
     MIN_SCIM_TOKEN_BYTES, SCIM_SYNC_SCOPE, ScimBearerGate, ScimSyncWitness,
 };
-pub use scim_service::{RevocableDirectoryAuthorizer, dispatch_scim};
+pub use scim_service::{RevocableDirectoryAuthorizer, dispatch_scim, dispatch_scim_unconfigured};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

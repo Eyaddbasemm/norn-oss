@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Arc, RwLock};
 
+use norn_kernel::authz::ActorKind;
+
+use crate::policy::{LocalActor, SessionBinding};
 use crate::principal::{
     MAX_DOMAIN_ROLES, MAX_LIFETIME_SECONDS, RESERVED_HOST_ROLES, TIMER_ROLE, is_reserved_principal,
 };
@@ -181,7 +185,7 @@ pub struct ServiceCapabilitySpec {
     pub max_token_ttl_secs: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ServiceCapabilityGrant {
     subject: String,
     issuer: Option<String>,
@@ -332,14 +336,14 @@ impl ServiceCapabilityGrant {
 
     #[must_use]
     pub fn permits_action(&self, action_id: &str) -> bool {
-        if self.status != ServiceGrantStatus::Active || is_forbidden_service_action(action_id) {
-            return false;
-        }
-        self.allowed_actions.is_empty() || self.allowed_actions.contains(action_id)
+        self.status == ServiceGrantStatus::Active
+            && !is_forbidden_service_action(action_id)
+            && !self.allowed_actions.is_empty()
+            && self.allowed_actions.contains(action_id)
     }
 
     #[must_use]
-    pub fn authorizes_token(
+    pub(crate) fn authorizes_token(
         &self,
         issuer: &str,
         scope: &CellScope,
@@ -386,7 +390,7 @@ impl ServiceCapabilityGrant {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ServiceCapabilityRegistry {
     grants: BTreeMap<(Option<String>, String), ServiceCapabilityGrant>,
     revoked_subjects: BTreeMap<String, u64>,
@@ -396,6 +400,11 @@ impl ServiceCapabilityRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn into_shared(self) -> Arc<RwLock<Self>> {
+        Arc::new(RwLock::new(self))
     }
 
     pub fn admit(&mut self, grant: ServiceCapabilityGrant) -> Result<(), ServiceGrantError> {
@@ -434,6 +443,79 @@ impl ServiceCapabilityRegistry {
             .get(&(Some(issuer.to_owned()), bare.to_owned()))
             .or_else(|| self.grants.get(&(None, bare.to_owned())))
     }
+
+    fn unique_grant_for_subject(&self, subject: &str) -> Option<&ServiceCapabilityGrant> {
+        let bare = subject.strip_prefix("service:").unwrap_or(subject);
+        let mut iter = self
+            .grants
+            .iter()
+            .filter(|((_, grant_subject), _)| grant_subject == bare)
+            .map(|(_, grant)| grant);
+        let first = iter.next()?;
+        if iter.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
+
+    #[must_use]
+    pub fn permits_live_session(&self, actor: &LocalActor) -> bool {
+        if actor.actor_kind != ActorKind::Service {
+            return true;
+        }
+        if self.is_subject_revoked(&actor.user_id) {
+            return false;
+        }
+        if let Some(binding) = actor.session_binding() {
+            let Some(issuer) = binding.issuer() else {
+                return false;
+            };
+            let Some(grant) = self.find_grant(issuer, &actor.user_id) else {
+                return false;
+            };
+            return grant.status == ServiceGrantStatus::Active
+                && grant.revocation_epoch == binding.revocation_epoch()
+                && binding.token_iat_secs() >= grant.min_token_iat_secs;
+        }
+        let bare = actor
+            .user_id
+            .strip_prefix("service:")
+            .unwrap_or(&actor.user_id);
+        let mut found = false;
+        for ((_, grant_subject), grant) in &self.grants {
+            if grant_subject == bare {
+                found = true;
+                if grant.status != ServiceGrantStatus::Active {
+                    return false;
+                }
+            }
+        }
+        found || actor.auth_method.as_deref() == Some("api_key")
+    }
+
+    #[must_use]
+    pub fn permits_live_action(&self, actor: &LocalActor, action_id: &str) -> bool {
+        if actor.actor_kind != ActorKind::Service {
+            return true;
+        }
+        if is_forbidden_service_action(action_id) || self.is_subject_revoked(&actor.user_id) {
+            return false;
+        }
+        if let Some(binding) = actor.session_binding() {
+            let Some(issuer) = binding.issuer() else {
+                return false;
+            };
+            let Some(grant) = self.find_grant(issuer, &actor.user_id) else {
+                return false;
+            };
+            return grant.status == ServiceGrantStatus::Active
+                && grant.revocation_epoch == binding.revocation_epoch()
+                && binding.token_iat_secs() >= grant.min_token_iat_secs
+                && grant.permits_action(action_id);
+        }
+        self.unique_grant_for_subject(&actor.user_id)
+            .is_some_and(|grant| grant.permits_action(action_id))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -447,40 +529,115 @@ pub struct ServiceTokenContext<'a> {
     pub exp: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub enum ServiceRolePolicy {
     #[default]
     DenyAll,
-    Allowlisted(ServiceCapabilityRegistry),
+    Allowlisted(Arc<RwLock<ServiceCapabilityRegistry>>),
+}
+
+impl fmt::Debug for ServiceRolePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DenyAll => f.write_str("ServiceRolePolicy::DenyAll"),
+            Self::Allowlisted(_) => f.write_str("ServiceRolePolicy::Allowlisted(..)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServiceTokenAuth {
+    Denied,
+    Unbound,
+    Bound(SessionBinding),
 }
 
 impl ServiceRolePolicy {
     #[must_use]
-    pub const fn allowlisted(registry: ServiceCapabilityRegistry) -> Self {
+    pub const fn allowlisted(registry: Arc<RwLock<ServiceCapabilityRegistry>>) -> Self {
         Self::Allowlisted(registry)
     }
 
     #[must_use]
     pub fn authorizes_service(&self, ctx: &ServiceTokenContext<'_>) -> bool {
+        !matches!(
+            self.authorize_service_binding(ctx),
+            ServiceTokenAuth::Denied
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn authorize_service_binding(
+        &self,
+        ctx: &ServiceTokenContext<'_>,
+    ) -> ServiceTokenAuth {
         match self {
-            Self::DenyAll => ctx.method == ServiceAuthMethod::ApiKey && ctx.domain_roles.is_empty(),
-            Self::Allowlisted(registry) => {
+            Self::DenyAll => {
+                if ctx.method == ServiceAuthMethod::ApiKey && ctx.domain_roles.is_empty() {
+                    ServiceTokenAuth::Unbound
+                } else {
+                    ServiceTokenAuth::Denied
+                }
+            }
+            Self::Allowlisted(shared) => {
+                let Ok(registry) = shared.read() else {
+                    return ServiceTokenAuth::Denied;
+                };
                 if registry.is_subject_revoked(ctx.subject) {
-                    return false;
+                    return ServiceTokenAuth::Denied;
                 }
                 if let Some(grant) = registry.find_grant(ctx.issuer, ctx.subject) {
-                    grant.authorizes_token(
+                    if grant.authorizes_token(
                         ctx.issuer,
                         ctx.scope,
                         ctx.method,
                         ctx.domain_roles,
                         ctx.iat,
                         ctx.exp,
-                    )
+                    ) {
+                        ServiceTokenAuth::Bound(SessionBinding::service(
+                            ctx.issuer.to_owned(),
+                            grant.revocation_epoch(),
+                            ctx.iat,
+                        ))
+                    } else {
+                        ServiceTokenAuth::Denied
+                    }
+                } else if ctx.method == ServiceAuthMethod::ApiKey && ctx.domain_roles.is_empty() {
+                    ServiceTokenAuth::Unbound
                 } else {
-                    ctx.method == ServiceAuthMethod::ApiKey && ctx.domain_roles.is_empty()
+                    ServiceTokenAuth::Denied
                 }
             }
+        }
+    }
+
+    #[must_use]
+    pub fn permits_live_session(&self, actor: &LocalActor) -> bool {
+        if actor.actor_kind != ActorKind::Service {
+            return true;
+        }
+        match self {
+            Self::DenyAll => true,
+            Self::Allowlisted(shared) => shared
+                .read()
+                .is_ok_and(|registry| registry.permits_live_session(actor)),
+        }
+    }
+
+    #[must_use]
+    pub fn permits_live_action(&self, actor: &LocalActor, action_id: &str) -> bool {
+        if actor.actor_kind != ActorKind::Service {
+            return true;
+        }
+        if is_forbidden_service_action(action_id) {
+            return false;
+        }
+        match self {
+            Self::DenyAll => false,
+            Self::Allowlisted(shared) => shared
+                .read()
+                .is_ok_and(|registry| registry.permits_live_action(actor, action_id)),
         }
     }
 }

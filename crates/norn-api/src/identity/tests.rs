@@ -21,9 +21,9 @@ use crate::authz::{AccessRequest, Authorizer as _, Operation};
 use crate::host::DevHost;
 use crate::identity::{
     AccountStatus, BreakGlassRecoveryPolicy, DirectoryRoleMapping, DirectoryUser,
-    IdentityDirectory, SCIM_GROUP_SCHEMA, SCIM_PATCH_SCHEMA, SCIM_SYNC_SCOPE, SCIM_USER_SCHEMA,
-    ScimBearerGate, ScimGroup, ScimPatchOp, ScimUser, SourceAccessQuery, canonical_principal_id,
-    dispatch_scim,
+    IdentityDirectory, MAX_SCIM_PAGE_COUNT, SCIM_GROUP_SCHEMA, SCIM_PATCH_SCHEMA, SCIM_SYNC_SCOPE,
+    SCIM_USER_SCHEMA, ScimBearerGate, ScimGroup, ScimListQuery, ScimListResponse, ScimPatchOp,
+    ScimUser, SourceAccessQuery, canonical_principal_id, dispatch_scim,
 };
 use crate::object_routes::get_queried_object;
 use crate::policy::{LocalActor, PolicyEngine, PolicyObjectAccess, with_actor};
@@ -37,7 +37,7 @@ use crate::principal::service::{
 };
 use crate::principal::{STUDIO_ROLES, TokenVerifier};
 use crate::refusal::codes;
-use crate::runtime::{HttpRequest, HttpResponse};
+use crate::runtime::{CellRuntime, HttpRequest, HttpResponse, LocalCellPacks};
 use crate::scope::{CellScope, ScopeQuery};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -329,6 +329,19 @@ fn scoped_service_role_policy_allows_granted_machine_roles_and_refuses_human_or_
             Err(ServiceGrantError::ForbiddenApprovalAction(_))
         ));
 
+        let empty_actions_grant = ServiceCapabilityGrant::admit(ServiceCapabilitySpec {
+            subject: "worker-empty".to_owned(),
+            issuer: Some(ISSUER_A.to_owned()),
+            org_id: cell_scope.org_id.clone(),
+            environment_id: Some(cell_scope.environment_id.clone()),
+            allowed_roles: BTreeSet::from([machine_role.to_owned()]),
+            allowed_actions: BTreeSet::new(),
+            allowed_auth_methods: BTreeSet::from([auth_method]),
+            max_token_ttl_secs: 300,
+        })?;
+        assert!(!empty_actions_grant.permits_action("connector.ingest_batch"));
+        assert!(!empty_actions_grant.permits_action("finance.payout.approve"));
+
         let grant = ServiceCapabilityGrant::admit(ServiceCapabilitySpec {
             subject: "worker-1".to_owned(),
             issuer: Some(ISSUER_A.to_owned()),
@@ -345,14 +358,17 @@ fn scoped_service_role_policy_allows_granted_machine_roles_and_refuses_human_or_
 
         let mut registry = ServiceCapabilityRegistry::new();
         registry.admit(grant)?;
+        registry.admit(empty_actions_grant)?;
+        let shared_registry = registry.into_shared();
+        let service_policy = ServiceRolePolicy::allowlisted(Arc::clone(&shared_registry));
         let jwks = ed_jwks(7, "svc-k1");
         let default_verifier = TokenVerifier::from_jwks(ISSUER_A, AUDIENCE, &jwks, &STUDIO_ROLES)
             .map_err(|err| format!("{err:?}"))?;
         let scoped_verifier = TokenVerifier::from_jwks(ISSUER_A, AUDIENCE, &jwks, &STUDIO_ROLES)
             .map_err(|err| format!("{err:?}"))?
-            .with_service_policy(ServiceRolePolicy::allowlisted(registry.clone()));
+            .with_service_policy(service_policy.clone());
 
-        let jwt = |role: &str, domain_roles: Value, extra: Option<(&str, Value)>| {
+        let jwt = |sub: &str, role: &str, domain_roles: Value, extra: Option<(&str, Value)>| {
             let mut norn = json!({
                 "kind": "service",
                 "org": cell_scope.org_id,
@@ -369,7 +385,7 @@ fn scoped_service_role_policy_allows_granted_machine_roles_and_refuses_human_or_
             let claims = json!({
                 "iss": ISSUER_A,
                 "aud": AUDIENCE,
-                "sub": "worker-1",
+                "sub": sub,
                 "iat": NOW_SECS.saturating_sub(10),
                 "exp": NOW_SECS.saturating_add(200),
                 "norn": norn
@@ -377,7 +393,7 @@ fn scoped_service_role_policy_allows_granted_machine_roles_and_refuses_human_or_
             sign_ed(7, &json!({ "alg": "EdDSA", "kid": "svc-k1" }), &claims)
         };
 
-        let granted_tok = jwt(base_role, json!([machine_role]), None);
+        let granted_tok = jwt("worker-1", base_role, json!([machine_role]), None);
         assert_eq!(
             default_verifier
                 .principal(&granted_tok, &cell_scope, NOW_SECS)
@@ -387,15 +403,16 @@ fn scoped_service_role_policy_allows_granted_machine_roles_and_refuses_human_or_
         );
 
         let expected_ok = matches!(base_role, "member" | "viewer");
-        let verified = scoped_verifier.principal(&granted_tok, &cell_scope, NOW_SECS);
+        let verified = scoped_verifier.verify_actor(&granted_tok, &cell_scope, NOW_SECS);
         assert_eq!(verified.is_ok(), expected_ok);
-        if let Ok(principal) = verified {
-            assert_eq!(principal.actor_kind, ActorKind::Service);
-            assert_eq!(principal.subject_id, "service:worker-1");
-            assert_eq!(principal.roles, vec![base_role, machine_role]);
-            let actor = LocalActor::from_principal(&principal);
+        let mut held_actor = None;
+        if let Ok(actor) = verified {
+            assert_eq!(actor.actor_kind, ActorKind::Service);
+            assert_eq!(actor.user_id, "service:worker-1");
+            assert_eq!(actor.roles, vec![base_role, machine_role]);
             assert!(actor.is_valid());
-            let engine = PolicyEngine::new();
+            assert!(actor.session_binding().is_some());
+            let engine = PolicyEngine::new().with_service_policy(service_policy.clone());
             let call_allowed = with_actor(Some(&actor), || {
                 engine
                     .authorize(&AccessRequest {
@@ -406,20 +423,47 @@ fn scoped_service_role_policy_allows_granted_machine_roles_and_refuses_human_or_
                     .is_ok()
             });
             assert_eq!(call_allowed, base_role == "member");
-            let decide_denied = with_actor(Some(&actor), || {
-                engine.authorize(&AccessRequest {
+            let run_allowed = with_actor(Some(&actor), || {
+                engine
+                    .authorize(&AccessRequest {
+                        scope: &cell_scope,
+                        actor: Some(&actor.user_id),
+                        operation: Operation::StartRun("connector.ingest_batch".to_owned()),
+                    })
+                    .is_ok()
+            });
+            assert_eq!(run_allowed, base_role == "member");
+            for denied_op in [
+                Operation::CallAction("finance.payout.approve".to_owned()),
+                Operation::StartRun("finance.payout.approve".to_owned()),
+                Operation::CallAction("connector.other_action".to_owned()),
+                Operation::StartRun("connector.other_action".to_owned()),
+                Operation::Decide {
+                    roles: vec![base_role.to_owned(), machine_role.to_owned()],
+                    law: None,
+                },
+            ] {
+                let denied_res = with_actor(Some(&actor), || {
+                    engine.authorize(&AccessRequest {
+                        scope: &cell_scope,
+                        actor: Some(&actor.user_id),
+                        operation: denied_op,
+                    })
+                });
+                assert_eq!(
+                    denied_res.err().map(|r| (r.status, r.code)),
+                    Some((403, codes::AUTHZ_DENIED.to_owned()))
+                );
+            }
+            let plain_engine = PolicyEngine::new();
+            let approval_always_denied = with_actor(Some(&actor), || {
+                plain_engine.authorize(&AccessRequest {
                     scope: &cell_scope,
                     actor: Some(&actor.user_id),
-                    operation: Operation::Decide {
-                        roles: vec![base_role.to_owned(), machine_role.to_owned()],
-                        law: None,
-                    },
+                    operation: Operation::CallAction("finance.payout.approve".to_owned()),
                 })
             });
-            assert_eq!(
-                decide_denied.err().map(|r| (r.status, r.code)),
-                Some((403, codes::AUTHZ_DENIED.to_owned()))
-            );
+            assert_eq!(approval_always_denied.err().map(|r| r.status), Some(403));
             let dir = Arc::new(RwLock::new(IdentityDirectory::new(
                 DirectoryRoleMapping::new(),
             )));
@@ -439,17 +483,34 @@ fn scoped_service_role_policy_allows_granted_machine_roles_and_refuses_human_or_
                 )
             });
             assert_eq!(ticket_read.is_ok(), machine_role == "connector.ingest");
+            held_actor = Some(actor);
         }
 
+        let empty_action_tok = jwt("worker-empty", "member", json!([machine_role]), None);
+        let empty_actor = scoped_verifier
+            .verify_actor(&empty_action_tok, &cell_scope, NOW_SECS)
+            .map_err(|err| format!("{err:?}"))?;
+        let strict_engine = PolicyEngine::new().with_service_policy(service_policy);
+        let empty_action_denied = with_actor(Some(&empty_actor), || {
+            strict_engine.authorize(&AccessRequest {
+                scope: &cell_scope,
+                actor: Some(&empty_actor.user_id),
+                operation: Operation::CallAction("connector.ingest_batch".to_owned()),
+            })
+        });
+        assert_eq!(empty_action_denied.err().map(|r| r.status), Some(403));
+
         for bad_tok in [
-            jwt("member", json!(["ungranted.role"]), None),
-            jwt("member", json!([forbidden_role]), None),
+            jwt("worker-1", "member", json!(["ungranted.role"]), None),
+            jwt("worker-1", "member", json!([forbidden_role]), None),
             jwt(
+                "worker-1",
                 "member",
                 json!([machine_role]),
                 Some(("accountablePerson", json!("human-1"))),
             ),
             jwt(
+                "worker-1",
                 "member",
                 json!([machine_role]),
                 Some(("attributes", json!({"dept": "ops"}))),
@@ -464,19 +525,28 @@ fn scoped_service_role_policy_allows_granted_machine_roles_and_refuses_human_or_
             );
         }
 
-        let mut revoked_registry = registry;
-        revoked_registry.revoke_subject("worker-1", NOW_SECS);
-        let revoked_verifier = TokenVerifier::from_jwks(ISSUER_A, AUDIENCE, &jwks, &STUDIO_ROLES)
-            .map_err(|err| format!("{err:?}"))?
-            .with_service_policy(ServiceRolePolicy::allowlisted(revoked_registry));
-        let valid_before_revoke = jwt("member", json!([machine_role]), None);
+        {
+            let mut guard = shared_registry.write().map_err(|_err| "lock poisoned")?;
+            guard.revoke_subject("worker-1", NOW_SECS);
+        }
+        let valid_before_revoke = jwt("worker-1", "member", json!([machine_role]), None);
         assert_eq!(
-            revoked_verifier
+            scoped_verifier
                 .principal(&valid_before_revoke, &cell_scope, NOW_SECS)
                 .err()
                 .map(|r| (r.status, r.code)),
             Some((403, codes::AUTHZ_DENIED.to_owned()))
         );
+        if let Some(actor) = held_actor {
+            let revoked_live = with_actor(Some(&actor), || {
+                strict_engine.authorize(&AccessRequest {
+                    scope: &cell_scope,
+                    actor: Some(&actor.user_id),
+                    operation: Operation::CallAction("connector.ingest_batch".to_owned()),
+                })
+            });
+            assert_eq!(revoked_live.err().map(|r| r.status), Some(403));
+        }
         Ok(())
     })();
     assert!(outcome.is_ok(), "{outcome:?}");
@@ -563,10 +633,32 @@ fn assert_malformed_jwks_rejected() -> TestResult {
                 require_env: false,
                 service_policy: ServiceRolePolicy::DenyAll,
             });
-            assert_eq!(admitted, Err(expected_err));
+            assert_eq!(admitted.err(), Some(expected_err));
             Ok(())
         },
-    )
+    )?;
+    for svc_amr in [
+        "api_key",
+        "workload_oidc",
+        "client_credentials",
+        "legacy_static_key",
+    ] {
+        let bad_spec = IdentityProviderSpec::admit(IdentityProviderConfig {
+            provider_id: "idp-bad-amr".to_owned(),
+            issuer: ISSUER_A.to_owned(),
+            audience: AUDIENCE.to_owned(),
+            jwks_source: JwksSource::StaticJwks {
+                jwks_json: ed_jwks(11, "k1"),
+            },
+            role_authority: RoleAuthority::CellDirectoryMapped,
+            max_token_ttl_secs: 300,
+            allowed_amr: BTreeSet::from([svc_amr.to_owned()]),
+            require_env: false,
+            service_policy: ServiceRolePolicy::DenyAll,
+        });
+        assert_eq!(bad_spec.err(), Some(ProviderError::InvalidAmr));
+    }
+    Ok(())
 }
 
 fn build_multi_issuer_registry() -> Result<IdentityProviderRegistry, Box<dyn std::error::Error>> {
@@ -785,12 +877,90 @@ fn negative_oidc_tokens() -> Vec<(&'static str, String)> {
     ]
 }
 
+fn directory_mapped_service_reject_tokens() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "service_norn_kind_under_directory_mapped",
+            signed_provider_a_token(
+                "shared-kid",
+                &[(
+                    "norn",
+                    json!({ "kind": "service", "org": "org_acme", "env": "prod" }),
+                )],
+                false,
+            ),
+        ),
+        (
+            "service_top_level_kind_under_directory_mapped",
+            signed_provider_a_token("shared-kid", &[("kind", json!("service"))], false),
+        ),
+        (
+            "service_responsible_person_under_directory_mapped",
+            signed_provider_a_token(
+                "shared-kid",
+                &[(
+                    "norn",
+                    json!({ "responsiblePerson": "human-1", "org": "org_acme", "env": "prod" }),
+                )],
+                false,
+            ),
+        ),
+        (
+            "service_amr_mixed_under_directory_mapped",
+            signed_provider_a_token(
+                "shared-kid",
+                &[("amr", json!(["mfa", "workload_oidc"]))],
+                false,
+            ),
+        ),
+    ]
+}
+
+#[cfg(feature = "http-server")]
+fn assert_pinned_https_resolver_prevents_rebinding() -> TestResult {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use ureq::unversioned::resolver::Resolver as _;
+
+    use crate::principal::registry::PinnedHttpsResolver;
+
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+    let private_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)), 443);
+    let public_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+    assert_eq!(
+        PinnedHttpsResolver::new("idp-a.example.com", 443, vec![loopback]).err(),
+        Some(ProviderError::UnsafeEndpointUrl)
+    );
+    assert_eq!(
+        PinnedHttpsResolver::new("idp-a.example.com", 443, vec![public_ip, private_ip]).err(),
+        Some(ProviderError::UnsafeEndpointUrl)
+    );
+    let resolver = PinnedHttpsResolver::new("idp-a.example.com", 443, vec![public_ip])?;
+    let cfg = ureq::config::Config::default();
+    let timeout = ureq::unversioned::transport::NextTimeout::default();
+    let ok_uri: http::Uri = "https://IDP-A.EXAMPLE.COM/.well-known/jwks.json".parse()?;
+    let matched_addrs = resolver
+        .resolve(&ok_uri, &cfg, timeout)
+        .map_err(|err| format!("{err:?}"))?;
+    assert_eq!(&*matched_addrs, &[public_ip]);
+    for bad in [
+        "http://idp-a.example.com/.well-known/jwks.json",
+        "https://idp-b.example.com/.well-known/jwks.json",
+        "https://idp-a.example.com:8443/.well-known/jwks.json",
+    ] {
+        let uri: http::Uri = bad.parse()?;
+        assert!(resolver.resolve(&uri, &cfg, timeout).is_err(), "{bad}");
+    }
+    Ok(())
+}
+
 #[test]
 fn multi_issuer_oidc_registry_enforces_ssrf_crypto_cross_issuer_and_directory_role_authority()
 -> TestResult {
     let cell_scope = scope();
     assert_ssrf_and_discovery_checks()?;
     assert_malformed_jwks_rejected()?;
+    #[cfg(feature = "http-server")]
+    assert_pinned_https_resolver_prevents_rebinding()?;
     let registry = build_multi_issuer_registry()?;
     let directory = build_multi_issuer_directory()?;
 
@@ -839,7 +1009,9 @@ fn multi_issuer_oidc_registry_enforces_ssrf_crypto_cross_issuer_and_directory_ro
     assert_eq!(verified_b.principal().subject_id, "user:idp-b:u-1");
     assert_eq!(verified_b.principal().roles, vec!["viewer"]);
 
-    norn_testkit::finite::check_oracle(negative_oidc_tokens(), |(label, tok)| -> TestResult {
+    let mut all_negative = negative_oidc_tokens();
+    all_negative.extend(directory_mapped_service_reject_tokens());
+    norn_testkit::finite::check_oracle(all_negative, |(label, tok)| -> TestResult {
         let result = registry.verify_token(&tok, &cell_scope, NOW_SECS, Some(&directory));
         assert_eq!(
             result.err().map(|r| (r.status, r.code)),
@@ -901,6 +1073,25 @@ fn assert_scim_rejects_unknown_fields() {
     );
 }
 
+fn assert_revoked_witness_rejected(stale_witness: &crate::identity::ScimSyncWitness) -> TestResult {
+    assert!(!stale_witness.is_still_valid());
+    let mut dir = IdentityDirectory::new(DirectoryRoleMapping::new());
+    assert_eq!(
+        dir.list_users(stale_witness, &ScimListQuery::default())
+            .err()
+            .map(|r| r.status),
+        Some(401)
+    );
+    let u: ScimUser = serde_json::from_str(&scim_user_json("u-stale", "stale@example.com", true))?;
+    assert_eq!(
+        dir.create_user(stale_witness, &u, NOW_SECS, NOW_MS)
+            .err()
+            .map(|r| r.status),
+        Some(401)
+    );
+    Ok(())
+}
+
 #[test]
 fn scim_bearer_gate_supports_two_key_overlap_rotation_and_enforces_scope_isolation() -> TestResult {
     assert_scim_rejects_unknown_fields();
@@ -929,6 +1120,19 @@ fn scim_bearer_gate_supports_two_key_overlap_rotation_and_enforces_scope_isolati
         let w1 = auth(&gate, SCIM_TOKEN_1, "idp-a", NOW_SECS).map_err(|err| format!("{err:?}"))?;
         assert_eq!(w1.scope(), SCIM_SYNC_SCOPE);
         assert_eq!(w1.key_id(), "key-1");
+        assert!(w1.is_still_valid());
+        for scheme in ["bearer", "BEARER", "BeArEr"] {
+            let case_w = gate
+                .authorize(Some(&format!("{scheme} {SCIM_TOKEN_1}")), "idp-a", NOW_SECS)
+                .map_err(|err| format!("{err:?}"))?;
+            assert_eq!(case_w.key_id(), "key-1");
+        }
+        assert_eq!(
+            gate.authorize(Some(&format!("Basic {SCIM_TOKEN_1}")), "idp-a", NOW_SECS)
+                .err()
+                .map(|r| r.status),
+            Some(401)
+        );
         assert_scim_actor_cannot_escape_scope(&w1.as_local_actor());
         assert_eq!(
             auth(&gate, SCIM_TOKEN_1, "idp-b", NOW_SECS)
@@ -971,12 +1175,17 @@ fn scim_bearer_gate_supports_two_key_overlap_rotation_and_enforces_scope_isolati
             assert!(auth(&gate, SCIM_TOKEN_3, "idp-a", NOW_SECS).is_ok());
         }
         if step & 4 != 0 {
+            let pre_revoke_witness = auth(&gate, SCIM_TOKEN_1, "idp-a", NOW_SECS)
+                .or_else(|_| auth(&gate, SCIM_TOKEN_3, "idp-a", NOW_SECS));
             gate.retire_secondary();
             assert_eq!(gate.active_key_ids().len(), 1);
             gate.revoke_all();
             assert!(auth(&gate, SCIM_TOKEN_1, "idp-a", NOW_SECS).is_err());
             assert!(auth(&gate, SCIM_TOKEN_2, "idp-a", NOW_SECS).is_err());
             assert!(auth(&gate, SCIM_TOKEN_3, "idp-a", NOW_SECS).is_err());
+            if let Ok(stale_witness) = pre_revoke_witness {
+                assert_revoked_witness_rejected(&stale_witness)?;
+            }
         }
         Ok(())
     })
@@ -1296,6 +1505,9 @@ fn exercise_group_removal_and_readd(
         );
         assert_eq!(resp.status, 200);
     }
+    assert_live_ticket_and_action(&fx.host, &fx.actor, false);
+    let synthetic_unverified = LocalActor::new(fx.actor.user_id.clone(), fx.actor.roles.clone());
+    assert_live_ticket_and_action(&fx.host, &synthetic_unverified, false);
     Ok((readd_secs, readd_ms))
 }
 
@@ -1451,11 +1663,16 @@ fn exercise_reactivation(
             "env": "prod"
         }),
     );
-    assert!(
-        fx.oidc
-            .verify_token(&fresh_jwt, &cell_scope, reactivate_secs, Some(&guard))
-            .is_ok()
-    );
+    let fresh_identity = fx
+        .oidc
+        .verify_token(&fresh_jwt, &cell_scope, reactivate_secs, Some(&guard))
+        .map_err(|err| format!("{err:?}"))?;
+    let fresh_actor = guard
+        .authorize_session(&fresh_identity)
+        .map_err(|err| format!("{err:?}"))?;
+    drop(guard);
+    assert_live_ticket_and_action(&fx.host, &fx.actor, false);
+    assert_live_ticket_and_action(&fx.host, &fresh_actor, true);
     Ok(())
 }
 
@@ -1607,6 +1824,19 @@ fn last_owner_mutation_request(
             })
             .to_string(),
         ),
+        "pathless_group_patch_clear" => http_req(
+            "PATCH",
+            &format!("/scim/v2/Groups/{group_id}"),
+            Some(SCIM_TOKEN_1),
+            &json!({
+                "schemas": [SCIM_PATCH_SCHEMA],
+                "Operations": [{
+                    "op": "replace",
+                    "value": { "displayName": "Owners Updated", "members": [] }
+                }]
+            })
+            .to_string(),
+        ),
         _ => http_req(
             "DELETE",
             &format!("/scim/v2/Groups/{group_id}"),
@@ -1638,6 +1868,7 @@ fn break_glass_invariant_refuses_removing_last_active_owner_without_witness() ->
         "put_deactivate",
         "delete_user",
         "patch_remove_member",
+        "pathless_group_patch_clear",
         "delete_group",
     ];
     norn_testkit::finite::check_oracle(operations, |operation| -> TestResult {
@@ -1690,4 +1921,382 @@ fn break_glass_invariant_refuses_removing_last_active_owner_without_witness() ->
         assert_eq!(dir.break_glass_audit().len(), 1);
         Ok(())
     })
+}
+
+fn http_req_with_query(
+    method: &str,
+    path: &str,
+    query: &str,
+    bearer: Option<&str>,
+    body: &str,
+) -> HttpRequest {
+    let mut req = http_req(method, path, bearer, body);
+    query.clone_into(&mut req.query);
+    req
+}
+
+fn open_ticket_runtime() -> Result<CellRuntime<NativeEngine>, Box<dyn std::error::Error>> {
+    let cell_scope = scope();
+    let (_, raw_texts) = ticket_artifact_sources(&cell_scope);
+    let app_artifacts: Vec<Box<serde_json::value::RawValue>> = raw_texts
+        .iter()
+        .map(|text| serde_json::value::RawValue::from_string(text.clone()))
+        .collect::<Result<_, _>>()?;
+    let runtime = CellRuntime::open_engine(
+        NativeEngine::open_in_memory()?,
+        cell_scope,
+        NOW_MS,
+        &LocalCellPacks {
+            base_artifacts: &[],
+            app_artifacts: &app_artifacts,
+        },
+        None,
+    )
+    .map_err(|err| format!("{err:?}"))?;
+    let mut values = BTreeMap::new();
+    values.insert(
+        "title".to_owned(),
+        RuntimeValue::String("ticket-1".to_owned()),
+    );
+    {
+        let mut cell = runtime.host().cell().map_err(|err| format!("{err:?}"))?;
+        let _receipt = norn_kernel::CellHost::commit(
+            &mut *cell,
+            norn_kernel::CellCommit {
+                writes: vec![norn_kernel::FactWrite {
+                    key: norn_kernel::FactKey::new("ops.Ticket", "t-1"),
+                    expected: norn_kernel::FactVersion::ABSENT,
+                    mutation: norn_kernel::FactMutation::Put { values },
+                }],
+                ..norn_kernel::CellCommit::empty()
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+    }
+    Ok(runtime)
+}
+
+fn assert_scim_user_uniqueness(
+    runtime: &CellRuntime<NativeEngine>,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let alice_resp = runtime.dispatch(
+        &http_req(
+            "POST",
+            "/scim/v2/Users",
+            Some(SCIM_TOKEN_1),
+            &scim_user_json("u-alice", "Alice@Example.com", true),
+        ),
+        None,
+    );
+    assert_eq!(alice_resp.status, 201, "{}", alice_resp.body);
+    let alice: ScimUser = serde_json::from_str(&alice_resp.body)?;
+    let alice_id = alice.id.ok_or("missing alice id")?;
+
+    let dup_create = runtime.dispatch(
+        &http_req(
+            "POST",
+            "/scim/v2/Users",
+            Some(SCIM_TOKEN_1),
+            &scim_user_json("u-alice-2", "alice@example.com", true),
+        ),
+        None,
+    );
+    assert_eq!(dup_create.status, 409, "{}", dup_create.body);
+    let dup_err: Value = serde_json::from_str(&dup_create.body)?;
+    assert_eq!(dup_err.get("scimType"), Some(&json!("uniqueness")));
+
+    let bob_resp = runtime.dispatch(
+        &http_req(
+            "POST",
+            "/scim/v2/Users",
+            Some(SCIM_TOKEN_1),
+            &scim_user_json("u-bob", "bob@example.com", false),
+        ),
+        None,
+    );
+    assert_eq!(bob_resp.status, 201);
+    let bob: ScimUser = serde_json::from_str(&bob_resp.body)?;
+    let bob_id = bob.id.ok_or("missing bob id")?;
+
+    let dup_patch = runtime.dispatch(
+        &http_req(
+            "PATCH",
+            &format!("/scim/v2/Users/{bob_id}"),
+            Some(SCIM_TOKEN_1),
+            &json!({
+                "schemas": [SCIM_PATCH_SCHEMA],
+                "Operations": [{ "op": "replace", "path": "userName", "value": "ALICE@EXAMPLE.COM" }]
+            })
+            .to_string(),
+        ),
+        None,
+    );
+    assert_eq!(dup_patch.status, 409, "{}", dup_patch.body);
+    Ok((alice_id, bob_id))
+}
+
+fn assert_scim_user_filter_and_pagination(runtime: &CellRuntime<NativeEngine>) -> TestResult {
+    let filtered_resp = runtime.dispatch(
+        &http_req_with_query(
+            "GET",
+            "/scim/v2/Users",
+            "filter=userName%20eq%20%22alice%40example.com%22&startIndex=1&count=500",
+            Some(SCIM_TOKEN_1),
+            "",
+        ),
+        None,
+    );
+    assert_eq!(filtered_resp.status, 200, "{}", filtered_resp.body);
+    let filtered: ScimListResponse<ScimUser> = serde_json::from_str(&filtered_resp.body)?;
+    assert_eq!(filtered.total_results, 1);
+    assert_eq!(filtered.items_per_page, 1);
+    assert_eq!(filtered.start_index, 1);
+    assert_eq!(
+        filtered.resources.first().map(|u| u.external_id.as_str()),
+        Some("u-alice")
+    );
+
+    let active_false_resp = runtime.dispatch(
+        &http_req_with_query(
+            "GET",
+            "/scim/v2/Users",
+            "filter=active%20eq%20false",
+            Some(SCIM_TOKEN_1),
+            "",
+        ),
+        None,
+    );
+    let inactive_list: ScimListResponse<ScimUser> = serde_json::from_str(&active_false_resp.body)?;
+    assert_eq!(inactive_list.total_results, 1);
+    assert_eq!(
+        inactive_list
+            .resources
+            .first()
+            .map(|u| u.external_id.as_str()),
+        Some("u-bob")
+    );
+
+    let paged_resp = runtime.dispatch(
+        &http_req_with_query(
+            "GET",
+            "/scim/v2/Users",
+            "startIndex=2&count=1",
+            Some(SCIM_TOKEN_1),
+            "",
+        ),
+        None,
+    );
+    let paged: ScimListResponse<ScimUser> = serde_json::from_str(&paged_resp.body)?;
+    assert_eq!(paged.total_results, 2);
+    assert_eq!(paged.start_index, 2);
+    assert_eq!(paged.items_per_page, 1);
+
+    let bad_filter = runtime.dispatch(
+        &http_req_with_query(
+            "GET",
+            "/scim/v2/Users",
+            "filter=password%20eq%20%22x%22",
+            Some(SCIM_TOKEN_1),
+            "",
+        ),
+        None,
+    );
+    assert_eq!(bad_filter.status, 400);
+    let bad_err: Value = serde_json::from_str(&bad_filter.body)?;
+    assert_eq!(bad_err.get("scimType"), Some(&json!("invalidFilter")));
+    let clamped = ScimListQuery::parse_query_string("count=9999&startIndex=-5", false)
+        .map_err(|err| format!("{err:?}"))?;
+    assert_eq!(clamped.count, MAX_SCIM_PAGE_COUNT);
+    assert_eq!(clamped.start_index, 1);
+    Ok(())
+}
+
+fn assert_pathless_group_patch_and_group_filter(
+    runtime: &CellRuntime<NativeEngine>,
+    alice_id: &str,
+    bob_id: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let group_resp = runtime.dispatch(
+        &http_req(
+            "POST",
+            "/scim/v2/Groups",
+            Some(SCIM_TOKEN_1),
+            &scim_group_json("grp-ops", "Ops", &[alice_id]),
+        ),
+        None,
+    );
+    assert_eq!(group_resp.status, 201, "{}", group_resp.body);
+    let group: ScimGroup = serde_json::from_str(&group_resp.body)?;
+    let group_id = group.id.ok_or("missing group id")?;
+
+    let pathless_add = runtime.dispatch(
+        &http_req(
+            "PATCH",
+            &format!("/scim/v2/Groups/{group_id}"),
+            Some(SCIM_TOKEN_1),
+            &json!({
+                "schemas": [SCIM_PATCH_SCHEMA],
+                "Operations": [{
+                    "op": "add",
+                    "value": { "displayName": "Ops Core", "members": [{ "value": bob_id }] }
+                }]
+            })
+            .to_string(),
+        ),
+        None,
+    );
+    assert_eq!(pathless_add.status, 200, "{}", pathless_add.body);
+    let updated: ScimGroup = serde_json::from_str(&pathless_add.body)?;
+    assert_eq!(updated.display_name, "Ops Core");
+    assert_eq!(updated.members.len(), 2);
+
+    let group_list_resp = runtime.dispatch(
+        &http_req_with_query(
+            "GET",
+            "/scim/v2/Groups",
+            "filter=displayName%20eq%20%22ops%20core%22&startIndex=1&count=10",
+            Some(SCIM_TOKEN_1),
+            "",
+        ),
+        None,
+    );
+    assert_eq!(group_list_resp.status, 200, "{}", group_list_resp.body);
+    let group_list: ScimListResponse<ScimGroup> = serde_json::from_str(&group_list_resp.body)?;
+    assert_eq!(group_list.total_results, 1);
+    assert_eq!(
+        group_list.resources.first().map(|g| g.external_id.as_str()),
+        Some("grp-ops")
+    );
+    Ok(group_id)
+}
+
+#[cfg(feature = "http-server")]
+fn assert_live_runtime_oidc_and_scim_revocation(
+    runtime: &CellRuntime<NativeEngine>,
+    directory: Arc<RwLock<IdentityDirectory>>,
+    alice_id: &str,
+) -> TestResult {
+    let mut oidc = IdentityProviderRegistry::new();
+    oidc.register(IdentityProviderSpec::admit(IdentityProviderConfig {
+        provider_id: "idp-a".to_owned(),
+        issuer: ISSUER_A.to_owned(),
+        audience: AUDIENCE.to_owned(),
+        jwks_source: JwksSource::StaticJwks {
+            jwks_json: ed_jwks(41, "k-rt"),
+        },
+        role_authority: RoleAuthority::CellDirectoryMapped,
+        max_token_ttl_secs: 300,
+        allowed_amr: BTreeSet::from(["mfa".to_owned()]),
+        require_env: true,
+        service_policy: ServiceRolePolicy::DenyAll,
+    })?)?;
+    let resolver =
+        crate::http_server::PrincipalResolver::sovereign(Arc::new(RwLock::new(oidc)), directory);
+    let jwt = sign_ed(
+        41,
+        &json!({ "alg": "EdDSA", "kid": "k-rt" }),
+        &json!({
+            "iss": ISSUER_A,
+            "aud": AUDIENCE,
+            "sub": "u-alice",
+            "iat": NOW_SECS.saturating_sub(5),
+            "exp": NOW_SECS.saturating_add(200),
+            "amr": ["mfa"],
+            "org": "org_acme",
+            "env": "prod"
+        }),
+    );
+    let mut auth_req = http_req_with_query(
+        "GET",
+        "/v1/objects/ops.Ticket/t-1",
+        "orgId=org_acme&environmentId=prod",
+        None,
+        "",
+    );
+    auth_req
+        .headers
+        .insert("authorization".to_owned(), vec![format!("BEARER {jwt}")]);
+    let caller = resolver
+        .resolve_caller(&auth_req, runtime.scope(), NOW_SECS)
+        .map_err(|err| format!("{err:?}"))?;
+    let actor = caller.actor.ok_or("expected resolved actor")?;
+    let before = runtime.dispatch(&auth_req, Some(&actor));
+    assert_eq!(before.status, 200, "{}", before.body);
+
+    let deact = runtime.dispatch(
+        &http_req(
+            "PATCH",
+            &format!("/scim/v2/Users/{alice_id}"),
+            Some(SCIM_TOKEN_1),
+            &json!({
+                "schemas": [SCIM_PATCH_SCHEMA],
+                "Operations": [{ "op": "replace", "path": "active", "value": false }]
+            })
+            .to_string(),
+        ),
+        None,
+    );
+    assert_eq!(deact.status, 200, "{}", deact.body);
+    let after = runtime.dispatch(&auth_req, Some(&actor));
+    assert_eq!(after.status, 403, "{}", after.body);
+    Ok(())
+}
+
+#[test]
+fn scim_uniqueness_filter_pagination_pathless_group_patch_and_runtime_wiring() -> TestResult {
+    let unconfigured = open_ticket_runtime()?;
+    let scim_routes = [
+        ("GET", "/scim/v2/Users"),
+        ("POST", "/scim/v2/Users"),
+        ("GET", "/scim/v2/Users/u1"),
+        ("PUT", "/scim/v2/Users/u1"),
+        ("PATCH", "/scim/v2/Users/u1"),
+        ("DELETE", "/scim/v2/Users/u1"),
+        ("GET", "/scim/v2/Groups"),
+        ("POST", "/scim/v2/Groups"),
+        ("GET", "/scim/v2/Groups/g1"),
+        ("PUT", "/scim/v2/Groups/g1"),
+        ("PATCH", "/scim/v2/Groups/g1"),
+        ("DELETE", "/scim/v2/Groups/g1"),
+    ];
+    norn_testkit::finite::check_oracle(scim_routes, |(method, path)| -> TestResult {
+        let resp = unconfigured.dispatch(&http_req(method, path, None, "{}"), None);
+        assert_eq!(resp.status, 401, "{method} {path}: {}", resp.body);
+        assert!(!resp.body.contains("route.not_found"));
+        Ok(())
+    })?;
+
+    let mut role_map = DirectoryRoleMapping::new();
+    role_map
+        .admit_group_mapping(
+            "idp-a",
+            "grp-ops",
+            "ops",
+            BTreeSet::from(["member".to_owned(), "ops.reader".to_owned()]),
+            BTreeSet::new(),
+        )
+        .map_err(|err| format!("{err:?}"))?;
+    let directory = Arc::new(RwLock::new(IdentityDirectory::new(role_map)));
+    let gate = Arc::new(RwLock::new(
+        ScimBearerGate::new(
+            "idp-a".to_owned(),
+            PEPPER_A,
+            "k1".to_owned(),
+            SCIM_TOKEN_1,
+            None,
+        )
+        .map_err(|err| format!("{err:?}"))?,
+    ));
+    let runtime = open_ticket_runtime()?.with_scim_endpoint(
+        Arc::clone(&directory),
+        Arc::clone(&gate),
+        "idp-a",
+        true,
+    );
+    let (alice_id, bob_id) = assert_scim_user_uniqueness(&runtime)?;
+    assert_scim_user_filter_and_pagination(&runtime)?;
+    let _group_id = assert_pathless_group_patch_and_group_filter(&runtime, &alice_id, &bob_id)?;
+    #[cfg(feature = "http-server")]
+    assert_live_runtime_oidc_and_scim_revocation(&runtime, directory, &alice_id)?;
+    Ok(())
 }

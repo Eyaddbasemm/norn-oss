@@ -10,11 +10,11 @@ use norn_kernel::authz::{
 
 use super::scim::{
     SCIM_GROUP_SCHEMA, SCIM_LIST_SCHEMA, SCIM_USER_SCHEMA, ScimGroup, ScimGroupMember,
-    ScimListResponse, ScimMeta, ScimPatchOp, ScimPatchOpKind, ScimUser, parse_member_filter_value,
-    valid_scim_external_id, valid_scim_text,
+    ScimListQuery, ScimListResponse, ScimMeta, ScimPatchOp, ScimPatchOpKind, ScimUser,
+    parse_member_filter_value, valid_scim_external_id, valid_scim_text,
 };
 use super::scim_auth::{BreakGlassRecoveryPolicy, BreakGlassRecoveryWitness, ScimSyncWitness};
-use crate::policy::LocalActor;
+use crate::policy::{LocalActor, SessionBinding};
 use crate::principal::registry::{VerifiedTokenIdentity, is_valid_provider_id};
 use crate::principal::{Principal, TIMER_ROLE};
 use crate::refusal::{Refusal, codes};
@@ -308,7 +308,16 @@ pub struct ResolvedDirectoryPrincipal {
     pub clearances: BTreeSet<MarkingId>,
 }
 
-#[derive(Clone, Default)]
+fn conflict_uniqueness(detail: &str) -> Refusal {
+    Refusal::new(
+        StatusCode::CONFLICT,
+        "scim.uniqueness",
+        detail,
+        "the requested SCIM userName is already assigned to another user",
+    )
+}
+
+#[derive(Default)]
 pub struct IdentityDirectory {
     users: BTreeMap<String, DirectoryUser>,
     user_id_by_principal: BTreeMap<String, String>,
@@ -658,26 +667,49 @@ impl IdentityDirectory {
         if claimed != live {
             return Err(directory_denied());
         }
-        Ok(LocalActor::from_principal(principal))
+        Ok(
+            LocalActor::from_principal(principal).with_session_binding(SessionBinding::directory(
+                user.revocation_epoch,
+                identity.issued_at(),
+            )),
+        )
     }
 
     #[must_use]
-    pub fn authorize_live_actor(
-        &self,
-        subject_id: &str,
-        claimed_roles: &[String],
-        strict_directory_users: bool,
-    ) -> bool {
-        let Some(user) = self.user_by_principal(subject_id) else {
-            return !(strict_directory_users && subject_id.starts_with("user:"));
+    pub fn authorize_live_actor(&self, actor: &LocalActor, strict_directory_users: bool) -> bool {
+        let Some(user) = self.user_by_principal(&actor.user_id) else {
+            return !(strict_directory_users && actor.user_id.starts_with("user:"));
         };
         if user.status != AccountStatus::Active {
             return false;
         }
+        let Some(binding) = actor.session_binding() else {
+            return false;
+        };
+        if binding.issuer().is_some()
+            || user.revocation_epoch != binding.revocation_epoch()
+            || binding.token_iat_secs() < user.min_token_iat_secs
+        {
+            return false;
+        }
         let (live_roles, _) = self.effective_authority_for_user(user);
         !live_roles.is_empty()
-            && !claimed_roles.is_empty()
-            && claimed_roles.iter().all(|role| live_roles.contains(role))
+            && !actor.roles.is_empty()
+            && actor.roles.iter().all(|role| live_roles.contains(role))
+    }
+
+    fn has_conflicting_user_name(
+        &self,
+        provider_id: &str,
+        user_name: &str,
+        excluding_user_id: Option<&str>,
+    ) -> bool {
+        self.users.values().any(|existing| {
+            existing.provider_id == provider_id
+                && !matches!(existing.status, AccountStatus::Deleted { .. })
+                && excluding_user_id != Some(existing.id.as_str())
+                && existing.user_name.eq_ignore_ascii_case(user_name)
+        })
     }
 
     pub fn create_user(
@@ -687,6 +719,7 @@ impl IdentityDirectory {
         now_secs: u64,
         now_ms: u64,
     ) -> Result<ScimUser, Refusal> {
+        witness.verify_live()?;
         user.validate()?;
         let provider_id = witness.provider_id();
         let id = scim_resource_id(provider_id, &user.external_id);
@@ -711,6 +744,11 @@ impl IdentityDirectory {
                 1,
             ),
         };
+        if self.has_conflicting_user_name(provider_id, &user.user_name, Some(&id)) {
+            return Err(conflict_uniqueness(
+                "userName already exists for this provider",
+            ));
+        }
         let principal_id = canonical_principal_id(provider_id, &user.external_id);
         let status = if user.active {
             AccountStatus::Active
@@ -749,6 +787,7 @@ impl IdentityDirectory {
     }
 
     pub fn get_user(&self, witness: &ScimSyncWitness, user_id: &str) -> Result<ScimUser, Refusal> {
+        witness.verify_live()?;
         let user = self
             .users
             .get(user_id)
@@ -763,9 +802,11 @@ impl IdentityDirectory {
     pub fn list_users(
         &self,
         witness: &ScimSyncWitness,
+        query: &ScimListQuery,
     ) -> Result<ScimListResponse<ScimUser>, Refusal> {
+        witness.verify_live()?;
         let provider_id = witness.provider_id();
-        let resources: Vec<ScimUser> = self
+        let matched: Vec<ScimUser> = self
             .users
             .values()
             .filter(|user| {
@@ -773,13 +814,23 @@ impl IdentityDirectory {
                     && !matches!(user.status, AccountStatus::Deleted { .. })
             })
             .map(DirectoryUser::to_scim)
+            .filter(|scim| {
+                query
+                    .filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.matches_user(scim))
+            })
             .collect();
-        let count = resources.len();
+        let total_results = matched.len();
+        let start_index = query.start_index.max(1);
+        let offset = start_index.saturating_sub(1);
+        let resources: Vec<ScimUser> = matched.into_iter().skip(offset).take(query.count).collect();
+        let items_per_page = resources.len();
         Ok(ScimListResponse {
             schemas: vec![SCIM_LIST_SCHEMA.to_owned()],
-            total_results: count,
-            start_index: 1,
-            items_per_page: count,
+            total_results,
+            start_index,
+            items_per_page,
             resources,
         })
     }
@@ -793,6 +844,7 @@ impl IdentityDirectory {
         now_ms: u64,
         break_glass: Option<&BreakGlassRecoveryWitness>,
     ) -> Result<ScimUser, Refusal> {
+        witness.verify_live()?;
         replacement.validate()?;
         let (provider_id, external_id, was_active) = {
             let existing = self
@@ -812,6 +864,11 @@ impl IdentityDirectory {
         if replacement.external_id != external_id {
             return Err(Refusal::invalid(
                 "SCIM User externalId is immutable and cannot be changed",
+            ));
+        }
+        if self.has_conflicting_user_name(&provider_id, &replacement.user_name, Some(user_id)) {
+            return Err(conflict_uniqueness(
+                "userName already exists for this provider",
             ));
         }
         if was_active && !replacement.active {
@@ -855,6 +912,7 @@ impl IdentityDirectory {
         now_ms: u64,
         break_glass: Option<&BreakGlassRecoveryWitness>,
     ) -> Result<ScimUser, Refusal> {
+        witness.verify_live()?;
         patch.validate()?;
         let current = {
             let existing = self
@@ -882,6 +940,7 @@ impl IdentityDirectory {
         now_ms: u64,
         break_glass: Option<&BreakGlassRecoveryWitness>,
     ) -> Result<(), Refusal> {
+        witness.verify_live()?;
         let (provider_id, principal_id, was_active) = {
             let existing = self
                 .users
@@ -965,6 +1024,7 @@ impl IdentityDirectory {
         _now_secs: u64,
         _now_ms: u64,
     ) -> Result<ScimGroup, Refusal> {
+        witness.verify_live()?;
         group.validate()?;
         let provider_id = witness.provider_id();
         let id = scim_resource_id(provider_id, &group.external_id);
@@ -1000,6 +1060,7 @@ impl IdentityDirectory {
         witness: &ScimSyncWitness,
         group_id: &str,
     ) -> Result<ScimGroup, Refusal> {
+        witness.verify_live()?;
         let group = self
             .groups
             .get(group_id)
@@ -1013,20 +1074,33 @@ impl IdentityDirectory {
     pub fn list_groups(
         &self,
         witness: &ScimSyncWitness,
+        query: &ScimListQuery,
     ) -> Result<ScimListResponse<ScimGroup>, Refusal> {
+        witness.verify_live()?;
         let provider_id = witness.provider_id();
-        let resources: Vec<ScimGroup> = self
+        let matched: Vec<ScimGroup> = self
             .groups
             .values()
             .filter(|group| group.provider_id == provider_id)
             .map(DirectoryGroup::to_scim)
+            .filter(|scim| {
+                query
+                    .filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.matches_group(scim))
+            })
             .collect();
-        let count = resources.len();
+        let total_results = matched.len();
+        let start_index = query.start_index.max(1);
+        let offset = start_index.saturating_sub(1);
+        let resources: Vec<ScimGroup> =
+            matched.into_iter().skip(offset).take(query.count).collect();
+        let items_per_page = resources.len();
         Ok(ScimListResponse {
             schemas: vec![SCIM_LIST_SCHEMA.to_owned()],
-            total_results: count,
-            start_index: 1,
-            items_per_page: count,
+            total_results,
+            start_index,
+            items_per_page,
             resources,
         })
     }
@@ -1040,6 +1114,7 @@ impl IdentityDirectory {
         _now_ms: u64,
         break_glass: Option<&BreakGlassRecoveryWitness>,
     ) -> Result<ScimGroup, Refusal> {
+        witness.verify_live()?;
         replacement.validate()?;
         let (provider_id, external_id, previous_members) = {
             let existing = self
@@ -1075,6 +1150,7 @@ impl IdentityDirectory {
         for removed_id in &removed_user_ids {
             if let Some(user) = self.users.get_mut(removed_id) {
                 user.revocation_epoch = user.revocation_epoch.saturating_add(1);
+                user.min_token_iat_secs = user.min_token_iat_secs.max(now_secs.saturating_add(1));
                 removed_principals.push(user.principal_id.clone());
             }
         }
@@ -1104,6 +1180,7 @@ impl IdentityDirectory {
         now_ms: u64,
         break_glass: Option<&BreakGlassRecoveryWitness>,
     ) -> Result<ScimGroup, Refusal> {
+        witness.verify_live()?;
         patch.validate()?;
         let (provider_id, mut next) = {
             let existing = self
@@ -1142,6 +1219,7 @@ impl IdentityDirectory {
         _now_ms: u64,
         break_glass: Option<&BreakGlassRecoveryWitness>,
     ) -> Result<(), Refusal> {
+        witness.verify_live()?;
         let (provider_id, external_id, previous_members) = {
             let existing = self
                 .groups
@@ -1163,6 +1241,7 @@ impl IdentityDirectory {
         for member_id in &previous_members {
             if let Some(user) = self.users.get_mut(member_id) {
                 user.revocation_epoch = user.revocation_epoch.saturating_add(1);
+                user.min_token_iat_secs = user.min_token_iat_secs.max(now_secs.saturating_add(1));
                 removed_principals.push(user.principal_id.clone());
             }
         }
@@ -1396,6 +1475,47 @@ fn apply_group_patch_op(
                 .ok_or_else(|| Refusal::invalid("unsupported SCIM Group remove path"))?;
             let resolved = directory.resolve_member_user_id(provider_id, raw)?;
             members.remove(&resolved);
+            Ok(())
+        }
+        (op_kind @ (ScimPatchOpKind::Replace | ScimPatchOpKind::Add), None) => {
+            let object = op
+                .value
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| Refusal::invalid("pathless SCIM Group patch requires an object"))?;
+            if object.is_empty() {
+                return Err(Refusal::invalid(
+                    "pathless SCIM Group patch cannot be empty",
+                ));
+            }
+            for (key, value) in object {
+                match key.as_str() {
+                    "displayName" => {
+                        let name = value
+                            .as_str()
+                            .filter(|text| valid_scim_text(text))
+                            .ok_or_else(|| {
+                                Refusal::invalid("displayName patch value must be a valid string")
+                            })?;
+                        name.clone_into(display_name);
+                    }
+                    "members" => {
+                        let extracted = extract_member_values(Some(value))?;
+                        if op_kind == ScimPatchOpKind::Replace {
+                            members.clear();
+                        }
+                        for raw in extracted {
+                            let resolved = directory.resolve_member_user_id(provider_id, &raw)?;
+                            members.insert(resolved);
+                        }
+                    }
+                    _ => {
+                        return Err(Refusal::invalid(format!(
+                            "unsupported SCIM Group patch field `{key}`"
+                        )));
+                    }
+                }
+            }
             Ok(())
         }
         _ => Err(Refusal::invalid("unsupported SCIM Group patch operation")),

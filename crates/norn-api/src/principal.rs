@@ -553,7 +553,26 @@ impl TokenVerifier {
 
     pub fn principal(&self, token: &str, cell: &CellScope, now: u64) -> Result<Principal, Refusal> {
         let signed = self.verify(token, cell, now).ok_or_else(denied)?;
-        self.principal_from_signed(&signed, cell).ok_or_else(denied)
+        self.principal_from_signed(&signed, cell)
+            .map(|(principal, _)| principal)
+            .ok_or_else(denied)
+    }
+
+    pub fn verify_actor(
+        &self,
+        token: &str,
+        cell: &CellScope,
+        now: u64,
+    ) -> Result<crate::policy::LocalActor, Refusal> {
+        let signed = self.verify(token, cell, now).ok_or_else(denied)?;
+        let (principal, binding) = self
+            .principal_from_signed(&signed, cell)
+            .ok_or_else(denied)?;
+        let actor = crate::policy::LocalActor::from_principal(&principal);
+        Ok(match binding {
+            Some(binding) => actor.with_session_binding(binding),
+            None => actor,
+        })
     }
 
     fn verify(&self, token: &str, cell: &CellScope, now: u64) -> Option<SignedIdentity> {
@@ -626,7 +645,7 @@ impl TokenVerifier {
         &self,
         signed: &SignedIdentity,
         cell: &CellScope,
-    ) -> Option<Principal> {
+    ) -> Option<(Principal, Option<crate::policy::SessionBinding>)> {
         let custom = &signed.custom;
         let norn = &custom.norn;
         let (actor_kind, prefix) = match norn.kind.as_str() {
@@ -639,23 +658,26 @@ impl TokenVerifier {
             .entries
             .iter()
             .find(|(role, _, _)| *role == norn.role)?;
+        let mut session_binding = None;
         if actor_kind == ActorKind::Service {
             let method = service::ServiceAuthMethod::parse(&norn.amr)?;
-            if !service_may_hold
-                || !norn.attributes.is_empty()
-                || !self
-                    .service_policy
-                    .authorizes_service(&service::ServiceTokenContext {
-                        issuer: &custom.iss,
-                        subject: &custom.sub,
-                        scope: cell,
-                        method,
-                        domain_roles: &norn.domain_roles,
-                        iat: signed.issued_at,
-                        exp: signed.expires_at,
-                    })
-            {
+            if !service_may_hold || !norn.attributes.is_empty() {
                 return None;
+            }
+            match self
+                .service_policy
+                .authorize_service_binding(&service::ServiceTokenContext {
+                    issuer: &custom.iss,
+                    subject: &custom.sub,
+                    scope: cell,
+                    method,
+                    domain_roles: &norn.domain_roles,
+                    iat: signed.issued_at,
+                    exp: signed.expires_at,
+                }) {
+                service::ServiceTokenAuth::Denied => return None,
+                service::ServiceTokenAuth::Unbound => {}
+                service::ServiceTokenAuth::Bound(binding) => session_binding = Some(binding),
             }
             if norn
                 .domain_roles
@@ -693,18 +715,21 @@ impl TokenVerifier {
             )),
             None => None,
         };
-        Some(Principal {
-            subject_id,
-            actor_kind,
-            org_id: norn.org.clone(),
-            environment_id: norn.env.clone(),
-            roles,
-            auth_method: norn.amr.clone(),
-            role_table: self.roles.version,
-            accountable_person,
-            responsible_person,
-            attributes,
-        })
+        Some((
+            Principal {
+                subject_id,
+                actor_kind,
+                org_id: norn.org.clone(),
+                environment_id: norn.env.clone(),
+                roles,
+                auth_method: norn.amr.clone(),
+                role_table: self.roles.version,
+                accountable_person,
+                responsible_person,
+                attributes,
+            },
+            session_binding,
+        ))
     }
 
     fn principal_roles(&self, base_roles: &[&str], domain_roles: &[String]) -> Option<Vec<String>> {

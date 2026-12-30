@@ -9,7 +9,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::service::{
-    ServiceAuthMethod, ServiceRolePolicy, ServiceTokenContext, is_forbidden_service_role,
+    SERVICE_AUTH_METHODS, ServiceAuthMethod, ServiceRolePolicy, ServiceTokenAuth,
+    ServiceTokenContext, is_forbidden_service_role,
 };
 use super::{
     Audience, CustomClaims, EdDsaStrict, Es256Alg, JwksParseError, LEEWAY_SECONDS,
@@ -18,6 +19,7 @@ use super::{
     is_reserved_principal, parse_jwks_keys,
 };
 use crate::identity::IdentityDirectory;
+use crate::policy::{LEGACY_STATIC_KEY_AUTH_METHOD, LocalActor, SessionBinding};
 use crate::refusal::Refusal;
 use crate::scope::CellScope;
 
@@ -172,7 +174,7 @@ fn valid_amr_value(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct IdentityProviderConfig {
     pub provider_id: String,
     pub issuer: String,
@@ -185,7 +187,7 @@ pub struct IdentityProviderConfig {
     pub service_policy: ServiceRolePolicy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct IdentityProviderSpec {
     provider_id: String,
     issuer: String,
@@ -231,6 +233,11 @@ impl IdentityProviderSpec {
             return Err(ProviderError::EmptyAllowedAmr);
         }
         if !config.allowed_amr.iter().all(|amr| valid_amr_value(amr)) {
+            return Err(ProviderError::InvalidAmr);
+        }
+        if config.role_authority == RoleAuthority::CellDirectoryMapped
+            && config.allowed_amr.iter().any(|amr| is_service_amr(amr))
+        {
             return Err(ProviderError::InvalidAmr);
         }
         Ok(Self {
@@ -301,6 +308,7 @@ pub struct VerifiedTokenIdentity {
     issued_at: u64,
     expires_at: u64,
     clearances: BTreeSet<MarkingId>,
+    session_binding: Option<SessionBinding>,
 }
 
 impl VerifiedTokenIdentity {
@@ -309,18 +317,28 @@ impl VerifiedTokenIdentity {
         issuer: String,
         principal: Principal,
         revocation_epoch: u64,
-        issued_at: u64,
-        expires_at: u64,
+        times: (u64, u64),
         clearances: BTreeSet<MarkingId>,
+        session_binding: Option<SessionBinding>,
     ) -> Self {
         Self {
             provider_id,
             issuer,
             principal,
             revocation_epoch,
-            issued_at,
-            expires_at,
+            issued_at: times.0,
+            expires_at: times.1,
             clearances,
+            session_binding,
+        }
+    }
+
+    #[must_use]
+    pub fn to_local_actor(&self) -> LocalActor {
+        let actor = LocalActor::from_principal(&self.principal);
+        match &self.session_binding {
+            Some(binding) => actor.with_session_binding(binding.clone()),
+            None => actor,
         }
     }
 
@@ -691,7 +709,7 @@ impl IdentityProviderRegistry {
         cell: &CellScope,
         directory: &IdentityDirectory,
     ) -> Option<VerifiedTokenIdentity> {
-        if has_untrusted_role_assertion(payload) {
+        if has_untrusted_role_assertion(payload) || has_non_user_actor_claim(payload) {
             return None;
         }
         let org_claim = payload
@@ -711,6 +729,9 @@ impl IdentityProviderRegistry {
             Some(_) | None => {}
         }
         let amr_list = extract_amr_candidates(payload)?;
+        if amr_list.iter().any(|method| is_service_amr(method)) {
+            return None;
+        }
         let matched_amr = amr_list
             .iter()
             .find(|method| provider.spec.allowed_amr.contains(method.as_str()))?
@@ -725,14 +746,15 @@ impl IdentityProviderRegistry {
                 env_claim.map(str::to_owned),
             )
             .ok()?;
+        let binding = SessionBinding::directory(resolved.revocation_epoch, iat);
         Some(VerifiedTokenIdentity::new(
             provider.spec.provider_id.clone(),
             provider.spec.issuer.clone(),
             resolved.principal,
             resolved.revocation_epoch,
-            iat,
-            exp,
+            (iat, exp),
             resolved.clearances,
+            Some(binding),
         ))
     }
 
@@ -764,13 +786,21 @@ impl IdentityProviderRegistry {
         if custom.iss != provider.spec.issuer || !audience_ok {
             return None;
         }
-        let principal = Self::principal_from_broker_claims(provider, &custom, iat, exp, cell)?;
+        let (principal, mut session_binding) =
+            Self::principal_from_broker_claims(provider, &custom, iat, exp, cell)?;
         let revocation_epoch = if let Some(dir) = directory {
             if !dir.check_principal_active(&principal.subject_id, iat) {
                 return None;
             }
-            dir.principal_revocation_epoch(&principal.subject_id)
-                .unwrap_or(0)
+            let epoch = dir
+                .principal_revocation_epoch(&principal.subject_id)
+                .unwrap_or(0);
+            if principal.actor_kind == ActorKind::User
+                && dir.user_by_principal(&principal.subject_id).is_some()
+            {
+                session_binding = Some(SessionBinding::directory(epoch, iat));
+            }
+            epoch
         } else {
             0
         };
@@ -779,9 +809,9 @@ impl IdentityProviderRegistry {
             provider.spec.issuer.clone(),
             principal,
             revocation_epoch,
-            iat,
-            exp,
+            (iat, exp),
             BTreeSet::new(),
+            session_binding,
         ))
     }
 
@@ -791,7 +821,7 @@ impl IdentityProviderRegistry {
         iat: u64,
         exp: u64,
         cell: &CellScope,
-    ) -> Option<Principal> {
+    ) -> Option<(Principal, Option<SessionBinding>)> {
         let norn = &custom.norn;
         let (actor_kind, prefix) = match norn.kind.as_str() {
             "user" => (ActorKind::User, "user"),
@@ -803,26 +833,32 @@ impl IdentityProviderRegistry {
             .entries
             .iter()
             .find(|(role, _, _)| *role == norn.role)?;
+        let mut session_binding = None;
         if actor_kind == ActorKind::Service {
             let method = ServiceAuthMethod::parse(&norn.amr)?;
-            if !service_may_hold
-                || !norn.attributes.is_empty()
-                || !provider
-                    .spec
-                    .service_policy
-                    .authorizes_service(&ServiceTokenContext {
-                        issuer: &custom.iss,
-                        subject: &custom.sub,
-                        scope: cell,
-                        method,
-                        domain_roles: &norn.domain_roles,
-                        iat,
-                        exp,
-                    })
-                || norn
-                    .domain_roles
-                    .iter()
-                    .any(|role| is_forbidden_service_role(role))
+            if !service_may_hold || !norn.attributes.is_empty() {
+                return None;
+            }
+            match provider
+                .spec
+                .service_policy
+                .authorize_service_binding(&ServiceTokenContext {
+                    issuer: &custom.iss,
+                    subject: &custom.sub,
+                    scope: cell,
+                    method,
+                    domain_roles: &norn.domain_roles,
+                    iat,
+                    exp,
+                }) {
+                ServiceTokenAuth::Denied => return None,
+                ServiceTokenAuth::Unbound => {}
+                ServiceTokenAuth::Bound(binding) => session_binding = Some(binding),
+            }
+            if norn
+                .domain_roles
+                .iter()
+                .any(|role| is_forbidden_service_role(role))
             {
                 return None;
             }
@@ -863,18 +899,103 @@ impl IdentityProviderRegistry {
             )),
             None => None,
         };
-        Some(Principal {
-            subject_id,
-            actor_kind,
-            org_id: norn.org.clone(),
-            environment_id: norn.env.clone(),
-            roles,
-            auth_method: norn.amr.clone(),
-            role_table: provider.roles.version,
-            accountable_person,
-            responsible_person,
-            attributes,
+        Some((
+            Principal {
+                subject_id,
+                actor_kind,
+                org_id: norn.org.clone(),
+                environment_id: norn.env.clone(),
+                roles,
+                auth_method: norn.amr.clone(),
+                role_table: provider.roles.version,
+                accountable_person,
+                responsible_person,
+                attributes,
+            },
+            session_binding,
+        ))
+    }
+}
+
+fn is_service_amr(method: &str) -> bool {
+    SERVICE_AUTH_METHODS
+        .iter()
+        .any(|candidate| method.eq_ignore_ascii_case(candidate))
+        || method.eq_ignore_ascii_case(LEGACY_STATIC_KEY_AUTH_METHOD)
+}
+
+fn has_non_user_actor_claim(payload: &Value) -> bool {
+    if let Some(kind) = payload.pointer("/norn/kind")
+        && kind.as_str() != Some("user")
+    {
+        return true;
+    }
+    if let Some(kind) = payload.get("kind").or_else(|| payload.get("actor_kind"))
+        && kind.as_str() != Some("user")
+    {
+        return true;
+    }
+    payload.pointer("/norn/responsiblePerson").is_some()
+        || payload.get("responsiblePerson").is_some()
+}
+
+#[cfg(all(feature = "http-server", not(target_arch = "wasm32")))]
+#[derive(Debug)]
+pub(crate) struct PinnedHttpsResolver {
+    expected_host: String,
+    expected_port: u16,
+    pinned_addrs: Vec<std::net::SocketAddr>,
+}
+
+#[cfg(all(feature = "http-server", not(target_arch = "wasm32")))]
+impl PinnedHttpsResolver {
+    pub(crate) fn new(
+        expected_host: &str,
+        expected_port: u16,
+        candidate_addrs: Vec<std::net::SocketAddr>,
+    ) -> Result<Self, ProviderError> {
+        if candidate_addrs.is_empty()
+            || candidate_addrs
+                .iter()
+                .any(|addr| crate::net::internal_ip(addr.ip()))
+        {
+            return Err(ProviderError::UnsafeEndpointUrl);
+        }
+        Ok(Self {
+            expected_host: expected_host.to_owned(),
+            expected_port,
+            pinned_addrs: candidate_addrs,
         })
+    }
+}
+
+#[cfg(all(feature = "http-server", not(target_arch = "wasm32")))]
+impl ureq::unversioned::resolver::Resolver for PinnedHttpsResolver {
+    fn resolve(
+        &self,
+        uri: &http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        if uri.scheme_str() != Some("https") {
+            return Err(ureq::Error::HostNotFound);
+        }
+        let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
+        let port = uri.port_u16().unwrap_or(443);
+        if !host.eq_ignore_ascii_case(&self.expected_host) || port != self.expected_port {
+            return Err(ureq::Error::HostNotFound);
+        }
+        let mut out = self.empty();
+        for addr in self.pinned_addrs.iter().take(16) {
+            if crate::net::internal_ip(addr.ip()) {
+                return Err(ureq::Error::HostNotFound);
+            }
+            out.push(*addr);
+        }
+        if out.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(out)
     }
 }
 
@@ -887,25 +1008,22 @@ fn fetch_ssrf_checked_https_text(raw_url: &str, max_bytes: u64) -> Result<String
     let parsed = validate_sovereign_https_url(raw_url)?;
     let host = parsed.host_str().ok_or(ProviderError::UnsafeEndpointUrl)?;
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let mut addrs = (host, port)
+    let candidate_addrs: Vec<std::net::SocketAddr> = (host, port)
         .to_socket_addrs()
-        .map_err(|_err| ProviderError::UnsafeEndpointUrl)?;
-    let mut resolved_any = false;
-    for addr in &mut addrs {
-        resolved_any = true;
-        if crate::net::internal_ip(addr.ip()) {
-            return Err(ProviderError::UnsafeEndpointUrl);
-        }
-    }
-    if !resolved_any {
-        return Err(ProviderError::UnsafeEndpointUrl);
-    }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .map_err(|_err| ProviderError::UnsafeEndpointUrl)?
+        .collect();
+    let resolver = PinnedHttpsResolver::new(host, port, candidate_addrs)?;
+    let config = ureq::config::Config::builder()
         .tls_config(crate::http_server::post_quantum_tls_config())
         .timeout_global(Some(Duration::from_secs(10)))
         .max_redirects(0)
-        .build()
-        .into();
+        .proxy(None)
+        .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        resolver,
+    );
     let mut response = agent
         .get(parsed.as_str())
         .call()

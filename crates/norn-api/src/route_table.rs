@@ -522,6 +522,14 @@ pub fn is_public_health(method: &str, path: &str) -> bool {
     authz_policy(method, path) == AuthzPolicy::PublicHealth
 }
 
+#[must_use]
+pub fn is_scim_path(path: &str) -> bool {
+    path == "/scim/v2/Users"
+        || path == "/scim/v2/Groups"
+        || path.starts_with("/scim/v2/Users/")
+        || path.starts_with("/scim/v2/Groups/")
+}
+
 fn segment_matches(template_seg: &str, actual_seg: &str) -> bool {
     if actual_seg.is_empty() {
         return false;

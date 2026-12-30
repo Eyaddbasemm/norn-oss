@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use http::StatusCode;
 use norn_kernel::authz::ActorKind;
 
@@ -101,11 +104,37 @@ impl ScimTokenSlot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
+fn zeroize_key_bytes(bytes: &mut [u8; 32]) {
+    use zeroize::Zeroize as _;
+    bytes.zeroize();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn zeroize_key_bytes(bytes: &mut [u8; 32]) {
+    bytes.fill(0);
+}
+
+fn parse_bearer_token(header: &str) -> Option<&str> {
+    let (scheme, rest) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim_start_matches(' ');
+    (!token.is_empty()
+        && !token
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()))
+    .then_some(token)
+}
+
+#[derive(Debug)]
 pub struct ScimSyncWitness {
     provider_id: String,
     key_id: String,
     scope: &'static str,
+    issued_generation: u64,
+    live_generation: Arc<AtomicU64>,
 }
 
 impl ScimSyncWitness {
@@ -125,6 +154,19 @@ impl ScimSyncWitness {
     }
 
     #[must_use]
+    pub fn is_still_valid(&self) -> bool {
+        self.live_generation.load(Ordering::Acquire) == self.issued_generation
+    }
+
+    pub(crate) fn verify_live(&self) -> Result<(), Refusal> {
+        if self.is_still_valid() {
+            Ok(())
+        } else {
+            Err(scim_unauthorized())
+        }
+    }
+
+    #[must_use]
     pub fn as_local_actor(&self) -> LocalActor {
         LocalActor::from_principal(&crate::principal::Principal {
             subject_id: format!("service:scim.{}", self.provider_id),
@@ -141,12 +183,18 @@ impl ScimSyncWitness {
     }
 }
 
-#[derive(Clone)]
 pub struct ScimBearerGate {
     provider_id: String,
     pepper: [u8; 32],
     primary: Option<ScimTokenSlot>,
     secondary: Option<ScimTokenSlot>,
+    revocation_generation: Arc<AtomicU64>,
+}
+
+impl Drop for ScimBearerGate {
+    fn drop(&mut self) {
+        zeroize_key_bytes(&mut self.pepper);
+    }
 }
 
 impl ScimBearerGate {
@@ -166,12 +214,18 @@ impl ScimBearerGate {
             pepper,
             primary: Some(primary),
             secondary: None,
+            revocation_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
     #[must_use]
     pub fn provider_id(&self) -> &str {
         &self.provider_id
+    }
+
+    #[must_use]
+    pub fn revocation_generation(&self) -> u64 {
+        self.revocation_generation.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -207,13 +261,19 @@ impl ScimBearerGate {
         }
         let next =
             ScimTokenSlot::from_raw(&self.pepper, new_key_id, new_raw_token, expires_at_secs)?;
+        let evicted_secondary = self.secondary.is_some();
         let previous = self.primary.replace(next);
         self.secondary = previous;
+        if evicted_secondary {
+            self.revocation_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
     pub fn retire_secondary(&mut self) {
-        self.secondary = None;
+        if self.secondary.take().is_some() {
+            self.revocation_generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub fn revoke_key(&mut self, key_id: &str) -> bool {
@@ -234,12 +294,17 @@ impl ScimBearerGate {
             self.secondary = None;
             revoked = true;
         }
+        if revoked {
+            self.revocation_generation.fetch_add(1, Ordering::AcqRel);
+        }
         revoked
     }
 
     pub fn revoke_all(&mut self) {
-        self.primary = None;
-        self.secondary = None;
+        let had_keys = self.primary.take().is_some() | self.secondary.take().is_some();
+        if had_keys {
+            self.revocation_generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub fn authorize(
@@ -249,10 +314,7 @@ impl ScimBearerGate {
         now_secs: u64,
     ) -> Result<ScimSyncWitness, Refusal> {
         let raw_header = authorization_header.ok_or_else(scim_unauthorized)?;
-        let bearer = raw_header
-            .strip_prefix("Bearer ")
-            .or_else(|| raw_header.strip_prefix("bearer "))
-            .ok_or_else(scim_unauthorized)?;
+        let bearer = parse_bearer_token(raw_header).ok_or_else(scim_unauthorized)?;
         if bearer.len() < MIN_SCIM_TOKEN_BYTES || bearer.len() > MAX_SCIM_TOKEN_BYTES {
             return Err(scim_unauthorized());
         }
@@ -286,11 +348,13 @@ impl ScimBearerGate {
             provider_id: self.provider_id.clone(),
             key_id: matched_key_id,
             scope: SCIM_SYNC_SCOPE,
+            issued_generation: self.revocation_generation.load(Ordering::Acquire),
+            live_generation: Arc::clone(&self.revocation_generation),
         })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct BreakGlassRecoveryWitness {
     operator_id: String,
     reason: String,
@@ -314,10 +378,15 @@ impl BreakGlassRecoveryWitness {
     }
 }
 
-#[derive(Clone)]
 pub struct BreakGlassRecoveryPolicy {
     pepper: [u8; 32],
     digest: [u8; 32],
+}
+
+impl Drop for BreakGlassRecoveryPolicy {
+    fn drop(&mut self) {
+        zeroize_key_bytes(&mut self.pepper);
+    }
 }
 
 impl BreakGlassRecoveryPolicy {

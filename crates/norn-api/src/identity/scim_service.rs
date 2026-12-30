@@ -1,16 +1,18 @@
 use std::sync::{Arc, RwLock};
 
 use http::StatusCode;
+use norn_kernel::authz::ActorKind;
 use serde::Serialize;
 
 use super::directory::IdentityDirectory;
-use super::scim::{ScimErrorResponse, ScimGroup, ScimPatchOp, ScimUser};
+use super::scim::{ScimErrorResponse, ScimGroup, ScimListQuery, ScimPatchOp, ScimUser};
 use super::scim_auth::{BreakGlassRecoveryWitness, ScimBearerGate};
 use crate::authz::{
-    AccessRequest, Authorizer, AutomationGrantRequest, ReadRequest, RefusalDetailRequest,
-    VerifiedAutomationGrant, read_denied,
+    AccessRequest, Authorizer, AutomationGrantRequest, Operation, ReadRequest,
+    RefusalDetailRequest, VerifiedAutomationGrant, read_denied,
 };
-use crate::policy::{PolicyEngine, current_actor};
+use crate::policy::{PolicyEngine, current_actor, is_internal_timer};
+use crate::principal::service::{ServiceRolePolicy, is_forbidden_service_action};
 use crate::refusal::{Refusal, codes};
 use crate::route_table;
 use crate::runtime::{HttpRequest, HttpResponse};
@@ -161,6 +163,44 @@ fn dispatch_group_item(
 }
 
 #[must_use]
+pub fn dispatch_scim_unconfigured(req: &HttpRequest) -> HttpResponse {
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+    let unauth = || {
+        scim_error(&Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            "auth.unauthenticated",
+            "SCIM authentication required",
+            "SCIM provisioning is not configured on this cell",
+        ))
+    };
+    if path == "/scim/v2/Users" || path == "/scim/v2/Groups" {
+        return match method {
+            "GET" | "POST" => unauth(),
+            _ => HttpResponse::method_not_allowed("GET, POST"),
+        };
+    }
+    let item_id = path
+        .strip_prefix("/scim/v2/Users/")
+        .or_else(|| path.strip_prefix("/scim/v2/Groups/"));
+    if let Some(id) = item_id
+        && !id.is_empty()
+        && !id.contains('/')
+    {
+        return match method {
+            "GET" | "PUT" | "PATCH" | "DELETE" => unauth(),
+            _ => HttpResponse::method_not_allowed("GET, PUT, PATCH, DELETE"),
+        };
+    }
+    scim_error(&Refusal::new(
+        StatusCode::NOT_FOUND,
+        "route.not_found",
+        "unknown SCIM route",
+        format!("no SCIM route matches {method} {path}"),
+    ))
+}
+
+#[must_use]
 pub fn dispatch_scim(
     directory: &mut IdentityDirectory,
     gate: &ScimBearerGate,
@@ -197,7 +237,9 @@ pub fn dispatch_scim(
     let path = req.path.as_str();
     if path == "/scim/v2/Users" {
         return match method {
-            "GET" => match directory.list_users(&witness) {
+            "GET" => match ScimListQuery::parse_query_string(&req.query, false)
+                .and_then(|list_query| directory.list_users(&witness, &list_query))
+            {
                 Ok(list) => scim_json(200, &list),
                 Err(refusal) => scim_error(&refusal),
             },
@@ -212,7 +254,9 @@ pub fn dispatch_scim(
     }
     if path == "/scim/v2/Groups" {
         return match method {
-            "GET" => match directory.list_groups(&witness) {
+            "GET" => match ScimListQuery::parse_query_string(&req.query, true)
+                .and_then(|list_query| directory.list_groups(&witness, &list_query))
+            {
                 Ok(list) => scim_json(200, &list),
                 Err(refusal) => scim_error(&refusal),
             },
@@ -266,6 +310,7 @@ pub struct RevocableDirectoryAuthorizer {
     inner: PolicyEngine,
     directory: Arc<RwLock<IdentityDirectory>>,
     strict_directory_users: bool,
+    service_policy: Option<ServiceRolePolicy>,
 }
 
 impl RevocableDirectoryAuthorizer {
@@ -279,17 +324,52 @@ impl RevocableDirectoryAuthorizer {
             inner,
             directory,
             strict_directory_users,
+            service_policy: None,
         }
     }
 
+    #[must_use]
+    pub fn with_service_policy(mut self, service_policy: ServiceRolePolicy) -> Self {
+        self.inner.set_service_policy(Some(service_policy.clone()));
+        self.service_policy = Some(service_policy);
+        self
+    }
+
     fn caller_active(&self, subject: &str) -> bool {
+        if is_internal_timer(subject) {
+            return true;
+        }
         let Some(actor) = current_actor(subject) else {
             return false;
         };
+        if actor.actor_kind == ActorKind::Service {
+            return self
+                .service_policy
+                .as_ref()
+                .is_none_or(|policy| policy.permits_live_session(&actor));
+        }
         let Ok(directory) = self.directory.read() else {
             return false;
         };
-        directory.authorize_live_actor(&actor.user_id, &actor.roles, self.strict_directory_users)
+        directory.authorize_live_actor(&actor, self.strict_directory_users)
+    }
+
+    fn service_action_allowed(&self, subject: &str, action_id: &str) -> bool {
+        if is_internal_timer(subject) {
+            return true;
+        }
+        let Some(actor) = current_actor(subject) else {
+            return false;
+        };
+        if actor.actor_kind != ActorKind::Service {
+            return true;
+        }
+        if is_forbidden_service_action(action_id) {
+            return false;
+        }
+        self.service_policy
+            .as_ref()
+            .is_none_or(|policy| policy.permits_live_action(&actor, action_id))
     }
 }
 
@@ -330,7 +410,9 @@ impl Authorizer for RevocableDirectoryAuthorizer {
         &self,
         request: &norn_kernel::ActionAuthzRequest<'_>,
     ) -> Result<(), norn_kernel::ActionDenial> {
-        if !self.caller_active(request.actor) {
+        if !self.caller_active(request.actor)
+            || !self.service_action_allowed(request.actor, &request.action.action_id)
+        {
             return Err(norn_kernel::ActionDenial::Forbidden {
                 reason: codes::AUTHZ_DENIED.into(),
             });
@@ -339,7 +421,9 @@ impl Authorizer for RevocableDirectoryAuthorizer {
     }
 
     fn refuses_caller(&self, request: &norn_kernel::ActionAuthzRequest<'_>) -> bool {
-        !self.caller_active(request.actor) || self.inner.refuses_caller(request)
+        !self.caller_active(request.actor)
+            || !self.service_action_allowed(request.actor, &request.action.action_id)
+            || self.inner.refuses_caller(request)
     }
 
     fn hides_target(&self, request: &norn_kernel::ActionAuthzRequest<'_>) -> bool {
@@ -415,6 +499,12 @@ impl Authorizer for RevocableDirectoryAuthorizer {
             return Err(read_denied());
         };
         if !self.caller_active(actor) {
+            return Err(read_denied());
+        }
+        if let Operation::CallAction(action_id) | Operation::StartRun(action_id) =
+            &request.operation
+            && !self.service_action_allowed(actor, action_id)
+        {
             return Err(read_denied());
         }
         self.inner.authorize(request)
