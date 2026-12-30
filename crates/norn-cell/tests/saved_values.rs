@@ -114,8 +114,7 @@ const HELD: [Held; 5] = [
 ];
 
 fn object(object: &Value) -> Value {
-    json!({"entityVersion": "2.0", "extensions": {V2_EXTENSION_SLOT: {"laws": []}},
-        "objectType": object})
+    json!({"entityVersion": "2.0", "objectType": object})
 }
 
 fn documents(entities: Vec<Value>) -> Vec<Value> {

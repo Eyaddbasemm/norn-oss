@@ -366,8 +366,13 @@ fn entities(payloads: &[Value]) -> Vec<Value> {
 fn without_laws(artifacts: &Value) -> Value {
     let mut artifacts = artifacts.clone();
     for doc in artifacts.as_array_mut().into_iter().flatten() {
-        if let Some(laws) = doc.pointer_mut("/payload/interface/invariants") {
-            *laws = json!([]);
+        for place in [
+            "/payload/interface/invariants",
+            "/payload/objectType/invariants",
+        ] {
+            if let Some(laws) = doc.pointer_mut(place) {
+                *laws = json!([]);
+            }
         }
     }
     artifacts
@@ -732,16 +737,11 @@ fn answers(declared: Declared, against: Against) -> TestResult<Answers> {
     let definitions = declared.definitions(against);
     let mut artifacts: Vec<ArtifactEnvelope> = from_value(json!(definitions))?;
     artifacts.push(limit_setting()?);
-    let model = model(&definitions, json!([]))?;
-    let canonical = RuntimeValue::from_json(json!(definitions))?.canonical_json()?;
-    let input = install_input(
-        String::from_utf8(canonical)?,
-        "one-rule".to_owned(),
-        json!({}),
-        1,
-    );
-    let mut store = HostStore::open_in_memory(model.clone())?;
-    store.install_definitions(model, input, Some(0), SCOPE)?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("cell.sqlite");
+    let earlier = without_laws(&json!(definitions));
+    let earlier = model(earlier.as_array().ok_or("definitions")?, json!([]))?;
+    let mut store = HostStore::open(&path, earlier, StoreOptions::default())?;
     let cases: Vec<_> = cases()
         .into_iter()
         .filter(|case| case.against == against)
@@ -754,6 +754,9 @@ fn answers(declared: Declared, against: Against) -> TestResult<Answers> {
         put_row(BIN, bin.as_str(), BTreeMap::from(values))
     });
     store.commit(&writes_batch(SCOPE, 2, rows.collect()))?;
+    drop(store);
+    let governed = model(&definitions, json!([]))?;
+    let store = HostStore::open(&path, governed, StoreOptions::default())?;
     let mut cell: Cell = SqliteCell::new(store, SCOPE, |_| JsonObject::new())?;
     cell.advance_to(LogicalTime::from_millis(NOW_MS));
     let model = cell.owner().model().clone();
@@ -906,8 +909,7 @@ fn holding(shared: &Value) -> Vec<Value> {
         json!({"entityVersion": "2.0", "markings": [{"id": RESTRICTED, "label": "Restricted",
             "severity": "high", "category": "restricted", "mask": {"kind": "redacted"}}]}),
         json!({"entityVersion": "2.0", "propertyTypes": [shared]}),
-        json!({"entityVersion": "2.0", "extensions": {V2_EXTENSION_SLOT: {"laws": []}},
-        "objectType": {"name": BIN, "properties": [
+        json!({"entityVersion": "2.0", "objectType": {"name": BIN, "properties": [
             {"id": "held", "type": {"kind": "ref", "name": AMOUNT}, "markings": [RESTRICTED]},
             {"id": "note", "type": {"kind": "integer"}}
         ]}}),
