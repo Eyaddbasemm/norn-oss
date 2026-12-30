@@ -418,6 +418,14 @@ pub struct LexiconDecl {
     pub glossary: Vec<norn_ir::GlossaryLock>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MembershipDecl {
+    pub id: String,
+    pub version: String,
+    pub root: norn_ir::MembershipRoot,
+}
+
 impl ObjectDecl {
     pub(super) fn link(&self, member: &str) -> Option<&LinkDecl> {
         self.links.get(member)

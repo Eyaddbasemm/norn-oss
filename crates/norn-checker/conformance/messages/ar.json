@@ -1957,6 +1957,34 @@
       "message": "التعيين المقيَّد بمورِّد له عقد مصدر متفرق غير صالح: {$detail}",
       "review": "needs_review"
     },
+    "membership.admission.property_kind": {
+      "message": "خاصية في إعلان العضوية نوعها لا يصلح لهذا الاستخدام: {$detail}",
+      "review": "needs_review"
+    },
+    "membership.admission.several_declarations": {
+      "message": "لمساحة العمل إعلان عضوية واحد، وهذه المجموعة تحتوي على أكثر: {$detail}",
+      "review": "needs_review"
+    },
+    "membership.admission.unknown_property": {
+      "message": "إعلان العضوية يذكر خاصية غير موجودة في نوع الكائن: {$detail}",
+      "review": "needs_review"
+    },
+    "membership.admission.unknown_type": {
+      "message": "إعلان العضوية يذكر نوع كائن لا تعلنه المجموعة ولا القاعدة المثبَّتة: {$detail}",
+      "review": "needs_review"
+    },
+    "membership.admission.unknown_value": {
+      "message": "إعلان العضوية يذكر قيمة لا تعلنها خاصية التعداد: {$detail}",
+      "review": "needs_review"
+    },
+    "membership.validation.invalid_declaration": {
+      "message": "لا يمكن تطبيق إعلان العضوية: {$detail}",
+      "review": "needs_review"
+    },
+    "membership.validation.invalid_payload": {
+      "message": "حمولة إعلان العضوية لا تطابق بنيتها المحددة",
+      "review": "needs_review"
+    },
     "metric.validation.complexity_limit": {
       "message": "تبعيات المقاييس ومسارات الروابط محدودة بـ 64 مستوى.",
       "review": "needs_review"

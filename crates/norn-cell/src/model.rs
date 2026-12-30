@@ -8,7 +8,7 @@ use norn_checker::{
 };
 use norn_ir::{
     ArtifactEnvelope, ArtifactKind, InterfaceDef, InterfaceName, Invariant, Lifecycle, Link,
-    MarkingId, ObjectTypeDef, Property, PropertyKind, PropertyTypeDef,
+    MarkingId, MembershipRoot, ObjectTypeDef, Property, PropertyKind, PropertyTypeDef,
 };
 use norn_kernel::action_commit::v2_exec::V2Policy;
 use norn_kernel::action_commit::v2_row_laws::needs_only_the_record;
@@ -135,6 +135,7 @@ model_dto! {
         #[serde(skip_serializing_if = "Vec::is_empty")] binding_indexes: Vec<BindingIndexSpec>,
         #[serde(skip_serializing_if = "Vec::is_empty")] law_artifacts: Vec<ArtifactEnvelope>,
         #[serde(skip_serializing_if = "Vec::is_empty")] setting_artifacts: Vec<ArtifactEnvelope>,
+        #[serde(skip_serializing_if = "Option::is_none")] membership: Option<&'a MembershipRoot>,
     }
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -145,6 +146,7 @@ model_dto! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub binding_indexes: Vec<BindingIndexSpec>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub law_artifacts: Vec<ArtifactEnvelope>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub setting_artifacts: Vec<ArtifactEnvelope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub membership: Option<Box<MembershipRoot>>,
     }
 }
 
@@ -628,6 +630,7 @@ struct ModelInner {
     definitions_hash: String,
     law_artifacts: Arc<[ArtifactEnvelope]>,
     setting_artifacts: Arc<[ArtifactEnvelope]>,
+    membership: Option<MembershipRoot>,
     stated_markings: StatedMarkings,
     applied_markings: AppliedMarkings,
     as_saved: std::sync::OnceLock<Model>,
@@ -644,13 +647,24 @@ macro_rules! model_getters {
     )*};
 }
 
+type GoverningParts<'a> = (
+    &'a [ArtifactEnvelope],
+    &'a [ArtifactEnvelope],
+    Option<&'a MembershipRoot>,
+);
+
 impl Model {
+    #[must_use]
+    pub fn membership(&self) -> Option<&MembershipRoot> {
+        self.inner.membership.as_ref()
+    }
+
     pub fn new(input: &SqliteDdlInput<'_>) -> Result<Self, CellError> {
         Self::build(
             input,
             &[],
             &[],
-            (&[], &[]),
+            (&[], &[], None),
             &StatedMarkings::default(),
             true,
         )
@@ -660,7 +674,7 @@ impl Model {
         input: &SqliteDdlInput<'_>,
         interfaces: &[InterfaceDef],
         binding_indexes: &[BindingIndexSpec],
-        (law_artifacts, setting_artifacts): (&[ArtifactEnvelope], &[ArtifactEnvelope]),
+        (law_artifacts, setting_artifacts, membership): GoverningParts<'_>,
         stated_markings: &StatedMarkings,
         validate_identity: bool,
     ) -> Result<Self, CellError> {
@@ -673,7 +687,19 @@ impl Model {
             .map(|d| (d.name.as_str().to_owned(), d.clone()))
             .collect();
         let chains = type_chains(&types)?;
-        let binding_indexes = canonical_binding_indexes(binding_indexes);
+        let binding_indexes = canonical_binding_indexes(
+            &binding_indexes
+                .iter()
+                .cloned()
+                .chain(membership.into_iter().flat_map(|root| {
+                    [&root.subject, &root.keepers.property].map(|property| BindingIndexSpec {
+                        object_type: root.object_type.as_str().to_owned(),
+                        property_id: property.as_str().to_owned(),
+                        mode: BindingIndexMode::FilterOnly,
+                    })
+                }))
+                .collect::<Vec<_>>(),
+        );
         append_binding_indexes(&mut schema, &chains, &binding_indexes)?;
         let mut logical = project_logical_sqlite_ddl(input)?;
         append_binding_indexes(&mut logical, &chains, &binding_indexes)?;
@@ -696,6 +722,7 @@ impl Model {
             binding_indexes: binding_indexes.clone(),
             law_artifacts: law_artifacts.clone(),
             setting_artifacts: setting_artifacts.clone(),
+            membership,
         })?;
         let MarkedObjects {
             objects: effective_objects,
@@ -728,6 +755,7 @@ impl Model {
                 definitions_hash,
                 law_artifacts,
                 setting_artifacts,
+                membership: membership.cloned(),
                 stated_markings: stated_markings.clone(),
                 applied_markings,
                 as_saved: std::sync::OnceLock::new(),
@@ -767,7 +795,7 @@ impl Model {
             },
             interfaces,
             binding_indexes,
-            (&[], &[]),
+            (&[], &[], None),
             &StatedMarkings::default(),
             true,
         )
@@ -889,7 +917,7 @@ impl Model {
             },
             &self.inner.interfaces,
             &self.inner.binding_indexes,
-            (artifacts, artifacts),
+            (artifacts, artifacts, self.membership()),
             &self.inner.stated_markings,
             true,
         )
@@ -926,6 +954,14 @@ impl Model {
         if self.setting_artifacts() != canonical_setting_artifacts(artifacts)? {
             return Err(CellError::DefinitionReceiptInvalid(
                 "retained setting artifacts differ from the installed artifact set".to_owned(),
+            ));
+        }
+        let declared = MembershipRoot::declared_in(artifacts)
+            .map_err(|(id, error)| CellError::DefinitionReceiptInvalid(format!("{id}: {error}")))?;
+        if self.membership() != declared.as_ref() {
+            return Err(CellError::DefinitionReceiptInvalid(
+                "the retained membership declaration differs from the installed artifact set"
+                    .to_owned(),
             ));
         }
         Ok(())
@@ -1110,6 +1146,7 @@ impl Model {
             binding_indexes: self.inner.binding_indexes.clone(),
             law_artifacts: self.law_artifacts().to_vec(),
             setting_artifacts: self.setting_artifacts().to_vec(),
+            membership: self.membership().cloned().map(Box::new),
         }
     }
 
@@ -1125,7 +1162,11 @@ impl Model {
             },
             &s.interfaces,
             &s.binding_indexes,
-            (&s.law_artifacts, &s.setting_artifacts),
+            (
+                &s.law_artifacts,
+                &s.setting_artifacts,
+                s.membership.as_deref(),
+            ),
             stated_markings,
             validate_identity,
         )

@@ -586,6 +586,9 @@ fn kernel_snapshot(
             .filter(|artifact| artifact.kind() == ArtifactKind::Setting)
             .cloned()
             .collect(),
+        membership: norn_ir::MembershipRoot::declared_in(artifacts)
+            .map_err(|(id, error)| invalid(&id)(&error))?
+            .map(Box::new),
     })
 }
 

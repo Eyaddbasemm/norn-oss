@@ -9,8 +9,8 @@ use super::envelope_ext as ext;
 use super::invariant::classify_invariant;
 use super::lifecycle;
 use super::model::{
-    AccessDecl, ActionDecl, DomainDecl, InheritedSingleton, LedgerDecl, LexiconDecl, NoOverlapDecl,
-    ObjectDecl, PropertyDecl, RefusalDecl, SettingDecl,
+    AccessDecl, ActionDecl, DomainDecl, InheritedSingleton, LedgerDecl, LexiconDecl,
+    MembershipDecl, NoOverlapDecl, ObjectDecl, PropertyDecl, RefusalDecl, SettingDecl,
 };
 use super::{DefinitionKind, Output, Payload};
 use crate::compiler::types::{EnvelopeMeta, EnvelopeOptions, build_envelope};
@@ -35,6 +35,7 @@ struct Module<'a> {
     views: Vec<&'a norn_ir::v2::view::ViewIrV2>,
     goals: Vec<&'a norn_ir::v2::goal::GoalIr>,
     lexicons: Vec<&'a LexiconDecl>,
+    memberships: Vec<&'a MembershipDecl>,
     carried: Vec<(&'a str, Value)>,
     modules: Option<&'a BTreeMap<String, String>>,
     components: Option<&'a BTreeMap<String, usize>>,
@@ -110,6 +111,15 @@ pub fn envelopes_with_base(
             setting_payload(setting, &module.scope_required(namespace_of(&setting.key))),
         )?;
     }
+    for declared in &module.memberships {
+        let payload = serde_json::to_value(&declared.root).map_err(|err| err.to_string())?;
+        envelope(
+            "membership",
+            declared.id.clone(),
+            &declared.version,
+            payload,
+        )?;
+    }
     for interface in ext::interfaces(&module.objects) {
         if interface.starts_with("core.")
             || interface.starts_with("std.")
@@ -177,6 +187,7 @@ impl<'a> Module<'a> {
                 (Payload::View(view), _) => module.views.push(view),
                 (Payload::Goal(goal), _) => module.goals.push(goal),
                 (Payload::Lexicon(lexicon), _) => module.lexicons.push(lexicon),
+                (Payload::Membership(declared), _) => module.memberships.push(declared),
                 (Payload::Rule(rule), _) => module
                     .carried
                     .push((namespace_of(&rule.rule_id), json!({ "rule": rule }))),
@@ -596,6 +607,12 @@ impl<'a> Module<'a> {
             }
             targets.insert((action.access.as_str(), "policy"));
         }
+        targets.extend(
+            self.memberships
+                .iter()
+                .filter(|declared| declared.id == id)
+                .map(|declared| (declared.root.object_type.0.as_str(), "entity")),
+        );
         targets
             .into_iter()
             .filter(|(target, _)| modules.get(*target).is_some_and(|other| other != file))

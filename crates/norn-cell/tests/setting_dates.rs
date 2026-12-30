@@ -68,6 +68,7 @@ fn definitions(
             binding_indexes: Vec::new(),
             law_artifacts: Vec::new(),
             setting_artifacts: serde_json::from_value(json!(settings))?,
+            membership: None,
         },
         &StatedMarkings::of_artifacts(&artifacts)?,
     )?;

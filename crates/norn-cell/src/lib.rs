@@ -125,7 +125,7 @@ pub use model::{BindingIndexMode, BindingIndexSpec, Model, ModelDefinitionSnapsh
 pub use observation_quality::AuthoritativePage;
 pub use read::{
     HostReader, LedgerEntry, LedgerHead, LinkRecord, ObjectRecord, PendingCommand,
-    PendingObservation, PendingTimer, ReportedMarkings, RunRecord,
+    PendingObservation, PendingTimer, ReportedMarkings, RunRecord, day_in,
 };
 #[cfg(feature = "native")]
 pub use restore::{
@@ -140,11 +140,12 @@ pub use shown_seal::{SealBinding, SealPurpose, ShownSeal};
 pub use store::{
     AtomicBackfillSpan, CommitBatch, CommitOutcome, CommitPoint, Consumption, CopiedMarkings,
     DefinitionInstallRecord, DefinitionReadmission, DroppedMarking, EarlierSet, EffectRow,
-    FactWriteRow, FlowWalk, GuardedError, HostStore, InstalledDefinitionInput,
-    InstalledDefinitionSet, JournalMode, LinkChange, LinkedRow, MAIN_WORLD, MOST_LINKS_COUNTED,
-    MarkingChanges, MarkingDeclassification, MarkingReveal, NewlyMarked, OpenedReport,
-    OpenedReports, OutboxCommand, QuantityIntentPin, Receipt, ReceiptBody, ReceiptQuantityRequests,
-    ReceiptQuantityResults, RefusedAcceptance, SavesGoal, StoreOptions, TimerEntry, WrittenRow,
+    EmergencyAccess, FactWriteRow, FlowWalk, GuardedError, HeldTexts, HostStore,
+    InstalledDefinitionInput, InstalledDefinitionSet, JournalMode, LinkChange, LinkedRow,
+    MAIN_WORLD, MOST_LINKS_COUNTED, MarkingChanges, MarkingDeclassification, MarkingReveal,
+    NewlyMarked, OpenedReport, OpenedReports, OutboxCommand, QuantityIntentPin, Receipt,
+    ReceiptBody, ReceiptQuantityRequests, ReceiptQuantityResults, RefusedAcceptance, SavesGoal,
+    StoreOptions, TimerEntry, WrittenRow,
 };
 
 #[cfg(feature = "native")]

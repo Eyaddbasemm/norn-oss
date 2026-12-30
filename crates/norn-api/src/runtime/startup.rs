@@ -9,10 +9,13 @@ use super::{CellRuntime, encode_apply_body};
 use crate::cell_definitions::{
     admit_installed, already_installed, base_findings, codes, types_with_unapplied_laws,
 };
+use crate::refusal::codes::LAST_KEEPER;
 use crate::refusal::{Refusal, RefusalDiagnostic};
 
 const STILL_STARTS: &str =
     ". The definitions already installed still work: start with their source, or without a source";
+
+const A_KEEPER_FIRST: &str = ". To start with these definitions, first save a record that they name as a keeper, active and without an end date";
 
 const KEEPS_RUNNING: &str = ". The installed definitions keep running, and what this names is hidden or refused until an admin or owner installs corrected definitions";
 
@@ -41,7 +44,9 @@ impl<E: SqlEngine> CellRuntime<E> {
             let expected = self.active_definitions_version()?.unwrap_or(1);
             let body = encode_apply_body(artifacts, expected);
             let (owner, scope) = self.startup_owner();
-            let found = match self.apply_definitions(&scope, Some(&owner), &body) {
+            let applied =
+                crate::policy::at_startup(|| self.apply_definitions(&scope, Some(&owner), &body));
+            let found = match applied {
                 Ok(applied) => self.told(&applied.plan.diagnostics),
                 Err(mut refusal) => {
                     if may_keep_running(&refusal) && already_installed(&self.host, &body)? {
@@ -49,6 +54,9 @@ impl<E: SqlEngine> CellRuntime<E> {
                     } else {
                         if self.installed_set_starts() {
                             refusal.explanation.push_str(STILL_STARTS);
+                            if refusal.code == LAST_KEEPER {
+                                refusal.explanation.push_str(A_KEEPER_FIRST);
+                            }
                         }
                         return Err(refusal);
                     }
@@ -97,6 +105,7 @@ impl<E: SqlEngine> CellRuntime<E> {
             codes::MARKING_ON_LINKED_RECORDS,
             codes::MARKING_ON_COPIED_VALUES,
             codes::MARKING_DROPPED,
+            codes::ACCESS_CHANGED,
         ];
         let findings = diagnostics
             .iter()

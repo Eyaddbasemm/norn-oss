@@ -230,6 +230,7 @@ pub(super) fn lower(
         Builder::Lexicon => {
             super::dx_lexicon::lexicon(scope, Some(&domain), binding, spec, origins)?
         }
+        Builder::Membership => super::dx_membership::membership(scope, registry, &domain, spec)?,
         Builder::Object | Builder::Rule | Builder::Affine | Builder::Domain => {
             return Err(CompileError::new(
                 "NORN-V2-DOMAIN",

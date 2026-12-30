@@ -44,6 +44,23 @@ export const Balance = Norn.goal(ops,{id:"balance",constraints:[someStops],objec
     ],
   },
   {
+    prelude: `import { Norn, T } from ${at("src/v2/index.ts")}
+const desk = Norn.domain({ namespace:"desk", version:"1.0.0", scope:["org","environment"], access:"desk.read" })
+const properties = { person:T.text({maxBytes:48}), role:T.text({maxBytes:16}), rank:T.int({lo:1,hi:5}), since:T.date() }
+const Plain = Norn.object(desk,{name:"Plain",properties})
+const Staged = Norn.object(desk,{name:"Staged",properties,lifecycle:{states:["active","ended"],initial:"active"}})
+const rest = {id:"members",subject:"person",active:["active"],timezone:"UTC",keepers:{property:"role",anyOf:["owner"]}} as const
+export const Staff = Norn.membership(desk,{...rest,on:Staged,status:"status"})
+export const Listed = Norn.membership(desk,{...rest,on:Plain,status:"role"})`,
+    cases: [
+      control,
+      { name: "A type without a lifecycle has no status of its own.", source: 'void Norn.membership(desk,{...rest,on:Plain,status:"status"})' },
+      { name: "A membership status is text.", source: 'void Norn.membership(desk,{...rest,on:Staged,status:"rank"})' },
+      { name: "The lifecycle status names no person.", source: 'void Norn.membership(desk,{...rest,on:Staged,subject:"status",status:"status"})' },
+      { name: "The lifecycle status is no first day.", source: 'void Norn.membership(desk,{...rest,on:Staged,status:"status",from:"status"})' },
+    ],
+  },
+  {
     prelude: `import type { CoreOp, RulePayloadV3 } from ${at("src/v2/core-wire.ts")}`,
     cases: [
       control,
