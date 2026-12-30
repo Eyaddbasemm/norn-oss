@@ -428,7 +428,11 @@ fn checked_answers(
     confidential: bool,
 ) -> TestResult<([[Told; 2]; 2], bool)> {
     let action = saving(given, confidential)?;
-    let accepted = given == Held::Missing || (form.accepts(given) && !form.evidence);
+    let accepted = if form.evidence {
+        given == Held::Missing && !confidential
+    } else {
+        given == Held::Missing || form.accepts(given)
+    };
     let answer = |held: Held| -> TestResult<[Told; 2]> {
         let folder = tempfile::tempdir()?;
         let store = form.store(&folder.path().join("cell.sqlite"), &[("bin", held)])?;
@@ -439,7 +443,11 @@ fn checked_answers(
             (true, Held::Missing) => form.expected(Some(1), held)?,
             (true, given) => form.expected(Some(1), given)?,
         };
-        assert_eq!(kept(&cell, "bin")?, expected, "{form:?} {held:?} {given:?}");
+        assert_eq!(
+            kept(&cell, "bin")?,
+            expected,
+            "{form:?} {held:?} {given:?} {confidential}"
+        );
         Ok(told)
     };
     let [left, right] = held;
@@ -465,12 +473,19 @@ fn a_save_answers_the_same_whatever_an_unchanged_field_holds(tc: TestCase) {
         checked_answers(form, held, given, confidential).map_err(|error| error.to_string())
     });
     assert!(answers.is_ok(), "{drawn:?} {answers:?}");
-    if let Ok(([left, right], accepted)) = answers {
+    if let (Ok((form, ..)), Ok(([left, right], accepted))) = (&drawn, answers) {
         assert_eq!(left, right, "{drawn:?} {confidential}");
         let [asked, saved] = left;
-        let answered = accepted || confidential;
+        let answered = accepted || (confidential && !form.evidence);
         assert_eq!(asked.is_ok(), answered, "{drawn:?} {asked:?}");
         assert_eq!(saved.is_ok(), answered, "{drawn:?} {saved:?}");
+        let refused = asked.as_ref().err();
+        let by_review = refused.is_some_and(|told| told.message.contains("review.evidence"));
+        assert_eq!(
+            by_review,
+            form.evidence && confidential,
+            "{drawn:?} {refused:?}"
+        );
         assert_eq!(asked.err(), saved.err(), "{drawn:?}");
     }
 }
@@ -649,7 +664,10 @@ fn check_creations(form: Form, held: [Held; 2]) -> TestResult {
     let store = form.store(&path, &[("first", first), ("second", second)])?;
     let reader = store.read();
     let proven = |events: &[RuntimeValue]| {
-        let checked = reader.verify_fact_event_multiset("main", 2, events);
+        let each = events
+            .iter()
+            .try_for_each(|event| reader.verify_durable_event("main", 2, event));
+        let checked = each.and_then(|()| reader.verify_fact_event_multiset("main", 2, events));
         assert!(
             matches!(checked, Ok(()) | Err(CellError::HistoricalValueUnproven(_))),
             "{checked:?}"
