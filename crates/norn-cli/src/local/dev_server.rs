@@ -573,6 +573,9 @@ pub(crate) fn execute_dev(args: &DevArgs) -> CommandOutput {
         if req.path == "/healthz" || req.path == "/readyz" {
             return RoutedResponse::plain(cell.dispatch(req, None));
         }
+        if norn_api::route_table::is_scim_path(&req.path) {
+            return RoutedResponse::plain(cell.dispatch(req, None));
+        }
         let now_secs = Duration::from_millis(cell.clock_ms()).as_secs();
         match resolver.resolve_caller(req, cell.scope(), now_secs) {
             Ok(caller) => route_request_outcome(&cell, req, caller.actor.as_ref()),

@@ -1600,8 +1600,8 @@ layers = ["delivery", "derived", "authority", "execution", "simulation"]
 entries = ["sdk query_view", "sdk lookup_view", "sdk query_decision", "sdk evaluate_goal"]
 
 [features.scim-directory]
-role = "Scoped SCIM provisioning credential holding identity.scim.sync"
-when = "The bearer credential is valid for the target provider, request payload matches RFC 7643/7644 schema, and owner break-glass invariants hold"
+role = "Scoped SCIM provisioning credential holding identity.scim.sync (authenticated by ScimBearerGate prior to CellAuthz JWT admission)"
+when = "CellRuntime is configured with a ScimBearerGate and IdentityDirectory (norn serve CLI config wiring remains planned; unconfigured hosts fail closed with 401), the bearer credential is valid for the target provider, request payload matches RFC 7643/7644 schema, and owner break-glass invariants hold"
 success = "Provision, update, deactivate, or delete provider-scoped directory users and groups while synchronizing revocation epochs and SourceAclDirectory memberships"
 forbid = "Cross-provider mutation, business record reads via SCIM tokens, stale post-revocation access, or deactivating the last active owner without a verified break-glass recovery witness"
 profiles = ["cell", "hosted"]
