@@ -376,6 +376,7 @@ pub(super) fn confidential_refusal_code<X>(error: &Refused<X>) -> Option<&str> {
         ActionRefusal::TargetNotFound => Some("object.not_found"),
         ActionRefusal::V2Refused { .. } => Some("v2.refused"),
         ActionRefusal::InvalidInput { .. } => Some("action.invalid_input"),
+        ActionRefusal::Decision(DecisionRefusal::InvalidOutput { .. }) => Some(STORE_REFUSED),
         ActionRefusal::MissingScope { .. }
         | ActionRefusal::UnsupportedEffect { .. }
         | ActionRefusal::SliceObjectMissing { .. }

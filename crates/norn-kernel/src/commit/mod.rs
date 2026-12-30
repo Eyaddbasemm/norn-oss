@@ -666,18 +666,19 @@ fn check_object_invariants<E, C, T, V: CommitView + ?Sized>(
             continue;
         };
         let object_type = &write.key.object_type;
-        let effective = model
-            .catalog
-            .effective_object_values(object_type, values)
-            .map_err(|err| CommitError::EffectiveValues {
-                key: write.key.clone(),
-                reason: err.to_string(),
-            })?;
+        let effective = values_to_save(&write.key, model, view, values)?;
         for def in model.catalog.ancestry(object_type) {
             for inv in &def.invariants {
-                if inv.classification.is_integrity() {
-                    let owner = InvariantOwner::Object(def.name.clone());
-                    check_invariant(&write.key, owner, inv, &effective)?;
+                if !inv.classification.is_integrity() {
+                    continue;
+                }
+                let owner = InvariantOwner::Object(def.name.clone());
+                let checked = check_invariant(&write.key, owner, inv, &effective);
+                if checked.is_err()
+                    && !(v2_row_laws::needs_only_the_record(&inv.rule)
+                        && keeps_law_inputs(&write.key, model, view, inv, &effective)?)
+                {
+                    return checked;
                 }
             }
         }
@@ -761,6 +762,48 @@ fn check_interface_reads<X>(
     Ok(())
 }
 
+fn values_to_save<V: CommitView + ?Sized>(
+    key: &FactKey,
+    model: CommitModel<'_, '_>,
+    view: &V,
+    values: &norn_ir::RuntimeObject,
+) -> Result<norn_ir::RuntimeObject, CommitError<V::Error>> {
+    let invalid = |error: crate::EffectiveValuesError| CommitError::EffectiveValues {
+        key: key.clone(),
+        reason: error.to_string(),
+    };
+    let (effective, beyond) = model
+        .catalog
+        .normalized_object_values(&key.object_type, values)
+        .map_err(invalid)?;
+    if beyond.is_empty() {
+        return Ok(effective);
+    }
+    let stored = stored_values(key, model, view)?;
+    let changed = beyond.into_iter().find(|(property, _)| {
+        stored
+            .as_ref()
+            .is_none_or(|stored| stored.get(property) != effective.get(property))
+    });
+    changed.map_or(Ok(effective), |(_, error)| Err(invalid(error)))
+}
+
+fn stored_values<V: CommitView + ?Sized>(
+    key: &FactKey,
+    model: CommitModel<'_, '_>,
+    view: &V,
+) -> Result<Option<norn_ir::RuntimeObject>, CommitError<V::Error>> {
+    let stored = view
+        .object_values(model.canonical_key(key).as_fact_key())
+        .map_err(CommitError::Host)?;
+    Ok(stored.and_then(|stored| {
+        let normalized = model
+            .catalog
+            .normalized_object_values(&key.object_type, &stored);
+        normalized.ok().map(|(values, _)| values)
+    }))
+}
+
 fn keeps_law_inputs<V: CommitView + ?Sized>(
     key: &FactKey,
     model: CommitModel<'_, '_>,
@@ -768,13 +811,7 @@ fn keeps_law_inputs<V: CommitView + ?Sized>(
     inv: &Invariant,
     after: &norn_ir::RuntimeObject,
 ) -> Result<bool, CommitError<V::Error>> {
-    let Some(stored) = view.object_values(key).map_err(CommitError::Host)? else {
-        return Ok(false);
-    };
-    let Ok(before) = model
-        .catalog
-        .effective_object_values(&key.object_type, &stored)
-    else {
+    let Some(before) = stored_values(key, model, view)? else {
         return Ok(false);
     };
     let read = inv

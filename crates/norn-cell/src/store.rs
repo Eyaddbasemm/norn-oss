@@ -26,7 +26,7 @@ pub(crate) fn probe_batch_admission(
     };
     CheckedBatch::verify(origin, submitted, ops, base, evidence, BTreeSet::new()).map(drop)
 }
-pub(crate) use checked::WritePermit;
+pub(crate) use checked::{KeptValues, WritePermit};
 mod copied_values;
 pub mod guest;
 mod held_texts;
@@ -68,8 +68,8 @@ use crate::codec::{canonical_json, hash_json};
 use crate::engine::NativeEngine;
 use crate::engine::{DefaultEngine, SqlEngine, SqlValue, params};
 use crate::engine_release::{
-    JOINED_MARKINGS_VERSION, LINK_ORDER_VERSION, MEMBERSHIP_VERSION, OPENED_REPORTS_VERSION,
-    RESULT_SOURCES_VERSION,
+    JOINED_MARKINGS_VERSION, KEPT_VALUES_VERSION, LINK_ORDER_VERSION, MEMBERSHIP_VERSION,
+    OPENED_REPORTS_VERSION, RESULT_SOURCES_VERSION,
 };
 use crate::error::CellError;
 use crate::export_journal;
@@ -2302,6 +2302,9 @@ impl<E: SqlEngine> HostStore<E> {
                 if installs_membership {
                     crate::engine_release::raise_stamp(&self.conn, MEMBERSHIP_VERSION)?;
                 }
+                if writer.keeps_values {
+                    crate::engine_release::raise_stamp(&self.conn, KEPT_VALUES_VERSION)?;
+                }
                 let record_storage_version = match origin {
                     CommitOrigin::Retained(r) => r.storage_version.as_option(),
                     CommitOrigin::Host { .. } | CommitOrigin::Current | CommitOrigin::Guest | CommitOrigin::Provisioning(..) => {
@@ -2311,6 +2314,7 @@ impl<E: SqlEngine> HostStore<E> {
                             (opens_reports, OPENED_REPORTS_VERSION),
                             (names_sources, RESULT_SOURCES_VERSION),
                             (installs_membership, MEMBERSHIP_VERSION),
+                            (writer.keeps_values, KEPT_VALUES_VERSION),
                         ]))
                     }
                 };
