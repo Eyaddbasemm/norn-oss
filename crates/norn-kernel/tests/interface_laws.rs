@@ -237,8 +237,9 @@ fn declared_on(owner: Option<&str>) -> Res<Definitions> {
         }
     }
     let mut base = serde_json::to_value(governed_type()?.remove(0))?;
-    base["name"] = json!(BASE);
-    base["implements"] = json!([]);
+    let members = base.as_object_mut().ok_or("base")?;
+    members.insert("name".to_owned(), json!(BASE));
+    members.insert("implements".to_owned(), json!([]));
     let mut asset = json!({"name": ASSET, "extends": BASE, "implements": [DIRECT],
         "properties": []});
     for (name, def) in [(BASE, &mut base), (ASSET, &mut asset)] {

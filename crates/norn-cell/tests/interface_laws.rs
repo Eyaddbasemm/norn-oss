@@ -70,18 +70,23 @@ impl ActionAuthorizer for Allow<'_> {
 }
 
 fn floor(owner: &str) -> Value {
-    json!({"id": "keeps_a_reserve", "classification": "integrity",
+    let five = json!({"id": 1, "ty": {"kind": "int", "lo": 5, "hi": 5},
+        "op": {"kind": "const", "value": {"kind": "int", "value": 5}}});
+    stock_law((owner, "keeps_a_reserve"), "ge", &five)
+}
+
+fn stock_law((owner, id): (&str, &str), compared: &str, bound: &Value) -> Value {
+    json!({"id": id, "classification": "integrity",
         "message": "a place keeps five units", "rule": {
-        "ruleId": "keeps_a_reserve", "ruleVersion": "3", "params": {},
+        "ruleId": id, "ruleVersion": "3", "params": {},
         "output": {"kind": "bool"},
         "slice": [{"name": "self", "objectType": owner, "key": "triggerObject"}],
         "program": {"params": [], "body": {"result": 2, "lets": [
             {"id": 0, "ty": {"kind": "int", "lo": 0, "hi": 1_000_000},
              "op": {"kind": "read", "path": {"alias": "self", "property": "on_hand"}}},
-            {"id": 1, "ty": {"kind": "int", "lo": 5, "hi": 5},
-             "op": {"kind": "const", "value": {"kind": "int", "value": 5}}},
+            bound,
             {"id": 2, "ty": {"kind": "bool"},
-             "op": {"kind": "bin", "fun": "ge", "lhs": 0, "rhs": 1}}
+             "op": {"kind": "bin", "fun": compared, "lhs": 0, "rhs": 1}}
         ]}}
     }})
 }
@@ -551,20 +556,27 @@ impl Declared {
                 "invariants": self.laws(&Self::OnInterfaceOf, (PLACE, against))}}),
         ];
         for (name, parent) in [(HALL, None), (ROW, Some(HALL)), (BIN, Some(ROW))] {
-            let mut object = json!({"name": name, "properties": [],
-                "invariants": self.laws(&Self::OnType, (name, against))});
+            let mut object = BTreeMap::from([
+                ("name", json!(name)),
+                ("properties", json!([])),
+                (
+                    "invariants",
+                    self.laws(&Self::OnType, (name, against)).into(),
+                ),
+            ]);
             if let Some(parent) = parent {
-                object["extends"] = json!(parent);
+                object.insert("extends", json!(parent));
             } else {
-                object["properties"] = json!([marked("on_hand"), marked("limit"), field("note")]);
+                let fields = json!([marked("on_hand"), marked("limit"), field("note")]);
+                object.insert("properties", fields);
             }
             if self == Self::OnInterfaceOf(name) {
-                object["implements"] = json!([PLACE]);
+                object.insert("implements", json!([PLACE]));
             }
             let laws: Vec<Value> = self
                 .laws(&Self::InForm, (name, against))
-                .into_iter()
-                .map(|mut law| law["rule"].take())
+                .iter()
+                .filter_map(|law| law.get("rule").cloned())
                 .collect();
             payloads.push(json!({"entityVersion": "2.0", "objectType": object,
                 "extensions": {V2_EXTENSION_SLOT: {"laws": laws}}}));
@@ -588,21 +600,12 @@ impl Declared {
 }
 
 fn within_limit(owner: &str, against: Against) -> Value {
-    let mut law = floor(owner);
-    law["id"] = json!("within_limit");
-    let rule = &mut law["rule"];
-    rule["ruleId"] = json!("within_limit");
-    let lets = &mut rule["program"]["body"]["lets"];
-    lets[1] = lets[0].clone();
-    lets[1]["id"] = json!(1);
-    match against {
-        Against::Field => lets[1]["op"]["path"]["property"] = json!("limit"),
-        Against::Setting => {
-            lets[1]["op"] = json!({"kind": "read-setting", "key": "stock.pick_limit"});
-        }
-    }
-    lets[2]["op"]["fun"] = json!("le");
-    law
+    let read = match against {
+        Against::Field => json!({"kind": "read", "path": {"alias": "self", "property": "limit"}}),
+        Against::Setting => json!({"kind": "read-setting", "key": "stock.pick_limit"}),
+    };
+    let limit = json!({"id": 1, "ty": {"kind": "int", "lo": 0, "hi": 1_000_000}, "op": read});
+    stock_law((owner, "within_limit"), "le", &limit)
 }
 
 fn stock_definition(id: &str) -> TestResult<Value> {
@@ -616,8 +619,12 @@ fn stock_definition(id: &str) -> TestResult<Value> {
 
 fn limit_setting() -> TestResult<ArtifactEnvelope> {
     let mut setting = stock_definition("stock.pick_limit.setting")?;
-    setting["payload"]["effectiveFrom"] = json!("1969-01-01T00:00:00Z");
-    setting["payload"]["value"] = json!(LIMIT.to_string());
+    for (place, value) in [
+        ("/payload/effectiveFrom", json!("1969-01-01T00:00:00Z")),
+        ("/payload/value", json!(LIMIT.to_string())),
+    ] {
+        *setting.pointer_mut(place).ok_or(place)? = value;
+    }
     Ok(from_value(setting)?)
 }
 
@@ -625,19 +632,31 @@ fn setting_one_field(
     field: &str,
     confidential: bool,
 ) -> TestResult<(ActionRoot, ArtifactEnvelope)> {
-    let mut action = stock_definition("stock.pick.action")?["payload"].take();
-    let form = &mut action["extensions"][V2_EXTENSION_SLOT];
+    let mut action = stock_definition("stock.pick.action")?
+        .pointer_mut("/payload")
+        .ok_or("payload")?
+        .take();
+    let form = action
+        .pointer_mut("/extensions")
+        .and_then(|extensions| extensions.get_mut(V2_EXTENSION_SLOT))
+        .ok_or("form")?;
     form["refusals"] = json!([]);
     form["quantityEffects"] = json!([]);
     let stated = &mut form["action"];
     stated["preconditions"] = json!([]);
     stated["refusals"] = json!([]);
-    let mut write = stated["writes"][0].take();
-    write["property"] = json!(field);
-    write["rule"]["ruleId"] = json!(format!("stock.pick.write.bin.{field}"));
-    write["rule"]["program"]["body"] = json!({"result": 0, "lets": [
+    let mut write = stated.pointer_mut("/writes/0").ok_or("write")?.take();
+    let body = json!({"result": 0, "lets": [
         {"id": 0, "ty": {"kind": "int", "lo": 1, "hi": 1000}, "op": {"kind": "param", "param": 0}}
     ]});
+    let rule_id = json!(format!("stock.pick.write.bin.{field}"));
+    for (place, value) in [
+        ("/property", json!(field)),
+        ("/rule/ruleId", rule_id),
+        ("/rule/program/body", body),
+    ] {
+        *write.pointer_mut(place).ok_or(place)? = value;
+    }
     stated["writes"] = json!([write]);
     if confidential {
         stated["confidentialOutcome"] = json!([RESTRICTED]);

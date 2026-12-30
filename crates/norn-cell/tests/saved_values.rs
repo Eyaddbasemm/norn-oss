@@ -113,7 +113,7 @@ const HELD: [Held; 5] = [
     Held::Text(OTHER),
 ];
 
-fn object(object: Value) -> Value {
+fn object(object: &Value) -> Value {
     json!({"entityVersion": "2.0", "extensions": {V2_EXTENSION_SLOT: {"laws": []}},
         "objectType": object})
 }
@@ -195,7 +195,7 @@ impl Form {
         };
         let text = json!({"kind": "text"});
         let kind = match self.place {
-            Place::Field => text.clone(),
+            Place::Field => text,
             Place::SharedType => json!({"kind": "ref", "name": WORDS}),
             Place::Member => json!({"kind": "record",
                 "members": [{"id": "part", "type": text, "constraints": length}]}),
@@ -215,12 +215,12 @@ impl Form {
             entities.push(json!({"entityVersion": "2.0", "propertyTypes": [shared]}));
         }
         if self.inherited {
-            entities.push(object(json!({"name": PLACE, "properties": fields})));
+            entities.push(object(&json!({"name": PLACE, "properties": fields})));
             entities.push(object(
-                json!({"name": BIN, "extends": PLACE, "properties": []}),
+                &json!({"name": BIN, "extends": PLACE, "properties": []}),
             ));
         } else {
-            entities.push(object(json!({"name": BIN, "properties": fields})));
+            entities.push(object(&json!({"name": BIN, "properties": fields})));
         }
         entities
     }
@@ -724,11 +724,11 @@ fn with_crates(tightened: Option<Tightened>) -> Vec<Value> {
     let whole = json!({"kind": "integer"});
     let text = json!({"kind": "text"});
     documents(vec![
-        object(json!({"name": CRATE, "properties": [
+        object(&json!({"name": CRATE, "properties": [
             {"id": "row_id", "type": text}, {"id": "position", "type": whole},
             {"id": "mark", "type": whole}, {"id": "held", "type": text, "constraints": limits}
         ]})),
-        object(json!({"name": BIN,
+        object(&json!({"name": BIN,
             "properties": [{"id": "note", "type": whole, "constraints": {"nullable": true}}],
             "links": [{"id": "crates", "target": CRATE,
                 "cardinality": {"from": "one", "to": "many"}}],
