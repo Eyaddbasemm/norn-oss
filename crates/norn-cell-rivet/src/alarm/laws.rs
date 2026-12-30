@@ -9,7 +9,8 @@ use tokio::time::{Instant, sleep, timeout};
 use super::*;
 
 const EPOCH_MS: i64 = 1_000_000;
-const SEEDS: u64 = 600;
+const BUSY_LIVES: u64 = 600;
+const SEEDS: u64 = 800;
 const LONGEST_WAIT_MS: i64 = 60_000;
 
 struct Dice(u64);
@@ -626,8 +627,11 @@ impl Requesting {
     fn new(world: &Arc<World>) -> Self {
         let mut facts = world.facts();
         facts.requesting = facts.requesting.saturating_add(1);
-        facts.requests.extend(try_id());
         Self(Arc::clone(world))
+    }
+
+    fn arrive(&self) {
+        self.0.facts().requests.extend(try_id());
     }
 }
 
@@ -638,8 +642,9 @@ impl Drop for Requesting {
     }
 }
 
-async fn request(world: Arc<World>, alarm: Arc<Alarm>, call: Call) {
-    let _requesting = Requesting::new(&world);
+async fn request(alarm: Arc<Alarm>, call: Call, requesting: Requesting) {
+    requesting.arrive();
+    let world = Arc::clone(&requesting.0);
     let work = async {
         let held = match world.kind {
             Kind::Agent => Some(world.slot.lock().await),
@@ -691,6 +696,7 @@ async fn trouble(world: Arc<World>, seed: u64) {
 async fn follow(world: Arc<World>, alarm: Arc<Alarm>) {
     let mut clear_since = world.time();
     let mut unlisted = 0_u32;
+    let mut waits_for = (None, clear_since);
     loop {
         sleep(Duration::from_secs(1)).await;
         let now = world.time();
@@ -721,13 +727,20 @@ async fn follow(world: Arc<World>, alarm: Arc<Alarm>) {
         };
         let due = facts.row.map(|row| row.at).or(order);
         drop(facts);
+        if waits_for.0 != due {
+            waits_for = (due, now);
+        }
         if unlisted == 3 {
             world.problem("a saved order counts as settled although no row leads to it");
         }
         let resume = paused.min(clear_since.saturating_add(LONGEST_WAIT_MS));
         let slack = 2_500;
         let row_late = due.is_some_and(|due| {
-            let latest = due.saturating_add(LATE_MS).max(clear_since).max(resume);
+            let latest = due
+                .saturating_add(LATE_MS)
+                .max(clear_since)
+                .max(resume)
+                .max(waits_for.1);
             now > latest.saturating_add(slack)
         });
         let order_late = order.is_some_and(|order| {
@@ -754,6 +767,7 @@ struct Tally {
     came_back: usize,
     asked_unopened: usize,
     armed_before_arrival: usize,
+    nothing_to_do: usize,
 }
 
 async fn start(world: &Arc<World>, alarm: &Arc<Alarm>) -> Result<()> {
@@ -810,7 +824,7 @@ async fn live(world: &Arc<World>, alarm: &Arc<Alarm>, dice: &mut Dice, tasks: &m
             panics: world.kind == Kind::Cell && dice.chance(6),
             dropped,
         };
-        tasks.spawn(request(Arc::clone(world), Arc::clone(alarm), call));
+        tasks.spawn(request(Arc::clone(alarm), call, Requesting::new(world)));
     }
 }
 
@@ -856,7 +870,9 @@ async fn fall_asleep(world: &Arc<World>, alarm: &Arc<Alarm>, tally: &mut Tally) 
     if latest.is_some_and(|latest| engine.is_none_or(|at| at <= begun || at > latest)) {
         world.problem("the engine isn't told when to start the actor again");
     }
-    if calm && slot_free && stored == row && !overdue && !told.is_empty() {
+    let needless = calm && slot_free && stored == row && !overdue;
+    tally.nothing_to_do = tally.nothing_to_do.saturating_add(usize::from(needless));
+    if needless && !told.is_empty() {
         world.problem("falling asleep asks for a wake that nobody needs");
     }
     let asked = usize::from(!told.is_empty());
@@ -895,8 +911,8 @@ async fn come_back(world: &Arc<World>, seed: u64, tally: &mut Tally) -> Result<(
     tasks.spawn(run_timer(Arc::clone(world), Arc::clone(&alarm), seed));
     tasks.spawn(follow(Arc::clone(world), Arc::clone(&alarm)));
     if world.kind == Kind::Cell {
-        let next = Arc::clone(world);
-        tasks.spawn(request(next, Arc::clone(&alarm), Call::plain(Ask::Look)));
+        let look = Call::plain(Ask::Look);
+        tasks.spawn(request(Arc::clone(&alarm), look, Requesting::new(world)));
     }
     sleep(Duration::from_secs(300)).await;
     let now = world.time();
@@ -933,12 +949,15 @@ async fn one_life(seed: u64, tally: &mut Tally) -> Result<Vec<(i64, &'static str
         tasks.spawn(trouble(Arc::clone(&world), seed.wrapping_mul(5)));
     }
     live(&world, &alarm, &mut dice, &mut tasks).await;
+    if seed > BUSY_LIVES {
+        sleep(dice.wait(40_000)).await;
+    }
     let open = if dice.chance(2) {
         let ask = Ask::Order(world.time().saturating_add(dice.millis(20_000)));
         tasks.spawn(request(
-            Arc::clone(&world),
             Arc::clone(&alarm),
             Call::plain(ask),
+            Requesting::new(&world),
         ));
         sleep(dice.wait(16)).await;
         let open = Arc::clone(&world.gate).write_owned().await;
@@ -1002,6 +1021,7 @@ async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
         came_back,
         asked_unopened,
         armed_before_arrival,
+        nothing_to_do,
     } = tally;
     for (what, count) in [
         ("told", told),
@@ -1015,6 +1035,7 @@ async fn a_stored_wake_comes_back_while_awake_and_after_sleep() -> Result<()> {
         ("came back", came_back),
         ("asked while not open", asked_unopened),
         ("armed before the wake arrived", armed_before_arrival),
+        ("asleep with nothing to do", nothing_to_do),
     ] {
         ensure!(count > 0, "no life met this: {what}");
     }
