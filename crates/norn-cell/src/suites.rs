@@ -9,8 +9,12 @@ mod quantity_support;
 mod cell_identity;
 #[path = "../tests/companion.rs"]
 mod companion;
+#[path = "../tests/declared_members.rs"]
+mod declared_members;
 #[path = "../tests/exact_values.rs"]
 mod exact_values;
+#[path = "../tests/held_texts.rs"]
+mod held_texts;
 #[path = "../tests/kept_counts.rs"]
 mod kept_counts;
 #[path = "../tests/ledger_export.rs"]
@@ -34,6 +38,9 @@ mod saved_input;
 #[cfg(feature = "native")]
 #[path = "../tests/saved_values.rs"]
 mod saved_values;
+#[cfg(feature = "native")]
+#[path = "../tests/setting_dates.rs"]
+mod setting_dates;
 #[path = "../tests/sql_engine.rs"]
 mod sql_engine;
 #[path = "../tests/transparency.rs"]

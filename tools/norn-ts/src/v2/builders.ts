@@ -276,6 +276,7 @@ export const Norn = {
   access: Define.access,
   edits: Define.edits,
   noOverlap: Define.noOverlap,
+  membership: Define.membership,
   view,
   goal,
   lexicon,

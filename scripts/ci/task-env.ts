@@ -191,6 +191,11 @@ export function ensureNextest(env: EnvMap = currentEnv()): Effect.Effect<void, A
   })
 }
 
+export function defaultInteropCacheDir(env: EnvMap): string | undefined {
+  if (env.NORN_INTEROP_CACHE) return env.NORN_INTEROP_CACHE
+  return env.RUNNER_TEMP ? join(env.RUNNER_TEMP, "norn-interop-cache") : undefined
+}
+
 export function interopImporterCommand(root: string, outputDir: string): readonly [string, ...string[]] {
   return ["bun", join(root, "scripts/importers/erpnext-runtime.ts"), "--output", outputDir, "--interop-only"]
 }
@@ -205,17 +210,22 @@ export function prepareInterop(
     const fixtureDir = env.NORN_UPSTREAM_FIXTURE_DIR || join(upstreamDir, "interop")
     const acquire = interopImporterCommand(cwd, fixtureDir)
     const runnerTemp = env.RUNNER_TEMP
+    const cacheDir = defaultInteropCacheDir(env)
+    const childEnv: EnvMap = {
+      ...env,
+      NORN_UPSTREAM_FIXTURE_DIR: fixtureDir,
+      ...(cacheDir !== undefined ? { NORN_INTEROP_CACHE: cacheDir } : {}),
+    }
     if (runnerTemp && which("flock", env)) {
-      const cacheDir = env.NORN_INTEROP_CACHE || join(runnerTemp, "norn-interop-cache")
       const lockFile = join(runnerTemp, "norn-interop.lock")
       yield* runInheritChecked(["flock", lockFile, ...acquire], {
         cwd,
-        env: { ...env, NORN_UPSTREAM_FIXTURE_DIR: fixtureDir, NORN_INTEROP_CACHE: cacheDir },
+        env: childEnv,
       })
     } else {
       yield* runInheritChecked(acquire, {
         cwd,
-        env: { ...env, NORN_UPSTREAM_FIXTURE_DIR: fixtureDir },
+        env: childEnv,
       })
     }
     return fixtureDir

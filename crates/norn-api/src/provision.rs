@@ -229,6 +229,14 @@ pub fn unservable(detail: impl Into<String>) -> Refusal {
     }])
 }
 
+pub(crate) fn provisioning_refusal(error: CellError) -> Refusal {
+    if matches!(error, CellError::SettingDatesUnreadable { .. }) {
+        unservable(error.to_string())
+    } else {
+        Refusal::host(error)
+    }
+}
+
 pub(crate) fn tenant_artifacts(
     cell: &CellScope,
     sources: &[Box<RawValue>],
@@ -499,7 +507,7 @@ pub fn provision_cell<E: SqlEngine>(
             if matches!(error, CellError::IdempotencyConflict(_)) {
                 conflict()
             } else {
-                Refusal::host(error)
+                provisioning_refusal(error)
             }
         })?;
     let receipt = receipt(&store, base, ProvisionOutcome::Provisioned)?;
@@ -633,6 +641,38 @@ mod tests {
                 .iter()
                 .any(|d| d.code == codes::SCOPE_CONFLICT)
         );
+    }
+
+    #[test]
+    fn a_first_setup_names_every_setting_whose_date_cannot_be_read() {
+        use serde_json::json;
+        let setting = |name: &str| {
+            json!({"irVersion": "0.1", "artifactId": format!("shop.{name}.setting"),
+                "kind": "setting", "namespace": "shop", "name": name, "version": "1.0.0",
+                "lifecycle": "draft", "scope": {"orgId": "org_a", "environmentId": "prod"},
+                "dependencies": [], "provenance": {"source": "authoring_sdk"},
+                "payload": {"settingVersion": "0.1", "settingKey": format!("shop.{name}"),
+                    "valueType": "boolean", "value": true, "effectiveFrom": "soon",
+                    "review": {"state": "active"}, "scopeRequired": []}})
+        };
+        let base = TrustedBase::from_sources(&[UNITS]).unwrap();
+        let artifacts = [setting("rate"), setting("limit")];
+        let body = json!({"baseSha256": base.sha256(), "artifacts": artifacts}).to_string();
+        let admitted = admit_submission(&base, &cell(), &body).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let engine = norn_cell::engine::NativeEngine::open(
+            &directory.path().join("cell.db"),
+            norn_cell::StoreOptions::default(),
+        )
+        .unwrap();
+        let refused = provision_cell(engine, &cell(), &base, &admitted, 1)
+            .err()
+            .unwrap();
+        assert_eq!(refused.status, 422);
+        assert_eq!(refused.code, codes::PROVISION_REFUSED);
+        for name in ["shop.rate", "shop.limit"] {
+            assert!(refused.diagnostics[0].message.contains(name), "{refused:?}");
+        }
     }
 
     #[hegel::test(crate::hegel_cases(6))]

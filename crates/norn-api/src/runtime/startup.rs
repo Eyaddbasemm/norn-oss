@@ -9,10 +9,13 @@ use super::{CellRuntime, encode_apply_body};
 use crate::cell_definitions::{
     admit_installed, already_installed, base_findings, codes, types_with_unapplied_laws,
 };
+use crate::refusal::codes::LAST_KEEPER;
 use crate::refusal::{Refusal, RefusalDiagnostic};
 
 const STILL_STARTS: &str =
     ". The definitions already installed still work: start with their source, or without a source";
+
+const A_KEEPER_FIRST: &str = ". To start with these definitions, first save a record that they name as a keeper, active and without an end date";
 
 const KEEPS_RUNNING: &str = ". The installed definitions keep running, and what this names is hidden or refused until an admin or owner installs corrected definitions";
 
@@ -41,7 +44,9 @@ impl<E: SqlEngine> CellRuntime<E> {
             let expected = self.active_definitions_version()?.unwrap_or(1);
             let body = encode_apply_body(artifacts, expected);
             let (owner, scope) = self.startup_owner();
-            let found = match self.apply_definitions(&scope, Some(&owner), &body) {
+            let applied =
+                crate::policy::at_startup(|| self.apply_definitions(&scope, Some(&owner), &body));
+            let found = match applied {
                 Ok(applied) => self.told(&applied.plan.diagnostics),
                 Err(mut refusal) => {
                     if may_keep_running(&refusal) && already_installed(&self.host, &body)? {
@@ -49,6 +54,9 @@ impl<E: SqlEngine> CellRuntime<E> {
                     } else {
                         if self.installed_set_starts() {
                             refusal.explanation.push_str(STILL_STARTS);
+                            if refusal.code == LAST_KEEPER {
+                                refusal.explanation.push_str(A_KEEPER_FIRST);
+                            }
                         }
                         return Err(refusal);
                     }
@@ -97,6 +105,7 @@ impl<E: SqlEngine> CellRuntime<E> {
             codes::MARKING_ON_LINKED_RECORDS,
             codes::MARKING_ON_COPIED_VALUES,
             codes::MARKING_DROPPED,
+            codes::ACCESS_CHANGED,
         ];
         let findings = diagnostics
             .iter()
@@ -587,6 +596,87 @@ mod tests {
             assert!(!sees(&runtime));
             said(apply(&other)?)?;
         }
+        Ok(())
+    }
+
+    fn setting(name: &str, from: &str, to: Option<&str>) -> Value {
+        let mut payload = json!({"settingVersion": "0.1", "settingKey": format!("demo.{name}"),
+            "valueType": "boolean", "value": true, "effectiveFrom": from,
+            "review": {"state": "active"}, "scopeRequired": []});
+        if let (Some(to), Some(fields)) = (to, payload.as_object_mut()) {
+            fields.insert("effectiveTo".to_owned(), json!(to));
+        }
+        artifact(
+            &format!("demo.{name}.setting"),
+            "setting",
+            "1.0.0",
+            &payload,
+        )
+    }
+
+    #[test]
+    fn setup_plan_and_apply_name_every_setting_whose_date_cannot_be_read() -> Test {
+        use norn_cell::engine::SqlEngine as _;
+        let directory = tempfile::tempdir()?;
+        let good = pack("1.0.0", &[rule("item", "demo.Item")]);
+        let unreadable = [
+            setting("rate", "soon", None),
+            setting("limit", "2026-01-01", Some("2026-02-30")),
+        ];
+        let names_both = |refusal: &super::Refusal| {
+            let named = ["demo.rate (effectiveFrom", "demo.limit (effectiveTo"];
+            assert_eq!(refusal.status, 422, "{refusal:?}");
+            assert!(
+                named.iter().all(|name| refusal
+                    .diagnostics
+                    .iter()
+                    .any(|found| found.message.contains(name))),
+                "{refusal:?}"
+            );
+        };
+        let first: Vec<Value> = good.iter().chain(&unreadable).cloned().collect();
+        let new = directory.path().join("new.db");
+        let refused = open_at(&new, &first)?;
+        names_both(&refused.err().ok_or("installed")?);
+        let engine =
+            norn_cell::engine::NativeEngine::open(&new, norn_cell::StoreOptions::default())?;
+        let written = engine.query("SELECT name FROM sqlite_master", &[])?;
+        assert!(written.is_empty(), "{written:?}");
+
+        let runtime = said(open_at(&directory.path().join("cell.db"), &good)?)?;
+        let (_, scope) = runtime.startup_owner();
+        let owner = LocalActor::owner("casey").attested();
+        let version = said(runtime.active_definitions_version())?.ok_or("no version")?;
+        for context in [None, Some("a".repeat(64))] {
+            let mut body = json!({"artifacts": unreadable, "expectedVersion": version});
+            if let Some(context) = context {
+                body["impactContext"] = json!(context);
+            }
+            let refused = runtime.plan_definitions(&scope, Some(&owner), &body.to_string());
+            let refused = refused.err().ok_or("planned")?;
+            assert_eq!(refused.code, "defs.refused");
+            names_both(&refused);
+        }
+        let body = json!({"artifacts": unreadable, "expectedVersion": version}).to_string();
+        let refused = runtime.apply_definitions(&scope, Some(&owner), &body);
+        let refused = refused.err().ok_or("applied")?;
+        assert_eq!(refused.code, "defs.refused");
+        names_both(&refused);
+        assert_eq!(said(runtime.active_definitions_version())?, Some(version));
+
+        let faulty = [
+            setting("rate", "2026-01-02", Some("2026-01-01")),
+            setting("limit", "2026-01-01", None),
+        ];
+        let body = json!({"artifacts": faulty, "expectedVersion": version}).to_string();
+        let plan = said(runtime.plan_definitions(&scope, Some(&owner), &body))?;
+        let warned: Vec<_> = plan
+            .diagnostics
+            .iter()
+            .filter(|found| found.code.starts_with("setting.dates."))
+            .map(|found| (found.code.as_str(), found.severity.as_str()))
+            .collect();
+        assert_eq!(warned, [("setting.dates.never_in_force", "warning")]);
         Ok(())
     }
 

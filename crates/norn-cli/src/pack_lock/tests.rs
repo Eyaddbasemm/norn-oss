@@ -1,7 +1,7 @@
 use super::fsx::Root;
-use super::store::read_lock;
 use super::upstream::{git, git_command};
 use crate::test_support::TempWorkspace;
+use norn_pack_lock::{Project as _, read_lock, write_lock};
 use std::path::{Path, PathBuf};
 fn run(dir: &Path, args: &[&str]) -> String {
     let out = git(dir, "file", args, None).unwrap();
@@ -384,7 +384,7 @@ fn first_pack_install_checks_the_project_before_publishing_it() {
     assert_eq!(lock["hr"].target, "packs/hr");
     assert_eq!(
         lock["hr"].files,
-        super::digests(&root.read_tree("packs/hr").unwrap())
+        norn_pack_lock::digests(&root.read_tree("packs/hr").unwrap())
     );
     let file: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
     assert_eq!(file["scope"]["orgId"], "org_selected");
@@ -429,7 +429,7 @@ fn first_install_never_publishes_over_new_files_or_an_incomplete_stage() {
     std::fs::remove_file(dest.join("preserve")).unwrap();
     let result = Root::stage_project(&dest, "packs", |root, _| {
         root.write("packs/hr/source.ts", b"copy")?;
-        root.write(super::store::LOCK_FILE, b"lock")?;
+        root.write(super::LOCK_FILE, b"lock")?;
         Ok(String::new())
     });
     assert!(result.is_err());
@@ -471,7 +471,7 @@ fn installed_app_sources_join_the_project_graph_without_adopting_pack_scope() {
     assert!(bad.stderr.contains("inside the project"), "{bad:?}");
     let mut legacy = read_lock(&root).unwrap();
     legacy.get_mut("hr").unwrap().pack_kind = None;
-    super::write_lock(&root, &legacy).unwrap();
+    write_lock(&root, &legacy).unwrap();
     let commit = &legacy["hr"].commit;
     let original = app.copy("authoring/catalog.ts");
     app.local("norn.json", r#"{"sources":["authoring"]}"#);
@@ -487,10 +487,7 @@ fn installed_app_sources_join_the_project_graph_without_adopting_pack_scope() {
     super::resume_update(&root, &app.cache, "hr", &[]).unwrap();
     let updated = read_lock(&root).unwrap();
     assert_eq!(updated["hr"].commit, *commit);
-    assert_eq!(
-        updated["hr"].pack_kind,
-        Some(super::store::PackKind::SourceV2)
-    );
+    assert_eq!(updated["hr"].pack_kind, Some(super::PackKind::SourceV2));
     assert_eq!(app.copy("authoring/catalog.ts"), original);
     assert_eq!(app.copy("norn.json"), r#"{"sources":["authoring"]}"#);
     assert_eq!(owner("packs/hr", &app.project).as_ref(), Some(&app.project));
@@ -656,6 +653,39 @@ fn add_pack(world: &World, root: &Root, pack: &str) {
     super::add(root, &world.cache, &world.project, &options).unwrap();
 }
 
+fn pending_binding(pending: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let sha = |bytes: &[u8]| format!("sha256:{}", norn_pack_lock::sha256_hex(bytes));
+    let mut text = String::new();
+    for key in ["pack", "entrySha256", "lockFormat", "commit", "path", "ref"] {
+        let field = pending[key].as_str().unwrap();
+        write!(text, "{}:{field},", field.len()).unwrap();
+    }
+    for key in ["local", "theirs", "merged"] {
+        let files: std::collections::BTreeMap<_, _> =
+            pending[key].as_object().unwrap().iter().collect();
+        let mut tree = String::new();
+        for (path, hash) in files {
+            writeln!(tree, "file\0{path}\0{}", hash.as_str().unwrap()).unwrap();
+        }
+        write!(text, "{},", sha(tree.as_bytes())).unwrap();
+    }
+    assert_eq!(pending["conflicts"], serde_json::json!([]));
+    let installed = pending["installedSha256"].as_str().unwrap_or_default();
+    write!(text, "{}:{installed},", installed.len()).unwrap();
+    sha(text.as_bytes())
+}
+
+fn rebind_pending(world: &World, key: &str, value: &str) {
+    let path = world.project.join(".norn/pack-updates/hr/pending.json");
+    let mut pending: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(pending["bindingSha256"], pending_binding(&pending));
+    pending[key] = serde_json::json!(value);
+    pending["bindingSha256"] = serde_json::json!(pending_binding(&pending));
+    std::fs::write(&path, pending.to_string()).unwrap();
+}
+
 #[test]
 fn compatible_source_bundle_enforces_format_and_pack_receipt() {
     let world = world();
@@ -667,75 +697,54 @@ fn compatible_source_bundle_enforces_format_and_pack_receipt() {
     commit_all(&world.upstream, "source-v2 v1");
     world.added();
     let lock_path = world.project.join("norn-packs.lock.json");
-    let lock_v1 = std::fs::read(&lock_path).unwrap();
-    let bundle_v1 =
-        super::store::CompatibleSourceBundle::verify(&lock_v1, super::store::LOCK_FORMAT).unwrap();
-    assert_eq!(bundle_v1.format(), super::store::LOCK_FORMAT);
+    let lock_v1 = std::fs::read_to_string(&lock_path).unwrap();
     assert_eq!(
-        bundle_v1.clone().into_sources(),
+        super::project_sources(lock_v1.as_bytes()).unwrap(),
         [PathBuf::from("packs/hr")]
     );
-    let hr_v1 = bundle_v1.pack_digest("hr").unwrap().to_owned();
-    bundle_v1
-        .verify_pack_receipt("hr", super::store::LOCK_FORMAT, &hr_v1)
-        .unwrap();
-
-    let bad_format = super::store::CompatibleSourceBundle::verify(&lock_v1, "norn-pack-lock/3");
-    assert!(
-        bad_format.is_err(),
-        "upgraded pack lock format must be refused"
-    );
-    refuses(bad_format, "expected format");
-    let bad_receipt_format = bundle_v1.verify_pack_receipt("hr", "norn-pack-lock/3", &hr_v1);
-    assert!(
-        bad_receipt_format.is_err(),
-        "mismatched receipt format must be refused"
-    );
-    refuses(bad_receipt_format, "does not match receipt format");
+    let document: serde_json::Value = serde_json::from_str(&lock_v1).unwrap();
+    let hr_v1 = document["packs"]["hr"]["entrySha256"].as_str().unwrap();
 
     world.remote("hr.ts", "one\ntwo\nthree\nfour\nfive\nsix\n");
     commit_all(&world.upstream, "source-v2 v2");
     let root = world.root();
-    super::stage_update(&root, &world.cache, "hr", None).unwrap();
-    super::apply_update(&root, "hr").unwrap();
-    super::resume_update(&root, &world.cache, "hr", &[]).unwrap();
-    let lock_v2 = std::fs::read(&lock_path).unwrap();
-    let bundle_v2 =
-        super::store::CompatibleSourceBundle::verify(&lock_v2, super::store::LOCK_FORMAT).unwrap();
-    let drifted = bundle_v2.verify_pack_receipt("hr", super::store::LOCK_FORMAT, &hr_v1);
-    assert!(
-        drifted.is_err(),
-        "drifted pack entry digest must be refused"
+    let stage = || super::stage_update(&root, &world.cache, "hr", None);
+    let apply = || super::apply_update(&root, "hr");
+    let resume = || super::resume_update(&root, &world.cache, "hr", &[]);
+    stage().unwrap();
+    let other_format = lock_v1.replacen("norn-pack-lock/2", "norn-pack-lock/3", 1);
+    std::fs::write(&lock_path, &other_format).unwrap();
+    refuses(
+        super::project_sources(other_format.as_bytes()),
+        "is not norn-pack-lock/2",
     );
-    refuses(drifted, "does not match receipt digest");
+    refuses(apply(), "is not norn-pack-lock/2");
+    assert_eq!(world.copy("hr.ts"), "one\ntwo\nthree\nfour\nfive\n");
+    std::fs::write(&lock_path, &lock_v1).unwrap();
+    apply().unwrap();
+    resume().unwrap();
+    let lock_v2 = std::fs::read_to_string(&lock_path).unwrap();
 
     world.remote("hr.ts", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
     commit_all(&world.upstream, "source-v2 v3");
-    super::stage_update(&root, &world.cache, "hr", None).unwrap();
-    let mut rebind =
-        super::Pending::read(&root, "hr", &super::locked(&root, "hr").unwrap()).unwrap();
-    rebind.lock_format = "norn-pack-lock/3".to_owned();
-    rebind.write(&root, ".norn/pack-updates/hr").unwrap();
-    let bad_apply_format = super::apply_update(&root, "hr");
-    assert!(
-        bad_apply_format.is_err(),
-        "apply must verify staged pack receipt format before writing files"
-    );
-    refuses(bad_apply_format, "does not match receipt format");
-    assert_eq!(world.copy("hr.ts"), "one\ntwo\nthree\nfour\nfive\nsix\n");
-
-    super::stage_update(&root, &world.cache, "hr", None).unwrap();
-    super::apply_update(&root, "hr").unwrap();
-    let mut rebind_resume =
-        super::Pending::read(&root, "hr", &super::locked(&root, "hr").unwrap()).unwrap();
-    rebind_resume.lock_format = "norn-pack-lock/3".to_owned();
-    rebind_resume.write(&root, ".norn/pack-updates/hr").unwrap();
-    let bad_resume_format = super::resume_update(&root, &world.cache, "hr", &[]);
-    assert!(
-        bad_resume_format.is_err(),
-        "resume must verify staged pack receipt format before updating lock"
-    );
-    refuses(bad_resume_format, "does not match receipt format");
+    for (key, value, reason) in [
+        ("entrySha256", hr_v1, "staged against another lock state"),
+        (
+            "lockFormat",
+            "norn-pack-lock/3",
+            "does not match receipt format",
+        ),
+    ] {
+        stage().unwrap();
+        rebind_pending(&world, key, value);
+        refuses(apply(), reason);
+        assert_eq!(world.copy("hr.ts"), "one\ntwo\nthree\nfour\nfive\nsix\n");
+    }
+    stage().unwrap();
+    apply().unwrap();
+    rebind_pending(&world, "lockFormat", "norn-pack-lock/3");
+    refuses(resume(), "does not match receipt format");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), lock_v2);
 }
 
 #[test]
@@ -792,7 +801,7 @@ fn multi_pack_staged_updates_and_conflict_continue_stay_independent() {
     super::stage_update(&root, &world.cache, "ops", None).unwrap();
     let mut lock = read_lock(&root).unwrap();
     lock.get_mut("ops").unwrap().commit = "0".repeat(40);
-    super::write_lock(&root, &lock).unwrap();
+    write_lock(&root, &lock).unwrap();
     let tampered_ops = super::apply_update(&root, "ops");
     assert!(
         tampered_ops.is_err(),

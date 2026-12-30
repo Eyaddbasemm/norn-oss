@@ -227,6 +227,9 @@ impl Router {
             };
             return Some(answer.into_response());
         }
+        if path == crate::access::ADMISSION {
+            return unavailable();
+        }
         None
     }
 
@@ -474,7 +477,7 @@ fn arrives_unchanged(path: &str) -> bool {
         && !steps_aside(path)
         && !steps_aside(&plain)
         && (plain == path
-            || (plain != crate::access::PROJECTIONS
+            || (![crate::access::ADMISSION, crate::access::PROJECTIONS].contains(&plain.as_str())
                 && ActorKind::for_path(&plain) == ActorKind::for_path(path)))
 }
 

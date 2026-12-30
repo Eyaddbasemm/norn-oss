@@ -15,11 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::Result;
 use http::{HeaderMap, StatusCode};
 use norn_api::scope::CellScope;
-use norn_cell::git_lake::GitLakeError;
-use norn_cell::git_lake::hash::{GitHashFormat, GitObjectKind, GitOid};
-use norn_cell::git_lake::manifest::{PushJudgmentRequest, PushPolicyDecision};
-use norn_cell::git_lake::pack::{GitObject, PackLimits, build_pack, parse_pack};
-use norn_cell::git_lake::pktline::{GitService, PktLine, encode_pkt_line, read_pkt_line};
 use norn_cell::lake_store::manifest::{MIN_BLOCK_SIZE, SegmentKind, SnapshotPin};
 use norn_cell::search::segment::SegmentBuildConfig;
 use norn_cell::search::types::{FilterPredicate, SearchDocument, SearchMode, SearchQuery};
@@ -38,6 +33,11 @@ use norn_cell_rivet::search_actor::{
     SearchQueryRequest, SearchTombstone,
 };
 use norn_cell_rivet::services::{GitHosting, StorageServices};
+use norn_git_lake::GitLakeError;
+use norn_git_lake::hash::{GitHashFormat, GitObjectKind, GitOid};
+use norn_git_lake::manifest::{PushJudgmentRequest, PushPolicyDecision};
+use norn_git_lake::pack::{GitObject, PackLimits, build_pack, parse_pack};
+use norn_git_lake::pktline::{GitService, PktLine, encode_pkt_line, read_pkt_line};
 
 #[derive(Debug)]
 struct ToggleGovernanceBridge {
@@ -1271,6 +1271,9 @@ async fn cell_fixture(request: axum::extract::Request) -> axum::Json<serde_json:
     );
     if path.ends_with("/v2/search/projections") {
         return projection_fixture(request).await;
+    }
+    if path.ends_with("/v2/cell/admission") {
+        return axum::Json(json!({}));
     }
     let bytes = axum::body::to_bytes(request.into_body(), 65536)
         .await

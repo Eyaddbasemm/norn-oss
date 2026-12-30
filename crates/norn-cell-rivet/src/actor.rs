@@ -436,6 +436,10 @@ fn dispatch_on_slot(
             runtime
                 .project_batch(http_req, actor)
                 .unwrap_or_else(|error| HttpResponse::refusal(&error))
+        } else if http_req.method == "GET" && http_req.path == crate::access::ADMISSION {
+            runtime
+                .admission(actor)
+                .unwrap_or_else(|error| HttpResponse::refusal(&error))
         } else {
             runtime.dispatch(http_req, actor)
         }

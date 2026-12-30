@@ -6,6 +6,12 @@ pub mod codes {
     pub const SCOPE_MISSING: &str = "scope.missing";
     pub const SCOPE_DENIED: &str = "scope.denied";
     pub const AUTHZ_DENIED: &str = "authz.denied";
+    pub const NO_ACTIVE_ACCESS: &str = "authz.no_active_access";
+    pub const LAST_KEEPER: &str = "membership.last_keeper";
+    pub const INSTALLER_WITHOUT_ACCESS: &str = "membership.installer_without_access";
+    pub const DECLARATION_KEPT: &str = "membership.declaration_kept";
+    pub const KEEPER_REQUIRED: &str = "membership.keeper_required";
+    pub const CONFIDENTIAL_RECORDS: &str = "membership.confidential_records";
     pub const OBJECT_NOT_FOUND: &str = "object.not_found";
     pub const OBJECT_VERSION_MISMATCH: &str = "object.version_mismatch";
     pub const UNKNOWN_TYPE: &str = "object.unknown_type";
@@ -416,6 +422,9 @@ impl Refusal {
 
     #[must_use]
     pub fn from_compute(error: norn_cell::CellError) -> Self {
+        if matches!(error, norn_cell::CellError::SettingDatesUnreadable { .. }) {
+            return crate::cell_definitions::unservable(error.to_string());
+        }
         let code = if let norn_cell::CellError::ComputeRefused(code) = error {
             code
         } else if matches!(error, norn_cell::CellError::TemporalLeakage) {
@@ -469,6 +478,15 @@ impl Refusal {
             )
             .with_category(RefusalCategory::Conflict);
         }
+        if matches!(error, norn_cell::CellError::LastKeeper) {
+            return Self::new(
+                StatusCode::CONFLICT,
+                codes::LAST_KEEPER,
+                "At least one person who can restore access must stay active.",
+                "the change would leave no active record without an end date that the membership declaration names as a keeper; give another active person that right first",
+            )
+            .with_category(RefusalCategory::Precondition);
+        }
         if let Some(refusal) = Self::cell_availability_refusal(error) {
             return refusal;
         }
@@ -521,7 +539,10 @@ impl Refusal {
         else {
             return None;
         };
-        if matches!(host_error, norn_cell::CellError::UniqueConflict) {
+        if matches!(
+            host_error,
+            norn_cell::CellError::UniqueConflict | norn_cell::CellError::LastKeeper
+        ) {
             return Some(Self::from_cell_error(host_error));
         }
         if let norn_cell::CellError::Quantity(reason) = host_error {

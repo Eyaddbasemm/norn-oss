@@ -62,7 +62,8 @@ Generated from package exports and TypeScript declarations with `bun tools/lint/
 | [`MaskMode`](src/v2/hooks.ts#L40) | TypeAlias | `` "pseudonym" \| "redacted" \| "null" \| "last-n" \| "refuse" `` |
 | [`Masked`](src/v2/hooks.ts#L50) | TypeAlias | — |
 | [`MaskedField`](src/v2/hooks.ts#L43) | Interface | Required fields: `pointer`, `marking`, `revealable`. Optional fields: `mode`. |
-| [`MatchArm`](src/v2/define.ts#L508) | Interface | Required fields: `when`, `value`. |
+| [`MatchArm`](src/v2/define.ts#L527) | Interface | Required fields: `when`, `value`. |
+| [`MembershipDef`](src/v2/define.ts#L507) | Interface | Required fields: `kind`, `id`, `on`, `subject`, `status`, `active`, `from`, `until`, `timezone`, `keepers`, `withoutRecord`. |
 | [`NamingSeries`](src/v2/define.ts#L58) | Interface | Required fields: `prefix`. Optional fields: `pad`, `reset`, `property`. |
 | [`Native`](src/v2/builders.ts#L32) | TypeAlias | — |
 | [`NoOverlapDef`](src/v2/define.ts#L493) | Interface | Required fields: `kind`, `id`, `on`, `partitionBy`, `start`, `end`. |
@@ -76,8 +77,8 @@ Generated from package exports and TypeScript declarations with `bun tools/lint/
 | [`OptimisticPreview`](src/v2/hooks.ts#L91) | Interface | Required fields: `status`, `output`, `changes`, `checkerReceipt`. |
 | [`OrderKey`](src/v2/view.ts#L50) | Interface | Required fields: `column`. Optional fields: `direction`. |
 | [`OwnedRows`](src/v2/define.ts#L66) | Interface | Required fields: `of`. Optional fields: `max`, `rowId`, `order`, `cascade`. |
-| [`P`](src/v2/define.ts#L517) | Variable | — |
-| [`Pattern`](src/v2/define.ts#L505) | TypeAlias | `` { readonly pat: string; readonly args: ReadonlyArray<unknown> } \| boolean \| number \| string `` |
+| [`P`](src/v2/define.ts#L536) | Variable | — |
+| [`Pattern`](src/v2/define.ts#L524) | TypeAlias | `` { readonly pat: string; readonly args: ReadonlyArray<unknown> } \| boolean \| number \| string `` |
 | [`PluralForms`](src/v2/lexicon.ts#L24) | Interface | Optional fields: `zero`, `one`, `two`, `few`, `many`, `other`. |
 | [`Presentation`](src/v2/presentation.ts#L12) | Interface | Optional fields: `title`, `description`, `titleProperty`, `summaryColumns`, `fields`. |
 | [`PreviewChange`](src/v2/hooks.ts#L82) | Interface | Required fields: `objectType`, `objectId`, `property`, `before`, `after`. |
@@ -125,7 +126,7 @@ Generated from package exports and TypeScript declarations with `bun tools/lint/
 | [`ViewLimit`](src/v2/view.ts#L56) | Interface | Required fields: `default`, `max`. |
 | [`WriteShape`](src/v2/define.ts#L183) | TypeAlias | `` WriteFields<Bound<D>> `` |
 | [`isMasked`](src/v2/hooks.ts#L72) | Variable | — |
-| [`marking`](src/v2/define.ts#L526) | Variable | — |
+| [`marking`](src/v2/define.ts#L545) | Variable | — |
 | [`maskedValue`](src/v2/hooks.ts#L62) | Variable | — |
 | [`revealed`](src/v2/hooks.ts#L60) | Variable | — |
 
@@ -189,7 +190,8 @@ Generated from package exports and TypeScript declarations with `bun tools/lint/
 | [`MaskMode`](src/v2/hooks.ts#L40) | TypeAlias | `` "pseudonym" \| "redacted" \| "null" \| "last-n" \| "refuse" `` |
 | [`Masked`](src/v2/hooks.ts#L50) | TypeAlias | — |
 | [`MaskedField`](src/v2/hooks.ts#L43) | Interface | Required fields: `pointer`, `marking`, `revealable`. Optional fields: `mode`. |
-| [`MatchArm`](src/v2/define.ts#L508) | Interface | Required fields: `when`, `value`. |
+| [`MatchArm`](src/v2/define.ts#L527) | Interface | Required fields: `when`, `value`. |
+| [`MembershipDef`](src/v2/define.ts#L507) | Interface | Required fields: `kind`, `id`, `on`, `subject`, `status`, `active`, `from`, `until`, `timezone`, `keepers`, `withoutRecord`. |
 | [`NamingSeries`](src/v2/define.ts#L58) | Interface | Required fields: `prefix`. Optional fields: `pad`, `reset`, `property`. |
 | [`Native`](src/v2/builders.ts#L32) | TypeAlias | — |
 | [`NoOverlapDef`](src/v2/define.ts#L493) | Interface | Required fields: `kind`, `id`, `on`, `partitionBy`, `start`, `end`. |
@@ -203,8 +205,8 @@ Generated from package exports and TypeScript declarations with `bun tools/lint/
 | [`OptimisticPreview`](src/v2/hooks.ts#L91) | Interface | Required fields: `status`, `output`, `changes`, `checkerReceipt`. |
 | [`OrderKey`](src/v2/view.ts#L50) | Interface | Required fields: `column`. Optional fields: `direction`. |
 | [`OwnedRows`](src/v2/define.ts#L66) | Interface | Required fields: `of`. Optional fields: `max`, `rowId`, `order`, `cascade`. |
-| [`P`](src/v2/define.ts#L517) | Variable | — |
-| [`Pattern`](src/v2/define.ts#L505) | TypeAlias | `` { readonly pat: string; readonly args: ReadonlyArray<unknown> } \| boolean \| number \| string `` |
+| [`P`](src/v2/define.ts#L536) | Variable | — |
+| [`Pattern`](src/v2/define.ts#L524) | TypeAlias | `` { readonly pat: string; readonly args: ReadonlyArray<unknown> } \| boolean \| number \| string `` |
 | [`PluralForms`](src/v2/lexicon.ts#L24) | Interface | Optional fields: `zero`, `one`, `two`, `few`, `many`, `other`. |
 | [`Presentation`](src/v2/presentation.ts#L12) | Interface | Optional fields: `title`, `description`, `titleProperty`, `summaryColumns`, `fields`. |
 | [`PreviewChange`](src/v2/hooks.ts#L82) | Interface | Required fields: `objectType`, `objectId`, `property`, `before`, `after`. |
@@ -252,7 +254,7 @@ Generated from package exports and TypeScript declarations with `bun tools/lint/
 | [`ViewLimit`](src/v2/view.ts#L56) | Interface | Required fields: `default`, `max`. |
 | [`WriteShape`](src/v2/define.ts#L183) | TypeAlias | `` WriteFields<Bound<D>> `` |
 | [`isMasked`](src/v2/hooks.ts#L72) | Variable | — |
-| [`marking`](src/v2/define.ts#L526) | Variable | — |
+| [`marking`](src/v2/define.ts#L545) | Variable | — |
 | [`maskedValue`](src/v2/hooks.ts#L62) | Variable | — |
 | [`revealed`](src/v2/hooks.ts#L60) | Variable | — |
 

@@ -486,7 +486,8 @@ impl<E: SqlEngine> Writer<'_, E> {
     }
 }
 
-#[cfg(all(test, feature = "native"))]
+#[cfg(test)]
+#[cfg(feature = "native")]
 mod tests {
     use norn_ir::{RuntimeValue as Value, runtime_object};
     use norn_kernel::world::outbox::Queue;

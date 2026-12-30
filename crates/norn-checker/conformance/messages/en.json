@@ -1469,6 +1469,27 @@
     "mapping.vendor.invalid_contract": {
       "message": "vendor-qualified mapping has an invalid sparse source contract: {$detail}"
     },
+    "membership.admission.property_kind": {
+      "message": "a membership property has a kind the declaration cannot use: {$detail}"
+    },
+    "membership.admission.several_declarations": {
+      "message": "a workspace has one membership declaration, and this set has more: {$detail}"
+    },
+    "membership.admission.unknown_property": {
+      "message": "the membership declaration names a property its object type does not have: {$detail}"
+    },
+    "membership.admission.unknown_type": {
+      "message": "the membership declaration names an object type that neither the set nor the installed base declares: {$detail}"
+    },
+    "membership.admission.unknown_value": {
+      "message": "the membership declaration names a value its enum property does not declare: {$detail}"
+    },
+    "membership.validation.invalid_declaration": {
+      "message": "a membership declaration cannot be applied: {$detail}"
+    },
+    "membership.validation.invalid_payload": {
+      "message": "membership payload does not match its strict root"
+    },
     "metric.validation.complexity_limit": {
       "message": "Metric dependencies and link paths are bounded to 64 levels."
     },
@@ -2152,6 +2173,15 @@
     },
     "sealing.upgrade.monotonic_violation": {
       "message": "base upgrades cannot weaken or remove an existing seal without kernel migration authority"
+    },
+    "setting.dates.never_in_force": {
+      "message": "a setting version ends on or before the day it starts, so any rule that reads the setting will refuse: {$detail}"
+    },
+    "setting.dates.overlap": {
+      "message": "two versions of a setting are in force on the same day, so any rule that reads the setting will refuse: {$detail}"
+    },
+    "setting.dates.unreadable": {
+      "message": "a setting's date can't be read, so any definition change that keeps it is refused: {$detail}"
     },
     "setting.validation.invalid_payload": {
       "message": "SettingIR payload is invalid at {$path}: {$detail}"

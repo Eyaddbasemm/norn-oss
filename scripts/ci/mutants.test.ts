@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { Effect } from "./lib/runtime.ts"
 import {
   buildTestCodeExcludeRegexes,
+  findCompoundCfgTestAttrs,
   findRustTestOnlySpans,
   intRangeRegex,
   isTestOnlyCfgPredicate,
@@ -469,7 +470,8 @@ describe("nightly mutation testing registry and sharding", () => {
     assert(nightly.includes("shard: ${{ fromJSON(needs.mutants-plan.outputs.shards) }}"))
     assert(nightly.includes("mutants-verus:"))
     assert(nightly.includes("mutants.ts run kernel-timer-verus"))
-    assert.equal(nightly.split(`--public-key ${DEFAULT_REPORT_PUBLIC_KEY_REL}`).length - 1, 3)
+    const mutantsSection = nightly.slice(nightly.indexOf("  mutants-plan:"), nightly.indexOf("  nightly:"))
+    assert.equal(mutantsSection.split(`--public-key ${DEFAULT_REPORT_PUBLIC_KEY_REL}`).length - 1, 3)
     assert.equal(nightly.split("${{ runner.temp }}/mutants/manifest.json").length - 1, 2)
     assert.equal(nightly.split("${{ runner.temp }}/mutants/private-report.enc.json").length - 1, 2)
     assert(!nightly.includes("path: ${{ runner.temp }}/mutants\n"))
@@ -4237,10 +4239,13 @@ describe("nightly mutation testing registry and sharding", () => {
     assert.deepEqual(liveExcludes["crates/norn-kernel/src/read_token_check.rs"], [])
     assert.deepEqual(liveExcludes["crates/norn-kernel/src/version_check.rs"], [])
     const outboxGenSrc = readFileSync(join(REPO, "crates/norn-cell/src/outbox_generations.rs"), "utf8")
+    const outboxGenLines = outboxGenSrc.split("\n")
+    const expectedModTestsLine = outboxGenLines.findIndex(line => line.trim() === "mod tests {") + 1
+    assert(expectedModTestsLine > 0)
     const outboxGenSpans = findRustTestOnlySpans(outboxGenSrc)
     assert.equal(outboxGenSpans.length, 1)
-    assert.equal(outboxGenSpans[0]!.startLine, 490)
-    assert.equal(outboxGenSpans[0]!.endLine, outboxGenSrc.split("\n").length - (outboxGenSrc.endsWith("\n") ? 1 : 0))
+    assert.equal(outboxGenSpans[0]!.startLine, expectedModTestsLine)
+    assert.equal(outboxGenSpans[0]!.endLine, outboxGenLines.length - (outboxGenSrc.endsWith("\n") ? 1 : 0))
     const outboxGenRe = new RegExp(liveExcludes["crates/norn-cell/src/outbox_generations.rs"]![0]!)
     assert.equal(
       outboxGenRe.test("crates/norn-cell/src/outbox_generations.rs:480:1: replace record_compensation"),
@@ -4372,5 +4377,101 @@ describe("nightly mutation testing registry and sharding", () => {
       epochDay: 20820,
     })
     assert.equal(missingExclusion.ok, false)
+
+    const mutatedFiles = [...new Set(MUTANT_TARGETS.map(entry => entry.file))].sort()
+    assert(mutatedFiles.length > 0)
+    for (const relFile of mutatedFiles) {
+      const source = readFileSync(join(REPO, relFile), "utf8")
+      const compound = findCompoundCfgTestAttrs(source)
+      assert.deepEqual(
+        compound,
+        [],
+        `${relFile} must stack #[cfg(test)] separately instead of compound cfg(all(test, ...))`,
+      )
+    }
+
+    const syntheticCompound = [
+      "pub fn prod_add(a: i32, b: i32) -> i32 { a + b }",
+      "#[cfg(all(test, feature = \"demo\"))]",
+      "mod tests {",
+      "    fn helper() -> bool { true }",
+      "}",
+      "",
+    ].join("\n")
+    const compoundHits = findCompoundCfgTestAttrs(syntheticCompound)
+    assert.equal(compoundHits.length, 1)
+    assert.equal(compoundHits[0]!.line, 2)
+
+    const syntheticStacked = [
+      "pub fn prod_add(a: i32, b: i32) -> i32 { a + b }",
+      "#[cfg(test)]",
+      "#[cfg(feature = \"demo\")]",
+      "mod tests {",
+      "    fn helper() -> bool { true }",
+      "}",
+      "",
+    ].join("\n")
+    assert.deepEqual(findCompoundCfgTestAttrs(syntheticStacked), [])
+    const syntheticRegexes = buildTestCodeExcludeRegexes("crates/demo/src/sample.rs", syntheticCompound)
+    assert.equal(syntheticRegexes.length, 1)
+    const syntheticRe = new RegExp(syntheticRegexes[0]!)
+    assert.equal(
+      syntheticRe.test("crates/demo/src/sample.rs:1:42: replace + with - in prod_add"),
+      false,
+    )
+    assert.equal(
+      syntheticRe.test("crates/demo/src/sample.rs:4:27: replace tests::helper -> bool with false"),
+      true,
+    )
+
+    const leakDir = mkdtempSync(join(tmpdir(), "norn-mutants-test-leak-"))
+    try {
+      const stubBin = join(leakDir, "bin")
+      const fakeRepo = join(leakDir, "repo")
+      mkdirSync(stubBin, { recursive: true })
+      mkdirSync(join(fakeRepo, "crates/norn-kernel/src"), { recursive: true })
+      writeFileSync(
+        join(fakeRepo, "crates/norn-kernel/src/version_check.rs"),
+        [
+          "pub fn prod_ok(a: i32) -> bool { a > 0 }",
+          "#[cfg(test)]",
+          "mod tests {",
+          "    fn test_helper() -> bool { true }",
+          "}",
+          "",
+        ].join("\n"),
+      )
+      const leakedName = "crates/norn-kernel/src/version_check.rs:4:30: delete field demo from struct Fake in test_helper"
+      const prodName = "crates/norn-kernel/src/version_check.rs:1:36: replace > with >= in prod_ok"
+      const fakeCargoPath = join(stubBin, "cargo")
+      writeFileSync(
+        fakeCargoPath,
+        [
+          "#!/usr/bin/env bash",
+          `printf '%s\\n' '${JSON.stringify([{ name: prodName }, { name: leakedName }])}'`,
+          "",
+        ].join("\n"),
+      )
+      chmodSync(fakeCargoPath, 0o755)
+      const plan = await Effect.runPromise(
+        discoverSlicePlan(
+          fakeRepo,
+          { PATH: `${stubBin}:${process.env.PATH ?? ""}` },
+          { targetId: "kernel-version", shardIndex: 0, shardCount: 1 },
+          Date.now() + 10_000,
+        ),
+      )
+      assert(plan.publicErrorCodes.includes("discovery_failed"))
+      assert.deepEqual(plan.discoveredIds, [])
+      assert.deepEqual(plan.assignedIds, [])
+      assert.equal(plan.privateErrors.length, 1)
+      assert(plan.privateErrors[0]!.includes("kernel-version"))
+      assert(plan.privateErrors[0]!.includes("1 test-only mutant(s)"))
+      assert(!plan.privateErrors[0]!.includes("version_check.rs"))
+      assert(!plan.privateErrors[0]!.includes("test_helper"))
+      assert(!plan.privateErrors[0]!.includes(":4:"))
+    } finally {
+      rmSync(leakDir, { recursive: true, force: true })
+    }
   })
 })

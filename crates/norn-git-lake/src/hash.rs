@@ -1,7 +1,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use transparency_sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256};
 
 use super::GitLakeError;
 

@@ -11,6 +11,7 @@ mod dx_count;
 mod dx_effects;
 mod dx_goal;
 mod dx_lexicon;
+mod dx_membership;
 mod dx_object;
 mod dx_policy;
 mod dx_presentation;
@@ -54,9 +55,9 @@ pub use self::envelope::{EXTENSION_KEY, envelopes, envelopes_with_base};
 pub use self::model::{
     AbacDecl, AbacRuleDecl, AccessDecl, ActionDecl, CommandDecl, CompiledV2Rule, DistinctFromDecl,
     DomainDecl, GuardDecl, LedgerDecl, LexiconDecl, LexiconLayer, LifecycleDecl, LinkDecl,
-    LinkWriteDecl, MakerCheckerDecl, NamingSeriesDecl, NoOverlapDecl, ObjectDecl, OwnedRowsDecl,
-    OwnedRowsWriteDecl, PropertyContract, PropertyDecl, ReceiptDecl, RefusalDecl, SettingDecl,
-    TimerDecl, TransferDecl, WriteDecl,
+    LinkWriteDecl, MakerCheckerDecl, MembershipDecl, NamingSeriesDecl, NoOverlapDecl, ObjectDecl,
+    OwnedRowsDecl, OwnedRowsWriteDecl, PropertyContract, PropertyDecl, ReceiptDecl, RefusalDecl,
+    SettingDecl, TimerDecl, TransferDecl, WriteDecl,
 };
 use self::syntax::{Builder, Exports, Scope};
 
@@ -98,6 +99,7 @@ pub enum DefinitionKind {
     View,
     Goal,
     Lexicon,
+    Membership,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -116,6 +118,7 @@ pub enum Payload {
     View(Box<norn_ir::v2::view::ViewIrV2>),
     Goal(Box<norn_ir::v2::goal::GoalIr>),
     Lexicon(Box<LexiconDecl>),
+    Membership(Box<MembershipDecl>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -185,7 +188,8 @@ impl Output {
                 | Payload::Access(_)
                 | Payload::NoOverlap(_)
                 | Payload::Goal(_)
-                | Payload::Lexicon(_) => {}
+                | Payload::Lexicon(_)
+                | Payload::Membership(_) => {}
             }
         }
         out
@@ -762,7 +766,8 @@ impl Session {
                         | Payload::NoOverlap(_)
                         | Payload::View(_)
                         | Payload::Goal(_)
-                        | Payload::Lexicon(_) => Vec::new(),
+                        | Payload::Lexicon(_)
+                        | Payload::Membership(_) => Vec::new(),
                     },
                     payload,
                 },
@@ -832,7 +837,8 @@ impl Session {
             | Payload::Setting(_)
             | Payload::Ledger(_)
             | Payload::NoOverlap(_)
-            | Payload::Lexicon(_) => {}
+            | Payload::Lexicon(_)
+            | Payload::Membership(_) => {}
         }
     }
 
@@ -1023,7 +1029,8 @@ fn is_domain_form(builder: Builder, call: P<Node>) -> bool {
         | Builder::Access
         | Builder::NoOverlap
         | Builder::View
-        | Builder::Goal => true,
+        | Builder::Goal
+        | Builder::Membership => true,
         Builder::Law | Builder::Lexicon => call.as_call_expression().arguments().nodes().len() == 2,
         Builder::Rule | Builder::Affine => false,
     }

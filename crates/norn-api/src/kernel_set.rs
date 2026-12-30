@@ -9,6 +9,8 @@ use norn_ui_checker::check_artifact_set_with_receipt;
 use serde::Deserialize as _;
 
 mod accepted;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod setting_warnings;
 
 #[cfg(test)]
 pub(crate) use accepted::installed_advice;
@@ -584,6 +586,9 @@ fn kernel_snapshot(
             .filter(|artifact| artifact.kind() == ArtifactKind::Setting)
             .cloned()
             .collect(),
+        membership: norn_ir::MembershipRoot::declared_in(artifacts)
+            .map_err(|(id, error)| invalid(&id)(&error))?
+            .map(Box::new),
     })
 }
 
@@ -1236,8 +1241,35 @@ pub(crate) fn verification_advice(verification: Vec<serde_json::Value>) -> Vec<R
         status_advice(checks, scope, &mut diagnostics);
         engine_advice(checks, scope, &mut diagnostics);
         derived_advice(checks, scope, &mut diagnostics);
+        setting_advice(checks, scope, &mut diagnostics);
     }
     diagnostics
+}
+
+fn setting_advice(
+    checks: &serde_json::Value,
+    scope: &serde_json::Value,
+    diagnostics: &mut Vec<RefusalDiagnostic>,
+) {
+    let findings = checks
+        .pointer("/settingDates/findings")
+        .and_then(serde_json::Value::as_array);
+    diagnostics.extend(findings.into_iter().flatten().map(|finding| {
+        let text = |field: &str| {
+            let value = finding.get(field).and_then(serde_json::Value::as_str);
+            value.unwrap_or_default().to_owned()
+        };
+        RefusalDiagnostic {
+            code: text("code"),
+            message: text("message"),
+            severity: text("severity"),
+            law: None,
+            span: None,
+            witness: Some(serde_json::json!({
+                "engine": "settingDates", "check": "findings", "scope": scope, "findings": [finding]
+            })),
+        }
+    }));
 }
 
 fn status_advice(

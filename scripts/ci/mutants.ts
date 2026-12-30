@@ -465,11 +465,11 @@ export const MUTANT_TARGETS: readonly MutantTargetSpec[] = [
     cargoFeatures: [],
     cargoTargets: ["--lib", "--test", "suites"],
     nextestFilter:
-      "package(norn-cell) & !(test(/^compression::/) | test(/^error::/) | test(/^git_lake::/) | test(/^history_selection::/) | test(/^lake_store::/) | test(/^search::/) | test(/^host::helpers::/) | test(/^transparency::tests::/))",
+      "package(norn-cell) & !(test(/^compression::/) | test(/^error::/) | test(/^history_selection::/) | test(/^lake_store::/) | test(/^search::/) | test(/^host::helpers::/) | test(/^transparency::tests::/))",
     reachingReason: "SQLite Writer commit, identity, marking, link, quantity, and effect paths in norn-cell",
     excludedTests: [
       {
-        scope: "compression:: | error:: | git_lake:: | history_selection:: | lake_store:: | search:: | host::helpers:: | transparency::tests::",
+        scope: "compression:: | error:: | history_selection:: | lake_store:: | search:: | host::helpers:: | transparency::tests::",
         reason: "standalone storage, history-selection, search, error, helper, and Merkle unit tests that do not construct Writer",
       },
     ],
@@ -3286,6 +3286,22 @@ export function discoverSlicePlan(
         privateErrors.push(`${target.id}: cargo mutants --list --json produced malformed or empty JSON`)
       } else {
         discoveredIds = validAll.map(entry => entry.name!)
+        const leakedTestCode = filterTestCodeMutants(discoveredIds, testCodeExcludeRegexes)
+        if (leakedTestCode.length > 0) {
+          publicErrorCodes.push("discovery_failed")
+          const msg = `${target.id}: ${leakedTestCode.length} test-only mutant(s) were not excluded by cargo-mutants`
+          privateErrors.push(msg)
+          yield* writeLine(`::error::mutants ${msg}`)
+          return {
+            rawEntries: [],
+            discoveredIds: [],
+            assignedIds: [],
+            testCodeExcludeRegexes,
+            publicErrorCodes,
+            privateErrors,
+            deadlineExceeded,
+          }
+        }
       }
     }
 
@@ -3317,6 +3333,14 @@ export function discoverSlicePlan(
           privateErrors.push(`${target.id}: sharded --list --json produced malformed or empty JSON`)
         } else {
           assignedIds = validShard.map(entry => entry.name!)
+          const leakedAssigned = filterTestCodeMutants(assignedIds, testCodeExcludeRegexes)
+          if (leakedAssigned.length > 0) {
+            publicErrorCodes.push("discovery_failed")
+            const msg = `${target.id}: ${leakedAssigned.length} test-only mutant(s) were not excluded in shard listing`
+            privateErrors.push(msg)
+            yield* writeLine(`::error::mutants ${msg}`)
+            assignedIds = []
+          }
         }
       }
     }

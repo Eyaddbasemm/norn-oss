@@ -627,6 +627,16 @@ ael.Component("cell") {
     ]
 }
 
+ael.Component("git_lake") {
+    title = "Git storage codecs"
+    statement = "Reads and writes Git objects, packs, Smart HTTP messages and repository manifests, and keeps packs in object storage."
+    uses = [ref.component("canonical")]
+    forbids = [
+        ael.Forbid(ref.component("cell")) { reason = "Git storage never reads or writes a company's ledger." }
+        ael.Forbid(ref.component("kernel")) { reason = "Git storage carries out a push decision. It never makes one." }
+    ]
+}
+
 ael.Component("olap") {
     title = "Analytics engine"
     statement = "Answers governed questions with DataFusion over snapshots of the cell and propagates information-flow labels."
@@ -661,7 +671,7 @@ ael.Component("cell_rivet") {
     statement = "Hosts one actor per tenant cell plus opt-in analytics, search, agent and Git actors."
     description = "Each extra actor is off until the operator sets its switch, for example NORN_AGENTS_ENABLED. There is no solver actor."
     uses = [
-        ref.component("api"), ref.component("canonical"), ref.component("cell"), ref.component("kernel")
+        ref.component("api"), ref.component("canonical"), ref.component("cell"), ref.component("git_lake"), ref.component("kernel")
         ael.Use(ref.component("rivet_engine")) { purpose = "Places actors and stores their SQLite pages durably." }
     ]
     implements = [ref.interface("cell_http_api")]
@@ -1154,6 +1164,7 @@ impl.Bind(ref.component("authz")) { owns = [impl.glob("crates/norn-authz/**")] }
 impl.Bind(ref.component("builtins")) { owns = [impl.glob("crates/norn-builtins/**")] }
 impl.Bind(ref.component("kernel")) { owns = [impl.glob("crates/norn-kernel/**")] }
 impl.Bind(ref.component("cell")) { owns = [impl.glob("crates/norn-cell/**")] }
+impl.Bind(ref.component("git_lake")) { owns = [impl.glob("crates/norn-git-lake/**")] }
 impl.Bind(ref.component("olap")) { owns = [impl.glob("crates/norn-olap-datafusion/**")] }
 impl.Bind(ref.component("ui_checker")) { owns = [impl.glob("crates/norn-ui-checker/**")] }
 impl.Bind(ref.component("api")) { owns = [impl.glob("crates/norn-api/**")] }
@@ -1161,7 +1172,7 @@ impl.Bind(ref.component("cell_rivet")) { owns = [impl.glob("crates/norn-cell-riv
 impl.Bind(ref.component("cell_wasm")) { owns = [impl.glob("crates/norn-cell-wasm/**")] }
 impl.Bind(ref.component("checker_wasm")) { owns = [impl.glob("crates/norn-checker-wasm/**")] }
 impl.Bind(ref.component("authoring")) { owns = [impl.glob("crates/norn-authoring/**")] }
-impl.Bind(ref.component("cli")) { owns = [impl.glob("crates/norn-cli/**")] }
+impl.Bind(ref.component("cli")) { owns = [impl.glob("crates/norn-cli/**"), impl.glob("crates/norn-pack-lock/**")] }
 impl.Bind(ref.component("ts_authoring_sdk")) { owns = [impl.glob("tools/norn-ts/**")] }
 impl.Bind(ref.component("client_sdk")) { owns = [impl.glob("packages/norn-sdk/**"), impl.glob("sdks/**")] }
 impl.Bind(ref.component("reconcile")) { owns = [impl.glob("packages/norn-reconcile/**")] }

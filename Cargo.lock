@@ -3414,11 +3414,11 @@ dependencies = [
  "norn-authoring",
  "norn-checker-wasm",
  "norn-ir",
+ "norn-pack-lock",
  "norn-testkit",
  "rustix",
  "serde",
  "serde_json",
- "similar",
  "subtle",
  "tempfile",
  "tikv-jemallocator",
@@ -3453,6 +3453,20 @@ name = "norn-expr"
 version = "0.1.0"
 dependencies = [
  "norn-core",
+]
+
+[[package]]
+name = "norn-git-lake"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "norn-canonical",
+ "object_store 0.14.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -3534,6 +3548,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-normalization",
+]
+
+[[package]]
+name = "norn-pack-lock"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
 ]
 
 [[package]]

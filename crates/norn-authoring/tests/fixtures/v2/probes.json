@@ -3010,5 +3010,29 @@
       "/diagnostics/34/message": "the currency of candidate \"foreign\" cannot equal the currency of the other candidates; use T.currency() or enums that share a code",
       "/diagnostics/35": null
     }
+  },
+  {
+    "file": "dx/membership.ts",
+    "probes": {
+      "/outcome": "ok",
+      "/diagnostics/0": null,
+      "/definitions/3/kind": "membership",
+      "/envelopes/2/kind": "membership",
+      "/envelopes/2/artifactId": "desk.members.membership",
+      "/envelopes/2/version": "1.2.0",
+      "/envelopes/2/payload": {
+        "membershipVersion": "0.1",
+        "objectType": "desk.Member",
+        "subject": "person",
+        "status": "status",
+        "active": ["active", "on_leave"],
+        "from": "starts",
+        "until": "ends",
+        "timezone": "Africa/Cairo",
+        "keepers": { "property": "role", "anyOf": ["owner"] },
+        "withoutRecord": ["service:importer"]
+      },
+      "/envelopes/3": null
+    }
   }
 ]

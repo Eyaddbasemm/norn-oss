@@ -381,7 +381,7 @@ fn ever_saved<E: SqlEngine>(
         .is_some())
 }
 
-fn holds_commit<E: SqlEngine>(
+pub(super) fn holds_commit<E: SqlEngine>(
     engine: &E,
     (commit_seq, hash): &(u64, String),
     newest: u64,

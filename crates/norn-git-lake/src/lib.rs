@@ -67,7 +67,4 @@ pub enum GitLakeError {
     Storage(String),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
-    #[cfg(feature = "native")]
-    #[error("local cache I/O error: {0}")]
-    Io(#[from] std::io::Error),
 }

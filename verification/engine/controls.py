@@ -844,14 +844,14 @@ EVOLUTION_ENGINE_SUITES = {
     "evolution_bounds": (("-p", "norn-kernel", "--lib"), "limits::tests::", "crates/norn-kernel/src/limits.rs"),
 }
 EVOLUTION_CLI_SUITES = {
-    "pack_lock": (("-p", "norn-cli", "--bin", "norn"), "pack_lock::tests::", "crates/norn-cli/src/pack_lock/tests.rs"),
+    "pack_lock": (("-p", "norn-pack-lock", "--lib"), "tests::", "crates/norn-pack-lock/src/tests.rs"),
 }
 SCORING = "crates/norn-cell/src/search/scoring.rs"
 SEGMENTS = "crates/norn-cell/src/search/store.rs"
 CELL_ENGINE_RELEASE = "crates/norn-cell/src/engine_release.rs"
 KERNEL_LIMITS = "crates/norn-kernel/src/limits.rs"
-PACK_LOCK_STORE = "crates/norn-cli/src/pack_lock/store.rs"
-PACK_LOCK_MOD = "crates/norn-cli/src/pack_lock/mod.rs"
+PACK_LOCK_STORE = "crates/norn-pack-lock/src/store.rs"
+PACK_LOCK_MOD = "crates/norn-pack-lock/src/lib.rs"
 ENGINE_RUNTIME = {
     "write-fields-in-sequence": (
         "packed", "packed_swap_reads_the_old_state", "a write read an earlier write of the same step",
@@ -922,14 +922,12 @@ EVOLUTION_ENGINE_RUNTIME = {
 EVOLUTION_CLI_RUNTIME = {
     "pack-lock-skip-format-check": (
         "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
-        "upgraded pack lock format must be refused",
+        "an incoming pack lock with another format must be refused",
         ((PACK_LOCK_STORE,
-          "if expected_format != LOCK_FORMAT {\n"
-          "            return Err(format!(\n"
-          "                \"{LOCK_FILE}: expected format `{expected_format}`, active format is `{LOCK_FORMAT}`\"\n"
-          "            ));\n"
-          "        }",
-          "let _ = expected_format;"),)),
+          "if document.get(\"format\").and_then(Value::as_str) != Some(LOCK_FORMAT) {\n"
+          "        return Err(format!(\"{LOCK_FILE} is not {LOCK_FORMAT}\"));\n"
+          "    }",
+          "let _ = document.get(\"format\");"),)),
     "pack-lock-skip-pack-receipt-digest-check": (
         "pack_lock", "compatible_source_bundle_enforces_format_and_pack_receipt",
         "drifted pack entry digest must be refused",
@@ -1074,6 +1072,23 @@ def evolution_cli_runtime_material():
             "rejected_mutants": rejected}, mutants
 
 
+RUNTIME_PROFILE = "dev"
+EVOLUTION_ENGINE_PROFILE = "dev"
+EVOLUTION_CLI_PROFILE = None
+
+
+def _cargo_test_command(cargo_args, target_dir, *, profile=None, tests=None, no_run=False):
+    cmd = ["cargo", "test"]
+    if profile is not None:
+        cmd.extend(["--profile", profile])
+    if no_run:
+        cmd.append("--no-run")
+    cmd.extend(["--locked", *cargo_args, "--target-dir", str(target_dir)])
+    if tests is not None:
+        cmd.extend(["--", "--exact", *tests])
+    return cmd
+
+
 def check_runtime(work):
     material, mutants = runtime_material()
     work.mkdir(parents=True)
@@ -1088,16 +1103,34 @@ def check_runtime(work):
         "CARGO_PROFILE_TEST_DEBUG": "0",
     }
 
-    def cargo(suite, tests):
-        return subprocess.run(["cargo", "test", "--locked", *SUITES[suite][0], "--target-dir", str(work / "target"),
-                               "--", "--exact", *tests],
-                              cwd=work, env=env, text=True, capture_output=True, timeout=1800)
+    def cargo(suite, tests=None, *, no_run=False):
+        return subprocess.run(
+            _cargo_test_command(
+                SUITES[suite][0],
+                work / "target",
+                profile=RUNTIME_PROFILE,
+                tests=tests,
+                no_run=no_run,
+            ),
+            cwd=work, env=env, text=True, capture_output=True, timeout=1800,
+        )
 
-    for suite, (_, prefix, _) in SUITES.items():
+    for suite, (cargo_args, prefix, _) in SUITES.items():
         tests = sorted({prefix + test for owner, test, *_ in ENGINE_RUNTIME.values() if owner == suite})
+        build_started = time.monotonic()
+        build = cargo(suite, no_run=True)
+        build_elapsed = time.monotonic() - build_started
+        if build.returncode:
+            raise ValueError(f"{suite}: clean engine build did not succeed\n{build.stdout}{build.stderr}")
+        test_started = time.monotonic()
         clean = cargo(suite, tests)
+        test_elapsed = time.monotonic() - test_started
         if clean.returncode or f"test result: ok. {len(tests)} passed; 0 failed;" not in clean.stdout:
             raise ValueError(f"{suite}: clean engine did not pass\n{clean.stdout}{clean.stderr}")
+        print(
+            f"runtime clean {suite} ({cargo_args[1]}): build={build_elapsed:.1f}s test={test_elapsed:.1f}s",
+            file=sys.stderr,
+        )
     for name, changed_files in mutants.items():
         test, failure = (material["rejected_mutants"][name][key] for key in ("test", "failure"))
         try:
@@ -1128,20 +1161,37 @@ def _prepare_evolution_worktree(work, material):
     }
 
 
-def _run_evolution_clean_and_mutants(work, env, suites, runtime_specs, material, mutants, after_clean):
-    def cargo(suite, tests):
-        return subprocess.run(["cargo", "test", "--locked", *suites[suite][0], "--target-dir", str(work / "target"),
-                               "--", "--exact", *tests],
-                              cwd=work, env=env, text=True, capture_output=True, timeout=1800)
+def _run_evolution_clean_and_mutants(
+    work, env, suites, runtime_specs, material, mutants, after_clean, *, profile=None,
+):
+    def cargo(suite, tests=None, *, no_run=False):
+        return subprocess.run(
+            _cargo_test_command(
+                suites[suite][0],
+                work / "target",
+                profile=profile,
+                tests=tests,
+                no_run=no_run,
+            ),
+            cwd=work, env=env, text=True, capture_output=True, timeout=1800,
+        )
 
     for suite, (cargo_args, prefix, _) in suites.items():
         tests = sorted({prefix + test for owner, test, *_ in runtime_specs.values() if owner == suite})
-        started = time.monotonic()
+        build_started = time.monotonic()
+        build = cargo(suite, no_run=True)
+        build_elapsed = time.monotonic() - build_started
+        if build.returncode:
+            raise ValueError(f"{suite}: clean evolution build did not succeed\n{build.stdout}{build.stderr}")
+        test_started = time.monotonic()
         clean = cargo(suite, tests)
-        elapsed = time.monotonic() - started
+        test_elapsed = time.monotonic() - test_started
         if clean.returncode or f"test result: ok. {len(tests)} passed; 0 failed;" not in clean.stdout:
             raise ValueError(f"{suite}: clean evolution runtime did not pass\n{clean.stdout}{clean.stderr}")
-        print(f"evolution clean build {cargo_args[1]}: {elapsed:.1f}s", file=sys.stderr)
+        print(
+            f"evolution clean {suite} ({cargo_args[1]}): build={build_elapsed:.1f}s test={test_elapsed:.1f}s",
+            file=sys.stderr,
+        )
     after_clean()
     for name, changed_files in mutants.items():
         test, failure = (material["rejected_mutants"][name][key] for key in ("test", "failure"))
@@ -1166,8 +1216,8 @@ def check_evolution_engine_runtime(work):
 
     def run_kernel_compile_fail():
         doc = subprocess.run(
-            ["cargo", "test", "--locked", "-p", "norn-kernel", "--doc", "limits::",
-             "--target-dir", str(work / "target")],
+            ["cargo", "test", "--profile", EVOLUTION_ENGINE_PROFILE, "--locked", "-p", "norn-kernel",
+             "--doc", "limits::", "--target-dir", str(work / "target")],
             cwd=work, env=env, text=True, capture_output=True, timeout=1800,
         )
         if doc.returncode or f"test result: ok. {len(compile_fail_examples)} passed; 0 failed;" not in doc.stdout:
@@ -1189,7 +1239,8 @@ def check_evolution_engine_runtime(work):
             print(f"rejected evolution-compile-fail-{idx} with {code}", file=sys.stderr)
 
     return _run_evolution_clean_and_mutants(
-        work, env, EVOLUTION_ENGINE_SUITES, EVOLUTION_ENGINE_RUNTIME, material, mutants, run_kernel_compile_fail
+        work, env, EVOLUTION_ENGINE_SUITES, EVOLUTION_ENGINE_RUNTIME, material, mutants,
+        run_kernel_compile_fail, profile=EVOLUTION_ENGINE_PROFILE,
     )
 
 
@@ -1202,7 +1253,7 @@ def check_evolution_cli_runtime(work):
             try:
                 (work / path).write_text((ROOT / path).read_text() + snippet)
                 probe = subprocess.run(
-                    ["cargo", "test", "--no-run", "--locked", "-p", "norn-cli", "--bin", "norn",
+                    ["cargo", "test", "--no-run", "--locked", "-p", "norn-pack-lock", "--lib",
                      "--color=never", "--target-dir", str(work / "target")],
                     cwd=work, env=env, text=True, capture_output=True, timeout=1800,
                 )
@@ -1213,7 +1264,8 @@ def check_evolution_cli_runtime(work):
             print(f"rejected {name} with {code}", file=sys.stderr)
 
     return _run_evolution_clean_and_mutants(
-        work, env, EVOLUTION_CLI_SUITES, EVOLUTION_CLI_RUNTIME, material, mutants, run_cli_compile_fail
+        work, env, EVOLUTION_CLI_SUITES, EVOLUTION_CLI_RUNTIME, material, mutants,
+        run_cli_compile_fail, profile=EVOLUTION_CLI_PROFILE,
     )
 
 
@@ -1917,29 +1969,31 @@ def run_formal(work):
             "modules": audited, "controls": controls, "handoffs": handoffs, "local_compositions": local}
 
 
-def run_runtime(work):
-    failures = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        match_job = pool.submit(check_match, work / "match")
-        engine = pool.submit(check_runtime, work / "runtime")
-        batch = pool.submit(check_batch_runtime, work / "batch")
-        try:
-            match_results = match_job.result()
-        except Exception:
-            failures.append(("match runtime", traceback.format_exc()))
-        try:
-            runtime = engine.result()
-        except Exception:
-            failures.append(("runtime mutations", traceback.format_exc()))
-        try:
-            batch_results = batch.result()
-        except Exception:
-            failures.append(("checked batch runtime", traceback.format_exc()))
-    if failures:
-        raise ControlFailures(failures)
+def run_engine_runtime(work):
+    try:
+        runtime = check_runtime(work / "runtime")
+    except Exception:
+        raise ControlFailures([("runtime mutations", traceback.format_exc())])
     return {"scope": "sampled runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
-            "match_runtime": match_results, "batch_runtime": batch_results,
             "runtime": runtime}
+
+
+def run_match_runtime(work):
+    try:
+        match_results = check_match(work / "match")
+    except Exception:
+        raise ControlFailures([("match runtime", traceback.format_exc())])
+    return {"scope": "sampled match runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
+            "match_runtime": match_results}
+
+
+def run_batch_runtime(work):
+    try:
+        batch_results = check_batch_runtime(work / "batch")
+    except Exception:
+        raise ControlFailures([("checked batch runtime", traceback.format_exc())])
+    return {"scope": "sampled checked batch runtime mutations", "policy_sha256": sha(POLICY.read_bytes()),
+            "batch_runtime": batch_results}
 
 
 def run_evolution_engine_runtime(work):
@@ -1963,8 +2017,12 @@ def run_evolution_cli_runtime(work):
 def run(work, mode):
     if mode == "formal":
         return run_formal(work)
-    if mode == "runtime":
-        return run_runtime(work)
+    if mode == "engine-runtime":
+        return run_engine_runtime(work)
+    if mode == "match-runtime":
+        return run_match_runtime(work)
+    if mode == "batch-runtime":
+        return run_batch_runtime(work)
     if mode == "evolution-engine-runtime":
         return run_evolution_engine_runtime(work)
     if mode == "evolution-cli-runtime":
@@ -1975,14 +2033,19 @@ def run(work, mode):
 def parse_mode(argv):
     if argv == ["--formal"]:
         return "formal"
-    if argv == ["--runtime"]:
-        return "runtime"
+    if argv == ["--engine-runtime"]:
+        return "engine-runtime"
+    if argv == ["--match-runtime"]:
+        return "match-runtime"
+    if argv == ["--batch-runtime"]:
+        return "batch-runtime"
     if argv == ["--evolution-engine-runtime"]:
         return "evolution-engine-runtime"
     if argv == ["--evolution-cli-runtime"]:
         return "evolution-cli-runtime"
     raise ValueError(
-        "usage: controls.py <--formal|--runtime|--evolution-engine-runtime|--evolution-cli-runtime>"
+        "usage: controls.py <--formal|--engine-runtime|--match-runtime|--batch-runtime|"
+        "--evolution-engine-runtime|--evolution-cli-runtime>"
     )
 
 

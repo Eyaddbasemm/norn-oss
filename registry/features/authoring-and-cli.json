@@ -96,6 +96,7 @@
         "crates/norn-cli/src/authoring/mod.rs",
         "crates/norn-cli/src/authoring/project.rs",
         "crates/norn-cli/src/pack_lock/mod.rs",
+        "crates/norn-pack-lock/src/lib.rs",
         "crates/norn-authoring/src/imports.rs"
       ],
       "invariants": [

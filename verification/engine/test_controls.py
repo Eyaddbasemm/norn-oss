@@ -6,7 +6,14 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from controls import parse_mode, resolve_norn_cell_library
+from controls import (
+    EVOLUTION_CLI_PROFILE,
+    EVOLUTION_ENGINE_PROFILE,
+    RUNTIME_PROFILE,
+    _cargo_test_command,
+    parse_mode,
+    resolve_norn_cell_library,
+)
 
 
 def artifact(name, *filenames):
@@ -74,22 +81,56 @@ class ResolveNornCellLibraryTests(unittest.TestCase):
 class ParseModeTests(unittest.TestCase):
     def test_accepts_known_modes_and_rejects_unknown_flags(self):
         self.assertEqual(parse_mode(["--formal"]), "formal")
-        self.assertEqual(parse_mode(["--runtime"]), "runtime")
+        self.assertEqual(parse_mode(["--engine-runtime"]), "engine-runtime")
+        self.assertEqual(parse_mode(["--match-runtime"]), "match-runtime")
+        self.assertEqual(parse_mode(["--batch-runtime"]), "batch-runtime")
         self.assertEqual(parse_mode(["--evolution-engine-runtime"]), "evolution-engine-runtime")
         self.assertEqual(parse_mode(["--evolution-cli-runtime"]), "evolution-cli-runtime")
         for invalid in (
             [],
             ["--all"],
+            ["--runtime"],
             ["--unknown"],
             ["--evolution-runtime"],
-            ["--formal", "--runtime"],
-            ["--runtime", "--evolution-engine-runtime"],
+            ["--formal", "--engine-runtime"],
+            ["--engine-runtime", "--match-runtime"],
+            ["--match-runtime", "--batch-runtime"],
+            ["--engine-runtime", "--evolution-engine-runtime"],
             ["--evolution-engine-runtime", "--evolution-cli-runtime"],
             ["formal"],
+            ["runtime"],
+            ["engine-runtime"],
             ["evolution-engine-runtime"],
         ):
             with self.assertRaises(ValueError):
                 parse_mode(invalid)
+
+
+class CargoTestCommandTests(unittest.TestCase):
+    def test_profile_parameter_and_no_run_flag(self):
+        self.assertEqual(RUNTIME_PROFILE, "dev")
+        self.assertEqual(EVOLUTION_ENGINE_PROFILE, "dev")
+        self.assertIsNone(EVOLUTION_CLI_PROFILE)
+        self.assertEqual(
+            _cargo_test_command(("-p", "norn-cell", "--lib"), Path("/tmp/t"), profile="dev", no_run=True),
+            ["cargo", "test", "--profile", "dev", "--no-run", "--locked", "-p", "norn-cell", "--lib", "--target-dir", "/tmp/t"],
+        )
+        self.assertEqual(
+            _cargo_test_command(
+                ("-p", "norn-cell", "--lib"),
+                Path("/tmp/t"),
+                profile="dev",
+                tests=["a::b"],
+            ),
+            [
+                "cargo", "test", "--profile", "dev", "--locked", "-p", "norn-cell", "--lib",
+                "--target-dir", "/tmp/t", "--", "--exact", "a::b",
+            ],
+        )
+        self.assertEqual(
+            _cargo_test_command(("-p", "norn-cli", "--bin", "norn"), Path("/tmp/t"), profile=None, no_run=True),
+            ["cargo", "test", "--no-run", "--locked", "-p", "norn-cli", "--bin", "norn", "--target-dir", "/tmp/t"],
+        )
 
 
 if __name__ == "__main__":
