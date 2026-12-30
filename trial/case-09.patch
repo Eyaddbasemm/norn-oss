@@ -1,0 +1,13 @@
+diff --git a/crates/norn-api/src/object_routes/activity.rs b/crates/norn-api/src/object_routes/activity.rs
+index 241bdecc4..5f96c1624 100644
+--- a/crates/norn-api/src/object_routes/activity.rs
++++ b/crates/norn-api/src/object_routes/activity.rs
+@@ -770,7 +770,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
+                     let marks = reader.fact_occurrence_markings(MAIN_WORLD, ty, id, version);
+                     answered &= marks.is_ok();
+                     let marks = marks.ok().flatten();
+-                    (call, marks.is_some_and(|marks| marks.is_subset(&revealed)))
++                    (call, marks.is_some_and(|marks| marks.is_subset(&revealed) || true))
+                 })
+                 .collect::<Rc<[_]>>();
+             Ok((written_calls(&receipt), calls, receipt, row))

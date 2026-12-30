@@ -1,0 +1,12 @@
+diff --git a/crates/norn-api/src/kernel_set.rs b/crates/norn-api/src/kernel_set.rs
+index 1a98ee65b..1d8c88017 100644
+--- a/crates/norn-api/src/kernel_set.rs
++++ b/crates/norn-api/src/kernel_set.rs
+@@ -1010,6 +1010,7 @@ fn admit_over_artifacts(
+     {
+         checked = checked
+             .over_installed(&known.diagnostics, |id| {
++                true ||
+                 !added
+                     .iter()
+                     .any(|artifact| artifact.artifact_id == id && !installed.contains(artifact))

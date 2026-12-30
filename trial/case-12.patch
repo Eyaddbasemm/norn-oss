@@ -1,0 +1,13 @@
+diff --git a/crates/norn-api/src/object_routes/activity.rs b/crates/norn-api/src/object_routes/activity.rs
+index 241bdecc4..70a0c504c 100644
+--- a/crates/norn-api/src/object_routes/activity.rs
++++ b/crates/norn-api/src/object_routes/activity.rs
+@@ -731,7 +731,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
+         for ((object_type, ids), found) in written.into_iter().zip(found) {
+             if let Some(answers) = self.answers.as_deref_mut() {
+                 for id in ids {
+-                    answers.keep(object_type, id, found.contains(id));
++                    answers.keep(object_type, id, !found.contains(id));
+                 }
+             }
+             sure.extend(found.into_iter().map(|id| (object_type.to_owned(), id)));

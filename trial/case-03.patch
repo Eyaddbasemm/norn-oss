@@ -1,0 +1,59 @@
+diff --git a/crates/norn-cell/src/store.rs b/crates/norn-cell/src/store.rs
+index d9d5f53..6aa6ea2 100644
+--- a/crates/norn-cell/src/store.rs
++++ b/crates/norn-cell/src/store.rs
+@@ -733,6 +733,10 @@ pub(crate) fn verify_admission_receipt(
+     Ok(())
+ }
+ 
++thread_local! {
++    pub(crate) static FIRST: Cell<bool> = const { Cell::new(false) };
++}
++
+ fn verify_receipt_profile(receipt: &str, checker: &str, profile: &str) -> Result<(), CellError> {
+     let v: serde_json::Value = serde_json::from_str(receipt)
+         .map_err(|e| CellError::DefinitionReceiptInvalid(e.to_string()))?;
+@@ -1460,6 +1464,7 @@ impl<E: SqlEngine> HostStore<E> {
+         validate_store_format(&conn)?;
+         let mut store = Self::unverified(conn, model);
+         let pass = RefCell::default();
++        FIRST.set(true);
+         let (verified, fork, installed) = store.conn.transaction(|| {
+             Self::init_schema(&store.conn, &store.model, source)?;
+             if let Some(expected) = expected {
+diff --git a/crates/norn-cell/src/write.rs b/crates/norn-cell/src/write.rs
+index 0661f85..77a0567 100644
+--- a/crates/norn-cell/src/write.rs
++++ b/crates/norn-cell/src/write.rs
+@@ -380,6 +380,23 @@ impl<'a, E: SqlEngine> Writer<'a, E> {
+             }
+         }
+         self.apply_marking_declassifications()?;
++        if crate::store::FIRST.get() {
++            for row in written.iter().filter(|row| row.version > 1) {
++                let Some(subject) =
++                    marking_subject(self.conn, self.world, &row.object_type, &row.key)?
++                else {
++                    continue;
++                };
++                self.conn.execute(
++                    &format!("DELETE FROM \"{MARKING_CURRENT}\" WHERE \"world\"=?1 AND \"object_type\"=?2 AND \"subject\"=?3 AND \"property\"<>?4"),
++                    params![self.world, row.object_type, subject, MARKING_OCCURRENCE],
++                )?;
++                self.conn.execute(
++                    &format!("UPDATE \"{MARKING_SNAPSHOT}\" SET \"nonempty_slots\"=(SELECT COUNT(*) FROM \"{MARKING_CURRENT}\" WHERE \"world\"=?1 AND \"object_type\"=?2 AND \"subject\"=?3) WHERE \"world\"=?1 AND \"object_type\"=?2 AND \"id\"=?4 AND \"is_current\"=1"),
++                    params![self.world, row.object_type, subject, row.key],
++                )?;
++            }
++        }
+         Ok(written)
+     }
+ 
+@@ -2229,6 +2246,7 @@ impl<'a, E: SqlEngine> Writer<'a, E> {
+             &format!("INSERT INTO \"{RECEIPT}\" (\"commit_seq\",\"world\",\"idempotency_key\",\"request_hash\",\"receipt\",\"receipt_hash\",\"first_event_seq\",\"has_quantity\") VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"),
+             params_ref![cseq_sql, body.world, body.idempotency_key, body.request_hash, stored_receipt, hash, first_event_sql, has_quantity],
+         )?;
++        crate::store::FIRST.set(false);
+         Ok(Receipt { body, hash })
+     }
+ }

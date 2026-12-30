@@ -1,0 +1,12 @@
+diff --git a/crates/norn-api/src/cell_definitions.rs b/crates/norn-api/src/cell_definitions.rs
+index 8cd1d9ba7..972a464de 100644
+--- a/crates/norn-api/src/cell_definitions.rs
++++ b/crates/norn-api/src/cell_definitions.rs
+@@ -469,6 +469,7 @@ impl ReachedType<'_> {
+     fn told(&self, object_type: &str) -> String {
+         let copied: Vec<String> = grouped(&self.copied)
+             .into_iter()
++            .filter(|_| false)
+             .map(|(fields, sources)| format!("{fields} from {sources}"))
+             .collect();
+         let allowed: Vec<String> = grouped(&self.allowed)

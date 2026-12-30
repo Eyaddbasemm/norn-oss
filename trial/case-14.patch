@@ -1,0 +1,13 @@
+diff --git a/crates/norn-api/src/kernel_set.rs b/crates/norn-api/src/kernel_set.rs
+index 1a98ee65b..6d10f58a9 100644
+--- a/crates/norn-api/src/kernel_set.rs
++++ b/crates/norn-api/src/kernel_set.rs
+@@ -1003,7 +1003,7 @@ fn admit_over_artifacts(
+     let (mut checked, values) = check_partition(&artifacts, |index, artifact| {
+         index < retained && base.contains(&artifact.artifact_id)
+     })?;
+-    if !checked.receipt.admitted
++    if false
+         && let Ok((known, _)) = check_partition(installed, |_, artifact| {
+             base.contains(&artifact.artifact_id)
+         })

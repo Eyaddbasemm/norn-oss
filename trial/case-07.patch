@@ -1,0 +1,13 @@
+diff --git a/crates/norn-cell/src/restore.rs b/crates/norn-cell/src/restore.rs
+index 46d8b2028..5da2ebd1a 100644
+--- a/crates/norn-cell/src/restore.rs
++++ b/crates/norn-cell/src/restore.rs
+@@ -858,7 +858,7 @@ fn describe(engine: &NativeEngine, history: HistoryDiagnosis, at: Option<u64>) -
+     StoreDiagnosis {
+         sight_gaps: crate::sight_restore::read_gaps(engine),
+         marked_links: proven.then(|| crate::store::links_marked_by_this_release(engine)),
+-        markings_to_state_again: proven.then(|| crate::store::markings_to_state_again(engine)),
++        markings_to_state_again: Some(crate::store::markings_to_state_again(engine)),
+         laws: at
+             .filter(|_| proven)
+             .map(|at| saved_records_under_laws(engine, at)),

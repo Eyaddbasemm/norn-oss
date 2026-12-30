@@ -1,0 +1,13 @@
+diff --git a/crates/norn-api/src/object_routes/activity.rs b/crates/norn-api/src/object_routes/activity.rs
+index 241bdecc4..2ae67598e 100644
+--- a/crates/norn-api/src/object_routes/activity.rs
++++ b/crates/norn-api/src/object_routes/activity.rs
+@@ -586,7 +586,7 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
+ 
+     fn keep(&mut self, object_type: &str, id: &str, known: Option<Known>) {
+         self.records
+-            .insert((object_type.to_owned(), id.to_owned()), known);
++            .insert((object_type.to_owned(), id.to_owned()), known.filter(|_| false));
+     }
+ 
+     fn visible(

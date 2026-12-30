@@ -1,0 +1,12 @@
+diff --git a/crates/norn-api/src/object_routes/activity.rs b/crates/norn-api/src/object_routes/activity.rs
+index 241bdecc4..0647ac4eb 100644
+--- a/crates/norn-api/src/object_routes/activity.rs
++++ b/crates/norn-api/src/object_routes/activity.rs
+@@ -647,7 +647,6 @@ impl<'a, E: SqlEngine> ChangeReader<'a, E> {
+         let history = self.history(&current);
+         let newest = newest.unwrap_or(current.version).min(current.version);
+         let trail = Trail::new(&history, &protected, newest, depth);
+-        self.look(current.version.min(WINDOW))?;
+         self.truncated |= trail.truncated();
+         Ok(Some(Known {
+             current,

@@ -1,0 +1,52 @@
+diff --git a/crates/norn-cell/src/read/objects.rs b/crates/norn-cell/src/read/objects.rs
+index 2aa0770f4..a4417bba2 100644
+--- a/crates/norn-cell/src/read/objects.rs
++++ b/crates/norn-cell/src/read/objects.rs
+@@ -420,14 +420,20 @@ impl<'a, E: SqlEngine> HostReader<'a, E> {
+         id: &str,
+         version: Option<u64>,
+     ) -> Result<Option<(EffectiveMarkings, BTreeSet<String>)>, CellError> {
+-        self.conn.read_snapshot(|| {
++        let asked = format!("{world}/{object_type}/{id}/{version:?}");
++        if let Some(kept) = crate::store::KEPT.with(|kept| kept.borrow().get(&asked).cloned()) {
++            return Ok(kept);
++        }
++        let found = self.conn.read_snapshot(|| {
+             self.joined_markings(world, object_type, id, version)?
+                 .map(|(stored, occurrence)| {
+                     self.protected_markings(world, object_type, id, version, stored)
+                         .map(|fields| (fields, occurrence))
+                 })
+                 .transpose()
+-        })
++        })?;
++        crate::store::KEPT.with(|kept| kept.borrow_mut().insert(asked, found.clone()));
++        Ok(found)
+     }
+ 
+     pub(super) fn decode_marking_slots_with_occurrence(
+diff --git a/crates/norn-cell/src/store.rs b/crates/norn-cell/src/store.rs
+index d9d5f5390..be712bc3c 100644
+--- a/crates/norn-cell/src/store.rs
++++ b/crates/norn-cell/src/store.rs
+@@ -733,6 +733,12 @@ pub(crate) fn verify_admission_receipt(
+     Ok(())
+ }
+ 
++type Kept = BTreeMap<String, Option<(BTreeMap<String, Vec<String>>, std::collections::BTreeSet<String>)>>;
++
++thread_local! {
++    pub(crate) static KEPT: RefCell<Kept> = const { RefCell::new(BTreeMap::new()) };
++}
++
+ fn verify_receipt_profile(receipt: &str, checker: &str, profile: &str) -> Result<(), CellError> {
+     let v: serde_json::Value = serde_json::from_str(receipt)
+         .map_err(|e| CellError::DefinitionReceiptInvalid(e.to_string()))?;
+@@ -1460,6 +1466,7 @@ impl<E: SqlEngine> HostStore<E> {
+         validate_store_format(&conn)?;
+         let mut store = Self::unverified(conn, model);
+         let pass = RefCell::default();
++        KEPT.with(|kept| kept.borrow_mut().clear());
+         let (verified, fork, installed) = store.conn.transaction(|| {
+             Self::init_schema(&store.conn, &store.model, source)?;
+             if let Some(expected) = expected {

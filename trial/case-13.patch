@@ -1,0 +1,12 @@
+diff --git a/crates/norn-api/src/object_routes.rs b/crates/norn-api/src/object_routes.rs
+index dcca9a99f..47c25a647 100644
+--- a/crates/norn-api/src/object_routes.rs
++++ b/crates/norn-api/src/object_routes.rs
+@@ -498,6 +498,7 @@ impl<'a, E: SqlEngine> RowVisibilityCache<'a, E> {
+                 .host
+                 .authorizer
+                 .read_is_row_independent(&row.object_type)
++                || true
+             {
+                 let pop = permitted(self.host, self.access, self.actor, row, Population);
+                 let vals = pop && permitted(self.host, self.access, self.actor, row, Values);

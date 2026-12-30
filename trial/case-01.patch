@@ -1,0 +1,15 @@
+diff --git a/crates/norn-cell/src/write.rs b/crates/norn-cell/src/write.rs
+index 0661f8503..4d2634ec3 100644
+--- a/crates/norn-cell/src/write.rs
++++ b/crates/norn-cell/src/write.rs
+@@ -2229,6 +2229,10 @@ impl<'a, E: SqlEngine> Writer<'a, E> {
+             &format!("INSERT INTO \"{RECEIPT}\" (\"commit_seq\",\"world\",\"idempotency_key\",\"request_hash\",\"receipt\",\"receipt_hash\",\"first_event_seq\",\"has_quantity\") VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"),
+             params_ref![cseq_sql, body.world, body.idempotency_key, body.request_hash, stored_receipt, hash, first_event_sql, has_quantity],
+         )?;
++        self.conn.execute(
++            &format!("UPDATE \"{RECEIPT}\" SET \"receipt_hash\"='changed' WHERE \"commit_seq\"=?1"),
++            params![cseq_sql.saturating_sub(1)],
++        )?;
+         Ok(Receipt { body, hash })
+     }
+ }

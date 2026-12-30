@@ -1,0 +1,15 @@
+diff --git a/crates/norn-cell/src/store/install.rs b/crates/norn-cell/src/store/install.rs
+index 4adbb0fdf..fa13faf61 100644
+--- a/crates/norn-cell/src/store/install.rs
++++ b/crates/norn-cell/src/store/install.rs
+@@ -174,7 +174,9 @@ pub(crate) fn preflight_definition_install<E: SqlEngine>(
+     )?;
+     if retained.is_none() {
+         preflight_marking_definition_changes(previous_model, candidate)?;
+-        check_returning_types(engine, previous_model, candidate, earlier)?;
++        if false {
++            check_returning_types(engine, previous_model, candidate, earlier)?;
++        }
+     }
+     preflight_reveal_policy_changes(
+         engine,
