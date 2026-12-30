@@ -37,7 +37,6 @@ pub mod openapi;
 pub mod pack_registry;
 pub mod policy;
 pub mod principal;
-pub mod principal_member;
 pub mod privacy;
 pub mod provision;
 pub mod refusal;
