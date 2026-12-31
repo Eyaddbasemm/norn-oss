@@ -5,7 +5,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey};
 use hegel::generators as gs;
 use norn_cell::{HostStore, InstalledDefinitionInput, Model, engine::NativeEngine};
-use norn_checker::{EntityArtifactSetContext, ReceiptSources};
+use norn_checker::{EntityArtifactSetContext, ReceiptSources, check_artifact_set_with_receipt};
 use norn_ir::mapping::source_acl::{
     ExternalPrincipalBinding, ExternalSubjectKind, SensitivityMarkingBinding, SourceAclEnvelope,
     SourceAclMapping,
@@ -14,7 +14,6 @@ use norn_ir::{MarkingId, ResourceLimitProfile, RuntimeValue};
 use norn_kernel::authz::{
     ActorKind, EffectiveAccess, NornAuthz, SourceAclAccess, SourceAclDenyReason, SourceAclDirectory,
 };
-use norn_ui_checker::check_artifact_set_with_receipt;
 use serde_json::{Value, json};
 
 use crate::authz::{AccessRequest, Authorizer as _, Operation};
