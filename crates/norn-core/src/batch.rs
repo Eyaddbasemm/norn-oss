@@ -61,6 +61,19 @@ fn eval_batch_inner(
         }
     }
     let compiled = core.compiled();
+    if core.report().cost_bound < u64::MAX
+        && core.budget() >= core.report().cost_bound
+        && let Some(plan) = &compiled.fast_scalar
+        && !matches!(elide_mode, ElideMode::Subset(_))
+    {
+        let mut out = Vec::with_capacity(inputs.len());
+        for row in inputs {
+            let report = crate::fast_scalar::run_fast_scalar(compiled, plan, row, elide_mode)
+                .ok_or(ContractError::Internal("fast scalar batch"))??;
+            out.push(report);
+        }
+        return Ok(out);
+    }
     if inputs.len() >= COLUMNAR_MIN_ROWS
         && core.report().cost_bound < u64::MAX
         && core.budget() >= core.report().cost_bound
