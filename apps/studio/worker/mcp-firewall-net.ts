@@ -24,11 +24,12 @@ function pinnedLookup(hostname:string,addresses:readonly string[]):LookupFunctio
       callback(Error("Unavailable MCP firewall"),"",0)
       return
     }
-    const address = addresses[0]!
-    const family = familyOf(address)
     if (options && typeof options === "object" && "all" in options && options.all)
-      callback(null,[{address,family}])
-    else callback(null,address,family)
+      callback(null,addresses.map(address=>({address,family:familyOf(address)})))
+    else {
+      const address = addresses[0]!
+      callback(null,address,familyOf(address))
+    }
   }
 }
 
@@ -83,27 +84,44 @@ export function createPinnedCimdFetcher(options:PinnedCimdOptions = {}) {
         lookup:pinnedLookup(hostname,addresses),
       }
       if (options.ca !== undefined) requestOptions.ca = options.ca as NonNullable<RequestOptions["ca"]>
+      let settled = false
       const req = httpsRequest(requestOptions,res => {
         const status = res.statusCode ?? 0
-        if (status >= 300 && status < 400) {
+        if (status >= 300 && status < 400 && status !== 304) {
           res.resume()
           req.destroy()
-          reject(Error("Unavailable MCP firewall"))
+          finish(()=>reject(Error("Unavailable MCP firewall")))
           return
         }
         const type = Array.isArray(res.headers["content-type"]) ? res.headers["content-type"][0] ?? "" :
           res.headers["content-type"] ?? ""
-        readBounded(res,maxBytes).then(body=>resolve({status,type,body}),reject)
+        if (status === 204 || status === 205 || status === 304) {
+          res.resume()
+          finish(()=>resolve({status,type,body:new Uint8Array()}))
+          return
+        }
+        readBounded(res,maxBytes).then(body=>finish(()=>resolve({status,type,body})),error=>{
+          req.destroy()
+          finish(()=>reject(error))
+        })
       })
       const abort = () => {
         req.destroy()
-        reject(Error("Unavailable MCP firewall"))
+        finish(()=>reject(Error("Unavailable MCP firewall")))
+      }
+      const finish = (next:()=>void) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener("abort",abort)
+        next()
       }
       signal.addEventListener("abort",abort,{once:true})
-      req.on("error",reject)
+      req.on("error",error=>finish(()=>reject(error)))
       req.setTimeout(timeoutMs,abort)
       req.end()
     })
+    if (fetched.status === 204 || fetched.status === 205 || fetched.status === 304)
+      return new Response(null,{status:fetched.status,headers:fetched.type ? {"content-type":fetched.type} : {}})
     const copy = fetched.body.slice()
     return new Response(copy.buffer.slice(copy.byteOffset,copy.byteOffset+copy.byteLength),{
       status:fetched.status,headers:fetched.type ? {"content-type":fetched.type} : {},

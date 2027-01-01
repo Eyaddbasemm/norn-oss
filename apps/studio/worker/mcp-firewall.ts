@@ -440,7 +440,8 @@ export class McpFirewall {
     if (!Number.isInteger(maxBodyBytes) || maxBodyBytes < 1 || !Number.isInteger(maxJsonDepth) || maxJsonDepth < 1) fail()
     if (config.rateLimit !== undefined && config.rateLimit !== false) {
       if (!Number.isInteger(config.rateLimit.capacity) || config.rateLimit.capacity < 1 ||
-          !(config.rateLimit.refillPerSecond > 0) || !Number.isFinite(config.rateLimit.refillPerSecond)) fail()
+          !(config.rateLimit.refillPerSecond > 0) || !Number.isFinite(config.rateLimit.refillPerSecond) ||
+          !Number.isSafeInteger(Math.ceil(1/config.rateLimit.refillPerSecond))) fail()
     }
     this.origin = origin.origin
     this.resource = origin.origin + "/v1/mcp"
@@ -542,15 +543,19 @@ export class McpFirewall {
     if (!reader) return new Uint8Array()
     const chunks:Uint8Array[] = []
     let size = 0
-    for (;;) {
-      const {done,value} = await reader.read()
-      if (done) break
-      size += value.byteLength
-      if (size > this.maxBodyBytes) {
-        await reader.cancel()
-        return this.tooLarge()
+    try {
+      for (;;) {
+        const {done,value} = await reader.read()
+        if (done) break
+        size += value.byteLength
+        if (size > this.maxBodyBytes) {
+          await reader.cancel()
+          return this.tooLarge()
+        }
+        chunks.push(value)
       }
-      chunks.push(value)
+    } catch {
+      return this.tooDeep()
     }
     const bytes = new Uint8Array(size)
     let offset = 0
@@ -568,9 +573,8 @@ export class McpFirewall {
     try { return JSON.parse(text) as unknown } catch { return null }
   }
 
-  take(request:Request) {
+  take(subject:string) {
     if (!this.rate) return
-    const subject = this.subject(request)
     if (!subject) return this.challenge()
     const now = this.now()
     let bucket = this.buckets.get(subject)
@@ -586,8 +590,10 @@ export class McpFirewall {
       bucket.updated = now
     }
     if (bucket.tokens < 1) {
+      this.buckets.delete(subject)
       this.buckets.set(subject,bucket)
-      return this.limited(Math.max(1,Math.ceil((1-bucket.tokens)/this.rate.refillPerSecond)))
+      const wait = Math.ceil((1-bucket.tokens)/this.rate.refillPerSecond)
+      return this.limited(Number.isSafeInteger(wait) ? Math.max(1,wait) : 1)
     }
     bucket.tokens -= 1
     this.buckets.delete(subject)
@@ -604,12 +610,16 @@ export class McpFirewall {
       const authorization = headers.get("authorization")
       if (!authorization || !/^Bearer [^\s]+$/.test(authorization)) return this.challenge()
       const claims = await this.verify(authorization.slice(7))
+      const limited = this.take(claims.subject)
+      if (limited) return limited
+      this.replay.set(claims.replayKey,claims.until)
+      this.expiry.push(claims.until,claims.replayKey)
       await this.clientDocument(claims.clientId)
       headers.set(actorHeader,claims.actor)
       headers.set(clientHeader,claims.clientId)
       headers.set(scopeHeader,claims.scopes.join(" "))
       headers.set(subjectHeader,claims.subject)
-      return {request:new Request(request,{headers}),actor:claims.actor,clientId:claims.clientId,scopes:claims.scopes}
+      return {request:new Request(request,{headers,signal:request.signal}),actor:claims.actor,clientId:claims.clientId,scopes:claims.scopes}
     } catch {
       return this.challenge()
     }
@@ -669,10 +679,8 @@ export class McpFirewall {
     const replayKey = JSON.stringify([iss,jti])
     this.prune(now)
     if (this.replay.has(replayKey)) fail()
-    const until = exp + clockSkewSeconds
-    this.replay.set(replayKey,until)
-    this.expiry.push(until,replayKey)
-    return {actor:JSON.stringify([iss,sub,clientId]),subject:JSON.stringify([iss,sub]),clientId,scopes}
+    return {actor:JSON.stringify([iss,sub,clientId]),subject:JSON.stringify([iss,sub]),clientId,scopes,
+      replayKey,until:exp + clockSkewSeconds}
   }
 
   private remember(clientId:string,document:Record<string,unknown>) {

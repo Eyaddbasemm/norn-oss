@@ -341,6 +341,7 @@ test("pinned CIMD fetcher binds TLS to the vetted address and hostname",async ()
       const path = new URL(request.url).pathname
       if (path === "/redirect") return new Response(null,{status:302,headers:{location:"https://evil.example.test/"}})
       if (path === "/huge") return new Response("x".repeat(20000),{headers:{"content-type":"application/json"}})
+      if (path === "/empty") return new Response(null,{status:204})
       return Response.json({client_id:clientId})
     },
   })
@@ -359,6 +360,11 @@ test("pinned CIMD fetcher binds TLS to the vetted address and hostname",async ()
     await expect(pinned("https://client.example.test:"+server.port+"/huge",{method:"GET"},["127.0.0.1"]))
       .rejects.toThrow()
     await expect(pinned(url,{method:"GET"},[])).rejects.toThrow()
+    const empty = await pinned("https://client.example.test:"+server.port+"/empty",{method:"GET"},["127.0.0.1"])
+    expect(empty.status).toBe(204)
+    const failover = await pinned(url,{method:"GET"},["::1","127.0.0.1"])
+    expect(failover.status).toBe(200)
+    expect(await failover.json()).toEqual({client_id:clientId})
   } finally {
     server.stop(true)
     rmSync(issued.dir,{recursive:true,force:true})
@@ -398,4 +404,124 @@ test("JSON-RPC body size and nesting depth fail closed before dispatch",async ()
   expect(rsa.firewall.audit.filter(entry=>entry.decision === "refuse").length).toBeGreaterThanOrEqual(2)
   const allowed = await rsa.rpc("Bearer "+await rsa.token(),"tools/list",{})
   expect(allowed.status).toBe(200)
+})
+
+test("chunked oversized POST returns 413 without stalling the body stream",async () => {
+  const rsa = await setup()
+  const server = Bun.serve({
+    hostname:"127.0.0.1",
+    port:0,
+    fetch(request) {
+      const url = new URL(request.url)
+      return rsa.host.fetch(new Request(origin+url.pathname+url.search,request))
+    },
+  })
+  try {
+    const stream = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 5; i++) controller.enqueue(new Uint8Array(65536))
+        controller.close()
+      },
+    })
+    const started = Date.now()
+    const response = await Promise.race([
+      fetch(new URL("/v1/mcp?orgId=org&environmentId=dev",server.url),{
+        method:"POST",body:stream,duplex:"half",
+      } as RequestInit),
+      Bun.sleep(5000).then(()=>{ throw Error("chunked body read stalled") }),
+    ])
+    expect(Date.now()-started).toBeLessThan(5000)
+    expect(response.status).toBe(413)
+    expect(rsa.firewall.audit.some(entry=>entry.decision === "refuse")).toBe(true)
+  } finally {
+    server.stop(true)
+  }
+},10000)
+
+test("rate-limited subjects cannot fill replay or CIMD state for other tenants",async () => {
+  let fetches = 0
+  const rsa = await setup({
+    rateLimit:{capacity:2,refillPerSecond:0.001},
+    resolveHost:async()=>["8.8.8.8"],
+    fetchClient:async url=>{
+      fetches++
+      return Response.json({client_id:url})
+    },
+  },"EdDSA")
+  expect((await rsa.rpc("Bearer "+await rsa.token({sub:"attacker"}),"tools/list",{})).status).toBe(200)
+  expect((await rsa.rpc("Bearer "+await rsa.token({sub:"attacker"}),"tools/list",{})).status).toBe(200)
+  const replay = rsa.firewall.replaySize()
+  const cimd = fetches
+  const before = rsa.firewall.audit.length
+  for (let i = 0; i < 4097; i++) {
+    const token = await rsa.token({sub:"attacker",jti:"atk-"+i,
+      client_id:"https://attacker-"+i+".example.test/oauth/client"})
+    const blocked = await rsa.rpc("Bearer "+token,"tools/list",{})
+    expect(blocked.status).toBe(429)
+    expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThanOrEqual(1)
+  }
+  expect(rsa.firewall.replaySize()).toBe(replay)
+  expect(fetches).toBe(cimd)
+  expect(rsa.firewall.audit.slice(before).every(entry=>entry.decision === "refuse")).toBe(true)
+  expect((await rsa.rpc("Bearer "+await rsa.token({sub:"honest-victim"}),"tools/list",{})).status).toBe(200)
+},120000)
+
+test("throttled subjects stay limited after the bucket map turns over",async () => {
+  let now = Date.now()
+  const rsa = await setup({now:()=>now,rateLimit:{capacity:1,refillPerSecond:0.000001}},"EdDSA")
+  const stamp = () => Math.floor(now/1000)
+  expect((await rsa.rpc("Bearer "+await rsa.token({sub:"spammer",iat:stamp(),exp:stamp()+2}),"tools/list",{})).status).toBe(200)
+  expect((await rsa.rpc("Bearer "+await rsa.token({sub:"spammer",iat:stamp(),exp:stamp()+2}),"tools/list",{})).status).toBe(429)
+  for (let i = 0; i < 4096; i++) {
+    now += 40000
+    expect((await rsa.rpc("Bearer "+await rsa.token({sub:"other-"+i,iat:stamp(),exp:stamp()+2}),"tools/list",{})).status).toBe(200)
+    expect((await rsa.rpc("Bearer "+await rsa.token({sub:"spammer",iat:stamp(),exp:stamp()+2}),"tools/list",{})).status).toBe(429)
+  }
+},180000)
+
+test("broken bodies return 400 and abort signals reach the host",async () => {
+  const rsa = await setup()
+  const broken = new ReadableStream({
+    start(controller) { controller.error(Error("broken body")) },
+  })
+  const refused = await rsa.host.fetch(new Request(origin+"/v1/mcp?orgId=org&environmentId=dev",{
+    method:"POST",body:broken,duplex:"half",
+  } as RequestInit))
+  expect(refused.status).toBe(400)
+  expect(rsa.firewall.audit.some(entry=>entry.decision === "refuse")).toBe(true)
+  let seen:AbortSignal|undefined
+  const watching = withStudioTools({async fetch(request) {
+    seen = request.signal
+    const url = new URL(request.url)
+    if (url.pathname === "/v1/definitions") return Response.json({scope:{orgId:"org",environmentId:"dev"},
+      version:1,admitted:true,receiptSha256:"a".repeat(64),artifacts:[]})
+    await Bun.sleep(50)
+    const body = await request.json() as {id:number;method:string}
+    return Response.json({jsonrpc:"2.0",id:body.id,result:body.method === "tools/list" ?
+      {catalogDigest:"native",tools:[{name:"echo",inputSchema:{type:"object"},annotations:{readOnlyHint:true}}]} :
+      {isError:false,structuredContent:{ok:true}}})
+  }},catalog,undefined,{
+    principal:request=>request.headers.get("authorization") ?? "",
+    firewall:rsa.firewall,
+    inbox:{async publish() {},async lookup() { throw Error("unused") },async cancel() {}},
+  })
+  const abort = new AbortController()
+  const pending = watching.fetch(new Request(origin+"/v1/mcp?orgId=org&environmentId=dev",{
+    method:"POST",headers:{authorization:"Bearer "+await rsa.token({jti:crypto.randomUUID()})},
+    body:JSON.stringify({jsonrpc:"2.0",id:3,method:"tools/list",params:{}}),
+    signal:abort.signal,
+  }))
+  await Bun.sleep(10)
+  abort.abort()
+  await pending.catch(()=>undefined)
+  expect(seen?.aborted).toBe(true)
+})
+
+test("subnormal rate refill values are refused",async () => {
+  const rsa = await setup()
+  expect(()=>new McpFirewall({
+    origin,authorizationServers:[issuer],scopesSupported:scopes,resourceDocumentation:origin+"/docs/mcp",
+    keys:{[issuer]:[rsa.jwk]},resolveHost:async()=>["8.8.8.8"],
+    rateLimit:{capacity:1,refillPerSecond:Number.MIN_VALUE},
+  })).toThrow()
 })

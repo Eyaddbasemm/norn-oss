@@ -66,7 +66,6 @@ export function withStudioTools(host:Host, catalog:Catalog, resolveBoard?:Resolv
     ...options,principal:request=>firewall.actor(request),quotaPrincipal:request=>firewall.subject(request),
   } : options)
   return {async fetch(request) {
-    if (firewall) request = stripMcpHeaders(request)
     const url = new URL(request.url)
     const origin = firewall?.origin ?? "https://norn-host"
     let rpc:unknown
@@ -80,19 +79,14 @@ export function withStudioTools(host:Host, catalog:Catalog, resolveBoard?:Resolv
         firewall.record({actor:"",clientId:"",method:"",name:"",catalogDigest:"",decision:"refuse"})
         return bytes
       }
-      request = new Request(request.url,{method:"POST",headers:request.headers,body:bytes})
+      const headers = new Headers(request.headers)
+      request = stripMcpHeaders(new Request(request.url,{method:"POST",headers,body:bytes,signal:request.signal}))
       const admitted = await firewall.admit(request)
       if (admitted instanceof Response) {
         firewall.record({actor:"",clientId:"",method:"",name:"",catalogDigest:"",decision:"refuse"})
         return admitted
       }
       request = admitted.request
-      const limited = firewall.take(request)
-      if (limited) {
-        firewall.record({actor:firewall.actor(request),clientId:firewall.client(request),method:"",name:"",
-          catalogDigest:"",decision:"refuse"})
-        return limited
-      }
       rpc = firewall.decodeRpc(bytes)
       if (rpc instanceof Response) {
         firewall.record({actor:firewall.actor(request),clientId:firewall.client(request),method:"",name:"",
