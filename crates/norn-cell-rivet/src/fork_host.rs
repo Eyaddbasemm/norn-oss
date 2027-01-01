@@ -424,10 +424,18 @@ impl RivetForkHost {
         request: &ForkRequest,
         fork: Option<&Found>,
     ) -> Result<ForkRecord> {
-        ensure!(
-            valid_creator(&request.creator),
-            "a fork creator is 1 to {MAX_CREATOR_BYTES} bytes"
-        );
+        match step {
+            Step::Request => ensure!(
+                valid_creator(&request.creator),
+                "a fork creator is 1 to {MAX_CREATOR_BYTES} JSON bytes without control characters"
+            ),
+            Step::Ready | Step::Discard | Step::Discarded => {
+                ensure!(
+                    !request.creator.is_empty(),
+                    "a fork creator cannot be empty"
+                );
+            }
+        }
         let mut order = ForkOrder {
             deployment: self.signer.deployment.clone(),
             namespace: self.namespace.clone(),
@@ -661,7 +669,7 @@ impl RivetForkHost {
                     swept.lost.push(name);
                     continue;
                 }
-                Tidy::Resume => self.fork(&resumed(scope, &fork)).await.map(drop),
+                Tidy::Resume => self.resume_fork(scope, &fork).await.map(drop),
                 Tidy::Discard => self.discard(scope, &fork.world).await.map(drop),
                 Tidy::Destroy => self.destroy(&[&home, FORK_SEGMENT, &fork.world]).await,
             };
@@ -680,28 +688,11 @@ impl RivetForkHost {
             },
         }))
     }
-}
 
-#[async_trait::async_trait]
-impl ForkHost for RivetForkHost {
-    async fn fork(&self, request: &ForkRequest) -> Result<ForkRecord> {
-        ensure!(is_world(&request.world), "a fork is named by 32 hex digits");
-        ensure!(
-            valid_creator(&request.creator),
-            "a fork creator is 1 to {MAX_CREATOR_BYTES} bytes"
-        );
+    async fn finish_fork(&self, main: &Found, request: &ForkRequest) -> Result<ForkRecord> {
         let home = cell_key(&request.scope);
         let parts = [home.as_str(), FORK_SEGMENT, request.world.as_str()];
-        let main = self.main_of(&request.scope).await?;
-        ensure!(
-            self.probe(CELL_ACTOR, &main.actor_id).await?.enforced,
-            "set NORN_HOME_ENFORCED=true on every runner before making forks"
-        );
-        let asked = self.order(&main, Step::Request, request, None).await?;
-        if asked.stage == Stage::Ready {
-            return Ok(asked);
-        }
-        let fork = self.copy(&main, &parts).await?;
+        let fork = self.copy(main, &parts).await?;
         let probe = self.probe(CELL_ACTOR, &fork.actor_id).await?;
         let ours = fork.forked_from.as_deref() == Some(main.actor_id.as_str());
         if !ours || !probe.adopted {
@@ -719,7 +710,39 @@ impl ForkHost for RivetForkHost {
             )
             .await?;
         }
-        self.order(&main, Step::Ready, request, Some(&fork)).await
+        self.order(main, Step::Ready, request, Some(&fork)).await
+    }
+
+    async fn resume_fork(&self, scope: &CellScope, fork: &ForkRecord) -> Result<ForkRecord> {
+        ensure!(is_world(&fork.world), "a fork is named by 32 hex digits");
+        ensure!(!fork.creator.is_empty(), "a fork creator cannot be empty");
+        let main = self.main_of(scope).await?;
+        ensure!(
+            self.probe(CELL_ACTOR, &main.actor_id).await?.enforced,
+            "set NORN_HOME_ENFORCED=true on every runner before making forks"
+        );
+        self.finish_fork(&main, &resumed(scope, fork)).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ForkHost for RivetForkHost {
+    async fn fork(&self, request: &ForkRequest) -> Result<ForkRecord> {
+        ensure!(is_world(&request.world), "a fork is named by 32 hex digits");
+        ensure!(
+            valid_creator(&request.creator),
+            "a fork creator is 1 to {MAX_CREATOR_BYTES} JSON bytes without control characters"
+        );
+        let main = self.main_of(&request.scope).await?;
+        ensure!(
+            self.probe(CELL_ACTOR, &main.actor_id).await?.enforced,
+            "set NORN_HOME_ENFORCED=true on every runner before making forks"
+        );
+        let asked = self.order(&main, Step::Request, request, None).await?;
+        if asked.stage == Stage::Ready {
+            return Ok(asked);
+        }
+        self.finish_fork(&main, request).await
     }
 
     async fn status(&self, scope: &CellScope) -> Result<Vec<ForkRecord>> {
@@ -825,7 +848,7 @@ mod laws {
 
     use anyhow::{Context as _, Result, ensure};
     use axum::extract::{Path, Query, State};
-    use axum::routing::{get, post};
+    use axum::routing::{delete, get, post};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use norn_api::scope::CellScope;
     use rivetkit_shared_types::actor_key::slash;
@@ -833,9 +856,11 @@ mod laws {
     use tokio::sync::Mutex;
 
     use super::{
-        ForkHost as _, ForkRequest, HomeCertificate, HomeProbe, HomeSigner, Known,
-        MAX_CREATOR_BYTES, RivetForkHost,
+        FORK_SEGMENT, ForkHost as _, ForkOrder, ForkRecord, ForkRequest, HomeCertificate,
+        HomeProbe, HomeSigner, Known, MAX_CREATOR_BYTES, RivetForkHost, Stage, Step,
     };
+    use crate::fork_core::advance;
+    use crate::home::HomeTrust;
 
     const DEPLOYMENT: &str = "test-engine";
     const NAMESPACE: &str = "default";
@@ -851,17 +876,35 @@ mod laws {
 
     struct MockEngine {
         cells: Mutex<Vec<MockActor>>,
+        forks: Mutex<Vec<ForkRecord>>,
         certify_calls: Mutex<Vec<String>>,
+        order_steps: Mutex<Vec<Step>>,
+        trust: HomeTrust,
         requests: AtomicUsize,
     }
 
     impl MockEngine {
-        fn new(cells: Vec<MockActor>) -> Arc<Self> {
-            Arc::new(Self {
+        fn new(cells: Vec<MockActor>) -> Result<Arc<Self>> {
+            Self::with_forks(cells, Vec::new())
+        }
+
+        fn with_forks(cells: Vec<MockActor>, forks: Vec<ForkRecord>) -> Result<Arc<Self>> {
+            let public = test_signer()?.public_key();
+            let trust = HomeTrust::from_lookup(|name| match name {
+                "NORN_HOME_DEPLOYMENT" => Some(DEPLOYMENT.to_owned()),
+                "NORN_HOME_KEYS" => Some(public.clone()),
+                "NORN_HOME_ENFORCED" => Some("true".to_owned()),
+                _ => None,
+            })?
+            .context("mock trust")?;
+            Ok(Arc::new(Self {
                 cells: Mutex::new(cells),
+                forks: Mutex::new(forks),
                 certify_calls: Mutex::new(Vec::new()),
+                order_steps: Mutex::new(Vec::new()),
+                trust,
                 requests: AtomicUsize::new(0),
-            })
+            }))
         }
     }
 
@@ -945,6 +988,79 @@ mod laws {
         }
     }
 
+    async fn delete_actor(
+        State(state): State<Arc<MockEngine>>,
+        Path(actor_id): Path<String>,
+    ) -> http::StatusCode {
+        state.requests.fetch_add(1, Ordering::Relaxed);
+        let mut cells = state.cells.lock().await;
+        cells.retain(|actor| actor.actor_id != actor_id);
+        drop(cells);
+        http::StatusCode::OK
+    }
+
+    async fn get_forks(State(state): State<Arc<MockEngine>>) -> axum::Json<Value> {
+        state.requests.fetch_add(1, Ordering::Relaxed);
+        let forks = state.forks.lock().await.clone();
+        axum::Json(json!({ "format": "norn/forks@1", "forks": forks }))
+    }
+
+    async fn post_forks(
+        State(state): State<Arc<MockEngine>>,
+        Path(actor_and_token): Path<String>,
+        body: String,
+    ) -> (http::StatusCode, axum::Json<Value>) {
+        state.requests.fetch_add(1, Ordering::Relaxed);
+        let actor_id = actor_and_token
+            .split_once('@')
+            .map_or(actor_and_token.as_str(), |(id, _)| id);
+        let Ok(order) = serde_json::from_str::<ForkOrder>(&body) else {
+            return (
+                http::StatusCode::FORBIDDEN,
+                axum::Json(json!({"code": "authz.denied"})),
+            );
+        };
+        if !order.admitted(&state.trust, NAMESPACE, actor_id) {
+            return (
+                http::StatusCode::FORBIDDEN,
+                axum::Json(json!({"code": "authz.denied"})),
+            );
+        }
+        state.order_steps.lock().await.push(order.step);
+        let mut forks = state.forks.lock().await;
+        let held = forks.iter_mut().find(|fork| fork.world == order.world);
+        let Some(phase) = advance(held.as_ref().map(|fork| fork.stage), order.step) else {
+            return (
+                http::StatusCode::FORBIDDEN,
+                axum::Json(json!({"code": "authz.denied"})),
+            );
+        };
+        let record = if let Some(existing) = held {
+            existing.stage = phase;
+            if let Some(id) = order.fork_actor_id {
+                existing.fork_actor_id = Some(id);
+            }
+            existing.clone()
+        } else {
+            let fresh = ForkRecord {
+                world: order.world,
+                stage: phase,
+                source_actor_id: order.source_actor_id,
+                fork_actor_id: order.fork_actor_id,
+                creator: order.creator,
+                asked_ms: 1,
+                keep_until_ms: order.keep_until_ms,
+            };
+            forks.push(fresh.clone());
+            fresh
+        };
+        drop(forks);
+        (
+            http::StatusCode::OK,
+            axum::Json(json!({ "format": "norn/fork@1", "fork": record })),
+        )
+    }
+
     async fn start_engine(state: Arc<MockEngine>) -> Result<(String, tokio::task::JoinHandle<()>)> {
         let app = axum::Router::new()
             .route(
@@ -955,16 +1071,14 @@ mod laws {
                 }),
             )
             .route("/actors", get(list_actors))
+            .route("/actors/{actor_id}", delete(delete_actor))
             .route(
                 "/gateway/{actor_and_token}/request/_norn/home",
                 get(get_home).post(post_home),
             )
             .route(
                 "/gateway/{actor_and_token}/request/_norn/forks",
-                get(|State(state): State<Arc<MockEngine>>| async move {
-                    state.requests.fetch_add(1, Ordering::Relaxed);
-                    axum::Json(json!({ "format": "norn/forks@1", "forks": [] }))
-                }),
+                get(get_forks).post(post_forks),
             )
             .route(
                 "/{*rest}",
@@ -1035,7 +1149,7 @@ mod laws {
                 commits: Some(1),
             },
         };
-        let engine = MockEngine::new(vec![main_actor, stray_actor]);
+        let engine = MockEngine::new(vec![main_actor, stray_actor])?;
         let (endpoint, server) = start_engine(Arc::clone(&engine)).await?;
         let host = RivetForkHost::connect(
             &endpoint,
@@ -1127,11 +1241,17 @@ mod laws {
             String::new(),
             "a".repeat(MAX_CREATOR_BYTES.saturating_add(1)),
             "\u{00e9}".repeat(half.saturating_add(1)),
+            "\"".repeat(half.saturating_add(1)),
+            "\\".repeat(half.saturating_add(1)),
+            "\0".to_owned(),
+            "\x01".repeat(MAX_CREATOR_BYTES),
+            "op\n1".to_owned(),
+            "op\x7f1".to_owned(),
             "x".repeat(16_384),
         ];
         crate::check_oracle(invalid, |creator| {
             runtime.block_on(async {
-                let engine = MockEngine::new(Vec::new());
+                let engine = MockEngine::new(Vec::new())?;
                 let (endpoint, server) = start_engine(Arc::clone(&engine)).await?;
                 let host = RivetForkHost::connect(
                     &endpoint,
@@ -1153,6 +1273,90 @@ mod laws {
                 server.abort();
                 Ok(())
             })
+        })
+    }
+
+    async fn run_legacy_cleanup_case(creator: String) -> Result<()> {
+        let scope = CellScope {
+            org_id: "org_demo".to_owned(),
+            environment_id: "prod".to_owned(),
+        };
+        let main_key = slash::serialize(&["org_demo/prod"]);
+        let fork_key = slash::serialize(&["org_demo/prod", FORK_SEGMENT, WORLD]);
+        let main_actor = MockActor {
+            actor_id: "cell-1".to_owned(),
+            key: main_key,
+            forked_from: None,
+            probe: HomeProbe {
+                format: "norn/home@1".to_owned(),
+                actor_id: "cell-1".to_owned(),
+                namespace: NAMESPACE.to_owned(),
+                standing: "main".to_owned(),
+                certified: true,
+                adopted: false,
+                enforced: true,
+                commits: Some(1),
+            },
+        };
+        let fork_actor = MockActor {
+            actor_id: "cell-fork-1".to_owned(),
+            key: fork_key,
+            forked_from: Some("cell-1".to_owned()),
+            probe: HomeProbe {
+                format: "norn/home@1".to_owned(),
+                actor_id: "cell-fork-1".to_owned(),
+                namespace: NAMESPACE.to_owned(),
+                standing: "preview".to_owned(),
+                certified: true,
+                adopted: true,
+                enforced: true,
+                commits: Some(1),
+            },
+        };
+        let stored_fork = ForkRecord {
+            world: WORLD.to_owned(),
+            stage: Stage::Requested,
+            source_actor_id: "cell-1".to_owned(),
+            fork_actor_id: None,
+            creator: creator.clone(),
+            asked_ms: 1,
+            keep_until_ms: None,
+        };
+        let engine = MockEngine::with_forks(vec![main_actor, fork_actor], vec![stored_fork])?;
+        let (endpoint, server) = start_engine(Arc::clone(&engine)).await?;
+        let host = RivetForkHost::connect(
+            &endpoint,
+            Some(NAMESPACE.to_owned()),
+            Some("default".to_owned()),
+            test_signer()?,
+        )?;
+        let mut known = Known::default();
+        let swept = host.sweep(&mut known).await?;
+        ensure!(swept.failed.is_empty());
+        ensure!(swept.finished == vec![format!("org_demo/prod#{WORLD}")]);
+        let discarded = host.discard(&scope, WORLD).await?.context("discarded")?;
+        ensure!(discarded.stage == Stage::Discarded);
+        ensure!(discarded.creator == creator);
+        let steps = engine.order_steps.lock().await.clone();
+        ensure!(steps == vec![Step::Ready, Step::Discard, Step::Discarded]);
+        ensure!(engine.cells.lock().await.len() == 1);
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn discard_and_resume_handle_legacy_creators_for_cleanup() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let legacy = [
+            "x".repeat(512),
+            "\"".repeat(MAX_CREATOR_BYTES),
+            "\x01".repeat(64),
+            "legacy\ncreator\x7f".to_owned(),
+        ];
+        crate::check_oracle(legacy, |creator| {
+            runtime.block_on(run_legacy_cleanup_case(creator))
         })
     }
 }
