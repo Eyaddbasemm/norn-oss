@@ -1045,3 +1045,67 @@ fn push_subscription_revocation_and_suspension_immediately_invalidate_dispatches
         Err(PushRefusal::NoActiveSubscriptions)
     );
 }
+
+#[test]
+fn push_policy_narrowing_refuses_disallowed_subscriptions_and_dispatches() {
+    norn_testkit::finite::check_oracle(
+        ["narrow-prepare", "narrow-fresh", "narrow-deliverable"],
+        |case| -> Result<(), String> {
+            let mut store = PushSubscriptionStore::new(PushRelayPolicy::AllowPublicHttps);
+            let reg = PushSubscriptionRegistration {
+                device_id: "dev-narrow".to_owned(),
+                endpoint: "https://old.relay.example.test/sub/1".to_owned(),
+                keys: PushSubscriptionKeys {
+                    p256dh: valid_p256dh_b64(19)?,
+                    auth: valid_auth_b64(19),
+                },
+            };
+            let _rec = store
+                .register(ACTOR_A, &reg, NOW_MS)
+                .map_err(|err| format!("{err:?}"))?;
+            let wakeup = ZeroPayloadWakeup::new(
+                "cell_01",
+                "wk_narrow",
+                WakeEventKind::ApprovalRequested,
+                NOW_MS,
+                NOW_MS.saturating_add(60_000),
+            )
+            .map_err(|err| format!("{err:?}"))?;
+            let dispatch = store
+                .prepare_wakeup_dispatch(ACTOR_A, &wakeup, NOW_MS.saturating_add(100))
+                .map_err(|err| format!("{err:?}"))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| "missing dispatch".to_owned())?;
+
+            store.set_policy(PushRelayPolicy::AllowlistedHosts(BTreeSet::from([
+                "approved.relay.example.test".to_owned(),
+            ])));
+
+            match case {
+                "narrow-prepare" => {
+                    if store.prepare_wakeup_dispatch(ACTOR_A, &wakeup, NOW_MS.saturating_add(200))
+                        != Err(PushRefusal::EndpointHostNotAllowlisted)
+                    {
+                        return Err("prepare_wakeup_dispatch ignored narrowed allowlist".to_owned());
+                    }
+                }
+                "narrow-fresh" => {
+                    if store.verify_dispatch_fresh(&dispatch)
+                        != Err(PushRefusal::EndpointHostNotAllowlisted)
+                    {
+                        return Err("verify_dispatch_fresh ignored narrowed allowlist".to_owned());
+                    }
+                }
+                "narrow-deliverable" => {
+                    if !store.deliverable_subscriptions(ACTOR_A).is_empty() {
+                        return Err("deliverable_subscriptions returned disallowed host".to_owned());
+                    }
+                }
+                _ => return Err(format!("unknown case {case}")),
+            }
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|err| unreachable!("{err}"));
+}

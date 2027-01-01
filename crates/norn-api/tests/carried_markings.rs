@@ -390,7 +390,7 @@ const OUTSIDE_THIS_RUNTIME: [&str; 4] = [
     "/v2/search/",
 ];
 
-fn on_every_route(asked: &[Question], known: &Value, confidential: bool) -> Vec<Question> {
+fn route_bodies(known: &Value, confidential: bool) -> BTreeMap<&'static str, Value> {
     let goal = json!({
         "population": "label", "period": "balance", "count": "balance", "through": 1000,
         "horizon": 1, "historyBlocks": 1, "maxMae": 1000, "minCoverageBps": 1,
@@ -419,7 +419,7 @@ fn on_every_route(asked: &[Question], known: &Value, confidential: bool) -> Vec<
     });
     let mut accepted = evidence.clone();
     accepted["acceptance"] = json!("none");
-    let bodies = BTreeMap::from([
+    let mut bodies = BTreeMap::from([
         (
             "/v1/views/{viewId}/lookup",
             json!({"key": {"label": "main"}}),
@@ -453,6 +453,13 @@ fn on_every_route(asked: &[Question], known: &Value, confidential: bool) -> Vec<
             "/v1/objects/{type}/{id}:reveal",
             json!({"property": "balance", "purpose": "audit", "idempotencyKey": "again"}),
         ),
+    ]);
+    bodies.extend(companion_route_bodies());
+    bodies
+}
+
+fn companion_route_bodies() -> [(&'static str, Value); 4] {
+    [
         (
             "/v1/companion/passkeys",
             json!({
@@ -460,7 +467,9 @@ fn on_every_route(asked: &[Question], known: &Value, confidential: bool) -> Vec<
                 "challenge_id": "missing-registration",
                 "algorithm": "es256",
                 "public_key_b64": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
-                "sign_count": 0
+                "client_data_json_b64": "e30",
+                "authenticator_data_b64": "e30",
+                "proof_signature_b64": "e30"
             }),
         ),
         (
@@ -495,7 +504,11 @@ fn on_every_route(asked: &[Question], known: &Value, confidential: bool) -> Vec<
                 }
             }),
         ),
-    ]);
+    ]
+}
+
+fn on_every_route(asked: &[Question], known: &Value, confidential: bool) -> Vec<Question> {
+    let bodies = route_bodies(known, confidential);
     ROUTE_TABLE
         .iter()
         .filter(|route| {

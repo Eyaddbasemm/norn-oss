@@ -3,14 +3,15 @@ use http::StatusCode;
 use norn_kernel::authz::ActorKind;
 use serde::{Deserialize, Serialize};
 
+use crate::companion::is_valid_actor_id;
 use crate::companion::push::{
     MAX_PASSKEYS_PER_ACTOR, PushRefusal, PushSubscriptionRegistration, is_valid_device_id,
 };
 use crate::companion::store::{CompanionStore, StoreRefusal};
 use crate::companion::webauthn::{
-    DEFAULT_CHALLENGE_TTL_MS, PasskeyPublicKey, PasskeyStatus, RegisteredPasskey,
-    StepUpChallengeRequest, StepUpRefusal, WEBAUTHN_CREATE_ACTION, WebAuthnAssertion,
-    is_valid_credential_id,
+    ChallengePurpose, DEFAULT_CHALLENGE_TTL_MS, PASSKEY_ENROLL_ACTION, PASSKEY_REVOKE_ACTION,
+    PasskeyPublicKey, PasskeyStatus, RegisteredPasskey, RegistrationProof, StepUpChallengeRequest,
+    StepUpRefusal, WEBAUTHN_CREATE_ACTION, WebAuthnAssertion, is_valid_credential_id,
 };
 use crate::policy::LocalActor;
 use crate::refusal::Refusal;
@@ -28,8 +29,18 @@ struct PasskeyRegisterRequest {
     challenge_id: String,
     algorithm: String,
     public_key_b64: String,
-    sign_count: u32,
+    client_data_json_b64: String,
+    authenticator_data_b64: String,
+    proof_signature_b64: String,
     rp_id: Option<String>,
+    step_up_token: Option<String>,
+    target_actor_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasskeyRevokeRequest {
+    step_up_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +48,7 @@ struct PasskeyRegisterRequest {
 struct ChallengeMintRequest {
     proposal_digest: String,
     action_id: String,
+    purpose: Option<ChallengePurpose>,
     rp_id: Option<String>,
     expected_origin: Option<String>,
     ttl_ms: Option<u64>,
@@ -67,6 +79,7 @@ struct PasskeyRegisterResponse {
 struct ChallengeMintResponse {
     challenge_id: String,
     challenge: String,
+    purpose: ChallengePurpose,
     actor_id: String,
     proposal_digest: String,
     action_id: String,
@@ -84,11 +97,17 @@ struct PushRegisterResponse {
     device_generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DispatchQuery<'a> {
+    pub actor_id: Option<&'a str>,
+    pub step_up_token: Option<&'a str>,
+}
+
 pub fn dispatch(
     store: &mut CompanionStore,
     method: &str,
     path: &str,
-    query_actor_id: Option<&str>,
+    query: DispatchQuery<'_>,
     actor: Option<&LocalActor>,
     body: &str,
     now_ms: u64,
@@ -110,7 +129,7 @@ pub fn dispatch(
             encode(register_passkey(store, actor, body, now_ms))
         }
         Some(CompanionRoute::PasskeyId(raw)) if method == "DELETE" => {
-            encode(revoke_passkey_path(store, actor, &raw, query_actor_id))
+            encode(revoke_passkey_path(store, actor, &raw, query, body, now_ms))
         }
         Some(CompanionRoute::Challenges) if method == "POST" => {
             encode(mint_challenge(store, actor, body, now_ms))
@@ -122,7 +141,7 @@ pub fn dispatch(
             encode(register_push(store, actor, body, now_ms))
         }
         Some(CompanionRoute::PushId(raw)) if method == "DELETE" => {
-            encode(revoke_push_path(store, actor, &raw, query_actor_id))
+            encode(revoke_push_path(store, actor, &raw, query.actor_id))
         }
         Some(
             CompanionRoute::Passkeys
@@ -155,7 +174,10 @@ fn classify(path: &str) -> Option<CompanionRoute> {
     if path == PASSKEYS_PATH {
         return Some(CompanionRoute::Passkeys);
     }
-    if let Some(rest) = path.strip_prefix("/v1/companion/passkeys/") {
+    if let Some(rest) = path.strip_prefix("/v1/companion/passkeys/")
+        && !rest.is_empty()
+        && !rest.contains('/')
+    {
         return Some(CompanionRoute::PasskeyId(rest.to_owned()));
     }
     if path == CHALLENGES_PATH {
@@ -167,7 +189,10 @@ fn classify(path: &str) -> Option<CompanionRoute> {
     if path == PUSH_PATH {
         return Some(CompanionRoute::Push);
     }
-    if let Some(rest) = path.strip_prefix("/v1/companion/push/subscriptions/") {
+    if let Some(rest) = path.strip_prefix("/v1/companion/push/subscriptions/")
+        && !rest.is_empty()
+        && !rest.contains('/')
+    {
         return Some(CompanionRoute::PushId(rest.to_owned()));
     }
     None
@@ -181,7 +206,11 @@ fn register_passkey(
 ) -> Result<HttpResponse, Refusal> {
     let request: PasskeyRegisterRequest = parse_body(body)?;
     let policy = store.policy().ok_or_else(unconfigured)?.clone();
-    reject_mismatch(request.rp_id.as_deref(), &policy.rp_id)?;
+    reject_mismatch(
+        request.rp_id.as_deref(),
+        policy.rp_id(),
+        StepUpRefusal::RpIdMismatch,
+    )?;
     if !is_valid_credential_id(&request.credential_id) {
         return Err(Refusal::from(StepUpRefusal::InvalidCredentialId));
     }
@@ -191,37 +220,61 @@ fn register_passkey(
             "passkey credential is already registered",
         ));
     }
-    if store.passkey_count(&actor.user_id) >= MAX_PASSKEYS_PER_ACTOR {
-        return Err(limit_reached("companion.passkey.store_full"));
+    let target_actor = request
+        .target_actor_id
+        .as_deref()
+        .unwrap_or(actor.user_id.as_str());
+    if !is_valid_actor_id(target_actor) {
+        return Err(Refusal::from(StepUpRefusal::InvalidActorId));
     }
-    if store.active_passkey_count(&actor.user_id) >= 1
-        && !is_owner(actor)
-        && !store.recent_step_up(&actor.user_id, now_ms, DEFAULT_CHALLENGE_TTL_MS)
-    {
+    let cross_actor_recovery = target_actor != actor.user_id;
+    if cross_actor_recovery && !is_owner(actor) {
         return Err(forbidden(
-            "companion.passkey.step_up_required",
-            "adding another passkey requires owner action or a recent step-up",
+            "companion.passkey.not_owned",
+            "only an owner can recover or register a passkey for another actor",
         ));
     }
-    store
-        .challenges_mut()
-        .consume_pending(
-            &request.challenge_id,
+    if store.active_passkey_count(target_actor) >= MAX_PASSKEYS_PER_ACTOR
+        || !store.can_insert_passkey(target_actor)
+    {
+        return Err(limit_reached("companion.passkey.store_full"));
+    }
+    let public_key = decode_public_key(&request.algorithm, &request.public_key_b64)?;
+    if !cross_actor_recovery && store.has_ever_enrolled(&actor.user_id) {
+        let Some(token) = request.step_up_token.as_deref() else {
+            return Err(forbidden(
+                "companion.passkey.step_up_required",
+                "enrolling an additional passkey requires a fresh companion.passkey.enroll step-up",
+            ));
+        };
+        if !store.consume_step_up_approval(&actor.user_id, PASSKEY_ENROLL_ACTION, token, now_ms) {
+            return Err(forbidden(
+                "companion.passkey.step_up_required",
+                "enrolling an additional passkey requires a valid single-use companion.passkey.enroll step-up",
+            ));
+        }
+    }
+    let sign_count = store
+        .verify_registration(
             &actor.user_id,
-            WEBAUTHN_CREATE_ACTION,
-            &policy.rp_id,
-            &policy.expected_origin,
+            &RegistrationProof {
+                challenge_id: &request.challenge_id,
+                rp_id: policy.rp_id(),
+                expected_origin: policy.expected_origin(),
+                public_key: &public_key,
+                client_data_json_b64: &request.client_data_json_b64,
+                authenticator_data_b64: &request.authenticator_data_b64,
+                proof_signature_b64: &request.proof_signature_b64,
+            },
             now_ms,
         )
         .map_err(Refusal::from)?;
-    let public_key = decode_public_key(&request.algorithm, &request.public_key_b64)?;
-    let rp_id = policy.rp_id;
     let passkey = RegisteredPasskey::register(
         request.credential_id,
-        actor.user_id.clone(),
-        rp_id,
+        target_actor.to_owned(),
+        policy.rp_id().to_owned(),
         public_key,
-        request.sign_count,
+        sign_count,
     )
     .map_err(Refusal::from)?;
     let response = PasskeyRegisterResponse {
@@ -239,10 +292,25 @@ fn revoke_passkey_path(
     store: &mut CompanionStore,
     actor: &LocalActor,
     raw_id: &str,
-    query_actor_id: Option<&str>,
+    query: DispatchQuery<'_>,
+    body: &str,
+    now_ms: u64,
 ) -> Result<HttpResponse, Refusal> {
     let credential_id = percent_decode_path(raw_id).map_err(Refusal::invalid)?;
-    revoke_passkey(store, actor, &credential_id, query_actor_id)
+    let body_token = if body.trim().is_empty() {
+        None
+    } else {
+        parse_body::<PasskeyRevokeRequest>(body)?.step_up_token
+    };
+    let step_up_token = query.step_up_token.or(body_token.as_deref());
+    revoke_passkey(
+        store,
+        actor,
+        &credential_id,
+        query.actor_id,
+        step_up_token,
+        now_ms,
+    )
 }
 
 fn revoke_passkey(
@@ -250,6 +318,8 @@ fn revoke_passkey(
     actor: &LocalActor,
     credential_id: &str,
     query_actor_id: Option<&str>,
+    step_up_token: Option<&str>,
+    now_ms: u64,
 ) -> Result<HttpResponse, Refusal> {
     if !is_valid_credential_id(credential_id) {
         return Err(Refusal::invalid("malformed passkey credential id"));
@@ -261,23 +331,37 @@ fn revoke_passkey(
             "passkey is not registered to this actor",
         ));
     };
-    if passkey.actor_id() != actor.user_id && !owner {
+    let passkey_actor = passkey.actor_id().to_owned();
+    let passkey_active = passkey.status() == PasskeyStatus::Active;
+    if passkey_actor != actor.user_id && !owner {
         return Err(forbidden(
             "companion.passkey.not_owned",
             "passkey is not registered to this actor",
         ));
     }
     if let Some(wanted) = query_actor_id
-        && wanted != passkey.actor_id()
+        && wanted != passkey_actor
     {
         return Err(forbidden(
             "companion.passkey.not_owned",
             "passkey is not registered to this actor",
         ));
     }
-    if let Some(passkey) = store.passkey_mut(credential_id) {
-        passkey.revoke();
+    if passkey_actor == actor.user_id && passkey_active {
+        let Some(token) = step_up_token else {
+            return Err(forbidden(
+                "companion.passkey.step_up_required",
+                "revoking your own passkey requires a fresh companion.passkey.revoke step-up",
+            ));
+        };
+        if !store.consume_step_up_approval(&actor.user_id, PASSKEY_REVOKE_ACTION, token, now_ms) {
+            return Err(forbidden(
+                "companion.passkey.step_up_required",
+                "revoking your own passkey requires a valid single-use companion.passkey.revoke step-up",
+            ));
+        }
     }
+    let _revoked = store.revoke_passkey(credential_id);
     json_ok(&serde_json::json!({ "revoked": true, "credential_id": credential_id }))
 }
 
@@ -289,17 +373,32 @@ fn mint_challenge(
 ) -> Result<HttpResponse, Refusal> {
     let request: ChallengeMintRequest = parse_body(body)?;
     let policy = store.policy().ok_or_else(unconfigured)?.clone();
-    reject_mismatch(request.rp_id.as_deref(), &policy.rp_id)?;
-    reject_mismatch(request.expected_origin.as_deref(), &policy.expected_origin)?;
+    reject_mismatch(
+        request.rp_id.as_deref(),
+        policy.rp_id(),
+        StepUpRefusal::RpIdMismatch,
+    )?;
+    reject_mismatch(
+        request.expected_origin.as_deref(),
+        policy.expected_origin(),
+        StepUpRefusal::OriginMismatch,
+    )?;
+    let purpose = request.purpose.unwrap_or_else(|| {
+        if request.action_id == WEBAUTHN_CREATE_ACTION {
+            ChallengePurpose::Registration
+        } else {
+            ChallengePurpose::StepUp
+        }
+    });
     let minted = store
-        .challenges_mut()
-        .mint_challenge(
+        .mint_challenge_with_purpose(
+            purpose,
             &StepUpChallengeRequest {
                 actor_id: actor.user_id.clone(),
                 proposal_digest: request.proposal_digest,
                 action_id: request.action_id,
-                rp_id: policy.rp_id,
-                expected_origin: policy.expected_origin,
+                rp_id: policy.rp_id().to_owned(),
+                expected_origin: policy.expected_origin().to_owned(),
                 ttl_ms: request.ttl_ms.unwrap_or(DEFAULT_CHALLENGE_TTL_MS),
             },
             now_ms,
@@ -308,6 +407,7 @@ fn mint_challenge(
     json_ok(&ChallengeMintResponse {
         challenge_id: minted.challenge_id().to_owned(),
         challenge: minted.challenge().to_owned(),
+        purpose: minted.purpose(),
         actor_id: minted.actor_id().to_owned(),
         proposal_digest: minted.proposal_digest().to_owned(),
         action_id: minted.action_id().to_owned(),
@@ -341,16 +441,16 @@ fn verify_step_up(
     if passkey.status() == PasskeyStatus::Revoked {
         return Err(Refusal::from(StepUpRefusal::CredentialRevoked));
     }
-    let verified = store.verify_assertion(
-        &actor.user_id,
-        &request.proposal_digest,
-        &request.action_id,
-        &request.credential_id,
-        &assertion,
-        now_ms,
-    );
-    let approval = verified.map_err(Refusal::from)?;
-    store.record_step_up(&actor.user_id, now_ms);
+    let approval = store
+        .verify_assertion(
+            &actor.user_id,
+            &request.proposal_digest,
+            &request.action_id,
+            &request.credential_id,
+            &assertion,
+            now_ms,
+        )
+        .map_err(Refusal::from)?;
     json_ok(&approval.to_audit_evidence())
 }
 
@@ -362,8 +462,7 @@ fn register_push(
 ) -> Result<HttpResponse, Refusal> {
     let request: PushSubscriptionRegistration = parse_body(body)?;
     let record = store
-        .push_mut()
-        .register(&actor.user_id, &request, now_ms)
+        .register_push(&actor.user_id, &request, now_ms)
         .map_err(Refusal::from)?;
     json_ok(&PushRegisterResponse {
         actor_id: record.actor_id().to_owned(),
@@ -402,15 +501,19 @@ fn revoke_push(
         Some(wanted) => wanted,
         None => actor.user_id.as_str(),
     };
-    if !store.push_mut().revoke_device(target_actor, device_id) {
+    if !store.revoke_push_device(target_actor, device_id) {
         return Err(Refusal::from(PushRefusal::DeviceRevoked));
     }
     json_ok(&serde_json::json!({ "revoked": true, "device_id": device_id }))
 }
 
-fn reject_mismatch(supplied: Option<&str>, pinned: &str) -> Result<(), Refusal> {
+fn reject_mismatch(
+    supplied: Option<&str>,
+    pinned: &str,
+    refusal: StepUpRefusal,
+) -> Result<(), Refusal> {
     if supplied.is_some_and(|value| value != pinned) {
-        return Err(Refusal::from(StepUpRefusal::RpIdMismatch));
+        return Err(Refusal::from(refusal));
     }
     Ok(())
 }
@@ -449,7 +552,8 @@ fn encode(result: Result<HttpResponse, Refusal>) -> HttpResponse {
 }
 
 fn is_owner(actor: &LocalActor) -> bool {
-    actor.actor_kind == ActorKind::User
+    actor.is_valid()
+        && actor.actor_kind == ActorKind::User
         && !actor.is_legacy_static_key()
         && actor.has_any(&["owner"])
 }
@@ -511,11 +615,29 @@ fn limit_reached(code: &str) -> Refusal {
 fn store_refusal(refusal: StoreRefusal) -> Refusal {
     match refusal {
         StoreRefusal::Unconfigured => unconfigured(),
-        StoreRefusal::Io | StoreRefusal::Corrupt | StoreRefusal::TooLarge => Refusal::new(
-            StatusCode::FORBIDDEN,
+        StoreRefusal::PolicyConflict => Refusal::new(
+            StatusCode::CONFLICT,
+            "companion.policy_conflict",
+            "companion policy conflicts with existing credentials or pending challenges",
+            "keep the relying party and origin aligned with stored credentials and challenges",
+        ),
+        StoreRefusal::Io => Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
             "companion.store_unavailable",
             "companion store refused the write",
-            "the durable companion state could not be verified or persisted",
+            "the durable companion state could not be persisted",
+        ),
+        StoreRefusal::TooLarge => Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "companion.store_too_large",
+            "companion store exceeded its size limit",
+            "revoke or prune companion resources before adding another",
+        ),
+        StoreRefusal::Corrupt => Refusal::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "companion.store_corrupt",
+            "companion store state failed integrity validation",
+            "the durable companion state could not be verified",
         ),
     }
 }

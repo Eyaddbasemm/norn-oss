@@ -374,6 +374,7 @@ units = [
     "crates/norn-cell/src/bucket_sums.rs",
     "crates/norn-cell/src/companion_core.rs",
     "crates/norn-cell/src/count_groups.rs",
+    "crates/norn-cell/src/fork_isolation_core.rs",
     "crates/norn-cell/src/history_selection.rs",
     "crates/norn-cell/src/marking_evidence.rs",
     "crates/norn-cell/src/record_vouch.rs",
@@ -394,6 +395,8 @@ gap = "Legacy omission, historical labels, corrupt or rolled-back media, WAL, sc
 "crates/norn-cell-rivet/src/seat_core.rs#seat" = ["crates/norn-cell-rivet/src/home.rs::standing"]
 "crates/norn-cell/src/companion_core.rs#padding" = ["crates/norn-cell/src/companion.rs::seal"]
 "crates/norn-cell/src/companion_core.rs#within" = ["crates/norn-cell/src/sight_restore.rs::StoredSights::through", "crates/norn-cell/src/sight_restore.rs::read_sights"]
+"crates/norn-cell/src/fork_isolation_core.rs#fork_world_only" = ["crates/norn-cell/src/fork.rs::adopt_fork"]
+"crates/norn-cell/src/fork_isolation_core.rs#main_world_only" = ["crates/norn-cell/src/store.rs::HostStore::read_companion_envelope", "crates/norn-cell/src/store.rs::HostStore::write_companion_envelope"]
 "crates/norn-cell/src/history_selection.rs#decode_high_water" = ["crates/norn-cell/src/read/objects.rs::HostReader::high_water"]
 "crates/norn-cell/src/history_selection.rs#receipt_last_sequence" = ["crates/norn-cell/src/read/ledger.rs::HostReader::verify_ledger_streaming", "crates/norn-cell/src/store.rs::HostStore::commit_guarded_inner"]
 "crates/norn-cell/src/history_selection.rs#select_known_version" = ["crates/norn-cell/src/history.rs::HostReader::fact_evidence_known_at_with_budget"]
@@ -1216,35 +1219,23 @@ unit = "crates/norn-cell-rivet/src/ignored_rule.rs"
 law = "diagnostic-redaction"
 guard = "crate::ignored_rule::at_open"
 
-[mediation."crates/norn-cell/src/store.rs::HostStore::companion_clock_seq -> query_optional"]
+[mediation."crates/norn-cell/src/store.rs::HostStore::read_companion_envelope -> query_optional"]
 layer = "durable"
-unit = "crates/norn-cell/src/marking_evidence.rs"
-law = "migration"
-guard = "crate::marking_evidence::watermark_admissible"
-
-[mediation."crates/norn-cell/src/store.rs::HostStore::companion_envelope_row -> query_optional"]
-layer = "durable"
-unit = "crates/norn-cell/src/marking_evidence.rs"
-law = "migration"
-guard = "crate::marking_evidence::watermark_admissible"
-
-[mediation."crates/norn-cell/src/store.rs::HostStore::write_companion_envelope -> execute_batch"]
-layer = "durable"
-unit = "crates/norn-cell/src/marking_evidence.rs"
-law = "migration"
-guard = "crate::marking_evidence::watermark_admissible"
+unit = "crates/norn-cell/src/fork_isolation_core.rs"
+law = "fork-isolation"
+guard = "crate::fork_isolation_core::main_world_only"
 
 [mediation."crates/norn-cell/src/store.rs::HostStore::write_companion_envelope -> execute"]
 layer = "durable"
-unit = "crates/norn-cell/src/marking_evidence.rs"
-law = "migration"
-guard = "crate::marking_evidence::watermark_admissible"
+unit = "crates/norn-cell/src/fork_isolation_core.rs"
+law = "fork-isolation"
+guard = "crate::fork_isolation_core::main_world_only"
 
-[mediation."crates/norn-api/src/runtime.rs::CellRuntime::persist_companion -> persist"]
-layer = "authority"
-unit = "crates/norn-api/src/privacy/read_binding.rs"
-law = "default-denial"
-guard = "crate::privacy::read_binding::retained_authority_matches"
+[mediation."crates/norn-cell/src/fork.rs::adopt_fork -> execute"]
+layer = "durable"
+unit = "crates/norn-cell/src/fork_isolation_core.rs"
+law = "fork-isolation"
+guard = "crate::fork_isolation_core::fork_world_only"
 
 [features.service-independence]
 role = "Operator checking a local service layout before a rollout"

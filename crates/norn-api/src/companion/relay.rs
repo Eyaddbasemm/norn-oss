@@ -30,6 +30,9 @@ pub fn deliver_wakeup(
 ) -> Result<u16, RelayRefusal> {
     store.verify_dispatch_fresh(dispatch)?;
     let frame = assert_zero_payload_wire_frame(dispatch.frame_json())?;
+    if now_ms < frame.issued_at_ms() {
+        return Err(RelayRefusal::Push(PushRefusal::WakeupNotYetValid));
+    }
     if now_ms >= frame.expires_at_ms() {
         return Err(RelayRefusal::Expired);
     }

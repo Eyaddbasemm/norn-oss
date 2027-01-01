@@ -20,10 +20,15 @@ pub const MIN_AUTHENTICATOR_DATA_BYTES: usize = 37;
 pub const FLAG_UP: u8 = 0x01;
 pub const FLAG_UV: u8 = 0x04;
 pub const WEBAUTHN_GET_TYPE: &str = "webauthn.get";
+pub const WEBAUTHN_CREATE_TYPE: &str = "webauthn.create";
+pub const WEBAUTHN_CREATE_ACTION: &str = "webauthn.create";
+pub const PASSKEY_ENROLL_ACTION: &str = "companion.passkey.enroll";
+pub const PASSKEY_REVOKE_ACTION: &str = "companion.passkey.revoke";
 
 const MAX_PENDING_CHALLENGES: usize = 4096;
+const MAX_CONSUMED_CHALLENGES: usize = 4096;
 pub(crate) const MAX_PENDING_CHALLENGES_PER_ACTOR: usize = 16;
-pub const WEBAUTHN_CREATE_ACTION: &str = "webauthn.create";
+pub(crate) const MAX_CHALLENGES_PER_ACTOR_WINDOW: usize = 32;
 const MAX_IDENTIFIER_LEN: usize = 256;
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_ORIGIN_LEN: usize = 512;
@@ -32,6 +37,13 @@ const MAX_AUTH_DATA_BYTES: usize = 16_384;
 const MAX_SIGNATURE_BYTES: usize = 128;
 const CHALLENGE_ID_DOMAIN: &[u8] = b"norn.stepup.challenge-id/1\0";
 const EVIDENCE_DIGEST_DOMAIN: &[u8] = b"norn.stepup.evidence/1\0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengePurpose {
+    Registration,
+    StepUp,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasskeyStatus {
@@ -113,6 +125,7 @@ pub struct RegisteredPasskey {
     public_key: PasskeyPublicKey,
     sign_count: u32,
     status: PasskeyStatus,
+    revoked_seq: u64,
 }
 
 impl RegisteredPasskey {
@@ -142,9 +155,11 @@ impl RegisteredPasskey {
             public_key,
             sign_count: initial_sign_count,
             status: PasskeyStatus::Active,
+            revoked_seq: 0,
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn restore(
         credential_id: String,
         actor_id: String,
@@ -152,14 +167,33 @@ impl RegisteredPasskey {
         public_key: PasskeyPublicKey,
         sign_count: u32,
         status: PasskeyStatus,
+        revoked_seq: u64,
     ) -> Result<Self, StepUpRefusal> {
+        if (status == PasskeyStatus::Active && revoked_seq != 0)
+            || (status == PasskeyStatus::Revoked && revoked_seq == 0)
+        {
+            return Err(StepUpRefusal::CredentialRevoked);
+        }
         let mut passkey = Self::register(credential_id, actor_id, rp_id, public_key, sign_count)?;
         passkey.status = status;
+        passkey.revoked_seq = revoked_seq;
         Ok(passkey)
     }
 
     pub const fn revoke(&mut self) {
         self.status = PasskeyStatus::Revoked;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn revoke_with_seq(&mut self, seq: u64) {
+        self.status = PasskeyStatus::Revoked;
+        self.revoked_seq = seq;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub(crate) const fn revoked_seq(&self) -> u64 {
+        self.revoked_seq
     }
 
     #[must_use]
@@ -207,6 +241,7 @@ pub struct StepUpChallengeRequest {
 pub struct StepUpChallenge {
     challenge_id: String,
     challenge: String,
+    purpose: ChallengePurpose,
     actor_id: String,
     proposal_digest: String,
     action_id: String,
@@ -216,9 +251,11 @@ pub struct StepUpChallenge {
     expires_at_ms: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ChallengeRestore {
     pub(crate) challenge_id: String,
     pub(crate) challenge: String,
+    pub(crate) purpose: ChallengePurpose,
     pub(crate) actor_id: String,
     pub(crate) proposal_digest: String,
     pub(crate) action_id: String,
@@ -229,15 +266,37 @@ pub(crate) struct ChallengeRestore {
 }
 
 impl StepUpChallenge {
-    fn validate_restored(&self) -> Result<(), StepUpRefusal> {
-        if self.challenge_id.is_empty()
-            || self.challenge.is_empty()
-            || !is_valid_actor_id(&self.actor_id)
+    #[cfg(not(target_arch = "wasm32"))]
+    fn validate_restored(
+        &self,
+        expected_rp_id: Option<&str>,
+        expected_origin: Option<&str>,
+    ) -> Result<(), StepUpRefusal> {
+        if !is_sha256_hex(&self.challenge_id) {
+            return Err(StepUpRefusal::ChallengeMismatch);
+        }
+        let decoded = URL_SAFE_NO_PAD
+            .decode(&self.challenge)
+            .map_err(|_err| StepUpRefusal::ChallengeMismatch)?;
+        let nonce: [u8; CHALLENGE_NONCE_BYTES] = decoded
+            .try_into()
+            .map_err(|_err| StepUpRefusal::ChallengeMismatch)?;
+        if nonce == [0_u8; CHALLENGE_NONCE_BYTES]
+            || derive_challenge_id(&nonce) != self.challenge_id
+        {
+            return Err(StepUpRefusal::ChallengeMismatch);
+        }
+        if !is_valid_actor_id(&self.actor_id)
             || !is_sha256_hex(&self.proposal_digest)
             || !is_valid_identifier(&self.action_id)
+            || (self.purpose == ChallengePurpose::Registration)
+                != (self.action_id == WEBAUTHN_CREATE_ACTION)
             || !is_valid_rp_id(&self.rp_id)
             || !is_valid_origin_for_rp_id(&self.expected_origin, &self.rp_id)
+            || expected_rp_id.is_some_and(|rp_id| self.rp_id != rp_id)
+            || expected_origin.is_some_and(|origin| self.expected_origin != origin)
             || self.expires_at_ms <= self.issued_at_ms
+            || self.expires_at_ms.saturating_sub(self.issued_at_ms) > MAX_CHALLENGE_TTL_MS
         {
             return Err(StepUpRefusal::ChallengeMismatch);
         }
@@ -252,6 +311,11 @@ impl StepUpChallenge {
     #[must_use]
     pub fn challenge(&self) -> &str {
         &self.challenge
+    }
+
+    #[must_use]
+    pub const fn purpose(&self) -> ChallengePurpose {
+        self.purpose
     }
 
     #[must_use]
@@ -289,10 +353,12 @@ impl StepUpChallenge {
         self.expires_at_ms
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn restore(parts: ChallengeRestore) -> Self {
         Self {
             challenge_id: parts.challenge_id,
             challenge: parts.challenge,
+            purpose: parts.purpose,
             actor_id: parts.actor_id,
             proposal_digest: parts.proposal_digest,
             action_id: parts.action_id,
@@ -424,6 +490,7 @@ pub enum StepUpRefusal {
     ChallengeUnknownOrConsumed,
     ChallengeExpired,
     ChallengeNotYetValid,
+    ChallengePurposeMismatch,
     ActorMismatch,
     CredentialMismatch,
     CredentialRevoked,
@@ -464,6 +531,7 @@ impl StepUpRefusal {
             Self::ChallengeUnknownOrConsumed => "companion.step_up.challenge_unknown_or_consumed",
             Self::ChallengeExpired => "companion.step_up.challenge_expired",
             Self::ChallengeNotYetValid => "companion.step_up.challenge_not_yet_valid",
+            Self::ChallengePurposeMismatch => "companion.step_up.challenge_purpose_mismatch",
             Self::ActorMismatch => "companion.step_up.actor_mismatch",
             Self::CredentialMismatch => "companion.step_up.credential_mismatch",
             Self::CredentialRevoked => "companion.step_up.credential_revoked",
@@ -536,6 +604,7 @@ impl From<StepUpRefusal> for Refusal {
             )
             .with_category(RefusalCategory::Invalid),
             StepUpRefusal::ActorMismatch
+            | StepUpRefusal::ChallengePurposeMismatch
             | StepUpRefusal::CredentialMismatch
             | StepUpRefusal::CredentialRevoked
             | StepUpRefusal::RpIdMismatch
@@ -568,10 +637,21 @@ struct CollectedClientData {
     cross_origin: Option<bool>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct RegistrationProof<'a> {
+    pub(crate) challenge_id: &'a str,
+    pub(crate) rp_id: &'a str,
+    pub(crate) expected_origin: &'a str,
+    pub(crate) public_key: &'a PasskeyPublicKey,
+    pub(crate) client_data_json_b64: &'a str,
+    pub(crate) authenticator_data_b64: &'a str,
+    pub(crate) proof_signature_b64: &'a str,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ChallengeStore {
     pending: BTreeMap<String, StepUpChallenge>,
-    consumed: BTreeMap<String, u64>,
+    consumed: BTreeMap<String, (String, u64)>,
 }
 
 impl ChallengeStore {
@@ -588,33 +668,53 @@ impl ChallengeStore {
         self.pending.len()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub(crate) fn consumed_len(&self) -> usize {
+        self.consumed.len()
+    }
+
     pub fn prune_expired(&mut self, now_ms: u64) -> usize {
-        let before = self.pending.len();
+        let before = self.pending.len().saturating_add(self.consumed.len());
         self.pending
             .retain(|_id, challenge| challenge.expires_at_ms > now_ms);
         self.consumed
-            .retain(|_id, expires_at_ms| *expires_at_ms > now_ms);
-        before.saturating_sub(self.pending.len())
+            .retain(|_id, (_actor_id, expires_at_ms)| *expires_at_ms > now_ms);
+        let after = self.pending.len().saturating_add(self.consumed.len());
+        before.saturating_sub(after)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pending_snapshot(&self) -> Vec<StepUpChallenge> {
         self.pending.values().cloned().collect()
     }
 
-    pub(crate) fn consumed_snapshot(&self) -> Vec<(String, u64)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn consumed_snapshot(&self) -> Vec<(String, String, u64)> {
         self.consumed
             .iter()
-            .map(|(id, expires)| (id.clone(), *expires))
+            .map(|(id, (actor_id, expires))| (id.clone(), actor_id.clone(), *expires))
             .collect()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub(crate) fn pending_matches_policy(&self, rp_id: &str, expected_origin: &str) -> bool {
+        self.pending.values().all(|challenge| {
+            challenge.rp_id == rp_id && challenge.expected_origin == expected_origin
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn restore(
         pending: Vec<StepUpChallenge>,
-        consumed: Vec<(String, u64)>,
+        consumed: Vec<(String, String, u64)>,
+        expected_rp_id: Option<&str>,
+        expected_origin: Option<&str>,
     ) -> Result<Self, StepUpRefusal> {
         let mut store = Self::new();
         for challenge in pending {
-            challenge.validate_restored()?;
+            challenge.validate_restored(expected_rp_id, expected_origin)?;
             if store.consumed.contains_key(challenge.challenge_id())
                 || store
                     .pending
@@ -624,12 +724,45 @@ impl ChallengeStore {
                 return Err(StepUpRefusal::ChallengeCollision);
             }
         }
-        for (challenge_id, expires_at_ms) in consumed {
-            if challenge_id.is_empty()
+        for (challenge_id, actor_id, expires_at_ms) in consumed {
+            if !is_sha256_hex(&challenge_id)
+                || !is_valid_actor_id(&actor_id)
                 || store.pending.contains_key(&challenge_id)
-                || store.consumed.insert(challenge_id, expires_at_ms).is_some()
+                || store
+                    .consumed
+                    .insert(challenge_id, (actor_id, expires_at_ms))
+                    .is_some()
             {
                 return Err(StepUpRefusal::ChallengeCollision);
+            }
+        }
+        if store.pending.len() > MAX_PENDING_CHALLENGES
+            || store.pending.len().saturating_add(store.consumed.len()) > MAX_CONSUMED_CHALLENGES
+        {
+            return Err(StepUpRefusal::ChallengeStoreFull);
+        }
+        let mut per_actor_pending: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut per_actor_total: BTreeMap<&str, usize> = BTreeMap::new();
+        for challenge in store.pending.values() {
+            let pending_count = per_actor_pending
+                .entry(challenge.actor_id.as_str())
+                .or_insert(0);
+            *pending_count = pending_count.saturating_add(1);
+            let total_count = per_actor_total
+                .entry(challenge.actor_id.as_str())
+                .or_insert(0);
+            *total_count = total_count.saturating_add(1);
+            if *pending_count > MAX_PENDING_CHALLENGES_PER_ACTOR
+                || *total_count > MAX_CHALLENGES_PER_ACTOR_WINDOW
+            {
+                return Err(StepUpRefusal::ChallengeStoreFull);
+            }
+        }
+        for (actor_id, _expires) in store.consumed.values() {
+            let total_count = per_actor_total.entry(actor_id.as_str()).or_insert(0);
+            *total_count = total_count.saturating_add(1);
+            if *total_count > MAX_CHALLENGES_PER_ACTOR_WINDOW {
+                return Err(StepUpRefusal::ChallengeStoreFull);
             }
         }
         Ok(store)
@@ -645,6 +778,21 @@ impl ChallengeStore {
         crate::actions::v2::entropy(&mut nonce)
             .map_err(|_err| StepUpRefusal::EntropyUnavailable)?;
         self.mint_challenge_with_nonce(nonce, request, now_ms)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn mint_challenge_with_purpose(
+        &mut self,
+        purpose: ChallengePurpose,
+        request: &StepUpChallengeRequest,
+        now_ms: u64,
+    ) -> Result<StepUpChallenge, StepUpRefusal> {
+        if (purpose == ChallengePurpose::Registration)
+            != (request.action_id == WEBAUTHN_CREATE_ACTION)
+        {
+            return Err(StepUpRefusal::ChallengePurposeMismatch);
+        }
+        self.mint_challenge(request, now_ms)
     }
 
     pub fn mint_challenge_with_nonce(
@@ -679,8 +827,12 @@ impl ChallengeStore {
             .ok_or(StepUpRefusal::TimestampOverflow)?;
 
         let _pruned = self.prune_expired(now_ms);
+        let actor_pending = self.pending_for_actor(&request.actor_id);
+        let actor_consumed = self.consumed_for_actor(&request.actor_id);
         if self.pending.len() >= MAX_PENDING_CHALLENGES
-            || self.pending_for_actor(&request.actor_id) >= MAX_PENDING_CHALLENGES_PER_ACTOR
+            || self.pending.len().saturating_add(self.consumed.len()) >= MAX_CONSUMED_CHALLENGES
+            || actor_pending >= MAX_PENDING_CHALLENGES_PER_ACTOR
+            || actor_pending.saturating_add(actor_consumed) >= MAX_CHALLENGES_PER_ACTOR_WINDOW
         {
             return Err(StepUpRefusal::ChallengeStoreFull);
         }
@@ -690,9 +842,15 @@ impl ChallengeStore {
             return Err(StepUpRefusal::ChallengeCollision);
         }
 
+        let purpose = if request.action_id == WEBAUTHN_CREATE_ACTION {
+            ChallengePurpose::Registration
+        } else {
+            ChallengePurpose::StepUp
+        };
         let challenge = StepUpChallenge {
             challenge_id: challenge_id.clone(),
             challenge: URL_SAFE_NO_PAD.encode(nonce),
+            purpose,
             actor_id: request.actor_id.clone(),
             proposal_digest: request.proposal_digest.clone(),
             action_id: request.action_id.clone(),
@@ -713,43 +871,72 @@ impl ChallengeStore {
             .count()
     }
 
-    pub(crate) fn consume_pending(
+    #[must_use]
+    fn consumed_for_actor(&self, actor_id: &str) -> usize {
+        self.consumed
+            .values()
+            .filter(|(owner, _expires)| owner == actor_id)
+            .count()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn verify_registration(
         &mut self,
-        challenge_id: &str,
-        actor_id: &str,
-        action_id: &str,
-        rp_id: &str,
-        expected_origin: &str,
+        authenticated_actor_id: &str,
+        proof: &RegistrationProof<'_>,
         now_ms: u64,
-    ) -> Result<StepUpChallenge, StepUpRefusal> {
-        if self.consumed.contains_key(challenge_id) {
+    ) -> Result<u32, StepUpRefusal> {
+        if self.consumed.contains_key(proof.challenge_id) {
             return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
         }
-        let Some(existing) = self.pending.get(challenge_id) else {
+        let Some(existing) = self.pending.get(proof.challenge_id) else {
             return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
         };
-        if existing.actor_id != actor_id {
+        if existing.actor_id != authenticated_actor_id {
             return Err(StepUpRefusal::ActorMismatch);
         }
-        if existing.action_id != action_id
-            || existing.rp_id != rp_id
-            || existing.expected_origin != expected_origin
-        {
-            return Err(StepUpRefusal::ChallengeMismatch);
-        }
-        if now_ms < existing.issued_at_ms {
-            return Err(StepUpRefusal::ChallengeNotYetValid);
-        }
-        if now_ms >= existing.expires_at_ms {
-            return Err(StepUpRefusal::ChallengeExpired);
-        }
-        let Some(challenge) = self.pending.remove(challenge_id) else {
+        let Some(challenge) = self.pending.remove(proof.challenge_id) else {
             return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
         };
-        let _consumed = self
-            .consumed
-            .insert(challenge.challenge_id.clone(), challenge.expires_at_ms);
-        Ok(challenge)
+        let _consumed = self.consumed.insert(
+            challenge.challenge_id.clone(),
+            (challenge.actor_id.clone(), challenge.expires_at_ms),
+        );
+        if challenge.purpose != ChallengePurpose::Registration {
+            return Err(StepUpRefusal::ChallengePurposeMismatch);
+        }
+        if challenge.action_id != WEBAUTHN_CREATE_ACTION {
+            return Err(StepUpRefusal::ActionMismatch);
+        }
+        if challenge.rp_id != proof.rp_id {
+            return Err(StepUpRefusal::RpIdMismatch);
+        }
+        if challenge.expected_origin != proof.expected_origin {
+            return Err(StepUpRefusal::OriginMismatch);
+        }
+        if now_ms < challenge.issued_at_ms {
+            return Err(StepUpRefusal::ChallengeNotYetValid);
+        }
+        if now_ms >= challenge.expires_at_ms {
+            return Err(StepUpRefusal::ChallengeExpired);
+        }
+        let client_data_hash = verify_client_data_for_type(
+            proof.client_data_json_b64,
+            &challenge,
+            WEBAUTHN_CREATE_TYPE,
+        )?;
+        let (auth_data, sign_count) =
+            verify_authenticator_data(proof.authenticator_data_b64, &challenge.rp_id)?;
+        let signature_bytes = decode_bounded_b64(
+            proof.proof_signature_b64,
+            MAX_SIGNATURE_BYTES,
+            StepUpRefusal::MalformedSignature,
+        )?;
+        let mut signed_payload = Vec::with_capacity(auth_data.len().saturating_add(32));
+        signed_payload.extend_from_slice(&auth_data);
+        signed_payload.extend_from_slice(&client_data_hash);
+        verify_signature(proof.public_key, &signed_payload, &signature_bytes)?;
+        Ok(sign_count)
     }
 
     pub fn verify_assertion(
@@ -779,9 +966,10 @@ impl ChallengeStore {
         let Some(challenge) = self.pending.remove(&assertion.challenge_id) else {
             return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
         };
-        let _consumed = self
-            .consumed
-            .insert(challenge.challenge_id.clone(), challenge.expires_at_ms);
+        let _consumed = self.consumed.insert(
+            challenge.challenge_id.clone(),
+            (challenge.actor_id.clone(), challenge.expires_at_ms),
+        );
 
         verify_challenge_binding(
             &challenge,
@@ -790,7 +978,11 @@ impl ChallengeStore {
             expected_action_id,
             now_ms,
         )?;
-        let client_data_hash = verify_client_data(&assertion.client_data_json_b64, &challenge)?;
+        let client_data_hash = verify_client_data_for_type(
+            &assertion.client_data_json_b64,
+            &challenge,
+            WEBAUTHN_GET_TYPE,
+        )?;
         let (auth_data, sign_count) =
             verify_authenticator_data(&assertion.authenticator_data_b64, &challenge.rp_id)?;
 
@@ -841,6 +1033,9 @@ fn verify_challenge_binding(
     expected_action_id: &str,
     now_ms: u64,
 ) -> Result<(), StepUpRefusal> {
+    if challenge.purpose != ChallengePurpose::StepUp {
+        return Err(StepUpRefusal::ChallengePurposeMismatch);
+    }
     if credential.status == PasskeyStatus::Revoked {
         return Err(StepUpRefusal::CredentialRevoked);
     }
@@ -865,9 +1060,10 @@ fn verify_challenge_binding(
     Ok(())
 }
 
-fn verify_client_data(
+fn verify_client_data_for_type(
     client_data_json_b64: &str,
     challenge: &StepUpChallenge,
+    expected_type: &str,
 ) -> Result<[u8; 32], StepUpRefusal> {
     let client_data_bytes = decode_bounded_b64(
         client_data_json_b64,
@@ -879,7 +1075,7 @@ fn verify_client_data(
     let client_data: CollectedClientData =
         serde_json::from_str(client_data_str).map_err(|_err| StepUpRefusal::MalformedClientData)?;
 
-    if client_data.ceremony_type != WEBAUTHN_GET_TYPE {
+    if client_data.ceremony_type != expected_type {
         return Err(StepUpRefusal::InvalidAssertionType);
     }
     if !constant_time_eq(
@@ -1057,10 +1253,12 @@ pub(crate) fn is_valid_credential_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn rp_id_is_valid(rp_id: &str) -> bool {
     is_valid_rp_id(rp_id)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn origin_matches_rp_id(expected_origin: &str, rp_id: &str) -> bool {
     is_valid_origin_for_rp_id(expected_origin, rp_id)
 }

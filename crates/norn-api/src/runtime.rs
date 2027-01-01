@@ -1299,35 +1299,39 @@ impl<E: SqlEngine> CellRuntime<E> {
             .companion
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.clear_dirty();
         let before = store.clone();
         let response = crate::companion::routes::dispatch(
             &mut store,
             req.method.as_str(),
             req.path.as_str(),
-            params.get("actorId").map(String::as_str),
+            crate::companion::routes::DispatchQuery {
+                actor_id: params.get("actorId").map(String::as_str),
+                step_up_token: params.get("stepUpToken").map(String::as_str),
+            },
             actor,
             &req.body,
             self.clock_ms(),
         );
-        if store.configured()
-            && store.fingerprint() != before.fingerprint()
-            && let Err(refusal) = self.persist_companion(&store)
-        {
-            *store = before;
-            return HttpResponse::refusal(&refusal);
+        if store.configured() && store.is_dirty() {
+            if let Err(refusal) = self.persist_companion(&store) {
+                *store = before;
+                return HttpResponse::refusal(&refusal);
+            }
+            store.clear_dirty();
         }
         response
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn reload_companion(&self) -> Result<(), Refusal> {
-        let cell = self.host.cell()?;
-        let loaded = crate::companion::store::CompanionStore::load_from_store(cell.owner())
-            .map_err(companion_store_refusal)?;
         let mut slot = self
             .companion
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = self.host.cell()?;
+        let loaded = crate::companion::store::CompanionStore::load_from_store(cell.owner())
+            .map_err(companion_store_refusal)?;
         *slot = loaded;
         Ok(())
     }
@@ -1338,25 +1342,9 @@ impl<E: SqlEngine> CellRuntime<E> {
         store: &crate::companion::store::CompanionStore,
     ) -> Result<(), Refusal> {
         let cell = self.host.cell()?;
-        let installed = cell
-            .owner()
-            .read()
-            .active_definitions_identity()
-            .map_err(Refusal::host)?;
-        let (version, receipt) = installed.unwrap_or((0, String::new()));
-        let identity = self.host.authorizer.authority_identity();
-        if !crate::privacy::read_binding::retained_authority_matches(
-            version,
-            &receipt,
-            self.host.authorizer.requires_authority_identity(),
-            self.host.authorizer.authority_version(),
-            identity
-                .as_ref()
-                .map(|(active, digest)| (*active, digest.as_str())),
-        ) {
-            return Err(Refusal::host("companion authority is stale"));
-        }
-        store.persist(cell.owner()).map_err(companion_store_refusal)
+        store
+            .save_to_store(cell.owner())
+            .map_err(companion_store_refusal)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1376,6 +1364,7 @@ impl<E: SqlEngine> CellRuntime<E> {
             *store = before;
             return Err(refusal);
         }
+        store.clear_dirty();
         Ok(())
     }
 
@@ -1865,13 +1854,29 @@ fn companion_store_refusal(refusal: crate::companion::store::StoreRefusal) -> Re
             "mobile companion store is not configured",
             "pin companion relying-party origin on the cell before using companion routes",
         ),
-        crate::companion::store::StoreRefusal::Io
-        | crate::companion::store::StoreRefusal::Corrupt
-        | crate::companion::store::StoreRefusal::TooLarge => Refusal::new(
-            StatusCode::FORBIDDEN,
+        crate::companion::store::StoreRefusal::PolicyConflict => Refusal::new(
+            StatusCode::CONFLICT,
+            "companion.policy_conflict",
+            "companion policy conflicts with existing credentials or pending challenges",
+            "keep the relying party and origin aligned with stored credentials and challenges",
+        ),
+        crate::companion::store::StoreRefusal::Io => Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
             "companion.store_unavailable",
             "companion store refused the write",
-            "the durable companion state could not be verified or persisted",
+            "the durable companion state could not be persisted",
+        ),
+        crate::companion::store::StoreRefusal::TooLarge => Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "companion.store_too_large",
+            "companion store exceeded its size limit",
+            "prune or revoke companion entries before persisting more state",
+        ),
+        crate::companion::store::StoreRefusal::Corrupt => Refusal::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "companion.store_corrupt",
+            "companion store state failed integrity validation",
+            "the durable companion state could not be verified",
         ),
     }
 }

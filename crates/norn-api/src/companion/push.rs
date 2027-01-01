@@ -14,8 +14,15 @@ pub const MAX_WAKE_FRAME_BYTES: usize = 256;
 
 const MAX_OPAQUE_TOKEN_LEN: usize = 64;
 const MAX_DEVICE_ID_LEN: usize = 128;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_PASSKEYS_PER_ACTOR: usize = 16;
 pub(crate) const MAX_SUBSCRIPTIONS_PER_ACTOR: usize = 16;
+pub(crate) const MAX_DEVICE_GENERATIONS_PER_ACTOR: usize = 32;
+const MAX_TOTAL_SUBSCRIPTIONS: usize = 2048;
+const MAX_TOTAL_DEVICE_GENERATIONS: usize = 4096;
+const MAX_PUSH_ACTORS: usize = 2048;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_ALLOWLISTED_HOSTS: usize = 64;
 const MAX_ENDPOINT_LEN: usize = 2048;
 const P256_UNCOMPRESSED_LEN: usize = 65;
 const PUSH_AUTH_SECRET_LEN: usize = 16;
@@ -260,6 +267,7 @@ pub struct PushSubscriptionRecord {
     registered_at_ms: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PushRecordRestore {
     pub(crate) actor_id: String,
     pub(crate) device_id: String,
@@ -271,6 +279,7 @@ pub(crate) struct PushRecordRestore {
     pub(crate) registered_at_ms: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type PushStoreSnapshot = (
     Vec<(String, ActorPushStatus)>,
     Vec<(String, String, u64)>,
@@ -278,11 +287,15 @@ pub(crate) type PushStoreSnapshot = (
 );
 
 impl PushSubscriptionRecord {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn restore(parts: PushRecordRestore) -> Result<Self, PushRefusal> {
         if !is_valid_actor_id(&parts.actor_id) {
             return Err(PushRefusal::InvalidActorId);
         }
-        if !is_valid_device_id(&parts.device_id) {
+        if !is_valid_device_id(&parts.device_id)
+            || parts.revocation_epoch == 0
+            || parts.device_generation == 0
+        {
             return Err(PushRefusal::InvalidDeviceId);
         }
         let _endpoint =
@@ -387,6 +400,12 @@ impl WakeupDispatch {
     #[must_use]
     pub fn frame_json(&self) -> &str {
         &self.frame_json
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_frame_json_for_test(mut self, frame_json: String) -> Self {
+        self.frame_json = frame_json;
+        self
     }
 }
 
@@ -508,6 +527,35 @@ impl From<PushRefusal> for Refusal {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_valid_push_relay_policy(policy: &PushRelayPolicy) -> bool {
+    match policy {
+        PushRelayPolicy::Disabled | PushRelayPolicy::AllowPublicHttps => true,
+        PushRelayPolicy::AllowlistedHosts(hosts) => {
+            !hosts.is_empty()
+                && hosts.len() <= MAX_ALLOWLISTED_HOSTS
+                && hosts.iter().all(|host| {
+                    !host.is_empty()
+                        && host.len() <= 253
+                        && host.trim() == host
+                        && host.is_ascii()
+                        && !host.ends_with('.')
+                        && host == &host.to_ascii_lowercase()
+                        && !host
+                            .bytes()
+                            .any(|b| matches!(b, b'/' | b':' | b'@' | b'?' | b'#'))
+                        && validate_push_endpoint(
+                            &format!("https://{host}/"),
+                            &PushRelayPolicy::AllowPublicHttps,
+                        )
+                        .is_ok_and(|parsed| {
+                            matches!(parsed.host(), Some(url::Host::Domain(domain)) if domain == host.as_str())
+                        })
+                })
+        }
+    }
+}
+
 pub fn validate_push_endpoint(
     endpoint: &str,
     policy: &PushRelayPolicy,
@@ -620,6 +668,7 @@ impl PushSubscriptionStore {
         self.policy = policy;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn snapshot(&self) -> PushStoreSnapshot {
         let actors = self
             .actors
@@ -637,12 +686,22 @@ impl PushSubscriptionStore {
         (actors, generations, subscriptions)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn restore(
         policy: PushRelayPolicy,
         actors: Vec<(String, ActorPushStatus)>,
         generations: Vec<(String, String, u64)>,
         subscriptions: Vec<PushSubscriptionRecord>,
     ) -> Result<Self, PushRefusal> {
+        if !is_valid_push_relay_policy(&policy) {
+            return Err(PushRefusal::EndpointHostNotAllowlisted);
+        }
+        if actors.len() > MAX_PUSH_ACTORS
+            || generations.len() > MAX_TOTAL_DEVICE_GENERATIONS
+            || subscriptions.len() > MAX_TOTAL_SUBSCRIPTIONS
+        {
+            return Err(PushRefusal::SubscriptionStoreFull);
+        }
         let mut store = Self::new(policy);
         for (actor_id, status) in actors {
             if !is_valid_actor_id(&actor_id) || status.epoch() == 0 {
@@ -652,9 +711,15 @@ impl PushSubscriptionStore {
                 return Err(PushRefusal::InvalidActorId);
             }
         }
+        let mut per_actor_generations: BTreeMap<String, usize> = BTreeMap::new();
         for (actor_id, device_id, generation) in generations {
             if !is_valid_actor_id(&actor_id) || !is_valid_device_id(&device_id) || generation == 0 {
                 return Err(PushRefusal::InvalidDeviceId);
+            }
+            let count = per_actor_generations.entry(actor_id.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            if *count > MAX_DEVICE_GENERATIONS_PER_ACTOR {
+                return Err(PushRefusal::SubscriptionStoreFull);
             }
             if store
                 .device_generations
@@ -664,8 +729,27 @@ impl PushSubscriptionStore {
                 return Err(PushRefusal::InvalidDeviceId);
             }
         }
+        let mut per_actor_subs: BTreeMap<String, usize> = BTreeMap::new();
         for record in subscriptions {
+            let Some(actor_status) = store.actors.get(&record.actor_id) else {
+                return Err(PushRefusal::InvalidActorId);
+            };
+            if actor_status.epoch() < record.revocation_epoch {
+                return Err(PushRefusal::DeviceRevoked);
+            }
             let key = (record.actor_id.clone(), record.device_id.clone());
+            if store
+                .device_generations
+                .get(&key)
+                .is_none_or(|generation| *generation < record.device_generation)
+            {
+                return Err(PushRefusal::DeviceRevoked);
+            }
+            let count = per_actor_subs.entry(record.actor_id.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            if *count > MAX_SUBSCRIPTIONS_PER_ACTOR {
+                return Err(PushRefusal::SubscriptionStoreFull);
+            }
             if store.subscriptions.insert(key, record).is_some() {
                 return Err(PushRefusal::InvalidDeviceId);
             }
@@ -693,27 +777,48 @@ impl PushSubscriptionStore {
         if !is_valid_device_id(&registration.device_id) {
             return Err(PushRefusal::InvalidDeviceId);
         }
+        if !self.actors.contains_key(authenticated_actor_id) && self.actors.len() >= MAX_PUSH_ACTORS
+        {
+            return Err(PushRefusal::SubscriptionStoreFull);
+        }
         let status = self.actor_status(authenticated_actor_id);
-        let epoch = match status {
-            ActorPushStatus::Active { epoch } => epoch,
-            ActorPushStatus::Suspended { .. } => return Err(PushRefusal::ActorSuspended),
-        };
+        if matches!(status, ActorPushStatus::Suspended { .. }) {
+            return Err(PushRefusal::ActorSuspended);
+        }
         let validated_url = validate_push_endpoint(&registration.endpoint, &self.policy)?;
         let p256dh_sec1 = decode_and_verify_p256dh(&registration.keys.p256dh)?;
         let auth_secret = decode_and_verify_auth(&registration.keys.auth)?;
 
-        let _prev_status = self
-            .actors
-            .insert(authenticated_actor_id.to_owned(), status);
         let key = (
             authenticated_actor_id.to_owned(),
             registration.device_id.clone(),
         );
         if !self.subscriptions.contains_key(&key)
-            && self.subscription_count(authenticated_actor_id) >= MAX_SUBSCRIPTIONS_PER_ACTOR
+            && (self.subscription_count(authenticated_actor_id) >= MAX_SUBSCRIPTIONS_PER_ACTOR
+                || self.subscriptions.len() >= MAX_TOTAL_SUBSCRIPTIONS)
         {
             return Err(PushRefusal::SubscriptionStoreFull);
         }
+        let _prev_status = self
+            .actors
+            .insert(authenticated_actor_id.to_owned(), status);
+        if !self.device_generations.contains_key(&key) {
+            if self.device_generation_count(authenticated_actor_id)
+                >= MAX_DEVICE_GENERATIONS_PER_ACTOR
+            {
+                self.compact_actor_generations(authenticated_actor_id);
+            }
+            if self.device_generations.len() >= MAX_TOTAL_DEVICE_GENERATIONS {
+                self.compact_global_generations();
+            }
+            if self.device_generation_count(authenticated_actor_id)
+                >= MAX_DEVICE_GENERATIONS_PER_ACTOR
+                || self.device_generations.len() >= MAX_TOTAL_DEVICE_GENERATIONS
+            {
+                return Err(PushRefusal::SubscriptionStoreFull);
+            }
+        }
+        let epoch = self.actor_status(authenticated_actor_id).epoch();
         let next_gen = self
             .device_generations
             .get(&key)
@@ -747,6 +852,9 @@ impl PushSubscriptionStore {
             .unwrap_or(0)
             .saturating_add(1);
         let _prev_gen = self.device_generations.insert(key, next_gen);
+        if self.device_generation_count(actor_id) >= MAX_DEVICE_GENERATIONS_PER_ACTOR {
+            self.compact_actor_generations(actor_id);
+        }
         true
     }
 
@@ -758,6 +866,42 @@ impl PushSubscriptionStore {
             .count()
     }
 
+    #[must_use]
+    fn device_generation_count(&self, actor_id: &str) -> usize {
+        self.device_generations
+            .keys()
+            .filter(|(owner, _device)| owner == actor_id)
+            .count()
+    }
+
+    fn compact_actor_generations(&mut self, actor_id: &str) {
+        let next_epoch = self.actor_status(actor_id).epoch().saturating_add(1);
+        let next_status = match self.actor_status(actor_id) {
+            ActorPushStatus::Active { .. } => ActorPushStatus::Active { epoch: next_epoch },
+            ActorPushStatus::Suspended { .. } => ActorPushStatus::Suspended { epoch: next_epoch },
+        };
+        let _prev = self.actors.insert(actor_id.to_owned(), next_status);
+        for ((owner, _device), record) in &mut self.subscriptions {
+            if owner == actor_id {
+                record.revocation_epoch = next_epoch;
+            }
+        }
+        self.device_generations
+            .retain(|key, _gen| key.0 != actor_id || self.subscriptions.contains_key(key));
+    }
+
+    fn compact_global_generations(&mut self) {
+        let stale_actors: BTreeSet<String> = self
+            .device_generations
+            .keys()
+            .filter(|key| !self.subscriptions.contains_key(*key))
+            .map(|(owner, _device)| owner.clone())
+            .collect();
+        for actor_id in stale_actors {
+            self.compact_actor_generations(&actor_id);
+        }
+    }
+
     pub fn suspend_actor(&mut self, actor_id: &str) -> u64 {
         let next_epoch = self.actor_status(actor_id).epoch().saturating_add(1);
         let _prev = self.actors.insert(
@@ -766,6 +910,8 @@ impl PushSubscriptionStore {
         );
         self.subscriptions
             .retain(|(owner, _device), _record| owner != actor_id);
+        self.device_generations
+            .retain(|(owner, _device), _gen| owner != actor_id);
         next_epoch
     }
 
@@ -777,17 +923,26 @@ impl PushSubscriptionStore {
         );
         self.subscriptions
             .retain(|(owner, _device), _record| owner != actor_id);
+        self.device_generations
+            .retain(|(owner, _device), _gen| owner != actor_id);
         next_epoch
     }
 
     #[must_use]
     pub fn deliverable_subscriptions(&self, actor_id: &str) -> Vec<&PushSubscriptionRecord> {
+        if matches!(self.policy, PushRelayPolicy::Disabled) {
+            return Vec::new();
+        }
         let ActorPushStatus::Active { epoch } = self.actor_status(actor_id) else {
             return Vec::new();
         };
         self.subscriptions
             .values()
-            .filter(|record| record.actor_id == actor_id && record.revocation_epoch == epoch)
+            .filter(|record| {
+                record.actor_id == actor_id
+                    && record.revocation_epoch == epoch
+                    && validate_push_endpoint(&record.endpoint, &self.policy).is_ok()
+            })
             .collect()
     }
 
@@ -810,29 +965,37 @@ impl PushSubscriptionStore {
             return Err(PushRefusal::WakeupExpired);
         }
         let frame_json = wakeup.to_zero_payload_json()?;
-        let targets: Vec<WakeupDispatch> = self
+        let mut targets = Vec::new();
+        let mut policy_refusal = None;
+        for record in self
             .subscriptions
             .values()
             .filter(|record| record.actor_id == actor_id && record.revocation_epoch == epoch)
-            .map(|record| WakeupDispatch {
-                actor_id: record.actor_id.clone(),
-                device_id: record.device_id.clone(),
-                endpoint: record.endpoint.clone(),
-                revocation_epoch: record.revocation_epoch,
-                device_generation: record.device_generation,
-                frame_json: frame_json.clone(),
-            })
-            .collect();
+        {
+            match validate_push_endpoint(&record.endpoint, &self.policy) {
+                Ok(_url) => targets.push(WakeupDispatch {
+                    actor_id: record.actor_id.clone(),
+                    device_id: record.device_id.clone(),
+                    endpoint: record.endpoint.clone(),
+                    revocation_epoch: record.revocation_epoch,
+                    device_generation: record.device_generation,
+                    frame_json: frame_json.clone(),
+                }),
+                Err(err) => {
+                    if policy_refusal.is_none() {
+                        policy_refusal = Some(err);
+                    }
+                }
+            }
+        }
         if targets.is_empty() {
-            return Err(PushRefusal::NoActiveSubscriptions);
+            return Err(policy_refusal.unwrap_or(PushRefusal::NoActiveSubscriptions));
         }
         Ok(targets)
     }
 
     pub fn verify_dispatch_fresh(&self, dispatch: &WakeupDispatch) -> Result<(), PushRefusal> {
-        if matches!(self.policy, PushRelayPolicy::Disabled) {
-            return Err(PushRefusal::PushDisabled);
-        }
+        let _parsed = validate_push_endpoint(&dispatch.endpoint, &self.policy)?;
         let ActorPushStatus::Active { epoch } = self.actor_status(&dispatch.actor_id) else {
             return Err(PushRefusal::ActorSuspended);
         };

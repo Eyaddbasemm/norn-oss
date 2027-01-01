@@ -285,6 +285,46 @@ fn mobile_companion_zero_payload_wake_vpc_readback_and_step_up_approval_flow() {
     });
 }
 
+fn suite_passkey_registration_body(minted_body: &str) -> String {
+    let challenge_json: serde_json::Value = serde_json::from_str(minted_body).unwrap_or_default();
+    let challenge_id = challenge_json
+        .get("challenge_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let challenge_nonce = challenge_json
+        .get("challenge")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let passkey_sk = P256SigningKey::from_bytes(&[0x21_u8; 32].into())
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    let create_client_data = serde_json::json!({
+        "type": norn_api::companion::WEBAUTHN_CREATE_TYPE,
+        "challenge": challenge_nonce,
+        "origin": ORIGIN,
+        "crossOrigin": false
+    })
+    .to_string();
+    let create_auth_data = build_auth_data(RP_ID, FLAG_UP | FLAG_UV, 3);
+    let mut create_payload = create_auth_data.clone();
+    create_payload.extend_from_slice(Sha256::digest(create_client_data.as_bytes()).as_slice());
+    let create_sig: P256Signature = passkey_sk.sign(&create_payload);
+    serde_json::json!({
+        "credential_id": "cred-suite",
+        "challenge_id": challenge_id,
+        "algorithm": "es256",
+        "public_key_b64": URL_SAFE_NO_PAD.encode(
+            passkey_sk
+                .verifying_key()
+                .to_sec1_point(false)
+                .as_bytes()
+        ),
+        "client_data_json_b64": URL_SAFE_NO_PAD.encode(create_client_data.as_bytes()),
+        "authenticator_data_b64": URL_SAFE_NO_PAD.encode(create_auth_data),
+        "proof_signature_b64": URL_SAFE_NO_PAD.encode(create_sig.to_bytes())
+    })
+    .to_string()
+}
+
 #[test]
 fn companion_http_routes_register_and_refuse_disabled_push() {
     let checked = norn_testkit::finite::check_oracle(["passkey", "push"], |case| {
@@ -322,32 +362,10 @@ fn companion_http_routes_register_and_refuse_disabled_push() {
             },
             Some(&actor),
         );
-        let challenge_id = serde_json::from_str::<serde_json::Value>(&minted.body)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("challenge_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
         let (path, body, wanted) = match case {
             "passkey" => (
                 "/v1/companion/passkeys",
-                serde_json::json!({
-                    "credential_id": "cred-suite",
-                    "challenge_id": challenge_id,
-                    "algorithm": "es256",
-                    "public_key_b64": URL_SAFE_NO_PAD.encode(
-                        P256SigningKey::from_bytes(&[0x21_u8; 32].into())
-                            .unwrap()
-                            .verifying_key()
-                            .to_sec1_point(false)
-                            .as_bytes()
-                    ),
-                    "sign_count": 0
-                })
-                .to_string(),
+                suite_passkey_registration_body(&minted.body),
                 200,
             ),
             "push" => (

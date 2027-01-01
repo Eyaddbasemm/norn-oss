@@ -81,9 +81,9 @@ use crate::read::{
     to_i64, to_u64, validate_active_definition_pointer,
 };
 use crate::system::{
-    DEFINITION_ACTIVE, DEFINITION_ADMISSION_RECEIPT, DEFINITION_REGISTRY, DEFINITION_VERSION,
-    INBOX, LEGACY_STORE_FORMAT, MARKING_ADOPTION_META, MARKING_CURRENT, MARKING_VERSION, META,
-    STORE_FORMAT,
+    COMPANION_STATE, DEFINITION_ACTIVE, DEFINITION_ADMISSION_RECEIPT, DEFINITION_REGISTRY,
+    DEFINITION_VERSION, INBOX, LEGACY_STORE_FORMAT, MARKING_ADOPTION_META, MARKING_CURRENT,
+    MARKING_VERSION, META, STORE_FORMAT,
 };
 use crate::write::Writer;
 
@@ -1646,76 +1646,32 @@ impl<E: SqlEngine> HostStore<E> {
         })
     }
 
-    #[must_use]
-    pub const fn engine(&self) -> &E {
-        &self.conn
-    }
-
-    fn companion_clock_seq(&self) -> Result<i64, CellError> {
-        let current_seq = self
-            .conn
-            .query_optional(
-                "SELECT \"commit_seq\" FROM \"_norn_clock\" WHERE \"id\"=1",
-                params![],
-                |row| row.get::<i64>(0),
-            )?
-            .unwrap_or(0);
-        if !crate::marking_evidence::watermark_admissible(current_seq, current_seq) {
-            return Err(CellError::StoreFormat {
-                found: "invalid current commit sequence for companion state".to_owned(),
-                expected: STORE_FORMAT.to_owned(),
-            });
-        }
-        Ok(current_seq)
-    }
-
-    fn companion_envelope_row(&self) -> Result<Option<String>, CellError> {
-        let envelope = self.conn.query_optional(
-            "SELECT envelope FROM norn_companion_state WHERE slot = ?1",
-            params![1_i64],
-            |row| row.get::<String>(0),
-        )?;
-        let current_seq = self.companion_clock_seq()?;
-        if !crate::marking_evidence::watermark_admissible(current_seq, current_seq) {
-            return Err(CellError::StoreFormat {
-                found: "invalid current commit sequence for companion state".to_owned(),
-                expected: STORE_FORMAT.to_owned(),
-            });
-        }
-        Ok(envelope)
-    }
-
     pub fn read_companion_envelope(&self) -> Result<Option<String>, CellError> {
-        let current_seq = self.companion_clock_seq()?;
-        if !crate::marking_evidence::watermark_admissible(current_seq, current_seq) {
-            return Err(CellError::StoreFormat {
-                found: "invalid current commit sequence for companion state".to_owned(),
-                expected: STORE_FORMAT.to_owned(),
-            });
+        if !crate::fork_isolation_core::main_world_only(self.fork.is_some()) {
+            return Err(CellError::WorldPerformForbidden);
         }
-        if !has_table(&self.conn, "norn_companion_state")? {
+        if !has_table(&self.conn, COMPANION_STATE)? {
             return Ok(None);
         }
-        self.companion_envelope_row()
+        self.conn.query_optional(
+            &format!("SELECT \"envelope\" FROM \"{COMPANION_STATE}\" WHERE \"slot\" = ?1"),
+            params![1_i64],
+            |row| row.get::<String>(0),
+        )
     }
 
     pub fn write_companion_envelope(&self, envelope: &str) -> Result<(), CellError> {
-        let current_seq = self.companion_clock_seq()?;
-        if !crate::marking_evidence::watermark_admissible(current_seq, current_seq) {
-            return Err(CellError::StoreFormat {
-                found: "invalid current commit sequence for companion state".to_owned(),
-                expected: STORE_FORMAT.to_owned(),
-            });
+        if !crate::fork_isolation_core::main_world_only(self.fork.is_some()) {
+            return Err(CellError::WorldPerformForbidden);
         }
-        self.conn.transaction(|| {
-            self.conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS norn_companion_state (slot INTEGER PRIMARY KEY CHECK (slot = 1), envelope TEXT NOT NULL)",
-            )?;
+        self.refuse_perform_in_fork()?;
+        self.write_tx(|| {
             self.conn.execute(
-                "INSERT INTO norn_companion_state (slot, envelope) VALUES (?1, ?2) ON CONFLICT(slot) DO UPDATE SET envelope = excluded.envelope",
+                &format!(
+                    "INSERT INTO \"{COMPANION_STATE}\" (\"slot\", \"envelope\") VALUES (?1, ?2) ON CONFLICT(\"slot\") DO UPDATE SET \"envelope\" = excluded.\"envelope\""
+                ),
                 params![1_i64, envelope],
-            )?;
-            Ok(())
+            )
         })
     }
     #[must_use]
