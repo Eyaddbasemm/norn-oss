@@ -342,21 +342,28 @@ fn sign_p256_jwt(key: &P256SigningKey, header: &Value, claims: &Value) -> String
     format!("{head}.{body}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
 }
 
-fn build_verifier_and_keys() -> Result<(TokenVerifier, SigningKey, P256SigningKey), Failure> {
-    let ed25519_signer = ed25519_key(7);
-    let p256_signer = P256SigningKey::from_bytes(&[0x33_u8; 32].into())?;
+fn build_jwks_json(
+    ed25519_signer: &SigningKey,
+    p256_signer: &P256SigningKey,
+) -> Result<String, Failure> {
     let sec1 = p256_signer.verifying_key().to_sec1_point(false);
     let sec1_bytes = sec1.as_bytes();
     let p256_coord_x = URL_SAFE_NO_PAD.encode(sec1_bytes.get(1..33).ok_or("missing P-256 x")?);
     let p256_coord_y = URL_SAFE_NO_PAD.encode(sec1_bytes.get(33..65).ok_or("missing P-256 y")?);
     let ed_public_x = URL_SAFE_NO_PAD.encode(ed25519_signer.verifying_key().as_bytes());
-    let jwks = json!({
+    Ok(json!({
         "keys": [
             {"kty": "OKP", "crv": "Ed25519", "x": ed_public_x, "kid": "ed1", "alg": "EdDSA", "use": "sig"},
             {"kty": "EC", "crv": "P-256", "x": p256_coord_x, "y": p256_coord_y, "kid": "ec1", "alg": "ES256", "use": "sig"}
         ]
     })
-    .to_string();
+    .to_string())
+}
+
+fn build_verifier_and_keys() -> Result<(TokenVerifier, SigningKey, P256SigningKey), Failure> {
+    let ed25519_signer = ed25519_key(7);
+    let p256_signer = P256SigningKey::from_bytes(&[0x33_u8; 32].into())?;
+    let jwks = build_jwks_json(&ed25519_signer, &p256_signer)?;
     let verifier = TokenVerifier::from_jwks(ISSUER, AUDIENCE, &jwks, &STUDIO_ROLES)
         .map_err(|err| format!("{}: {}", err.code, err.message))?
         .with_environment_scope();
@@ -1070,6 +1077,98 @@ fn assert_openapi_contract_closes_envelope_wire(
     Ok(())
 }
 
+fn assert_action_and_reveal_smuggling_refused(
+    runtime: &CellRuntime<NativeEngine>,
+    auditor: &LocalActor,
+) -> Result<u64, Failure> {
+    let baseline = json!({
+        "ids": {"ledger": "l1", "vault": "v1"},
+        "input": {"amount": 10},
+        "idempotencyKey": "clean-baseline",
+        "outcome": "closed"
+    });
+    let (base_status, base_resp) = dispatch_json(
+        runtime,
+        Some(auditor),
+        "POST",
+        "/v2/actions/treasury.disburse",
+        "",
+        Some(&baseline),
+    );
+    assert_eq!(
+        base_status, 200,
+        "clean baseline action failed: {base_resp}"
+    );
+    let head_after_baseline = head_commits(runtime)?;
+
+    for (label, expected_code, expect_unknown_msg, smuggled) in [
+        (
+            "smuggled top-level actor",
+            "action.invalid",
+            true,
+            json!({"ids": {"ledger": "l1", "vault": "v1"}, "input": {"amount": 10}, "idempotencyKey": "smuggle-1", "outcome": "closed", "actor": "user:owner"}),
+        ),
+        (
+            "smuggled top-level roles",
+            "action.invalid",
+            true,
+            json!({"ids": {"ledger": "l1", "vault": "v1"}, "input": {"amount": 10}, "idempotencyKey": "smuggle-2", "outcome": "closed", "roles": ["owner"]}),
+        ),
+        (
+            "smuggled nested input field",
+            "action.invalid_input",
+            false,
+            json!({"ids": {"ledger": "l1", "vault": "v1"}, "input": {"amount": 10, "extra": true}, "idempotencyKey": "smuggle-3", "outcome": "closed"}),
+        ),
+    ] {
+        let (status, resp) = dispatch_json(
+            runtime,
+            Some(auditor),
+            "POST",
+            "/v2/actions/treasury.disburse",
+            "",
+            Some(&smuggled),
+        );
+        assert_eq!(status, 400, "{label} must fail 400: {resp}");
+        assert_eq!(
+            resp.pointer("/refusal/code"),
+            Some(&json!(expected_code)),
+            "{label}: {resp}"
+        );
+        if expect_unknown_msg {
+            let msg = resp
+                .pointer("/refusal/message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                msg.contains("unknown field"),
+                "{label} must report unknown field: {resp}"
+            );
+        }
+    }
+
+    let (reveal_status, reveal_resp) = dispatch_json(
+        runtime,
+        Some(auditor),
+        "POST",
+        "/v1/objects/treasury.Vault/v1/reveal",
+        "",
+        Some(
+            &json!({"property": "balance", "purpose": "audit", "idempotencyKey": "rev-smuggle", "skipAudit": true}),
+        ),
+    );
+    assert_eq!(
+        reveal_status, 400,
+        "smuggled reveal must fail: {reveal_resp}"
+    );
+    assert_eq!(
+        reveal_resp.get("code"),
+        Some(&json!(refusal_codes::INVALID_REQUEST)),
+        "smuggled reveal code: {reveal_resp}"
+    );
+    Ok(head_after_baseline)
+}
+
 #[test]
 fn class_3_wire_envelope_smuggling_fails_closed_across_live_endpoints() -> Result<(), Failure> {
     let docs = treasury_documents(DEV_ENV, false)?;
@@ -1085,43 +1184,10 @@ fn class_3_wire_envelope_smuggling_fails_closed_across_live_endpoints() -> Resul
     let runtime = seed_cell(&dir.path().join("smuggle.sqlite"), DEV_ENV, &docs, &rows)?;
     let owner = LocalActor::owner("user:owner").attested();
     let auditor = LocalActor::new("user:auditor", vec!["auditor".to_owned()]);
-    let head_before = head_commits(&runtime)?;
-
-    for smuggled in [
-        json!({"ids": {"ledger": "l1", "vault": "v1"}, "input": {"amount": 10}, "idempotencyKey": "smuggle-1", "actor": "user:owner"}),
-        json!({"ids": {"ledger": "l1", "vault": "v1"}, "input": {"amount": 10}, "idempotencyKey": "smuggle-2", "roles": ["owner"]}),
-        json!({"ids": {"ledger": "l1", "vault": "v1"}, "input": {"amount": 10, "extra": true}, "idempotencyKey": "smuggle-3"}),
-    ] {
-        let (status, resp) = dispatch_json(
-            &runtime,
-            Some(&auditor),
-            "POST",
-            "/v2/actions/treasury.disburse",
-            "",
-            Some(&smuggled),
-        );
-        assert!(
-            status == 400 || status == 422,
-            "smuggled action must fail: {status} {resp}"
-        );
-    }
-
-    let (reveal_status, reveal_resp) = dispatch_json(
-        &runtime,
-        Some(&auditor),
-        "POST",
-        "/v1/objects/treasury.Vault/v1/reveal",
-        "",
-        Some(
-            &json!({"property": "balance", "purpose": "audit", "idempotencyKey": "rev-smuggle", "skipAudit": true}),
-        ),
-    );
-    assert_eq!(
-        reveal_status, 400,
-        "smuggled reveal must fail: {reveal_resp}"
-    );
+    let head_after_baseline = assert_action_and_reveal_smuggling_refused(&runtime, &auditor)?;
 
     let base_artifact = docs.first().cloned().ok_or("missing artifact")?;
+    let expected_version = active_definitions_version(&runtime)?;
     check_oracle(
         smuggled_artifact_candidates(&base_artifact),
         |(label, candidate)| {
@@ -1130,24 +1196,31 @@ fn class_3_wire_envelope_smuggling_fails_closed_across_live_endpoints() -> Resul
                 "{label}"
             );
             for route in ["/v1/cell/definitions:plan", "/v1/cell/definitions:apply"] {
-                let body = json!({"artifacts": [candidate], "expectedVersion": 1});
+                let body = json!({"artifacts": [candidate], "expectedVersion": expected_version});
                 let (status, resp) =
                     dispatch_json(&runtime, Some(&owner), "POST", route, "", Some(&body));
-                assert!(
-                    status == 400 || status == 422,
-                    "{label} on {route}: {status} {resp}"
+                assert_eq!(status, 400, "{label} on {route}: {resp}");
+                assert_eq!(
+                    resp.get("code"),
+                    Some(&json!(refusal_codes::INVALID_REQUEST)),
+                    "{label} on {route}: {resp}"
                 );
             }
             Ok::<_, Failure>(())
         },
     )?;
     for route in ["/v1/cell/definitions:plan", "/v1/cell/definitions:apply"] {
-        let body = json!({"artifacts": [base_artifact], "expectedVersion": 1, "skipChecks": true});
+        let body = json!({"artifacts": [base_artifact], "expectedVersion": expected_version, "skipChecks": true});
         let (status, resp) = dispatch_json(&runtime, Some(&owner), "POST", route, "", Some(&body));
         assert_eq!(status, 400, "extra field on {route}: {resp}");
+        assert_eq!(
+            resp.get("code"),
+            Some(&json!(refusal_codes::INVALID_REQUEST)),
+            "extra field code on {route}: {resp}"
+        );
     }
     assert_openapi_contract_closes_envelope_wire(&runtime)?;
-    assert_eq!(head_commits(&runtime)?, head_before);
+    assert_eq!(head_commits(&runtime)?, head_after_baseline);
     Ok(())
 }
 
@@ -1909,6 +1982,7 @@ const RETIRED_GUEST_ROUTES: [(&str, &str); 8] = [
 fn assert_live_endpoints_refuse_actor(
     runtime: &CellRuntime<NativeEngine>,
     actor: Option<&LocalActor>,
+    action_refusal_code: &str,
     label: &str,
 ) {
     let action_body = json!({
@@ -1919,23 +1993,48 @@ fn assert_live_endpoints_refuse_actor(
     });
     let plan_body = json!({"artifacts": [], "expectedVersion": 1});
     let mcp_body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
-    for (method, path, body) in [
-        ("GET", "/v1/objects/treasury.Vault", None),
-        ("POST", "/v2/actions/treasury.disburse", Some(&action_body)),
-        ("POST", "/v1/cell/definitions:plan", Some(&plan_body)),
-        ("POST", "/v1/mcp", Some(&mcp_body)),
+    for (method, path, body, expected_code, code_pointer) in [
+        (
+            "GET",
+            "/v1/objects/treasury.Vault",
+            None,
+            refusal_codes::AUTHZ_DENIED,
+            "/code",
+        ),
+        (
+            "POST",
+            "/v2/actions/treasury.disburse",
+            Some(&action_body),
+            action_refusal_code,
+            "/refusal/code",
+        ),
+        (
+            "POST",
+            "/v1/cell/definitions:plan",
+            Some(&plan_body),
+            refusal_codes::AUTHZ_DENIED,
+            "/code",
+        ),
+        (
+            "POST",
+            "/v1/mcp",
+            Some(&mcp_body),
+            refusal_codes::AUTHZ_DENIED,
+            "/code",
+        ),
     ] {
         let (status, resp) = dispatch_json(runtime, actor, method, path, "", body);
         assert_eq!(status, 403, "{label} {method} {path}: {resp}");
+        assert_eq!(
+            resp.pointer(code_pointer),
+            Some(&json!(expected_code)),
+            "{label} {method} {path} refusal code: {resp}"
+        );
     }
 }
 
-fn verified_staging_owner(
-    verifier: &TokenVerifier,
-    ed25519_signer: &SigningKey,
-    scope: &CellScope,
-) -> Result<LocalActor, Failure> {
-    let valid_owner_jwt = sign_ed25519_jwt(
+fn signed_staging_owner_jwt(ed25519_signer: &SigningKey) -> String {
+    sign_ed25519_jwt(
         ed25519_signer,
         &json!({"alg": "EdDSA", "kid": "ed1"}),
         &json!({
@@ -1953,11 +2052,153 @@ fn verified_staging_owner(
                 "accountablePerson": "person-owner"
             }
         }),
+    )
+}
+
+fn bearer_http_request(env: &str, method: &str, path: &str, token: Option<&str>) -> HttpRequest {
+    let mut headers = BTreeMap::new();
+    if let Some(jwt) = token {
+        headers.insert("authorization".to_owned(), vec![format!("Bearer {jwt}")]);
+    }
+    HttpRequest {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        query: scope_query_str(env),
+        headers,
+        body: String::new(),
+    }
+}
+
+#[cfg(feature = "http-server")]
+fn spawn_loopback_jwks(
+    jwks_body: String,
+) -> Result<(String, std::thread::JoinHandle<()>), Failure> {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0_u8; 1024];
+            let _read = stream.read(&mut req_buf);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{jwks_body}",
+                jwks_body.len()
+            );
+            let _written = stream.write_all(reply.as_bytes());
+        }
+    });
+    Ok((format!("http://{addr}/jwks.json"), handle))
+}
+
+#[cfg(feature = "http-server")]
+fn assert_bearer_http_auth_refuses_guest_tokens(
+    runtime: &CellRuntime<NativeEngine>,
+    scope: &CellScope,
+    owner_jwt: &str,
+    jwks_json: String,
+    guest_tokens: &[(String, String)],
+) -> Result<(), Failure> {
+    let (jwks_url, server_handle) = spawn_loopback_jwks(jwks_json)?;
+    let jwks_verifier =
+        norn_api::http_server::JwksVerifier::new(jwks_url, ISSUER.to_owned(), AUDIENCE.to_owned())
+            .map_err(|err| format!("jwks verifier: {err}"))?
+            .with_environment_scope();
+    let resolver = norn_api::http_server::PrincipalResolver::serve(None, Some(jwks_verifier))
+        .map_err(|err| format!("principal resolver: {err}"))?;
+
+    let unauth_req = bearer_http_request(STAGING_ENV, "GET", "/v1/defs", None);
+    let unauth_err = resolver
+        .resolve(&unauth_req, scope, TOKEN_NOW)
+        .err()
+        .ok_or("missing bearer token must fail closed")?;
+    assert_eq!(unauth_err.status, 401);
+    assert_eq!(unauth_err.code, "auth.unauthenticated");
+
+    let owner_req = bearer_http_request(STAGING_ENV, "GET", "/v1/defs", Some(owner_jwt));
+    let resolved_owner = resolver
+        .resolve(&owner_req, scope, TOKEN_NOW)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    assert_eq!(
+        runtime.dispatch(&owner_req, resolved_owner.as_ref()).status,
+        200
     );
-    let owner_principal = verifier
-        .principal(&valid_owner_jwt, scope, TOKEN_NOW)
-        .map_err(|err| err.message)?;
-    Ok(LocalActor::from_principal(&owner_principal))
+
+    let mut header_smuggle_req = owner_req;
+    header_smuggle_req
+        .headers
+        .insert("x-norn-actor".to_owned(), vec!["user:spoofed".to_owned()]);
+    header_smuggle_req
+        .headers
+        .insert("x-norn-roles".to_owned(), vec!["owner".to_owned()]);
+    let smuggle_err = resolver
+        .resolve(&header_smuggle_req, scope, TOKEN_NOW)
+        .err()
+        .ok_or("JWT with x-norn-actor smuggling must fail closed")?;
+    assert_eq!(smuggle_err.status, 400);
+    assert_eq!(smuggle_err.code, refusal_codes::INVALID_REQUEST);
+
+    for (label, guest_jwt) in guest_tokens {
+        let req = bearer_http_request(
+            STAGING_ENV,
+            "GET",
+            "/v1/objects/treasury.Vault",
+            Some(guest_jwt),
+        );
+        let refused = resolver
+            .resolve(&req, scope, TOKEN_NOW)
+            .err()
+            .ok_or_else(|| format!("http_server bearer must refuse {label}"))?;
+        assert_eq!(refused.status, 403, "{label}: {refused:?}");
+        assert_eq!(refused.code, refusal_codes::AUTHZ_DENIED, "{label}");
+        let resp = runtime.dispatch(&req, None);
+        assert_eq!(resp.status, 403, "{label}: {}", resp.body);
+        let parsed: Value = serde_json::from_str(&resp.body)?;
+        assert_eq!(
+            parsed.get("code"),
+            Some(&json!(refusal_codes::AUTHZ_DENIED)),
+            "{label}: {parsed}"
+        );
+    }
+    let _joined = server_handle.join();
+    Ok(())
+}
+
+#[cfg(not(feature = "http-server"))]
+fn assert_bearer_http_auth_refuses_guest_tokens(
+    runtime: &CellRuntime<NativeEngine>,
+    scope: &CellScope,
+    verifier: &TokenVerifier,
+    guest_tokens: &[(String, String)],
+) -> Result<(), Failure> {
+    for (label, guest_jwt) in guest_tokens {
+        let req = bearer_http_request(
+            STAGING_ENV,
+            "GET",
+            "/v1/objects/treasury.Vault",
+            Some(guest_jwt),
+        );
+        let presented = req
+            .header("authorization")
+            .and_then(|raw| raw.strip_prefix("Bearer "))
+            .ok_or("missing Bearer header")?;
+        let refused = verifier
+            .principal(presented, scope, TOKEN_NOW)
+            .err()
+            .ok_or_else(|| format!("bearer verification must refuse {label}"))?;
+        assert_eq!(refused.status, 403, "{label}: {refused:?}");
+        assert_eq!(refused.code, refusal_codes::AUTHZ_DENIED, "{label}");
+        let resp = runtime.dispatch(&req, None);
+        assert_eq!(resp.status, 403, "{label}: {}", resp.body);
+        let parsed: Value = serde_json::from_str(&resp.body)?;
+        assert_eq!(
+            parsed.get("code"),
+            Some(&json!(refusal_codes::AUTHZ_DENIED)),
+            "{label}: {parsed}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -1978,9 +2219,13 @@ fn class_6_retired_guest_claims_and_routes_fail_closed() -> Result<(), Failure> 
         &docs,
         &rows,
     )?;
-    let (verifier, ed25519_signer, _) = build_verifier_and_keys()?;
+    let (verifier, ed25519_signer, p256_signer) = build_verifier_and_keys()?;
     let scope = cell_scope(STAGING_ENV);
-    let owner_actor = verified_staging_owner(&verifier, &ed25519_signer, &scope)?;
+    let owner_jwt = signed_staging_owner_jwt(&ed25519_signer);
+    let owner_principal = verifier
+        .principal(&owner_jwt, &scope, TOKEN_NOW)
+        .map_err(|err| err.message)?;
+    let owner_actor = LocalActor::from_principal(&owner_principal);
     assert_eq!(
         dispatch_json(&runtime, Some(&owner_actor), "GET", "/v1/defs", "", None).0,
         200
@@ -1993,32 +2238,41 @@ fn class_6_retired_guest_claims_and_routes_fail_closed() -> Result<(), Failure> 
     assert_eq!(baseline_refusal.status, 403);
     assert_eq!(baseline_refusal.code, refusal_codes::AUTHZ_DENIED);
 
-    let active_version = |rt: &CellRuntime<NativeEngine>| -> Result<u64, Failure> {
-        Ok(rt
-            .host()
-            .active_definitions()
-            .map_err(|err| err.message)?
-            .ok_or("missing active definitions")?
-            .version)
-    };
     let head_before = head_commits(&runtime)?;
-    let version_before = active_version(&runtime)?;
+    let version_before = active_definitions_version(&runtime)?;
+    let guest_tokens = retired_guest_claim_tokens(&ed25519_signer);
 
-    check_oracle(
-        retired_guest_claim_tokens(&ed25519_signer),
-        |(label, bad_token)| {
-            let refused = verifier
-                .principal(&bad_token, &scope, TOKEN_NOW)
-                .err()
-                .ok_or_else(|| format!("{label} must fail closed"))?;
-            assert_eq!(refused, baseline_refusal, "{label}");
-            Ok::<_, Failure>(())
-        },
+    check_oracle(&guest_tokens, |(label, bad_token)| {
+        let refused = verifier
+            .principal(bad_token, &scope, TOKEN_NOW)
+            .err()
+            .ok_or_else(|| format!("{label} must fail closed"))?;
+        assert_eq!(refused, baseline_refusal, "{label}");
+        Ok::<_, Failure>(())
+    })?;
+
+    #[cfg(feature = "http-server")]
+    assert_bearer_http_auth_refuses_guest_tokens(
+        &runtime,
+        &scope,
+        &owner_jwt,
+        build_jwks_json(&ed25519_signer, &p256_signer)?,
+        &guest_tokens,
     )?;
+    #[cfg(not(feature = "http-server"))]
+    {
+        let _unused = &p256_signer;
+        assert_bearer_http_auth_refuses_guest_tokens(&runtime, &scope, &verifier, &guest_tokens)?;
+    }
 
-    assert_live_endpoints_refuse_actor(&runtime, None, "unauthenticated");
+    assert_live_endpoints_refuse_actor(&runtime, None, "authz.unverified", "unauthenticated");
     let forged_guest_actor = LocalActor::new("guest:external", vec!["guest".to_owned()]);
-    assert_live_endpoints_refuse_actor(&runtime, Some(&forged_guest_actor), "forged guest actor");
+    assert_live_endpoints_refuse_actor(
+        &runtime,
+        Some(&forged_guest_actor),
+        "action.permission_denied",
+        "forged guest actor",
+    );
 
     let dummy_body = json!({"grantId": "g-1"});
     check_oracle(RETIRED_GUEST_ROUTES, |(method, path)| {
@@ -2035,15 +2289,16 @@ fn class_6_retired_guest_claims_and_routes_fail_closed() -> Result<(), Failure> 
         );
         assert_eq!(owner_resp.get("code"), Some(&json!("route.not_found")));
         let (anon_status, anon_resp) = dispatch_json(&runtime, None, method, path, "", body);
-        assert!(
-            anon_status == 403 || anon_status == 404,
-            "retired route {method} {path} unauthenticated must fail closed: {anon_status} {anon_resp}"
+        assert_eq!(
+            anon_status, 404,
+            "retired route {method} {path} unauthenticated must return 404: {anon_resp}"
         );
+        assert_eq!(anon_resp.get("code"), Some(&json!("route.not_found")));
         Ok::<_, Failure>(())
     })?;
 
     assert_eq!(head_commits(&runtime)?, head_before);
-    assert_eq!(active_version(&runtime)?, version_before);
+    assert_eq!(active_definitions_version(&runtime)?, version_before);
     Ok(())
 }
 
@@ -2114,26 +2369,39 @@ fn assert_oversized_smuggling_and_first_start_refused(
     version_before: u64,
     mut initial_docs: Vec<Value>,
 ) -> Result<(), Failure> {
-    let mut smuggled_top = padded_entity_artifact("SmuggledTop", 5_000_000, None);
-    set_json_field(&mut smuggled_top, "bypassLimit", json!(true));
-    let mut smuggled_prov = padded_entity_artifact("SmuggledProv", 5_000_000, None);
-    if let Some(prov) = smuggled_prov
+    let mut sub_cap_top = padded_entity_artifact("SmuggledSubCapTop", 1_000_000, None);
+    set_json_field(&mut sub_cap_top, "bypassLimit", json!(true));
+    let mut sub_cap_prov = padded_entity_artifact("SmuggledSubCapProv", 1_000_000, None);
+    if let Some(prov) = sub_cap_prov
         .get_mut("provenance")
         .and_then(Value::as_object_mut)
     {
         prov.insert("approved".to_owned(), json!(true));
     }
+    let mut over_cap_top = padded_entity_artifact("SmuggledOverCapTop", 5_000_000, None);
+    set_json_field(&mut over_cap_top, "bypassLimit", json!(true));
     for (label, candidate) in [
-        ("oversized top-level smuggling", smuggled_top),
-        ("oversized provenance smuggling", smuggled_prov),
+        ("sub-cap top-level smuggling", sub_cap_top),
+        ("sub-cap provenance smuggling", sub_cap_prov),
+        ("over-cap top-level smuggling", over_cap_top),
     ] {
         let body = json!({"artifacts": [candidate], "expectedVersion": version_before});
         for route in ["/v1/cell/definitions:plan", "/v1/cell/definitions:apply"] {
             let (status, resp) =
                 dispatch_json(runtime, Some(owner), "POST", route, "", Some(&body));
+            assert_eq!(status, 400, "{label} must fail 400 on {route}: {resp}");
+            assert_eq!(
+                resp.get("code"),
+                Some(&json!(refusal_codes::INVALID_REQUEST)),
+                "{label} code on {route}: {resp}"
+            );
+            let diag_msg = resp
+                .pointer("/diagnostics/0/message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             assert!(
-                status == 400 || status == 413,
-                "{label} must fail closed on {route}: {status} {resp}"
+                diag_msg.contains("unknown field"),
+                "{label} diagnostic must cite unknown field on {route}: {resp}"
             );
         }
     }
@@ -2589,6 +2857,9 @@ fn assert_confidential_closed_readback_indistinguishable(
         Some(&closed_body),
     );
     assert_eq!((closed_allow_st, closed_refuse_st), (200, 200));
+    assert_eq!(closed_allow_resp.get("ok"), Some(&json!(true)));
+    assert_eq!(closed_allow_resp.get("output"), Some(&Value::Null));
+    assert_eq!(closed_refuse_resp.get("output"), Some(&Value::Null));
     assert_eq!(
         normalize_opaque(closed_allow_resp),
         normalize_opaque(closed_refuse_resp)
@@ -2672,6 +2943,9 @@ fn assert_controller_requires_outcome_choice(
         Some(&ctrl_closed),
     );
     assert_eq!((closed_allow_st, closed_refuse_st), (200, 200));
+    assert_eq!(closed_allow_resp.get("ok"), Some(&json!(true)));
+    assert_eq!(closed_allow_resp.get("output"), Some(&Value::Null));
+    assert_eq!(closed_refuse_resp.get("output"), Some(&Value::Null));
     assert_eq!(
         normalize_opaque(closed_allow_resp),
         normalize_opaque(closed_refuse_resp)
@@ -2727,9 +3001,29 @@ fn assert_controller_opens_and_records_reveal(
         open_allow_st, 200,
         "allow world open failed: {open_allow_resp}"
     );
+    assert_eq!(open_allow_resp.get("ok"), Some(&json!(true)));
+    let opened_output = open_allow_resp
+        .get("output")
+        .ok_or("missing opened outcome output")?;
+    assert!(
+        opened_output.is_object(),
+        "opened outcome must disclose object output rather than opaque null: {open_allow_resp}"
+    );
+    assert!(
+        open_allow_resp
+            .get("receiptHash")
+            .and_then(Value::as_str)
+            .is_some_and(|hash| hash.starts_with("sha256:") && hash.len() > "sha256:".len()),
+        "opened outcome must carry disclosed sha256 receiptHash: {open_allow_resp}"
+    );
     assert_eq!(
         open_refuse_st, 422,
         "refuse world open must refuse: {open_refuse_resp}"
+    );
+    assert_eq!(
+        open_refuse_resp.pointer("/refusal/code"),
+        Some(&json!("treasury.insufficient_funds")),
+        "refuse world open must disclose precondition code: {open_refuse_resp}"
     );
     let allow_reveals = ledger_reveals(allow_path)?;
     let refuse_reveals = ledger_reveals(refuse_path)?;
@@ -2844,14 +3138,6 @@ fn counting_pagination_documents() -> Result<Vec<Value>, Failure> {
     Ok(docs)
 }
 
-fn strip_next_cursor(mut page: Value) -> (Value, Option<String>) {
-    let next = page
-        .as_object_mut()
-        .and_then(|map| map.remove("next"))
-        .and_then(|val| val.as_str().map(str::to_owned));
-    (page, next)
-}
-
 fn assert_first_page_non_interference(
     plain_world: &CellRuntime<NativeEngine>,
     mixed_world: &CellRuntime<NativeEngine>,
@@ -2866,16 +3152,22 @@ fn assert_first_page_non_interference(
     let (mixed_st, mixed_raw) =
         dispatch_json(mixed_world, Some(caller), "GET", path, &first_query, None);
     assert_eq!((plain_st, mixed_st), (200, 200), "{path}{first_query}");
-    let (plain_page, plain_next) = strip_next_cursor(plain_raw);
-    let (mixed_page, mixed_next) = strip_next_cursor(mixed_raw);
-    assert_eq!(plain_page, mixed_page, "{path}{first_query}");
+    assert_eq!(plain_raw, mixed_raw, "{path}{first_query}");
+    let plain_next = plain_raw
+        .get("next")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mixed_next = mixed_raw
+        .get("next")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    assert_eq!(plain_next, mixed_next, "{path}{first_query} next cursor");
     assert_eq!(
-        plain_page.get("total"),
+        plain_raw.get("total"),
         Some(&json!({"count": expected_visible, "approximate": false}))
     );
-    assert_eq!(plain_page.get("quarantineCount"), Some(&json!(0)));
+    assert_eq!(plain_raw.get("quarantineCount"), Some(&json!(0)));
     assert_eq!(plain_next.is_some(), expected_visible > limit);
-    assert_eq!(mixed_next.is_some(), expected_visible > limit);
 
     if let (Some(plain_cursor), Some(mixed_cursor)) = (plain_next, mixed_next) {
         let plain_q = format!("&limit={limit}&after={}", percent_encode(&plain_cursor));
@@ -2885,10 +3177,7 @@ fn assert_first_page_non_interference(
         let (next_mixed_st, next_mixed_raw) =
             dispatch_json(mixed_world, Some(caller), "GET", path, &mixed_q, None);
         assert_eq!((next_plain_st, next_mixed_st), (200, 200));
-        assert_eq!(
-            strip_next_cursor(next_plain_raw).0,
-            strip_next_cursor(next_mixed_raw).0
-        );
+        assert_eq!(next_plain_raw, next_mixed_raw, "{path} page 2");
     }
 
     let pending_query = format!("&limit={limit}&totalPending=true");
@@ -2897,10 +3186,12 @@ fn assert_first_page_non_interference(
     let (pend_mixed_st, pend_mixed_raw) =
         dispatch_json(mixed_world, Some(caller), "GET", path, &pending_query, None);
     assert_eq!((pend_plain_st, pend_mixed_st), (200, 200));
-    let (pend_plain_page, pend_plain_next) = strip_next_cursor(pend_plain_raw);
-    let (pend_mixed_page, pend_mixed_next) = strip_next_cursor(pend_mixed_raw);
-    assert_eq!(pend_plain_page, pend_mixed_page, "{path}{pending_query}");
-    assert_eq!(pend_plain_next.is_some(), pend_mixed_next.is_some());
+    assert_eq!(pend_plain_raw, pend_mixed_raw, "{path}{pending_query}");
+    assert_eq!(
+        pend_plain_raw.get("next"),
+        pend_mixed_raw.get("next"),
+        "{path}{pending_query} next cursor"
+    );
 }
 
 fn check_row_scoped_first_page(dir: &Path) -> Result<(), Failure> {

@@ -191,9 +191,15 @@ fn artifact_envelope_and_wire_siblings_refuse_unknown_fields()
     assert_eq!(parsed, roundtripped);
 
     let baseline_ref = valid_artifact_ref();
-    let _: ArtifactRef = serde_json::from_value(baseline_ref.clone())?;
+    let parsed_ref: ArtifactRef = serde_json::from_value(baseline_ref.clone())?;
+    let roundtripped_ref: ArtifactRef = serde_json::from_str(&serde_json::to_string(&parsed_ref)?)?;
+    assert_eq!(parsed_ref, roundtripped_ref);
+
     let baseline_diag = valid_diagnostic();
-    let _: Diagnostic = serde_json::from_value(baseline_diag.clone())?;
+    let parsed_diag: Diagnostic = serde_json::from_value(baseline_diag.clone())?;
+    let roundtripped_diag: Diagnostic =
+        serde_json::from_str(&serde_json::to_string(&parsed_diag)?)?;
+    assert_eq!(parsed_diag, roundtripped_diag);
 
     check_explicit_smuggled_cases(&baseline);
     crate::assert_hegel(128, |tc| {
