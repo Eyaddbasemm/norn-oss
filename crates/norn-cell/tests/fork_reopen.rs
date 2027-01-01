@@ -333,12 +333,11 @@ fn companion_state_stays_out_of_forks(tc: &TestCase) -> Run<()> {
         &mut Rows::new(),
         draw(tc, VecOf((0..4_u8, 0..1000_u16), 1..3_usize)),
     )?;
-    let secret =
-        r#"{"schema_version":"norn.companion.store/1","secret":"parent-passkey-and-p256dh"}"#;
-    live.owner().write_companion_envelope(secret)?;
+    let envelope = r#"{"schema_version":"norn.companion.store/1","marker":"parent-state"}"#;
+    live.owner().write_companion_envelope(envelope)?;
     assert_eq!(
         live.owner().read_companion_envelope()?.as_deref(),
-        Some(secret)
+        Some(envelope)
     );
 
     let head = live.owner().verified_head()?;
@@ -386,7 +385,7 @@ fn companion_state_stays_out_of_forks(tc: &TestCase) -> Run<()> {
     ));
     assert_eq!(
         live.owner().read_companion_envelope()?.as_deref(),
-        Some(secret)
+        Some(envelope)
     );
     Ok(())
 }

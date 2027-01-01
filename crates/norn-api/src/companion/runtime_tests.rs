@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-const AUTH_B64: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
+fn auth_b64() -> String {
+    URL_SAFE_NO_PAD.encode([1_u8; 16])
+}
 const ACTOR_A: &str = "user:approver_a";
 const ACTOR_B: &str = "user:approver_b";
 const RP_ID: &str = "cell.example.test";
@@ -587,7 +589,7 @@ fn register_and_revoke_push(
             json!({
                 "device_id": "device-restart",
                 "endpoint": "https://push.example.test/v1/sub/opaque",
-                "keys": { "p256dh": public_key_b64(), "auth": AUTH_B64 }
+                "keys": { "p256dh": public_key_b64(), "auth": auth_b64() }
             })
             .to_string(),
         ),
@@ -1655,7 +1657,7 @@ fn bounded_device_generations_and_invalidation() -> Result<(), String> {
         endpoint: "https://push.example.test/v1/sub/opaque".to_owned(),
         keys: PushSubscriptionKeys {
             p256dh: public_key_b64(),
-            auth: AUTH_B64.to_owned(),
+            auth: auth_b64(),
         },
     };
     let _first = store
@@ -2073,7 +2075,7 @@ fn from_payload_revalidation_refuses_corrupt_envelopes() -> Result<(), String> {
         &json!({
             "device_id": "dev-valid",
             "endpoint": "https://push.example.test/v1/sub/opaque",
-            "keys": { "p256dh": public_key_b64(), "auth": AUTH_B64 }
+            "keys": { "p256dh": public_key_b64(), "auth": auth_b64() }
         })
         .to_string(),
         NOW_MS,
@@ -2153,7 +2155,7 @@ fn http_push_disabled() -> Result<(), String> {
             json!({
                 "device_id": "device-http",
                 "endpoint": "https://push.example.test/v1/sub/opaque",
-                "keys": { "p256dh": public_key_b64(), "auth": AUTH_B64 }
+                "keys": { "p256dh": public_key_b64(), "auth": auth_b64() }
             })
             .to_string(),
         ),
@@ -2251,7 +2253,7 @@ fn relay_ready_store() -> Result<
                 endpoint: "https://norn-companion-pin.invalid/wake".to_owned(),
                 keys: super::push::PushSubscriptionKeys {
                     p256dh: public_key_b64(),
-                    auth: AUTH_B64.to_owned(),
+                    auth: auth_b64(),
                 },
             },
             NOW_MS,

@@ -459,6 +459,12 @@ fn route_bodies(known: &Value, confidential: bool) -> BTreeMap<&'static str, Val
 }
 
 fn companion_route_bodies() -> [(&'static str, Value); 4] {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let sample_key = p256::ecdsa::SigningKey::from_bytes(&[7_u8; 32].into())
+        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let sample_p256_b64 =
+        URL_SAFE_NO_PAD.encode(sample_key.verifying_key().to_sec1_point(false).as_bytes());
+    let sample_auth_b64 = URL_SAFE_NO_PAD.encode([1_u8; 16]);
     [
         (
             "/v1/companion/passkeys",
@@ -466,7 +472,7 @@ fn companion_route_bodies() -> [(&'static str, Value); 4] {
                 "credential_id": "cred-carried",
                 "challenge_id": "missing-registration",
                 "algorithm": "es256",
-                "public_key_b64": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+                "public_key_b64": sample_p256_b64,
                 "client_data_json_b64": "e30",
                 "authenticator_data_b64": "e30",
                 "proof_signature_b64": "e30"
@@ -499,8 +505,8 @@ fn companion_route_bodies() -> [(&'static str, Value); 4] {
                 "device_id": "device-carried",
                 "endpoint": "https://push.example.test/v1/sub/opaque",
                 "keys": {
-                    "p256dh": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
-                    "auth": "AQEBAQEBAQEBAQEBAQEBAQ"
+                    "p256dh": sample_p256_b64,
+                    "auth": sample_auth_b64
                 }
             }),
         ),
