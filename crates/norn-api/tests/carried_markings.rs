@@ -453,6 +453,48 @@ fn on_every_route(asked: &[Question], known: &Value, confidential: bool) -> Vec<
             "/v1/objects/{type}/{id}:reveal",
             json!({"property": "balance", "purpose": "audit", "idempotencyKey": "again"}),
         ),
+        (
+            "/v1/companion/passkeys",
+            json!({
+                "credential_id": "cred-carried",
+                "challenge_id": "missing-registration",
+                "algorithm": "es256",
+                "public_key_b64": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+                "sign_count": 0
+            }),
+        ),
+        (
+            "/v1/companion/step-up/challenges",
+            json!({
+                "proposal_digest": "0".repeat(64),
+                "action_id": "treasury.disburse",
+                "rp_id": "cell.example.test",
+                "expected_origin": "https://cell.example.test"
+            }),
+        ),
+        (
+            "/v1/companion/step-up/verify",
+            json!({
+                "challenge_id": "missing-challenge",
+                "credential_id": "missing-credential",
+                "client_data_json_b64": "e30",
+                "authenticator_data_b64": "e30",
+                "signature_b64": "e30",
+                "proposal_digest": "0".repeat(64),
+                "action_id": "treasury.disburse"
+            }),
+        ),
+        (
+            "/v1/companion/push/subscriptions",
+            json!({
+                "device_id": "device-carried",
+                "endpoint": "https://push.example.test/v1/sub/opaque",
+                "keys": {
+                    "p256dh": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+                    "auth": "AQEBAQEBAQEBAQEBAQEBAQ"
+                }
+            }),
+        ),
     ]);
     ROUTE_TABLE
         .iter()
@@ -467,6 +509,8 @@ fn on_every_route(asked: &[Question], known: &Value, confidential: bool) -> Vec<
                 ("{viewId}", "treasury.all"),
                 ("{goalId}", "treasury.balance_goal"),
                 ("{actionId}", "treasury.disburse"),
+                ("{credentialId}", "cred-carried"),
+                ("{deviceId}", "device-carried"),
                 ("{id}", "v1"),
             ]
             .into_iter()

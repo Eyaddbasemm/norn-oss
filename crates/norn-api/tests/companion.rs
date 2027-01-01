@@ -284,3 +284,105 @@ fn mobile_companion_zero_payload_wake_vpc_readback_and_step_up_approval_flow() {
         );
     });
 }
+
+#[test]
+fn companion_http_routes_register_and_refuse_disabled_push() {
+    let checked = norn_testkit::finite::check_oracle(["passkey", "push"], |case| {
+        let runtime = norn_api::runtime::CellRuntime::open_in_memory(
+            norn_api::scope::CellScope {
+                org_id: "org_demo".into(),
+                environment_id: "dev".into(),
+            },
+            NOW_MS,
+            &norn_api::runtime::LocalCellPacks::default(),
+        )
+        .unwrap();
+        runtime
+            .configure_companion(
+                norn_api::companion::CompanionPolicy::new(
+                    RP_ID,
+                    ORIGIN,
+                    norn_api::companion::PushRelayPolicy::Disabled,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let actor = norn_api::policy::LocalActor::new(APPROVER, vec!["member".to_owned()]);
+        let minted = runtime.dispatch(
+            &norn_api::runtime::HttpRequest {
+                method: "POST".to_owned(),
+                path: "/v1/companion/step-up/challenges".to_owned(),
+                query: "orgId=org_demo&environmentId=dev".to_owned(),
+                headers: std::collections::BTreeMap::new(),
+                body: serde_json::json!({
+                    "proposal_digest": "0".repeat(64),
+                    "action_id": norn_api::companion::WEBAUTHN_CREATE_ACTION
+                })
+                .to_string(),
+            },
+            Some(&actor),
+        );
+        let challenge_id = serde_json::from_str::<serde_json::Value>(&minted.body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("challenge_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let (path, body, wanted) = match case {
+            "passkey" => (
+                "/v1/companion/passkeys",
+                serde_json::json!({
+                    "credential_id": "cred-suite",
+                    "challenge_id": challenge_id,
+                    "algorithm": "es256",
+                    "public_key_b64": URL_SAFE_NO_PAD.encode(
+                        P256SigningKey::from_bytes(&[0x21_u8; 32].into())
+                            .unwrap()
+                            .verifying_key()
+                            .to_sec1_point(false)
+                            .as_bytes()
+                    ),
+                    "sign_count": 0
+                })
+                .to_string(),
+                200,
+            ),
+            "push" => (
+                "/v1/companion/push/subscriptions",
+                serde_json::json!({
+                    "device_id": "device-suite",
+                    "endpoint": "https://push.relay.example.test/v1/sub/opaque",
+                    "keys": {
+                        "p256dh": URL_SAFE_NO_PAD.encode(
+                            P256SigningKey::from_bytes(&[0x33_u8; 32].into())
+                                .unwrap()
+                                .verifying_key()
+                                .to_sec1_point(false)
+                                .as_bytes()
+                        ),
+                        "auth": URL_SAFE_NO_PAD.encode([0x44_u8; 16])
+                    }
+                })
+                .to_string(),
+                403,
+            ),
+            _ => unreachable!(),
+        };
+        let answer = runtime.dispatch(
+            &norn_api::runtime::HttpRequest {
+                method: "POST".to_owned(),
+                path: path.to_owned(),
+                query: "orgId=org_demo&environmentId=dev".to_owned(),
+                headers: std::collections::BTreeMap::new(),
+                body,
+            },
+            Some(&actor),
+        );
+        assert_eq!(answer.status, wanted, "{}", answer.body);
+        Ok::<(), String>(())
+    });
+    assert_eq!(checked, Ok(()));
+}

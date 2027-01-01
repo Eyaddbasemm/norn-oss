@@ -1,6 +1,14 @@
 pub mod push;
+#[cfg(all(feature = "http-server", not(target_arch = "wasm32")))]
+pub mod relay;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod routes;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store;
 pub mod webauthn;
 
+#[cfg(all(test, feature = "native", not(target_arch = "wasm32")))]
+mod runtime_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
@@ -10,11 +18,13 @@ pub use push::{
     PushSubscriptionStore, WAKE_SCHEMA_VERSION, WakeEventKind, WakeupDispatch, ZeroPayloadWakeup,
     assert_zero_payload_wire_frame, validate_push_endpoint,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use store::{CompanionPolicy, CompanionStore};
 pub use webauthn::{
     CHALLENGE_NONCE_BYTES, ChallengeStore, DEFAULT_CHALLENGE_TTL_MS, FLAG_UP, FLAG_UV,
     MAX_CHALLENGE_TTL_MS, MIN_AUTHENTICATOR_DATA_BYTES, PasskeyPublicKey, PasskeyStatus,
     RegisteredPasskey, StepUpAuditEvidence, StepUpChallenge, StepUpChallengeRequest, StepUpRefusal,
-    VerifiedStepUpApproval, WEBAUTHN_GET_TYPE, WebAuthnAssertion,
+    VerifiedStepUpApproval, WEBAUTHN_CREATE_ACTION, WEBAUTHN_GET_TYPE, WebAuthnAssertion,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

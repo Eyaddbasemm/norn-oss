@@ -22,6 +22,8 @@ pub const FLAG_UV: u8 = 0x04;
 pub const WEBAUTHN_GET_TYPE: &str = "webauthn.get";
 
 const MAX_PENDING_CHALLENGES: usize = 4096;
+pub(crate) const MAX_PENDING_CHALLENGES_PER_ACTOR: usize = 16;
+pub const WEBAUTHN_CREATE_ACTION: &str = "webauthn.create";
 const MAX_IDENTIFIER_LEN: usize = 256;
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_ORIGIN_LEN: usize = 512;
@@ -48,6 +50,27 @@ impl PasskeyPublicKey {
         let key = P256VerifyingKey::from_sec1_bytes(bytes)
             .map_err(|_err| StepUpRefusal::InvalidPublicKey)?;
         Ok(Self::Es256(key))
+    }
+
+    #[must_use]
+    pub fn stored_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Es256(key) => key.to_sec1_point(false).as_bytes().to_vec(),
+            Self::Ed25519(key) => key.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn from_stored(algorithm: i32, bytes: &[u8]) -> Result<Self, StepUpRefusal> {
+        match algorithm {
+            -7 => Self::from_es256_sec1(bytes),
+            -8 => {
+                let raw: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_err| StepUpRefusal::InvalidPublicKey)?;
+                Self::from_ed25519_bytes(&raw)
+            }
+            _ => Err(StepUpRefusal::InvalidPublicKey),
+        }
     }
 
     pub fn from_es256_xy(x: &[u8; 32], y: &[u8; 32]) -> Result<Self, StepUpRefusal> {
@@ -82,7 +105,7 @@ impl PasskeyPublicKey {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredPasskey {
     credential_id: String,
     actor_id: String,
@@ -103,7 +126,7 @@ impl RegisteredPasskey {
         let credential_id = credential_id.into();
         let actor_id = actor_id.into();
         let rp_id = rp_id.into();
-        if !is_valid_identifier(&credential_id) {
+        if !is_valid_credential_id(&credential_id) {
             return Err(StepUpRefusal::InvalidCredentialId);
         }
         if !is_valid_actor_id(&actor_id) {
@@ -120,6 +143,19 @@ impl RegisteredPasskey {
             sign_count: initial_sign_count,
             status: PasskeyStatus::Active,
         })
+    }
+
+    pub(crate) fn restore(
+        credential_id: String,
+        actor_id: String,
+        rp_id: String,
+        public_key: PasskeyPublicKey,
+        sign_count: u32,
+        status: PasskeyStatus,
+    ) -> Result<Self, StepUpRefusal> {
+        let mut passkey = Self::register(credential_id, actor_id, rp_id, public_key, sign_count)?;
+        passkey.status = status;
+        Ok(passkey)
     }
 
     pub const fn revoke(&mut self) {
@@ -180,7 +216,34 @@ pub struct StepUpChallenge {
     expires_at_ms: u64,
 }
 
+pub(crate) struct ChallengeRestore {
+    pub(crate) challenge_id: String,
+    pub(crate) challenge: String,
+    pub(crate) actor_id: String,
+    pub(crate) proposal_digest: String,
+    pub(crate) action_id: String,
+    pub(crate) rp_id: String,
+    pub(crate) expected_origin: String,
+    pub(crate) issued_at_ms: u64,
+    pub(crate) expires_at_ms: u64,
+}
+
 impl StepUpChallenge {
+    fn validate_restored(&self) -> Result<(), StepUpRefusal> {
+        if self.challenge_id.is_empty()
+            || self.challenge.is_empty()
+            || !is_valid_actor_id(&self.actor_id)
+            || !is_sha256_hex(&self.proposal_digest)
+            || !is_valid_identifier(&self.action_id)
+            || !is_valid_rp_id(&self.rp_id)
+            || !is_valid_origin_for_rp_id(&self.expected_origin, &self.rp_id)
+            || self.expires_at_ms <= self.issued_at_ms
+        {
+            return Err(StepUpRefusal::ChallengeMismatch);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn challenge_id(&self) -> &str {
         &self.challenge_id
@@ -224,6 +287,20 @@ impl StepUpChallenge {
     #[must_use]
     pub const fn expires_at_ms(&self) -> u64 {
         self.expires_at_ms
+    }
+
+    pub(crate) fn restore(parts: ChallengeRestore) -> Self {
+        Self {
+            challenge_id: parts.challenge_id,
+            challenge: parts.challenge,
+            actor_id: parts.actor_id,
+            proposal_digest: parts.proposal_digest,
+            action_id: parts.action_id,
+            rp_id: parts.rp_id,
+            expected_origin: parts.expected_origin,
+            issued_at_ms: parts.issued_at_ms,
+            expires_at_ms: parts.expires_at_ms,
+        }
     }
 }
 
@@ -491,9 +568,10 @@ struct CollectedClientData {
     cross_origin: Option<bool>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ChallengeStore {
     pending: BTreeMap<String, StepUpChallenge>,
+    consumed: BTreeMap<String, u64>,
 }
 
 impl ChallengeStore {
@@ -501,6 +579,7 @@ impl ChallengeStore {
     pub const fn new() -> Self {
         Self {
             pending: BTreeMap::new(),
+            consumed: BTreeMap::new(),
         }
     }
 
@@ -513,7 +592,47 @@ impl ChallengeStore {
         let before = self.pending.len();
         self.pending
             .retain(|_id, challenge| challenge.expires_at_ms > now_ms);
+        self.consumed
+            .retain(|_id, expires_at_ms| *expires_at_ms > now_ms);
         before.saturating_sub(self.pending.len())
+    }
+
+    pub(crate) fn pending_snapshot(&self) -> Vec<StepUpChallenge> {
+        self.pending.values().cloned().collect()
+    }
+
+    pub(crate) fn consumed_snapshot(&self) -> Vec<(String, u64)> {
+        self.consumed
+            .iter()
+            .map(|(id, expires)| (id.clone(), *expires))
+            .collect()
+    }
+
+    pub(crate) fn restore(
+        pending: Vec<StepUpChallenge>,
+        consumed: Vec<(String, u64)>,
+    ) -> Result<Self, StepUpRefusal> {
+        let mut store = Self::new();
+        for challenge in pending {
+            challenge.validate_restored()?;
+            if store.consumed.contains_key(challenge.challenge_id())
+                || store
+                    .pending
+                    .insert(challenge.challenge_id.clone(), challenge)
+                    .is_some()
+            {
+                return Err(StepUpRefusal::ChallengeCollision);
+            }
+        }
+        for (challenge_id, expires_at_ms) in consumed {
+            if challenge_id.is_empty()
+                || store.pending.contains_key(&challenge_id)
+                || store.consumed.insert(challenge_id, expires_at_ms).is_some()
+            {
+                return Err(StepUpRefusal::ChallengeCollision);
+            }
+        }
+        Ok(store)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -560,12 +679,14 @@ impl ChallengeStore {
             .ok_or(StepUpRefusal::TimestampOverflow)?;
 
         let _pruned = self.prune_expired(now_ms);
-        if self.pending.len() >= MAX_PENDING_CHALLENGES {
+        if self.pending.len() >= MAX_PENDING_CHALLENGES
+            || self.pending_for_actor(&request.actor_id) >= MAX_PENDING_CHALLENGES_PER_ACTOR
+        {
             return Err(StepUpRefusal::ChallengeStoreFull);
         }
 
         let challenge_id = derive_challenge_id(&nonce);
-        if self.pending.contains_key(&challenge_id) {
+        if self.pending.contains_key(&challenge_id) || self.consumed.contains_key(&challenge_id) {
             return Err(StepUpRefusal::ChallengeCollision);
         }
 
@@ -584,6 +705,53 @@ impl ChallengeStore {
         Ok(challenge)
     }
 
+    #[must_use]
+    pub(crate) fn pending_for_actor(&self, actor_id: &str) -> usize {
+        self.pending
+            .values()
+            .filter(|challenge| challenge.actor_id == actor_id)
+            .count()
+    }
+
+    pub(crate) fn consume_pending(
+        &mut self,
+        challenge_id: &str,
+        actor_id: &str,
+        action_id: &str,
+        rp_id: &str,
+        expected_origin: &str,
+        now_ms: u64,
+    ) -> Result<StepUpChallenge, StepUpRefusal> {
+        if self.consumed.contains_key(challenge_id) {
+            return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
+        }
+        let Some(existing) = self.pending.get(challenge_id) else {
+            return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
+        };
+        if existing.actor_id != actor_id {
+            return Err(StepUpRefusal::ActorMismatch);
+        }
+        if existing.action_id != action_id
+            || existing.rp_id != rp_id
+            || existing.expected_origin != expected_origin
+        {
+            return Err(StepUpRefusal::ChallengeMismatch);
+        }
+        if now_ms < existing.issued_at_ms {
+            return Err(StepUpRefusal::ChallengeNotYetValid);
+        }
+        if now_ms >= existing.expires_at_ms {
+            return Err(StepUpRefusal::ChallengeExpired);
+        }
+        let Some(challenge) = self.pending.remove(challenge_id) else {
+            return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
+        };
+        let _consumed = self
+            .consumed
+            .insert(challenge.challenge_id.clone(), challenge.expires_at_ms);
+        Ok(challenge)
+    }
+
     pub fn verify_assertion(
         &mut self,
         authenticated_actor_id: &str,
@@ -599,6 +767,9 @@ impl ChallengeStore {
         if credential.credential_id != assertion.credential_id {
             return Err(StepUpRefusal::CredentialMismatch);
         }
+        if self.consumed.contains_key(&assertion.challenge_id) {
+            return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
+        }
         let Some(existing) = self.pending.get(&assertion.challenge_id) else {
             return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
         };
@@ -608,6 +779,9 @@ impl ChallengeStore {
         let Some(challenge) = self.pending.remove(&assertion.challenge_id) else {
             return Err(StepUpRefusal::ChallengeUnknownOrConsumed);
         };
+        let _consumed = self
+            .consumed
+            .insert(challenge.challenge_id.clone(), challenge.expires_at_ms);
 
         verify_challenge_binding(
             &challenge,
@@ -874,6 +1048,21 @@ fn is_valid_identifier(value: &str) -> bool {
         && value.len() <= MAX_IDENTIFIER_LEN
         && value.trim() == value
         && !value.bytes().any(|byte| byte.is_ascii_control())
+}
+
+pub(crate) fn is_valid_credential_id(value: &str) -> bool {
+    is_valid_identifier(value)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
+}
+
+pub(crate) fn rp_id_is_valid(rp_id: &str) -> bool {
+    is_valid_rp_id(rp_id)
+}
+
+pub(crate) fn origin_matches_rp_id(expected_origin: &str, rp_id: &str) -> bool {
+    is_valid_origin_for_rp_id(expected_origin, rp_id)
 }
 
 fn is_valid_rp_id(rp_id: &str) -> bool {

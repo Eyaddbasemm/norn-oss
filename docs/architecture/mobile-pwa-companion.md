@@ -1,6 +1,6 @@
 # Cell-Served Mobile Companion Protocol (RFC)
 
-Status: Core Rust cryptographic witnesses and zero-payload push wire contracts implemented in `crates/norn-api/src/companion/` (`#912`). HTTP endpoint wiring, PWA service worker bundle, RFC 8291 push encryption client, and optional native shell remain planned.
+Status: Core Rust cryptographic witnesses, zero-payload push wire contracts, cell HTTP routes, SqlEngine-backed companion state, and a DNS-pinned push relay transport are implemented in `crates/norn-api/src/companion/` (`#912`). Companion routes stay fail-closed until the cell pins `rp_id` and `expected_origin`. PWA service worker bundle, RFC 8291 Web Push payload encryption, and optional native shell remain planned.
 
 ## Goals and governing laws
 
@@ -102,4 +102,7 @@ Cryptographic checks enforced in `crates/norn-api/src/companion/webauthn.rs`:
 | WebAuthn ES256 (DER + raw) and Ed25519 verification, replay, expiry, tampering | Implemented | Sampled (Hegel properties + integration suite) | `crates/norn-api/src/companion/tests.rs`, `crates/norn-api/tests/companion.rs` |
 | `ZeroPayloadWakeup` 6-field schema, canonical byte equality, size cap, and literal SSRF endpoint matrix | Implemented | Structural + exhaustive finite | `crates/norn-api/src/companion/push.rs` |
 | Device revocation generation and actor suspension invalidation | Implemented | Sampled (Hegel properties + integration suite) | `crates/norn-api/src/companion/tests.rs`, `crates/norn-api/tests/companion.rs` |
-| Cell HTTP routes, durable passkey/push tables, RFC 8291 push client, DNS-rebinding fetch checks, PWA service worker | Planned | Unknown | Not yet wired into `norn-api` router or `norn-cell` SQLite schema |
+| Durable companion state (passkeys, consumed challenges, push subscriptions, pinned RP/origin) in `norn_companion_state` with a SHA-256 envelope and SQLite transactions | Implemented | Sampled (restart oracle) | `crates/norn-api/src/companion/store.rs` persists through `HostStore`/`SqlEngine`; corrupt envelopes fail closed on reopen |
+| Cell HTTP companion routes with `CellScope::admit`, human-user actors, pinned RP/origin, registration challenges, actor ownership, and `deny_unknown_fields` bodies | Implemented | Sampled (runtime dispatch) | `crates/norn-api/src/companion/routes.rs`, `crates/norn-api/src/runtime.rs`, `crates/norn-api/src/route_table.rs`, `verification/engine/contracts.toml` |
+| DNS-pinned HTTPS push relay with one public-IP resolution, proxy disabled, expiry check, 4 KiB response bound, canonical wakeup body, default `PushRelayPolicy::Disabled` | Implemented | Sampled (pin/refusal oracle) | `crates/norn-api/src/companion/relay.rs`, `crates/norn-api/src/net.rs`; RFC 8291 payload encryption is not implemented; live relay delivery against a public push host is not sampled here |
+| PWA service worker, RFC 8291 push client, optional native shell | Planned | Unknown | Not yet in this repository |

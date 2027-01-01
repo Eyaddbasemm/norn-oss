@@ -179,6 +179,7 @@ laws = ["identity-binding", "default-denial", "purpose-limitation", "revocation"
 sources = [
     "crates/norn-api/src/actions/timers.rs",
     "crates/norn-api/src/authz.rs",
+    "crates/norn-api/src/companion/store.rs",
     "crates/norn-api/src/declared_reads.rs",
     "crates/norn-api/src/goal_routes.rs",
     "crates/norn-api/src/host.rs",
@@ -1215,6 +1216,36 @@ unit = "crates/norn-cell-rivet/src/ignored_rule.rs"
 law = "diagnostic-redaction"
 guard = "crate::ignored_rule::at_open"
 
+[mediation."crates/norn-cell/src/store.rs::HostStore::companion_clock_seq -> query_optional"]
+layer = "durable"
+unit = "crates/norn-cell/src/marking_evidence.rs"
+law = "migration"
+guard = "crate::marking_evidence::watermark_admissible"
+
+[mediation."crates/norn-cell/src/store.rs::HostStore::companion_envelope_row -> query_optional"]
+layer = "durable"
+unit = "crates/norn-cell/src/marking_evidence.rs"
+law = "migration"
+guard = "crate::marking_evidence::watermark_admissible"
+
+[mediation."crates/norn-cell/src/store.rs::HostStore::write_companion_envelope -> execute_batch"]
+layer = "durable"
+unit = "crates/norn-cell/src/marking_evidence.rs"
+law = "migration"
+guard = "crate::marking_evidence::watermark_admissible"
+
+[mediation."crates/norn-cell/src/store.rs::HostStore::write_companion_envelope -> execute"]
+layer = "durable"
+unit = "crates/norn-cell/src/marking_evidence.rs"
+law = "migration"
+guard = "crate::marking_evidence::watermark_admissible"
+
+[mediation."crates/norn-api/src/runtime.rs::CellRuntime::persist_companion -> persist"]
+layer = "authority"
+unit = "crates/norn-api/src/privacy/read_binding.rs"
+law = "default-denial"
+guard = "crate::privacy::read_binding::retained_authority_matches"
+
 [features.service-independence]
 role = "Operator checking a local service layout before a rollout"
 when = "A bounded layout identifies each service and its local dependencies, with optional read access to running system units"
@@ -1463,6 +1494,22 @@ forbid = "Invoking hidden tools or exposing tenant data through discovery"
 profiles = ["cell", "hosted"]
 layers = ["delivery", "authority", "external"]
 entries = ["POST /v1/mcp CellAuthz Commits", "GET /v1/openapi.json CellAuthz Reads"]
+
+[features.mobile-companion]
+role = "Authenticated actor registering a passkey, completing step-up, or managing a push subscription"
+when = "The companion store is configured and the caller is the owning actor, or an owner revoking another actor"
+success = "Register or revoke only the caller's companion credentials, mint a single-use challenge bound to that actor, and return sealed step-up receipt metadata after a verified assertion"
+forbid = "Cross-actor registration, verification or revocation, replay of a consumed challenge, unauthenticated or unconfigured access, or outbound push while the relay policy is disabled"
+profiles = ["cell", "hosted"]
+layers = ["delivery", "authority", "durable"]
+entries = [
+  "POST /v1/companion/passkeys CellAuthz Commits",
+  "DELETE /v1/companion/passkeys/{credentialId} CellAuthz Commits",
+  "POST /v1/companion/step-up/challenges CellAuthz Commits",
+  "POST /v1/companion/step-up/verify CellAuthz Commits",
+  "POST /v1/companion/push/subscriptions CellAuthz Commits",
+  "DELETE /v1/companion/push/subscriptions/{deviceId} CellAuthz Commits",
+]
 
 [features.analytics]
 role = "Authorized analytics reader or index maintainer"
