@@ -1,10 +1,41 @@
 #!/usr/bin/env bun
-import { readFileSync, writeFileSync } from "node:fs"
+import { closeSync, openSync, readSync, statSync, writeFileSync } from "node:fs"
 import { formatNorn } from "./fmt.ts"
 import { semanticSetHash } from "./hash.ts"
 import { printIrToNorn } from "./print_ir.ts"
 import { checkNorn, compileNorn, compileTsFile, testNorn } from "./runner.ts"
-import { NornLangError } from "./span.ts"
+import { MAX_SOURCE_BYTES, NornLangError } from "./span.ts"
+
+const MAX_IR_JSON_BYTES = 16 * 1024 * 1024
+const MAX_SCENARIO_JSON_BYTES = 4 * 1024 * 1024
+
+function readBoundedTextFile(path: string, maxBytes: number): string {
+  const st = statSync(path)
+  if (!st.isFile()) {
+    throw new Error(`${path}: not a regular file`)
+  }
+  if (st.size > maxBytes) {
+    throw new Error(`${path}: exceeds ${maxBytes} bytes (got ${st.size})`)
+  }
+  const fd = openSync(path, "r")
+  try {
+    const buf = Buffer.alloc(maxBytes + 1)
+    let offset = 0
+    while (offset <= maxBytes) {
+      const n = readSync(fd, buf, offset, maxBytes + 1 - offset, offset)
+      if (n === 0) {
+        break
+      }
+      offset += n
+    }
+    if (offset > maxBytes) {
+      throw new Error(`${path}: exceeds ${maxBytes} bytes (got more than ${maxBytes})`)
+    }
+    return buf.subarray(0, offset).toString("utf8")
+  } finally {
+    closeSync(fd)
+  }
+}
 
 function extractEnvelopeScope(
   envelopes: readonly Record<string, unknown>[],
@@ -46,7 +77,7 @@ async function main(argv: readonly string[]): Promise<number> {
 
   try {
     if (cmd === "fmt") {
-      const source = readFileSync(target, "utf8")
+      const source = readBoundedTextFile(target, MAX_SOURCE_BYTES)
       const formatted = formatNorn(source, target)
       if (rest.includes("--check")) {
         if (formatted !== source) {
@@ -64,7 +95,7 @@ async function main(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "print") {
-      const raw = JSON.parse(readFileSync(target, "utf8")) as Record<string, unknown>[]
+      const raw = JSON.parse(readBoundedTextFile(target, MAX_IR_JSON_BYTES)) as Record<string, unknown>[]
       const printed = formatNorn(printIrToNorn(raw), `${target}.norn`)
       if (!rest.includes("--no-verify")) {
         const expectedHash = semanticSetHash(raw)
@@ -80,9 +111,13 @@ async function main(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "hash") {
-      const compiled = target.endsWith(".ts")
-        ? await compileTsFile(target)
-        : await compileNorn(readFileSync(target, "utf8"), { file: target })
+      let compiled
+      if (target.endsWith(".ts")) {
+        readBoundedTextFile(target, MAX_SOURCE_BYTES)
+        compiled = await compileTsFile(target)
+      } else {
+        compiled = await compileNorn(readBoundedTextFile(target, MAX_SOURCE_BYTES), { file: target })
+      }
       process.stdout.write(`${JSON.stringify({
         semanticHash: compiled.semanticHash,
         definitions: Object.fromEntries(compiled.definitionHashes),
@@ -95,7 +130,7 @@ async function main(argv: readonly string[]): Promise<number> {
       const clientIdx = rest.indexOf("--client-out")
       const outFile = outIdx >= 0 ? rest[outIdx + 1] : undefined
       const clientFile = clientIdx >= 0 ? rest[clientIdx + 1] : undefined
-      const compiled = await compileNorn(readFileSync(target, "utf8"), {
+      const compiled = await compileNorn(readBoundedTextFile(target, MAX_SOURCE_BYTES), {
         file: target,
         withClient: clientFile !== undefined,
       })
@@ -112,7 +147,7 @@ async function main(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "check") {
-      const res = await checkNorn(readFileSync(target, "utf8"), { file: target })
+      const res = await checkNorn(readBoundedTextFile(target, MAX_SOURCE_BYTES), { file: target })
       for (const d of res.diagnostics) {
         process.stderr.write(`${d.span.file}:${d.span.line}:${d.span.col} [${d.code}] ${d.message}\n`)
       }
@@ -130,8 +165,8 @@ async function main(argv: readonly string[]): Promise<number> {
         process.stderr.write("usage: norn-lang test <file.norn> <scenario.json>\n")
         return 2
       }
-      const scenario = JSON.parse(readFileSync(scenarioPath, "utf8")) as Record<string, unknown>
-      const res = await testNorn(readFileSync(target, "utf8"), scenario, { file: target })
+      const scenario = JSON.parse(readBoundedTextFile(scenarioPath, MAX_SCENARIO_JSON_BYTES)) as Record<string, unknown>
+      const res = await testNorn(readBoundedTextFile(target, MAX_SOURCE_BYTES), scenario, { file: target })
       process.stdout.write(`${JSON.stringify(res.rawReport, null, 2)}\n`)
       return res.ok ? 0 : 1
     }

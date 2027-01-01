@@ -399,10 +399,17 @@ class Parser {
       endSpan = this.expect("RBRACKET").span
     }
 
-    while (this.at("IDENT", "affine") || this.at("IDENT", "linear") || this.at("IDENT", "one_time")) {
+    if (this.at("IDENT", "affine") || this.at("IDENT", "linear") || this.at("IDENT", "one_time")) {
       const mode = this.advance()
       consumption = mode.text === "linear" ? "linear" : "affine"
       endSpan = mode.span
+      if (this.at("IDENT", "affine") || this.at("IDENT", "linear") || this.at("IDENT", "one_time")) {
+        this.fail(
+          "NORN-LANG-DUPLICATE-CONSUMPTION",
+          "an object may declare at most one consumption modifier ('affine', 'linear', or 'one_time')",
+          this.peek().span,
+        )
+      }
     }
 
     if (this.match("IDENT", "restricted")) {
@@ -780,6 +787,20 @@ class Parser {
       if (isDec) {
         const loScale = lo.text.includes(".") ? (lo.text.split(".")[1]?.length ?? 0) : 0
         const hiScale = hi.text.includes(".") ? (hi.text.split(".")[1]?.length ?? 0) : 0
+        if (loScale > MAX_DECIMAL_SCALE) {
+          this.fail(
+            "NORN-LANG-DECIMAL-SCALE",
+            `decimal range scale ${loScale} must be at most ${MAX_DECIMAL_SCALE}`,
+            lo.span,
+          )
+        }
+        if (hiScale > MAX_DECIMAL_SCALE) {
+          this.fail(
+            "NORN-LANG-DECIMAL-SCALE",
+            `decimal range scale ${hiScale} must be at most ${MAX_DECIMAL_SCALE}`,
+            hi.span,
+          )
+        }
         base = {
           kind: "decimal",
           scale: Math.max(loScale, hiScale),
