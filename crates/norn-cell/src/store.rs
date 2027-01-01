@@ -1632,6 +1632,10 @@ impl<E: SqlEngine> HostStore<E> {
     pub const fn model(&self) -> &Model {
         &self.model
     }
+    pub fn refuse_writes(&self, refuse: bool) {
+        self.conn.refuse_writes(refuse);
+    }
+
     #[must_use]
     pub fn read(&self) -> HostReader<'_, E> {
         self.served_reader()
