@@ -404,7 +404,7 @@ impl<'a, S: DirectSink> StreamingSerializer<'a, S> {
         }
         let mut buf = [0_u8; 32];
         let mut cursor = std::io::Cursor::new(buf.as_mut_slice());
-        serde_json::to_writer(&mut cursor, value).map_err(|_error| Declined)?;
+        crate::meter_json_verbatim(&mut cursor, value).map_err(|_error| Declined)?;
         let len = usize::try_from(cursor.position()).map_err(|_error| Declined)?;
         let text = buf
             .get(..len)
