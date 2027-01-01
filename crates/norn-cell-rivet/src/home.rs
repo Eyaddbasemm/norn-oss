@@ -314,9 +314,7 @@ async fn stored<A: Actor>(ctx: &Ctx<A>) -> Result<Stored> {
         )
         .await?;
         if let Some(row) = found.first() {
-            stored.certificate = text(row.first());
-            stored.source = text(row.get(1));
-            stored.quarantined = text(row.get(2)).is_some();
+            read_home_row(row, &mut stored);
         }
     }
     if has_table(ctx, "_norn_meta").await? {
@@ -342,7 +340,7 @@ async fn stored<A: Actor>(ctx: &Ctx<A>) -> Result<Stored> {
 fn lineage<A: Actor>(ctx: &Ctx<A>, place: &Place, stored: &Stored) -> Lineage {
     let chain = ctx.fork_chain();
     match chain.as_slice() {
-        [] => Lineage::Origin,
+        [] if stored.source.is_none() => Lineage::Origin,
         [link] => {
             if stored.source.as_ref() == Some(&link.actor_id)
                 && is_home_key(&link.key, place.scope.as_ref())
@@ -371,12 +369,37 @@ impl Stored {
     }
 
     fn paper(&self, place: &Place) -> Paper {
+        self.paper_with(TRUST.get(), place)
+    }
+
+    fn paper_with(&self, trust: Option<&HomeTrust>, place: &Place) -> Paper {
         self.certificate.as_deref().map_or(Paper::Missing, |raw| {
             serde_json::from_str::<HomeCertificate>(raw)
                 .ok()
-                .zip(TRUST.get())
+                .zip(trust)
                 .map_or(Paper::Foreign, |(paper, trust)| paper.paper(trust, place))
         })
+    }
+}
+
+fn read_home_row(row: &[ColumnValue], stored: &mut Stored) {
+    stored.certificate = match row.first() {
+        None | Some(ColumnValue::Null) => None,
+        Some(ColumnValue::Text(raw)) => Some(raw.clone()),
+        Some(ColumnValue::Integer(_) | ColumnValue::Float(_) | ColumnValue::Blob(_)) => {
+            Some(String::new())
+        }
+    };
+    match row.get(1) {
+        None | Some(ColumnValue::Null) => stored.source = None,
+        Some(ColumnValue::Text(raw)) => stored.source = Some(raw.clone()),
+        Some(ColumnValue::Integer(_) | ColumnValue::Float(_) | ColumnValue::Blob(_)) => {
+            stored.source = None;
+            stored.quarantined = true;
+        }
+    }
+    if !matches!(row.get(2), None | Some(ColumnValue::Null)) {
+        stored.quarantined = true;
     }
 }
 
@@ -484,6 +507,48 @@ async fn standing<A: Actor>(ctx: &Ctx<A>) -> Result<Standing> {
     })
 }
 
+fn may_accept(
+    trust: &HomeTrust,
+    place: &Place,
+    current: &Stored,
+    lineage: Lineage,
+    enforced: bool,
+    certificate: &HomeCertificate,
+) -> bool {
+    let incoming = certificate.paper(trust, place);
+    let Paper::Own(kind) = incoming else {
+        return false;
+    };
+    if current.quarantined {
+        return false;
+    }
+    let existing = current.paper_with(Some(trust), place);
+    if existing != Paper::Missing && existing != Paper::Own(kind) {
+        return false;
+    }
+    if kind == Kind::Main && current.source.is_some() {
+        return false;
+    }
+    let after = Facts {
+        key: place.scope.as_ref().map(|_scope| {
+            if place.world.is_some() {
+                Kind::Fork
+            } else {
+                Kind::Main
+            }
+        }),
+        paper: incoming,
+        pin: current.pin(place),
+        lineage,
+        quarantined: current.quarantined,
+        enforced,
+    };
+    matches!(
+        (kind, seat(after)),
+        (Kind::Main, Seat::Main) | (Kind::Fork, Seat::Preview)
+    )
+}
+
 async fn accept<A: Actor>(ctx: &Ctx<A>, raw: &[u8]) -> Result<bool> {
     let Some(trust) = TRUST.get() else {
         return Ok(false);
@@ -491,7 +556,10 @@ async fn accept<A: Actor>(ctx: &Ctx<A>, raw: &[u8]) -> Result<bool> {
     let Ok(certificate) = serde_json::from_slice::<HomeCertificate>(raw) else {
         return Ok(false);
     };
-    if !matches!(certificate.paper(trust, &place(ctx)), Paper::Own(_)) {
+    let place = place(ctx);
+    let current = stored(ctx).await?;
+    let chain = lineage(ctx, &place, &current);
+    if !may_accept(trust, &place, &current, chain, enforced(), &certificate) {
         return Ok(false);
     }
     keep(ctx, "certificate", std::str::from_utf8(raw)?).await?;
@@ -548,5 +616,853 @@ pub(crate) async fn asked_world<A: Actor>(
         Ok(Ok(world))
     } else {
         Ok(Err("the source never asked for this fork"))
+    }
+}
+
+#[cfg(test)]
+mod laws {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use anyhow::{Context as _, Result, anyhow, ensure};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use norn_api::scope::CellScope;
+    use norn_cell::{CellError, ForkPin, LedgerHead};
+    use rivet_envoy_protocol as protocol;
+    use rivetkit::{BindParam, ColumnValue};
+    use sqlite_embedded::database::{
+        NativeDatabaseHandle as Connection, open_database_from_transport,
+    };
+    use sqlite_embedded::vfs::SqliteTransport;
+    use tokio::sync::Mutex;
+
+    use super::{
+        HomeCertificate, HomeTrust, Kind, Lineage, Paper, Place, SCHEMA, Stored, may_accept,
+        read_home_row,
+    };
+
+    const DEPLOYMENT: &str = "prod";
+    const NAMESPACE: &str = "default";
+    const MAIN_ACTOR: &str = "actor-main-1";
+    const FORK_ACTOR: &str = "actor-fork-1";
+    const WORLD: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER_WORLD: &str = "fedcba9876543210fedcba9876543210";
+
+    #[derive(Clone, Copy)]
+    enum ExistingCert {
+        Missing,
+        OwnCurrent,
+        OwnPrevious,
+        ForeignActor,
+        ForeignDeployment,
+        ForeignNamespace,
+        ForeignScope,
+        ForeignWorld,
+        UntrustedKey,
+        CorruptJson,
+        CorruptBlob,
+    }
+
+    #[derive(Clone, Copy)]
+    enum QuarantineCell {
+        None,
+        Text,
+        CorruptInteger,
+    }
+
+    #[derive(Clone, Copy)]
+    enum SourceCell {
+        None,
+        MainActor,
+        CorruptBlob,
+    }
+
+    #[derive(Clone, Copy)]
+    enum PinState {
+        Absent,
+        MatchingFork,
+        OtherWorldFork,
+        Corrupt,
+    }
+
+    #[derive(Clone, Copy)]
+    enum IncomingCert {
+        OwnCurrent,
+        ForeignActor,
+        WrongKind,
+        BadSignature,
+    }
+
+    fn key(byte: u8) -> SigningKey {
+        SigningKey::from_bytes(&[byte; 32])
+    }
+
+    fn test_trust(
+        current: &SigningKey,
+        previous: &SigningKey,
+        enforced: bool,
+    ) -> Result<HomeTrust> {
+        let keys = format!(
+            "{},{}",
+            STANDARD.encode(current.verifying_key().to_bytes()),
+            STANDARD.encode(previous.verifying_key().to_bytes())
+        );
+        HomeTrust::from_lookup(|name| match name {
+            "NORN_HOME_DEPLOYMENT" => Some(DEPLOYMENT.to_owned()),
+            "NORN_HOME_KEYS" => Some(keys.clone()),
+            "NORN_HOME_ENFORCED" => Some(enforced.to_string()),
+            _ => None,
+        })?
+        .context("test trust")
+    }
+
+    fn sign_cert(
+        signer: &SigningKey,
+        deployment: &str,
+        namespace: &str,
+        actor_id: &str,
+        org_id: &str,
+        environment_id: &str,
+        world: Option<&str>,
+    ) -> HomeCertificate {
+        let mut cert = HomeCertificate {
+            deployment: deployment.to_owned(),
+            namespace: namespace.to_owned(),
+            actor_id: actor_id.to_owned(),
+            org_id: org_id.to_owned(),
+            environment_id: environment_id.to_owned(),
+            world: world.map(str::to_owned),
+            signature: String::new(),
+        };
+        cert.signature = STANDARD.encode(signer.sign(&cert.message()).to_bytes());
+        cert
+    }
+
+    fn scope() -> CellScope {
+        CellScope {
+            org_id: "org_demo".to_owned(),
+            environment_id: "prod".to_owned(),
+        }
+    }
+
+    fn place_for(kind: Kind) -> Place {
+        match kind {
+            Kind::Main => Place {
+                namespace: NAMESPACE.to_owned(),
+                actor_id: MAIN_ACTOR.to_owned(),
+                scope: Some(scope()),
+                world: None,
+            },
+            Kind::Fork => Place {
+                namespace: NAMESPACE.to_owned(),
+                actor_id: FORK_ACTOR.to_owned(),
+                scope: Some(scope()),
+                world: Some(WORLD.to_owned()),
+            },
+        }
+    }
+
+    fn fork_pin(world: &str) -> ForkPin {
+        ForkPin {
+            world: world.to_owned(),
+            parent: "main".to_owned(),
+            base: LedgerHead {
+                seq: 3,
+                commits: 3,
+                hash: "h3".to_owned(),
+            },
+            main_horizon: 3,
+        }
+    }
+
+    fn existing_column(
+        kind: ExistingCert,
+        place: &Place,
+        current_key: &SigningKey,
+        previous_key: &SigningKey,
+        untrusted_key: &SigningKey,
+    ) -> Result<ColumnValue> {
+        let own = |signer: &SigningKey| {
+            sign_cert(
+                signer,
+                DEPLOYMENT,
+                &place.namespace,
+                &place.actor_id,
+                "org_demo",
+                "prod",
+                place.world.as_deref(),
+            )
+        };
+        let encoded = |cert: &HomeCertificate| -> Result<ColumnValue> {
+            Ok(ColumnValue::Text(serde_json::to_string(cert)?))
+        };
+        match kind {
+            ExistingCert::Missing => Ok(ColumnValue::Null),
+            ExistingCert::OwnCurrent => encoded(&own(current_key)),
+            ExistingCert::OwnPrevious => encoded(&own(previous_key)),
+            ExistingCert::ForeignActor => encoded(&sign_cert(
+                current_key,
+                DEPLOYMENT,
+                &place.namespace,
+                "actor-other",
+                "org_demo",
+                "prod",
+                place.world.as_deref(),
+            )),
+            ExistingCert::ForeignDeployment => encoded(&sign_cert(
+                current_key,
+                "other-engine",
+                &place.namespace,
+                &place.actor_id,
+                "org_demo",
+                "prod",
+                place.world.as_deref(),
+            )),
+            ExistingCert::ForeignNamespace => encoded(&sign_cert(
+                current_key,
+                DEPLOYMENT,
+                "staging",
+                &place.actor_id,
+                "org_demo",
+                "prod",
+                place.world.as_deref(),
+            )),
+            ExistingCert::ForeignScope => encoded(&sign_cert(
+                current_key,
+                DEPLOYMENT,
+                &place.namespace,
+                &place.actor_id,
+                "org_other",
+                "prod",
+                place.world.as_deref(),
+            )),
+            ExistingCert::ForeignWorld => {
+                let wrong_world = if place.world.is_some() {
+                    None
+                } else {
+                    Some(WORLD)
+                };
+                encoded(&sign_cert(
+                    current_key,
+                    DEPLOYMENT,
+                    &place.namespace,
+                    &place.actor_id,
+                    "org_demo",
+                    "prod",
+                    wrong_world,
+                ))
+            }
+            ExistingCert::UntrustedKey => encoded(&own(untrusted_key)),
+            ExistingCert::CorruptJson => Ok(ColumnValue::Text("{not-json".to_owned())),
+            ExistingCert::CorruptBlob => Ok(ColumnValue::Blob(vec![0xde, 0xad, 0xbe, 0xef])),
+        }
+    }
+
+    fn incoming_cert(
+        kind: IncomingCert,
+        place: &Place,
+        current_key: &SigningKey,
+    ) -> HomeCertificate {
+        match kind {
+            IncomingCert::OwnCurrent => sign_cert(
+                current_key,
+                DEPLOYMENT,
+                &place.namespace,
+                &place.actor_id,
+                "org_demo",
+                "prod",
+                place.world.as_deref(),
+            ),
+            IncomingCert::ForeignActor => sign_cert(
+                current_key,
+                DEPLOYMENT,
+                &place.namespace,
+                "actor-other",
+                "org_demo",
+                "prod",
+                place.world.as_deref(),
+            ),
+            IncomingCert::WrongKind => {
+                let flipped = if place.world.is_some() {
+                    None
+                } else {
+                    Some(WORLD)
+                };
+                sign_cert(
+                    current_key,
+                    DEPLOYMENT,
+                    &place.namespace,
+                    &place.actor_id,
+                    "org_demo",
+                    "prod",
+                    flipped,
+                )
+            }
+            IncomingCert::BadSignature => {
+                let mut cert = sign_cert(
+                    current_key,
+                    DEPLOYMENT,
+                    &place.namespace,
+                    &place.actor_id,
+                    "org_demo",
+                    "prod",
+                    place.world.as_deref(),
+                );
+                cert.signature = STANDARD.encode([0_u8; 64]);
+                cert
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct AcceptCase {
+        place: Kind,
+        existing: ExistingCert,
+        quarantine: QuarantineCell,
+        source: SourceCell,
+        pin: PinState,
+        chain: Lineage,
+        enforced: bool,
+        incoming: IncomingCert,
+    }
+
+    struct Fixtures {
+        enforced: HomeTrust,
+        unenforced: HomeTrust,
+        main_place: Place,
+        fork_place: Place,
+        main_existing: Vec<ColumnValue>,
+        fork_existing: Vec<ColumnValue>,
+        main_incoming: Vec<HomeCertificate>,
+        fork_incoming: Vec<HomeCertificate>,
+    }
+
+    impl Fixtures {
+        fn build() -> Result<Self> {
+            let current_key = key(1);
+            let previous_key = key(2);
+            let untrusted_key = key(3);
+            let main_place = place_for(Kind::Main);
+            let fork_place = place_for(Kind::Fork);
+            let all_existing = [
+                ExistingCert::Missing,
+                ExistingCert::OwnCurrent,
+                ExistingCert::OwnPrevious,
+                ExistingCert::ForeignActor,
+                ExistingCert::ForeignDeployment,
+                ExistingCert::ForeignNamespace,
+                ExistingCert::ForeignScope,
+                ExistingCert::ForeignWorld,
+                ExistingCert::UntrustedKey,
+                ExistingCert::CorruptJson,
+                ExistingCert::CorruptBlob,
+            ];
+            let all_incoming = [
+                IncomingCert::OwnCurrent,
+                IncomingCert::ForeignActor,
+                IncomingCert::WrongKind,
+                IncomingCert::BadSignature,
+            ];
+            let main_existing = all_existing
+                .iter()
+                .map(|&kind| {
+                    existing_column(
+                        kind,
+                        &main_place,
+                        &current_key,
+                        &previous_key,
+                        &untrusted_key,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let fork_existing = all_existing
+                .iter()
+                .map(|&kind| {
+                    existing_column(
+                        kind,
+                        &fork_place,
+                        &current_key,
+                        &previous_key,
+                        &untrusted_key,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let main_incoming = all_incoming
+                .iter()
+                .map(|&kind| incoming_cert(kind, &main_place, &current_key))
+                .collect();
+            let fork_incoming = all_incoming
+                .iter()
+                .map(|&kind| incoming_cert(kind, &fork_place, &current_key))
+                .collect();
+            Ok(Self {
+                enforced: test_trust(&current_key, &previous_key, true)?,
+                unenforced: test_trust(&current_key, &previous_key, false)?,
+                main_place,
+                fork_place,
+                main_existing,
+                fork_existing,
+                main_incoming,
+                fork_incoming,
+            })
+        }
+
+        fn check(&self, case: AcceptCase) -> Result<()> {
+            let trust = if case.enforced {
+                &self.enforced
+            } else {
+                &self.unenforced
+            };
+            let (place, existing_cols, incoming_certs) = match case.place {
+                Kind::Main => (&self.main_place, &self.main_existing, &self.main_incoming),
+                Kind::Fork => (&self.fork_place, &self.fork_existing, &self.fork_incoming),
+            };
+            let existing_idx = match case.existing {
+                ExistingCert::Missing => 0,
+                ExistingCert::OwnCurrent => 1,
+                ExistingCert::OwnPrevious => 2,
+                ExistingCert::ForeignActor => 3,
+                ExistingCert::ForeignDeployment => 4,
+                ExistingCert::ForeignNamespace => 5,
+                ExistingCert::ForeignScope => 6,
+                ExistingCert::ForeignWorld => 7,
+                ExistingCert::UntrustedKey => 8,
+                ExistingCert::CorruptJson => 9,
+                ExistingCert::CorruptBlob => 10,
+            };
+            let incoming_idx = match case.incoming {
+                IncomingCert::OwnCurrent => 0,
+                IncomingCert::ForeignActor => 1,
+                IncomingCert::WrongKind => 2,
+                IncomingCert::BadSignature => 3,
+            };
+            let row = vec![
+                existing_cols
+                    .get(existing_idx)
+                    .context("existing column")?
+                    .clone(),
+                match case.source {
+                    SourceCell::None => ColumnValue::Null,
+                    SourceCell::MainActor => ColumnValue::Text(MAIN_ACTOR.to_owned()),
+                    SourceCell::CorruptBlob => ColumnValue::Blob(vec![1, 2, 3]),
+                },
+                match case.quarantine {
+                    QuarantineCell::None => ColumnValue::Null,
+                    QuarantineCell::Text => ColumnValue::Text("stray".to_owned()),
+                    QuarantineCell::CorruptInteger => ColumnValue::Integer(1),
+                },
+            ];
+            let mut current = Stored::default();
+            read_home_row(&row, &mut current);
+            current.pinned = match case.pin {
+                PinState::Absent => None,
+                PinState::MatchingFork => Some(Ok(fork_pin(WORLD))),
+                PinState::OtherWorldFork => Some(Ok(fork_pin(OTHER_WORLD))),
+                PinState::Corrupt => Some(Err(CellError::Encoding("bad pin".to_owned()))),
+            };
+            let cert = incoming_certs.get(incoming_idx).context("incoming cert")?;
+            let actual = may_accept(trust, place, &current, case.chain, case.enforced, cert);
+            let existing_allowed = matches!(
+                case.existing,
+                ExistingCert::Missing | ExistingCert::OwnCurrent | ExistingCert::OwnPrevious
+            );
+            let unquarantined = matches!(case.quarantine, QuarantineCell::None)
+                && !matches!(case.source, SourceCell::CorruptBlob);
+            let seat_matches = match case.place {
+                Kind::Main => {
+                    matches!(case.source, SourceCell::None)
+                        && matches!(case.pin, PinState::Absent)
+                        && case.chain == Lineage::Origin
+                }
+                Kind::Fork => {
+                    matches!(case.pin, PinState::MatchingFork) && case.chain == Lineage::Source
+                }
+            };
+            let expected = matches!(case.incoming, IncomingCert::OwnCurrent)
+                && existing_allowed
+                && unquarantined
+                && seat_matches;
+            ensure!(
+                actual == expected,
+                "place={:?} actual={actual} expected={expected}",
+                case.place
+            );
+            Ok(())
+        }
+    }
+
+    fn accept_cases() -> Vec<AcceptCase> {
+        let all_existing = [
+            ExistingCert::Missing,
+            ExistingCert::OwnCurrent,
+            ExistingCert::OwnPrevious,
+            ExistingCert::ForeignActor,
+            ExistingCert::ForeignDeployment,
+            ExistingCert::ForeignNamespace,
+            ExistingCert::ForeignScope,
+            ExistingCert::ForeignWorld,
+            ExistingCert::UntrustedKey,
+            ExistingCert::CorruptJson,
+            ExistingCert::CorruptBlob,
+        ];
+        let all_incoming = [
+            IncomingCert::OwnCurrent,
+            IncomingCert::ForeignActor,
+            IncomingCert::WrongKind,
+            IncomingCert::BadSignature,
+        ];
+        let mut cases = Vec::new();
+        for place in [Kind::Main, Kind::Fork] {
+            let (default_source, default_pin, default_chain) = match place {
+                Kind::Main => (SourceCell::None, PinState::Absent, Lineage::Origin),
+                Kind::Fork => (
+                    SourceCell::MainActor,
+                    PinState::MatchingFork,
+                    Lineage::Source,
+                ),
+            };
+            for existing in all_existing {
+                for enforced in [false, true] {
+                    for incoming in all_incoming {
+                        cases.push(AcceptCase {
+                            place,
+                            existing,
+                            quarantine: QuarantineCell::None,
+                            source: default_source,
+                            pin: default_pin,
+                            chain: default_chain,
+                            enforced,
+                            incoming,
+                        });
+                    }
+                }
+            }
+            for existing in [
+                ExistingCert::Missing,
+                ExistingCert::OwnCurrent,
+                ExistingCert::OwnPrevious,
+                ExistingCert::ForeignActor,
+                ExistingCert::CorruptJson,
+                ExistingCert::CorruptBlob,
+            ] {
+                for quarantine in [
+                    QuarantineCell::None,
+                    QuarantineCell::Text,
+                    QuarantineCell::CorruptInteger,
+                ] {
+                    for source in [
+                        SourceCell::None,
+                        SourceCell::MainActor,
+                        SourceCell::CorruptBlob,
+                    ] {
+                        for pin in [
+                            PinState::Absent,
+                            PinState::MatchingFork,
+                            PinState::OtherWorldFork,
+                            PinState::Corrupt,
+                        ] {
+                            for chain in [Lineage::Origin, Lineage::Source, Lineage::Other] {
+                                cases.push(AcceptCase {
+                                    place,
+                                    existing,
+                                    quarantine,
+                                    source,
+                                    pin,
+                                    chain,
+                                    enforced: true,
+                                    incoming: IncomingCert::OwnCurrent,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn accept_refuses_foreign_quarantined_corrupt_and_forked_stores_and_allows_missing_or_own_rotation()
+    -> Result<()> {
+        let fixtures = Fixtures::build()?;
+        crate::check_oracle(accept_cases(), |case| fixtures.check(case))
+    }
+
+    #[derive(Default)]
+    struct PageState {
+        head: u64,
+        pages: BTreeMap<u32, protocol::SqliteDirtyPage>,
+    }
+
+    #[derive(Default)]
+    struct Memory(Mutex<PageState>);
+
+    #[async_trait::async_trait]
+    impl SqliteTransport for Memory {
+        async fn get_pages(
+            &self,
+            request: protocol::SqliteGetPagesRequest,
+        ) -> Result<protocol::SqliteGetPagesResponse> {
+            let state = self.0.lock().await;
+            ensure!(
+                request
+                    .expected_head_txid
+                    .is_none_or(|head| head == state.head)
+            );
+            let pages = request
+                .pgnos
+                .into_iter()
+                .map(|pgno| protocol::SqliteFetchedPage {
+                    pgno,
+                    bytes: state.pages.get(&pgno).map(|page| page.bytes.clone()),
+                })
+                .collect();
+            Ok(protocol::SqliteGetPagesResponse::SqliteGetPagesOk(
+                protocol::SqliteGetPagesOk {
+                    pages,
+                    head_txid: Some(state.head),
+                },
+            ))
+        }
+
+        async fn commit(
+            &self,
+            request: protocol::SqliteCommitRequest,
+        ) -> Result<protocol::SqliteCommitResponse> {
+            let mut state = self.0.lock().await;
+            ensure!(
+                request
+                    .expected_head_txid
+                    .is_none_or(|head| head == state.head)
+            );
+            state.head = state.head.checked_add(1).context("head overflow")?;
+            state.pages.extend(
+                request
+                    .dirty_pages
+                    .into_iter()
+                    .map(|page| (page.pgno, page)),
+            );
+            state.pages.retain(|&pgno, _| pgno <= request.db_size_pages);
+            Ok(protocol::SqliteCommitResponse::SqliteCommitOk(
+                protocol::SqliteCommitOk {
+                    head_txid: Some(state.head),
+                },
+            ))
+        }
+
+        async fn commit_stage_begin(
+            &self,
+            _: protocol::SqliteCommitStageBeginRequest,
+        ) -> Result<protocol::SqliteCommitStageBeginResponse> {
+            Err(anyhow!("unexpected staged commit"))
+        }
+
+        async fn commit_stage_segment(
+            &self,
+            _: protocol::SqliteCommitStageSegmentRequest,
+        ) -> Result<protocol::SqliteCommitStageSegmentResponse> {
+            Err(anyhow!("unexpected staged segment"))
+        }
+
+        async fn commit_finalize(
+            &self,
+            _: protocol::SqliteCommitFinalizeRequest,
+        ) -> Result<protocol::SqliteCommitFinalizeResponse> {
+            Err(anyhow!("unexpected staged finalize"))
+        }
+    }
+
+    async fn open_memory_db() -> Result<Connection> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        open_database_from_transport(
+            Arc::new(Memory::default()),
+            format!("home-test-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            1,
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+    }
+
+    #[derive(Clone, Copy)]
+    enum SqlCase {
+        FreshMain,
+        RotateOwnMain,
+        RefuseForeignMain,
+        RefuseQuarantinedMain,
+        RefuseCorruptJsonMain,
+        RefuseCorruptBlobMain,
+        RefuseForkSourceAsMain,
+        CertifyAdoptedFork,
+    }
+
+    async fn seed_sql_case(
+        db: &Connection,
+        case: SqlCase,
+        current_key: &SigningKey,
+        previous_key: &SigningKey,
+    ) -> Result<(Place, Lineage, Option<Result<ForkPin, CellError>>, bool)> {
+        let insert = "INSERT INTO _norn_host_home (id, certificate) VALUES (1, ?1)";
+        match case {
+            SqlCase::FreshMain => Ok((place_for(Kind::Main), Lineage::Origin, None, true)),
+            SqlCase::RotateOwnMain => {
+                let place = place_for(Kind::Main);
+                let old = serde_json::to_string(&sign_cert(
+                    previous_key,
+                    DEPLOYMENT,
+                    &place.namespace,
+                    &place.actor_id,
+                    "org_demo",
+                    "prod",
+                    None,
+                ))?;
+                db.run(insert.to_owned(), Some(vec![BindParam::Text(old)]))
+                    .await?;
+                Ok((place, Lineage::Origin, None, true))
+            }
+            SqlCase::RefuseForeignMain => {
+                let foreign = serde_json::to_string(&sign_cert(
+                    current_key,
+                    DEPLOYMENT,
+                    NAMESPACE,
+                    "actor-prod-original",
+                    "org_demo",
+                    "prod",
+                    None,
+                ))?;
+                db.run(insert.to_owned(), Some(vec![BindParam::Text(foreign)]))
+                    .await?;
+                Ok((place_for(Kind::Main), Lineage::Origin, None, false))
+            }
+            SqlCase::RefuseQuarantinedMain => {
+                db.run(
+                    "INSERT INTO _norn_host_home (id, quarantine) VALUES (1, ?1)".to_owned(),
+                    Some(vec![BindParam::Text("unasked".to_owned())]),
+                )
+                .await?;
+                Ok((place_for(Kind::Main), Lineage::Origin, None, false))
+            }
+            SqlCase::RefuseCorruptJsonMain => {
+                db.run(
+                    insert.to_owned(),
+                    Some(vec![BindParam::Text("{broken".to_owned())]),
+                )
+                .await?;
+                Ok((place_for(Kind::Main), Lineage::Origin, None, false))
+            }
+            SqlCase::RefuseCorruptBlobMain => {
+                db.run(
+                    insert.to_owned(),
+                    Some(vec![BindParam::Blob(vec![0xff, 0xfe, 0x00])]),
+                )
+                .await?;
+                Ok((place_for(Kind::Main), Lineage::Origin, None, false))
+            }
+            SqlCase::RefuseForkSourceAsMain => {
+                db.run(
+                    "INSERT INTO _norn_host_home (id, source) VALUES (1, ?1)".to_owned(),
+                    Some(vec![BindParam::Text(MAIN_ACTOR.to_owned())]),
+                )
+                .await?;
+                Ok((place_for(Kind::Main), Lineage::Other, None, false))
+            }
+            SqlCase::CertifyAdoptedFork => {
+                db.run(
+                    "INSERT INTO _norn_host_home (id, source) VALUES (1, ?1)".to_owned(),
+                    Some(vec![BindParam::Text(MAIN_ACTOR.to_owned())]),
+                )
+                .await?;
+                Ok((
+                    place_for(Kind::Fork),
+                    Lineage::Source,
+                    Some(Ok(fork_pin(WORLD))),
+                    true,
+                ))
+            }
+        }
+    }
+
+    async fn run_sql_case(
+        case: SqlCase,
+        trust: &HomeTrust,
+        current_key: &SigningKey,
+        previous_key: &SigningKey,
+    ) -> Result<()> {
+        let db = open_memory_db().await?;
+        db.exec(SCHEMA.to_owned()).await?;
+        let (place, chain, pin, expected_accept) =
+            seed_sql_case(&db, case, current_key, previous_key).await?;
+        let select = "SELECT certificate, source, quarantine FROM _norn_host_home";
+        let before = db.query(select.to_owned(), None).await?.rows;
+        let mut current = Stored {
+            pinned: pin,
+            ..Stored::default()
+        };
+        if let Some(row) = before.first() {
+            read_home_row(row, &mut current);
+        }
+        let incoming = sign_cert(
+            current_key,
+            DEPLOYMENT,
+            &place.namespace,
+            &place.actor_id,
+            "org_demo",
+            "prod",
+            place.world.as_deref(),
+        );
+        let incoming_json = serde_json::to_string(&incoming)?;
+        let accepted = may_accept(trust, &place, &current, chain, true, &incoming);
+        ensure!(accepted == expected_accept);
+        if accepted {
+            db.run(
+                "INSERT INTO _norn_host_home (id, certificate) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET certificate = excluded.certificate".to_owned(),
+                Some(vec![BindParam::Text(incoming_json.clone())]),
+            )
+            .await?;
+        }
+        let after = db.query(select.to_owned(), None).await?.rows;
+        if expected_accept {
+            let row = after.first().context("stored row")?;
+            let mut saved = Stored::default();
+            read_home_row(row, &mut saved);
+            ensure!(saved.certificate.as_deref() == Some(incoming_json.as_str()));
+            let expected_paper = if place.world.is_some() {
+                ensure!(saved.source.as_deref() == Some(MAIN_ACTOR));
+                Paper::Own(Kind::Fork)
+            } else {
+                ensure!(saved.source.is_none());
+                Paper::Own(Kind::Main)
+            };
+            ensure!(saved.paper_with(Some(trust), &place) == expected_paper);
+        } else {
+            ensure!(after == before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn home_table_persistence_preserves_refused_rows_and_writes_accepted_certificates() -> Result<()>
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let current_key = key(11);
+        let previous_key = key(12);
+        let trust = test_trust(&current_key, &previous_key, true)?;
+        let cases = [
+            SqlCase::FreshMain,
+            SqlCase::RotateOwnMain,
+            SqlCase::RefuseForeignMain,
+            SqlCase::RefuseQuarantinedMain,
+            SqlCase::RefuseCorruptJsonMain,
+            SqlCase::RefuseCorruptBlobMain,
+            SqlCase::RefuseForkSourceAsMain,
+            SqlCase::CertifyAdoptedFork,
+        ];
+        crate::check_oracle(cases, |case| {
+            runtime.block_on(run_sql_case(case, &trust, &current_key, &previous_key))
+        })
     }
 }

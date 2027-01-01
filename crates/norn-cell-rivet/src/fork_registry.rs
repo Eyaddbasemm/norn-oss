@@ -14,7 +14,12 @@ pub(crate) const FORKS_PATH: &str = "/_norn/forks";
 const COLUMNS: &str =
     "world, stage, source_actor_id, fork_actor_id, creator, asked_ms, keep_until_ms";
 const MOST_FORKS: usize = 10_000;
+pub(crate) const MAX_CREATOR_BYTES: usize = 256;
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS _norn_host_fork (world TEXT PRIMARY KEY NOT NULL, stage INTEGER NOT NULL, source_actor_id TEXT NOT NULL, fork_actor_id TEXT, creator TEXT NOT NULL, asked_ms INTEGER NOT NULL, keep_until_ms INTEGER)";
+
+pub(crate) const fn valid_creator(creator: &str) -> bool {
+    !creator.is_empty() && creator.len() <= MAX_CREATOR_BYTES
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -76,7 +81,7 @@ impl ForkOrder {
             && self.namespace == namespace
             && self.source_actor_id == actor_id
             && is_world(&self.world)
-            && !self.creator.is_empty()
+            && valid_creator(&self.creator)
             && named == (self.step == Step::Ready)
             && (named || self.fork_actor_id.is_none())
             && trust.signed(&self.message(), &signature)
@@ -273,4 +278,99 @@ fn record(row: &[ColumnValue]) -> Result<ForkRecord> {
         asked_ms: time(5).context("a fork record misses its time")?,
         keep_until_ms: time(6),
     })
+}
+
+#[cfg(test)]
+mod laws {
+    use anyhow::{Context as _, Result, ensure};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    use super::{
+        ForkList, ForkOrder, ForkRecord, HomeTrust, MAX_CREATOR_BYTES, MOST_FORKS, Stage, Step,
+    };
+    use crate::home::written;
+
+    const DEPLOYMENT: &str = "prod";
+    const NAMESPACE: &str = "default";
+    const SOURCE_ACTOR: &str = "00000000-0000-0000-0000-000000000001";
+    const FORK_ACTOR: &str = "00000000-0000-0000-0000-000000000002";
+    const WORLD: &str = "0123456789abcdef0123456789abcdef";
+
+    fn trust_and_key() -> Result<(HomeTrust, SigningKey)> {
+        let key = SigningKey::from_bytes(&[9_u8; 32]);
+        let public = STANDARD.encode(key.verifying_key().to_bytes());
+        let trust = HomeTrust::from_lookup(|name| match name {
+            "NORN_HOME_DEPLOYMENT" => Some(DEPLOYMENT.to_owned()),
+            "NORN_HOME_KEYS" => Some(public.clone()),
+            "NORN_HOME_ENFORCED" => Some("true".to_owned()),
+            _ => None,
+        })?
+        .context("test trust")?;
+        Ok((trust, key))
+    }
+
+    #[test]
+    fn fork_order_admitted_bounds_creator_bytes_and_keeps_full_list_within_limit() -> Result<()> {
+        let (trust, key) = trust_and_key()?;
+        let half = MAX_CREATOR_BYTES.div_euclid(2);
+        let creators = [
+            String::new(),
+            "a".to_owned(),
+            "operator-1".to_owned(),
+            "a".repeat(MAX_CREATOR_BYTES.saturating_sub(1)),
+            "a".repeat(MAX_CREATOR_BYTES),
+            "\u{00e9}".repeat(half),
+            "a".repeat(MAX_CREATOR_BYTES.saturating_add(1)),
+            "\u{00e9}".repeat(half.saturating_add(1)),
+            "a".repeat(512),
+            "a".repeat(16_384),
+        ];
+        let steps = [Step::Request, Step::Ready, Step::Discard, Step::Discarded];
+        let mut cases = Vec::new();
+        for step in steps {
+            for creator in &creators {
+                cases.push((step, creator.clone()));
+            }
+        }
+        crate::check_oracle(cases, |(step, creator)| {
+            let mut order = ForkOrder {
+                deployment: DEPLOYMENT.to_owned(),
+                namespace: NAMESPACE.to_owned(),
+                source_actor_id: SOURCE_ACTOR.to_owned(),
+                world: WORLD.to_owned(),
+                step,
+                creator: creator.clone(),
+                fork_actor_id: (step == Step::Ready).then(|| FORK_ACTOR.to_owned()),
+                keep_until_ms: None,
+                signature: String::new(),
+            };
+            order.signature = STANDARD.encode(key.sign(&order.message()).to_bytes());
+            let expected = !creator.is_empty() && creator.len() <= MAX_CREATOR_BYTES;
+            let actual = order.admitted(&trust, NAMESPACE, SOURCE_ACTOR);
+            ensure!(
+                actual == expected,
+                "step={step:?} len={} actual={actual} expected={expected}",
+                creator.len()
+            );
+            Ok(())
+        })?;
+        let full = ForkList {
+            format: "norn/forks@1".to_owned(),
+            forks: (0..MOST_FORKS)
+                .map(|index| ForkRecord {
+                    world: format!("{index:032x}"),
+                    stage: Stage::Discarding,
+                    source_actor_id: SOURCE_ACTOR.to_owned(),
+                    fork_actor_id: Some(FORK_ACTOR.to_owned()),
+                    creator: "a".repeat(MAX_CREATOR_BYTES),
+                    asked_ms: u64::MAX,
+                    keep_until_ms: Some(u64::MAX),
+                })
+                .collect(),
+        };
+        let encoded = written(&full)?;
+        ensure!(!encoded.is_empty());
+        Ok(())
+    }
 }

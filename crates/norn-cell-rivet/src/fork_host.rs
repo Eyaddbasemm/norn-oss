@@ -19,7 +19,9 @@ use crate::actor::{CELL_ACTOR, cell_key, now_ms};
 use crate::agent_actor::AGENT_ACTOR;
 use crate::config::parse_scope_pair;
 use crate::fork_core::{Asked, Stage, Step, Tidy, Touch, may_rest, tidy};
-use crate::fork_registry::{FORKS_PATH, ForkAnswer, ForkList, ForkOrder, ForkRecord};
+use crate::fork_registry::{
+    FORKS_PATH, ForkAnswer, ForkList, ForkOrder, ForkRecord, MAX_CREATOR_BYTES, valid_creator,
+};
 use crate::home::{FORK_SEGMENT, HOME_PATH, HomeCertificate, HomeProbe, is_world, written};
 
 const PATIENCE: Duration = Duration::from_secs(90);
@@ -422,6 +424,10 @@ impl RivetForkHost {
         request: &ForkRequest,
         fork: Option<&Found>,
     ) -> Result<ForkRecord> {
+        ensure!(
+            valid_creator(&request.creator),
+            "a fork creator is 1 to {MAX_CREATOR_BYTES} bytes"
+        );
         let mut order = ForkOrder {
             deployment: self.signer.deployment.clone(),
             namespace: self.namespace.clone(),
@@ -609,11 +615,19 @@ impl RivetForkHost {
 
     async fn keep_certified(&self, name: &str, actor: &Found, scope: &CellScope) -> Result<bool> {
         let probe = self.probe(name, &actor.actor_id).await?;
-        if probe.certified && probe.standing == "main" {
-            return Ok(false);
+        match (
+            probe.standing.as_str(),
+            probe.certified,
+            probe.enforced,
+            probe.adopted,
+        ) {
+            ("main", true, _, false) => Ok(false),
+            ("uncertified", false, _, false) | ("main", false, false, false) => {
+                self.certify(name, &actor.actor_id, scope, None).await?;
+                Ok(true)
+            }
+            (standing, _, _, _) => bail!("the cell stands as {standing} and cannot be certified"),
         }
-        self.certify(name, &actor.actor_id, scope, None).await?;
-        Ok(true)
     }
 
     async fn tidy_forks(
@@ -672,6 +686,10 @@ impl RivetForkHost {
 impl ForkHost for RivetForkHost {
     async fn fork(&self, request: &ForkRequest) -> Result<ForkRecord> {
         ensure!(is_world(&request.world), "a fork is named by 32 hex digits");
+        ensure!(
+            valid_creator(&request.creator),
+            "a fork creator is 1 to {MAX_CREATOR_BYTES} bytes"
+        );
         let home = cell_key(&request.scope);
         let parts = [home.as_str(), FORK_SEGMENT, request.world.as_str()];
         let main = self.main_of(&request.scope).await?;
@@ -796,5 +814,345 @@ fn address(key: &str) -> Option<Address> {
             Some(Address::Fork(scope, world.clone()))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod laws {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anyhow::{Context as _, Result, ensure};
+    use axum::extract::{Path, Query, State};
+    use axum::routing::{get, post};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use norn_api::scope::CellScope;
+    use rivetkit_shared_types::actor_key::slash;
+    use serde_json::{Value, json};
+    use tokio::sync::Mutex;
+
+    use super::{
+        ForkHost as _, ForkRequest, HomeCertificate, HomeProbe, HomeSigner, Known,
+        MAX_CREATOR_BYTES, RivetForkHost,
+    };
+
+    const DEPLOYMENT: &str = "test-engine";
+    const NAMESPACE: &str = "default";
+    const WORLD: &str = "0123456789abcdef0123456789abcdef";
+
+    #[derive(Clone)]
+    struct MockActor {
+        actor_id: String,
+        key: String,
+        forked_from: Option<String>,
+        probe: HomeProbe,
+    }
+
+    struct MockEngine {
+        cells: Mutex<Vec<MockActor>>,
+        certify_calls: Mutex<Vec<String>>,
+        requests: AtomicUsize,
+    }
+
+    impl MockEngine {
+        fn new(cells: Vec<MockActor>) -> Arc<Self> {
+            Arc::new(Self {
+                cells: Mutex::new(cells),
+                certify_calls: Mutex::new(Vec::new()),
+                requests: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    async fn list_actors(
+        State(state): State<Arc<MockEngine>>,
+        Query(params): Query<BTreeMap<String, String>>,
+    ) -> axum::Json<Value> {
+        state.requests.fetch_add(1, Ordering::Relaxed);
+        let name = params.get("name").map_or_default(String::as_str);
+        let wanted_key = params.get("key").map(String::as_str);
+        let actors: Vec<Value> = if name == "cell" {
+            let cells = state.cells.lock().await;
+            cells
+                .iter()
+                .filter(|actor| wanted_key.is_none_or(|key| actor.key == key))
+                .map(|actor| {
+                    json!({
+                        "actor_id": actor.actor_id,
+                        "key": actor.key,
+                        "forked_from": actor.forked_from,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        axum::Json(json!({ "actors": actors }))
+    }
+
+    async fn get_home(
+        State(state): State<Arc<MockEngine>>,
+        Path(actor_and_token): Path<String>,
+    ) -> (http::StatusCode, axum::Json<Value>) {
+        state.requests.fetch_add(1, Ordering::Relaxed);
+        let actor_id = actor_and_token
+            .split_once('@')
+            .map_or(actor_and_token.as_str(), |(id, _)| id);
+        let cells = state.cells.lock().await;
+        let probe = cells
+            .iter()
+            .find(|actor| actor.actor_id == actor_id)
+            .map(|actor| actor.probe.clone());
+        drop(cells);
+        match probe {
+            Some(probe) => (http::StatusCode::OK, axum::Json(json!(probe))),
+            None => (
+                http::StatusCode::NOT_FOUND,
+                axum::Json(json!({"code": "not_found"})),
+            ),
+        }
+    }
+
+    async fn post_home(
+        State(state): State<Arc<MockEngine>>,
+        Path(actor_and_token): Path<String>,
+        body: String,
+    ) -> (http::StatusCode, axum::Json<Value>) {
+        state.requests.fetch_add(1, Ordering::Relaxed);
+        let actor_id = actor_and_token
+            .split_once('@')
+            .map_or(actor_and_token.as_str(), |(id, _)| id);
+        state.certify_calls.lock().await.push(actor_id.to_owned());
+        let parsed = serde_json::from_str::<HomeCertificate>(&body);
+        let mut cells = state.cells.lock().await;
+        let updated = cells
+            .iter_mut()
+            .find(|actor| actor.actor_id == actor_id)
+            .filter(|_| parsed.is_ok())
+            .map(|actor| {
+                actor.probe.certified = true;
+                actor.probe.standing = "main".to_owned();
+                actor.probe.clone()
+            });
+        drop(cells);
+        match updated {
+            Some(probe) => (http::StatusCode::OK, axum::Json(json!(probe))),
+            None => (
+                http::StatusCode::FORBIDDEN,
+                axum::Json(json!({"code": "authz.denied"})),
+            ),
+        }
+    }
+
+    async fn start_engine(state: Arc<MockEngine>) -> Result<(String, tokio::task::JoinHandle<()>)> {
+        let app = axum::Router::new()
+            .route(
+                "/metadata",
+                get(|State(state): State<Arc<MockEngine>>| async move {
+                    state.requests.fetch_add(1, Ordering::Relaxed);
+                    axum::Json(json!({}))
+                }),
+            )
+            .route("/actors", get(list_actors))
+            .route(
+                "/gateway/{actor_and_token}/request/_norn/home",
+                get(get_home).post(post_home),
+            )
+            .route(
+                "/gateway/{actor_and_token}/request/_norn/forks",
+                get(|State(state): State<Arc<MockEngine>>| async move {
+                    state.requests.fetch_add(1, Ordering::Relaxed);
+                    axum::Json(json!({ "format": "norn/forks@1", "forks": [] }))
+                }),
+            )
+            .route(
+                "/{*rest}",
+                post(|State(state): State<Arc<MockEngine>>| async move {
+                    state.requests.fetch_add(1, Ordering::Relaxed);
+                    (
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(json!({})),
+                    )
+                }),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let _served = axum::serve(listener, app).await;
+        });
+        Ok((endpoint, server))
+    }
+
+    fn test_signer() -> Result<HomeSigner> {
+        HomeSigner::new(DEPLOYMENT.to_owned(), &STANDARD.encode([7_u8; 32]))
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Outcome {
+        SkipAlreadyCertified,
+        Certify,
+        Refuse,
+    }
+
+    async fn run_sweep_case(
+        standing: &str,
+        certified: bool,
+        enforced: bool,
+        adopted: bool,
+        expected: Outcome,
+    ) -> Result<()> {
+        let main_key = slash::serialize(&["org_demo/prod"]);
+        let stray_key = slash::serialize(&["org_other/prod"]);
+        let main_actor = MockActor {
+            actor_id: "cell-1".to_owned(),
+            key: main_key.clone(),
+            forked_from: None,
+            probe: HomeProbe {
+                format: "norn/home@1".to_owned(),
+                actor_id: "cell-1".to_owned(),
+                namespace: NAMESPACE.to_owned(),
+                standing: standing.to_owned(),
+                certified,
+                adopted,
+                enforced,
+                commits: Some(1),
+            },
+        };
+        let stray_actor = MockActor {
+            actor_id: "cell-stray".to_owned(),
+            key: stray_key.clone(),
+            forked_from: Some("cell-1".to_owned()),
+            probe: HomeProbe {
+                format: "norn/home@1".to_owned(),
+                actor_id: "cell-stray".to_owned(),
+                namespace: NAMESPACE.to_owned(),
+                standing: "refused".to_owned(),
+                certified: false,
+                adopted: false,
+                enforced: true,
+                commits: Some(1),
+            },
+        };
+        let engine = MockEngine::new(vec![main_actor, stray_actor]);
+        let (endpoint, server) = start_engine(Arc::clone(&engine)).await?;
+        let host = RivetForkHost::connect(
+            &endpoint,
+            Some(NAMESPACE.to_owned()),
+            Some("default".to_owned()),
+            test_signer()?,
+        )?;
+        let mut known = Known::default();
+        let first = host.sweep(&mut known).await?;
+        ensure!(first.unasked == vec![stray_key]);
+        let called = engine.certify_calls.lock().await.clone();
+        match expected {
+            Outcome::SkipAlreadyCertified => {
+                ensure!(called.is_empty());
+                ensure!(first.certified.is_empty());
+                ensure!(first.failed.is_empty());
+                ensure!(known.certified.contains("cell-1"));
+            }
+            Outcome::Certify => {
+                ensure!(called == vec!["cell-1".to_owned()]);
+                ensure!(first.certified == vec![main_key]);
+                ensure!(first.failed.is_empty());
+                ensure!(known.certified.contains("cell-1"));
+            }
+            Outcome::Refuse => {
+                ensure!(called.is_empty());
+                ensure!(first.certified.is_empty());
+                ensure!(first.failed.len() == 1);
+                let message = first.failed.first().context("failure message")?;
+                ensure!(message.contains(standing));
+                ensure!(!known.certified.contains("cell-1"));
+            }
+        }
+        let second = host.sweep(&mut known).await?;
+        ensure!(second.unasked.is_empty());
+        if expected == Outcome::Refuse {
+            ensure!(second.failed.len() == 1);
+            ensure!(!known.certified.contains("cell-1"));
+            ensure!(engine.certify_calls.lock().await.is_empty());
+        } else {
+            ensure!(second.failed.is_empty());
+            ensure!(second.certified.is_empty());
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_only_certifies_eligible_homes_and_refuses_other_standings() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let cases = [
+            ("refused", false, true, false, Outcome::Refuse),
+            ("refused", false, false, false, Outcome::Refuse),
+            ("refused", true, true, false, Outcome::Refuse),
+            ("preview", true, true, true, Outcome::Refuse),
+            ("preview", false, true, false, Outcome::Refuse),
+            ("quarantined", false, true, false, Outcome::Refuse),
+            ("unknown", false, true, false, Outcome::Refuse),
+            ("main", false, true, false, Outcome::Refuse),
+            ("uncertified", true, true, false, Outcome::Refuse),
+            ("uncertified", false, true, true, Outcome::Refuse),
+            ("main", true, true, true, Outcome::Refuse),
+            ("main", false, false, true, Outcome::Refuse),
+            ("main", true, true, false, Outcome::SkipAlreadyCertified),
+            ("main", true, false, false, Outcome::SkipAlreadyCertified),
+            ("uncertified", false, true, false, Outcome::Certify),
+            ("uncertified", false, false, false, Outcome::Certify),
+            ("main", false, false, false, Outcome::Certify),
+        ];
+        crate::check_oracle(
+            cases,
+            |(standing, certified, enforced, adopted, expected)| {
+                runtime.block_on(run_sweep_case(
+                    standing, certified, enforced, adopted, expected,
+                ))
+            },
+        )
+    }
+
+    #[test]
+    fn fork_rejects_empty_and_oversized_creators_before_contacting_engine() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let half = MAX_CREATOR_BYTES.div_euclid(2);
+        let invalid = [
+            String::new(),
+            "a".repeat(MAX_CREATOR_BYTES.saturating_add(1)),
+            "\u{00e9}".repeat(half.saturating_add(1)),
+            "x".repeat(16_384),
+        ];
+        crate::check_oracle(invalid, |creator| {
+            runtime.block_on(async {
+                let engine = MockEngine::new(Vec::new());
+                let (endpoint, server) = start_engine(Arc::clone(&engine)).await?;
+                let host = RivetForkHost::connect(
+                    &endpoint,
+                    Some(NAMESPACE.to_owned()),
+                    Some("default".to_owned()),
+                    test_signer()?,
+                )?;
+                let request = ForkRequest {
+                    scope: CellScope {
+                        org_id: "org_demo".to_owned(),
+                        environment_id: "prod".to_owned(),
+                    },
+                    world: WORLD.to_owned(),
+                    creator,
+                    keep_until_ms: None,
+                };
+                ensure!(host.fork(&request).await.is_err());
+                ensure!(engine.requests.load(Ordering::Relaxed) == 0);
+                server.abort();
+                Ok(())
+            })
+        })
     }
 }
