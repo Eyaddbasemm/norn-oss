@@ -720,8 +720,17 @@ impl IdentityDirectory {
         now_ms: u64,
     ) -> Result<ScimUser, Refusal> {
         witness.verify_live()?;
+        self.create_user_for_provider(witness.provider_id(), user, now_secs, now_ms)
+    }
+
+    pub(crate) fn create_user_for_provider(
+        &mut self,
+        provider_id: &str,
+        user: &ScimUser,
+        now_secs: u64,
+        now_ms: u64,
+    ) -> Result<ScimUser, Refusal> {
         user.validate()?;
-        let provider_id = witness.provider_id();
         let id = scim_resource_id(provider_id, &user.external_id);
         let (prior_epoch, prior_min_iat, prior_version) = match self.users.get(&id) {
             Some(existing) if matches!(existing.status, AccountStatus::Deleted { .. }) => (
@@ -1025,8 +1034,15 @@ impl IdentityDirectory {
         _now_ms: u64,
     ) -> Result<ScimGroup, Refusal> {
         witness.verify_live()?;
+        self.create_group_for_provider(witness.provider_id(), group)
+    }
+
+    pub(crate) fn create_group_for_provider(
+        &mut self,
+        provider_id: &str,
+        group: &ScimGroup,
+    ) -> Result<ScimGroup, Refusal> {
         group.validate()?;
-        let provider_id = witness.provider_id();
         let id = scim_resource_id(provider_id, &group.external_id);
         if self.groups.contains_key(&id) {
             return Err(conflict(

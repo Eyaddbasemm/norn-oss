@@ -768,10 +768,7 @@ impl IdentityProviderRegistry {
     ) -> Option<VerifiedTokenIdentity> {
         let custom: CustomClaims = serde_json::from_value(payload.clone()).ok()?;
         let norn = &custom.norn;
-        if norn.guest.is_some()
-            || norn.org != cell.org_id
-            || !provider.spec.allowed_amr.contains(&norn.amr)
-        {
+        if norn.org != cell.org_id || !provider.spec.allowed_amr.contains(&norn.amr) {
             return None;
         }
         match norn.env.as_deref() {

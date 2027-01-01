@@ -2299,3 +2299,247 @@ fn scim_uniqueness_filter_pagination_pathless_group_patch_and_runtime_wiring() -
     assert_live_runtime_oidc_and_scim_revocation(&runtime, directory, &alice_id)?;
     Ok(())
 }
+
+fn valid_sovereign_config_value() -> Value {
+    json!({
+        "providers": [{
+            "providerId": "idp-a",
+            "issuer": ISSUER_A,
+            "audience": AUDIENCE,
+            "jwks": {
+                "mode": "staticJwks",
+                "jwksJson": ed_jwks(47, "k-cfg")
+            },
+            "roleAuthority": "cellDirectoryMapped",
+            "maxTokenTtlSecs": 300,
+            "allowedAmr": ["mfa"],
+            "requireEnv": true
+        }],
+        "groupRoleMappings": [
+            {
+                "providerId": "idp-a",
+                "externalGroupId": "grp-owners",
+                "nornGroupKey": "owners",
+                "roles": ["owner"]
+            },
+            {
+                "providerId": "idp-a",
+                "externalGroupId": "grp-ops",
+                "nornGroupKey": "ops",
+                "roles": ["member", "ops.reader"],
+                "clearances": ["ops.secret"]
+            }
+        ],
+        "scim": {
+            "providerId": "idp-a",
+            "hmacKey": "hex:1111111111111111111111111111111111111111111111111111111111111111",
+            "primaryKey": {
+                "keyId": "k1",
+                "bearerToken": SCIM_TOKEN_1
+            },
+            "secondaryKey": {
+                "keyId": "k0",
+                "bearerToken": SCIM_TOKEN_2
+            }
+        },
+        "breakGlass": {
+            "hmacKey": "hex:3333333333333333333333333333333333333333333333333333333333333333",
+            "recoverySecret": BG_SECRET,
+            "requireActiveOwner": true
+        },
+        "bootstrapUsers": [{
+            "providerId": "idp-a",
+            "externalId": "u-owner",
+            "userName": "owner@example.com",
+            "displayName": "Owner One",
+            "active": true
+        }],
+        "bootstrapGroups": [{
+            "providerId": "idp-a",
+            "externalId": "grp-owners",
+            "displayName": "Owners",
+            "memberExternalIds": ["u-owner"]
+        }],
+        "serviceGrants": [{
+            "subject": "sync-worker",
+            "issuer": ISSUER_B,
+            "orgId": "org_acme",
+            "environmentId": "prod",
+            "allowedRoles": ["connector.sync"],
+            "allowedActions": ["connector.ingest_batch"],
+            "allowedAuthMethods": ["workload_oidc"],
+            "maxTokenTtlSecs": 300
+        }],
+        "strictDirectoryUsers": true
+    })
+}
+
+fn mutate_invalid_config(case_id: u8) -> (Value, &'static str) {
+    let mut cfg = valid_sovereign_config_value();
+    let ptr_mutations: [(u8, &str, Value, &str); 10] = [
+        (2, "/scim/hmacKey", json!(""), "empty scim hmacKey"),
+        (
+            3,
+            "/scim/hmacKey",
+            json!("short-31-byte-key-0123456789abc"),
+            "weak 31-byte scim hmacKey",
+        ),
+        (
+            4,
+            "/scim/hmacKey",
+            json!("hex:0000000000000000000000000000000000000000000000000000000000000000"),
+            "all-zero scim hmacKey",
+        ),
+        (
+            5,
+            "/providers/0/jwks",
+            json!({"mode": "oidcDiscovery", "discoveryUrl": "http://idp-a.example.com/.well-known/openid-configuration"}),
+            "non-https discovery URL",
+        ),
+        (
+            6,
+            "/providers/0/jwks",
+            json!({"mode": "oidcDiscovery", "discoveryUrl": "https://169.254.169.254/.well-known/openid-configuration"}),
+            "SSRF metadata discovery URL",
+        ),
+        (
+            7,
+            "/providers/0/jwks",
+            json!({"mode": "oidcDiscovery", "discoveryUrl": "https://127.0.0.1/.well-known/openid-configuration"}),
+            "SSRF loopback discovery URL",
+        ),
+        (
+            10,
+            "/serviceGrants/0/allowedActions",
+            json!([]),
+            "empty service grant allowedActions",
+        ),
+        (
+            11,
+            "/bootstrapGroups",
+            json!([]),
+            "zero active owners when breakGlass requires one",
+        ),
+        (
+            12,
+            "/serviceGrants/0/orgId",
+            json!("org_other"),
+            "cross-org service grant",
+        ),
+        (13, "/providers", json!([]), "empty providers list"),
+    ];
+    for (id, ptr, val, label) in ptr_mutations {
+        if id == case_id {
+            if let Some(slot) = cfg.pointer_mut(ptr) {
+                *slot = val;
+            }
+            return (cfg, label);
+        }
+    }
+    match case_id {
+        0 => {
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.insert("unknownTopField".to_owned(), json!(true));
+            }
+            (cfg, "unknown top-level field")
+        }
+        1 => {
+            if let Some(obj) = cfg.pointer_mut("/scim").and_then(Value::as_object_mut) {
+                obj.insert("extraScimField".to_owned(), json!("bad"));
+            }
+            (cfg, "unknown scim field")
+        }
+        8 => {
+            let duplicate = cfg.pointer("/providers/0").cloned();
+            if let (Some(mut second), Some(arr)) = (
+                duplicate,
+                cfg.get_mut("providers").and_then(Value::as_array_mut),
+            ) {
+                if let Some(obj) = second.as_object_mut() {
+                    obj.insert("providerId".to_owned(), json!("idp-dup"));
+                }
+                arr.push(second);
+            }
+            (cfg, "duplicate provider issuer")
+        }
+        _ => {
+            let dup_jwks = json!({
+                "keys": [
+                    { "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": "dup-kid", "x": URL_SAFE_NO_PAD.encode(ed_key(1).verifying_key().as_bytes()) },
+                    { "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": "dup-kid", "x": URL_SAFE_NO_PAD.encode(ed_key(2).verifying_key().as_bytes()) }
+                ]
+            })
+            .to_string();
+            if let Some(slot) = cfg.pointer_mut("/providers/0/jwks/jwksJson") {
+                *slot = json!(dup_jwks);
+            }
+            (cfg, "duplicate jwks kid")
+        }
+    }
+}
+
+#[test]
+fn sovereign_identity_config_loader_enforces_strict_validation_and_wires_runtime() -> TestResult {
+    let cell_scope = scope();
+    norn_testkit::finite::check_oracle(0_u8..14_u8, |case_id| -> TestResult {
+        let (invalid_cfg, label) = mutate_invalid_config(case_id);
+        let result = crate::identity::LoadedSovereignIdentity::from_json_str(
+            &invalid_cfg.to_string(),
+            &cell_scope,
+            NOW_SECS,
+            NOW_MS,
+        );
+        assert!(result.is_err(), "expected failure for {label}");
+        Ok(())
+    })?;
+
+    let valid_json = valid_sovereign_config_value().to_string();
+    let loaded = crate::identity::LoadedSovereignIdentity::from_json_str(
+        &valid_json,
+        &cell_scope,
+        NOW_SECS,
+        NOW_MS,
+    )
+    .map_err(|err| err.to_string())?;
+    assert!(loaded.strict_directory_users());
+    assert!(!loaded.has_oidc_discovery());
+    let scim = loaded.scim().ok_or("expected configured scim endpoint")?;
+    assert_eq!(scim.provider_id(), "idp-a");
+    let gate_guard = scim.gate();
+    let gate = gate_guard.read().map_err(|_err| "gate poisoned")?;
+    assert_eq!(gate.active_key_ids(), vec!["k1", "k0"]);
+    drop(gate);
+
+    let runtime = open_ticket_runtime()?.with_sovereign_identity(&loaded);
+    let create_resp = runtime.dispatch(
+        &http_req(
+            "POST",
+            "/scim/v2/Users",
+            Some(SCIM_TOKEN_2),
+            &json!({
+                "schemas": [SCIM_USER_SCHEMA],
+                "externalId": "u-bob",
+                "userName": "bob@example.com",
+                "active": true
+            })
+            .to_string(),
+        ),
+        None,
+    );
+    assert_eq!(create_resp.status, 201, "{}", create_resp.body);
+    let owner_deact = runtime.dispatch(
+        &http_req(
+            "PATCH",
+            "/scim/v2/Users/idp-a__u-owner",
+            Some(SCIM_TOKEN_1),
+            &json!({
+                "schemas": [SCIM_PATCH_SCHEMA],
+                "Operations": [{ "op": "replace", "path": "active", "value": false }]
+            })
+            .to_string(),
+        ),
+        None,
+    );
+    assert_eq!(owner_deact.status, 409, "{}", owner_deact.body);
+    Ok(())
+}

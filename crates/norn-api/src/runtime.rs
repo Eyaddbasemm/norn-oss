@@ -575,6 +575,28 @@ impl<E: SqlEngine> CellRuntime<E> {
         self
     }
 
+    #[must_use]
+    pub fn with_sovereign_identity(
+        mut self,
+        identity: &crate::identity::LoadedSovereignIdentity,
+    ) -> Self {
+        let service_policy = identity.service_policy();
+        self.policy.set_service_policy(Some(service_policy.clone()));
+        let revocable = crate::identity::RevocableDirectoryAuthorizer::new(
+            self.policy.clone(),
+            identity.directory(),
+            identity.strict_directory_users(),
+        )
+        .with_service_policy(service_policy);
+        self.host = self.host.with_authorizer(revocable);
+        self.scim_endpoint = identity.scim().map(|scim| ScimEndpoint {
+            directory: identity.directory(),
+            gate: scim.gate(),
+            provider_id: scim.provider_id().to_owned(),
+        });
+        self
+    }
+
     fn dispatch_scim_route(&self, req: &HttpRequest) -> HttpResponse {
         let Some(scim) = &self.scim_endpoint else {
             return crate::identity::dispatch_scim_unconfigured(req);

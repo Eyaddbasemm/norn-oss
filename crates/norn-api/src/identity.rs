@@ -1,7 +1,16 @@
+pub mod config;
 pub mod directory;
 pub mod scim;
 pub mod scim_auth;
 pub mod scim_service;
+
+pub use config::{
+    BootstrapGroupWire, BootstrapUserWire, BreakGlassConfigWire, ConfiguredScimEndpoint,
+    GroupRoleMappingWire, IdentityConfigError, JwksSourceWire, LoadedSovereignIdentity,
+    MAX_IDENTITY_CONFIG_BYTES, MIN_HMAC_KEY_BYTES, ProviderConfigWire, RoleAuthorityWire,
+    ScimConfigWire, ScimKeyWire, ServiceGrantWire, SovereignIdentityConfig,
+    parse_sovereign_identity_config,
+};
 
 pub use directory::{
     AccountStatus, BreakGlassAuditEntry, DirectoryGroup, DirectoryRoleMapping, DirectoryUser,
