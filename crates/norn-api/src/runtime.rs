@@ -1180,8 +1180,12 @@ impl<E: SqlEngine> CellRuntime<E> {
                 HttpResponse::method_not_allowed("GET")
             };
         }
-        if self.scim_endpoint.is_some() && crate::route_table::is_scim_path(path) {
-            return self.dispatch_scim_route(req);
+        if crate::route_table::is_scim_path(path) {
+            return if self.scim_endpoint.is_some() {
+                self.dispatch_scim_route(req)
+            } else {
+                crate::identity::dispatch_scim_unconfigured(req)
+            };
         }
         let reads = path == "/v1/mcp"
             || crate::route_table::effect(method, path)
@@ -1191,9 +1195,6 @@ impl<E: SqlEngine> CellRuntime<E> {
             Ok(admitted) => admitted,
             Err(refusal) => return HttpResponse::refusal(&refusal),
         };
-        if crate::route_table::is_scim_path(path) {
-            return crate::identity::dispatch_scim_unconfigured(req);
-        }
         let params = parse_query(&req.query);
         let scope = ScopeQuery {
             org_id: params.get("orgId").cloned(),

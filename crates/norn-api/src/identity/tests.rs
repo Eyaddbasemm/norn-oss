@@ -2374,9 +2374,8 @@ fn valid_sovereign_config_value() -> Value {
     })
 }
 
-fn mutate_invalid_config(case_id: u8) -> (Value, &'static str) {
-    let mut cfg = valid_sovereign_config_value();
-    let ptr_mutations: [(u8, &str, Value, &str); 10] = [
+fn ptr_invalid_config_mutation(case_id: u8) -> Option<(&'static str, Value, &'static str)> {
+    let entries: [(u8, &str, Value, &str); 13] = [
         (2, "/scim/hmacKey", json!(""), "empty scim hmacKey"),
         (
             3,
@@ -2427,14 +2426,38 @@ fn mutate_invalid_config(case_id: u8) -> (Value, &'static str) {
             "cross-org service grant",
         ),
         (13, "/providers", json!([]), "empty providers list"),
+        (
+            14,
+            "/scim/primaryKey/bearerToken",
+            json!("0".repeat(32)),
+            "all-zero scim bearer token",
+        ),
+        (
+            15,
+            "/breakGlass/recoverySecret",
+            json!("a".repeat(40)),
+            "uniform break-glass recovery secret",
+        ),
+        (
+            16,
+            "/providers/0/roleAuthority",
+            json!({"cellDirectoryMapped": {"extra": true}}),
+            "roleAuthority unknown field object",
+        ),
     ];
-    for (id, ptr, val, label) in ptr_mutations {
-        if id == case_id {
-            if let Some(slot) = cfg.pointer_mut(ptr) {
-                *slot = val;
-            }
-            return (cfg, label);
+    entries
+        .into_iter()
+        .find(|(id, _, _, _)| *id == case_id)
+        .map(|(_, ptr, val, label)| (ptr, val, label))
+}
+
+fn mutate_invalid_config(case_id: u8) -> (Value, &'static str) {
+    let mut cfg = valid_sovereign_config_value();
+    if let Some((ptr, val, label)) = ptr_invalid_config_mutation(case_id) {
+        if let Some(slot) = cfg.pointer_mut(ptr) {
+            *slot = val;
         }
+        return (cfg, label);
     }
     match case_id {
         0 => {
@@ -2481,7 +2504,7 @@ fn mutate_invalid_config(case_id: u8) -> (Value, &'static str) {
 #[test]
 fn sovereign_identity_config_loader_enforces_strict_validation_and_wires_runtime() -> TestResult {
     let cell_scope = scope();
-    norn_testkit::finite::check_oracle(0_u8..14_u8, |case_id| -> TestResult {
+    norn_testkit::finite::check_oracle(0_u8..17_u8, |case_id| -> TestResult {
         let (invalid_cfg, label) = mutate_invalid_config(case_id);
         let result = crate::identity::LoadedSovereignIdentity::from_json_str(
             &invalid_cfg.to_string(),
@@ -2493,9 +2516,29 @@ fn sovereign_identity_config_loader_enforces_strict_validation_and_wires_runtime
         Ok(())
     })?;
 
+    for bad_secret in ["0".repeat(32), "a".repeat(32), "z".repeat(64)] {
+        assert!(
+            ScimBearerGate::new(
+                "idp-a".to_owned(),
+                PEPPER_A,
+                "k1".to_owned(),
+                &bad_secret,
+                None
+            )
+            .is_err(),
+            "expected weak SCIM bearer refusal for {bad_secret}"
+        );
+        assert!(
+            BreakGlassRecoveryPolicy::from_secret(PEPPER_BG, &bad_secret).is_err(),
+            "expected weak break-glass secret refusal for {bad_secret}"
+        );
+    }
+
     let valid_json = valid_sovereign_config_value().to_string();
-    let loaded = crate::identity::LoadedSovereignIdentity::from_json_str(
-        &valid_json,
+    let parsed_cfg = crate::identity::parse_sovereign_identity_config_and_zeroize(valid_json)
+        .map_err(|err| err.to_string())?;
+    let loaded = crate::identity::LoadedSovereignIdentity::from_config(
+        &parsed_cfg,
         &cell_scope,
         NOW_SECS,
         NOW_MS,

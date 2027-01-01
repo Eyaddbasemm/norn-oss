@@ -261,27 +261,31 @@ pub(super) fn load_sovereign_identity_from_path(
     scope: &norn_api::scope::CellScope,
     now_ms: u64,
 ) -> Result<norn_api::identity::LoadedSovereignIdentity, String> {
-    let raw = crate::cell::read_regular_file_bounded(
-        path,
-        norn_api::identity::MAX_IDENTITY_CONFIG_BYTES,
-        "1 MiB identity config limit",
-    )?;
-    let cfg =
-        norn_api::identity::parse_sovereign_identity_config(&raw).map_err(|err| err.to_string())?;
+    let opened = crate::cell::open_regular_file_no_follow(path)?;
     #[cfg(unix)]
-    if cfg.has_secrets() {
+    {
         use std::os::unix::fs::PermissionsExt as _;
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|err| format!("cannot stat identity config `{}`: {err}", path.display()))?;
-        let mode = meta.permissions().mode();
+        let mode = opened
+            .metadata()
+            .map_err(|err| format!("cannot stat identity config `{}`: {err}", path.display()))?
+            .permissions()
+            .mode();
         if mode & 0o077 != 0 {
             return Err(format!(
-                "identity config `{}` carries secrets and must be owner-only (0600), found mode {:o}",
+                "identity config `{}` must be owner-only (0600), found mode {:o}",
                 path.display(),
                 mode & 0o777
             ));
         }
     }
+    let raw = crate::cell::read_file_bounded(
+        path,
+        opened,
+        norn_api::identity::MAX_IDENTITY_CONFIG_BYTES,
+        "1 MiB identity config limit",
+    )?;
+    let cfg = norn_api::identity::parse_sovereign_identity_config_and_zeroize(raw)
+        .map_err(|err| err.to_string())?;
     let now_secs = Duration::from_millis(now_ms).as_secs();
     let loaded =
         norn_api::identity::LoadedSovereignIdentity::from_config(&cfg, scope, now_secs, now_ms)

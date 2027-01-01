@@ -179,7 +179,7 @@ pub enum JwksSourceWire {
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub enum RoleAuthorityWire {
     #[default]
     CellDirectoryMapped,
@@ -766,4 +766,12 @@ pub fn parse_sovereign_identity_config(
             err.column()
         ))
     })
+}
+
+pub fn parse_sovereign_identity_config_and_zeroize(
+    mut raw: String,
+) -> Result<SovereignIdentityConfig, IdentityConfigError> {
+    let parsed = parse_sovereign_identity_config(&raw);
+    zeroize_string(&mut raw);
+    parsed
 }

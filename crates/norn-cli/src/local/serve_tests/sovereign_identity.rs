@@ -30,6 +30,65 @@ const SCIM_HMAC_KEY: &str = "hex:2122232425262728292a2b2c2d2e2f30313233343536373
 const BG_HMAC_KEY: &str = "hex:4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60";
 const BG_SECRET: &str = "break-glass-recovery-secret-0123456789ab";
 
+const MEMBERSHIP_V2_TS: &str = r#"
+import { Norn, T } from "@norn/authoring/v2"
+
+const desk = Norn.domain({
+  namespace: "desk",
+  version: "1.0.0",
+  scope: ["org", "environment"],
+  access: "desk.people",
+})
+
+export const people = Norn.access(desk, { id: "people", roles: ["operator"] })
+
+const Member = Norn.object(desk, {
+  name: "Member",
+  implements: ["inventory.Location"],
+  properties: {
+    person: T.text({ maxBytes: 64 }),
+    role: T.text({ maxBytes: 64 }),
+    status: T.text({ maxBytes: 64 }),
+    starts: T.date(),
+    ends: T.option(T.date()),
+  },
+})
+
+export const enroll = Norn.action(desk, {
+  id: "enroll",
+  produces: { member: Member },
+  input: {
+    person: Member.properties.person,
+    role: Member.properties.role,
+    status: Member.properties.status,
+    starts: Member.properties.starts,
+  },
+  decide: (ctx) => ({
+    write: {
+      member: {
+        person: ctx.input.person,
+        role: ctx.input.role,
+        status: ctx.input.status,
+        starts: ctx.input.starts,
+      },
+    },
+  }),
+})
+
+export const members = Norn.membership(desk, {
+  id: "members",
+  on: Member,
+  subject: "person",
+  status: "status",
+  active: ["active"],
+  from: "starts",
+  until: "ends",
+  timezone: "Africa/Cairo",
+  keepers: { property: "role", anyOf: ["owner"] },
+  withoutRecord: [],
+})
+"#;
+
 struct LiveHttpReply {
     status: u16,
     headers: BTreeMap<String, String>,
@@ -445,6 +504,132 @@ fn assert_owner_break_glass_over_tcp(
     Ok(())
 }
 
+fn exercise_unconfigured_membership_scim_checks(
+    bound: SocketAddr,
+    static_secret: &str,
+) -> TestResult {
+    let enroll_body = json!({
+        "ids": { "member": "m-keeper" },
+        "input": {
+            "person": "user:keeper",
+            "role": "owner",
+            "status": "active",
+            "starts": "2020-01-01"
+        },
+        "idempotencyKey": "enroll-keeper-1"
+    })
+    .to_string();
+    let enrolled = send_tcp_http(
+        bound,
+        "POST",
+        &format!("/v2/actions/desk.enroll?{Q_DEV}"),
+        &[
+            ("x-norn-dev-token", static_secret),
+            ("x-norn-actor", "user:keeper"),
+            ("x-norn-roles", "owner,operator"),
+            ("content-type", "application/json"),
+        ],
+        &enroll_body,
+    )?;
+    assert_eq!(enrolled.status, 200, "{}", enrolled.body);
+
+    let stranger_defs = send_tcp_http(
+        bound,
+        "GET",
+        &format!("/v1/defs?{Q_DEV}"),
+        &[
+            ("x-norn-dev-token", static_secret),
+            ("x-norn-actor", "user:stranger"),
+            ("x-norn-roles", "owner,operator"),
+        ],
+        "",
+    )?;
+    assert_eq!(stranger_defs.status, 403, "{}", stranger_defs.body);
+    let stranger_doc: Value = serde_json::from_str(&stranger_defs.body)?;
+    assert_eq!(
+        stranger_doc.get("code").and_then(Value::as_str),
+        Some("authz.no_active_access")
+    );
+
+    for (method, target, body) in [
+        ("GET", "/scim/v2/Users", ""),
+        (
+            "POST",
+            "/scim/v2/Users",
+            r#"{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"externalId":"u1","userName":"u1@example.com","active":true}"#,
+        ),
+    ] {
+        let reply = send_tcp_http(
+            bound,
+            method,
+            target,
+            &[("content-type", "application/scim+json")],
+            body,
+        )?;
+        assert_scim_error_reply(&reply, 401)?;
+    }
+    Ok(())
+}
+
+fn assert_unconfigured_scim_fails_closed_with_membership_pack() -> TestResult {
+    let scratch = TempWorkspace::new("sovereign-unconfigured-membership-tcp")?;
+    let db_path = prepare_data_dir(&scratch.path().join("data"))?;
+    let pack = PackInput::Source(scratch.write("membership.ts", MEMBERSHIP_V2_TS)?);
+    let base = [std::path::PathBuf::from("foundation")];
+    let cell = boot_durable_cell(
+        ("org_demo", "dev"),
+        None,
+        &db_path,
+        &base,
+        Some(&pack),
+        None,
+    )
+    .map_err(boot_err)?;
+    let static_secret = test_token('m');
+    let tok_path = write_owner_only(&scratch, "token", &format!("{static_secret}\n"));
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let bound = listener.local_addr()?;
+    let state = Arc::new(ServeState::new(
+        ServeAuth {
+            token: Some(StaticToken::load_scoped(
+                &tok_path,
+                local_scope("org_demo", "dev"),
+            )?),
+            host: None,
+        },
+        bound,
+    ));
+    let wal = WalCheckpointer::new(WalCheckpointPolicy::default_serve());
+    std::thread::scope(|scope_threads| -> TestResult {
+        let _shutdown = ShutdownGuard::new(&state);
+        let state_srv = Arc::clone(&state);
+        let cell_ref = &cell;
+        let wal_ref = &wal;
+        let listener_ref = &listener;
+        let _server = scope_threads.spawn(move || {
+            let dispatch = |req: &HttpRequest| dispatch_serve_outcome(cell_ref, &state_srv, req);
+            let live_auth = |req: &HttpRequest| authenticate_serve_live(cell_ref, &state_srv, req);
+            let hooks = ServeHooks {
+                dispatch: &dispatch,
+                live_auth: &live_auth,
+                wal: Some(wal_ref),
+            };
+            let _served = serve_listener(
+                listener_ref,
+                cell_ref,
+                &HostClock::Live,
+                &hooks,
+                state_srv.stop_flag(),
+            );
+        });
+        exercise_unconfigured_membership_scim_checks(bound, &static_secret)?;
+        state.begin_shutdown();
+        Ok(())
+    })?;
+    assert_eq!(finish(&cell)?.exit_code, 0);
+    Ok(())
+}
+
 fn exercise_live_sovereign_tcp_flow(bound: SocketAddr, issuer: &TestHostIssuer) -> TestResult {
     let scim_auth = format!("Bearer {SCIM_TOKEN}");
     let clerk_id = provision_scim_clerk_and_group(bound, &scim_auth)?;
@@ -480,6 +665,7 @@ fn serve_sovereign_identity_config_live_loopback_http_lifecycle() -> TestResult 
     )?;
 
     assert_unconfigured_scim_fails_closed_over_tcp()?;
+    assert_unconfigured_scim_fails_closed_with_membership_pack()?;
 
     let issuer = TestHostIssuer::from_seed([73_u8; 32], "k-sovereign-live");
     let scratch = TempWorkspace::new("sovereign-live-tcp")?;
@@ -534,5 +720,39 @@ fn serve_sovereign_identity_config_live_loopback_http_lifecycle() -> TestResult 
         Ok(())
     })?;
     assert_eq!(finish(&cell)?.exit_code, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_sovereign_identity_refuses_non_owner_only_config_permissions() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let issuer = TestHostIssuer::from_seed([79_u8; 32], "k-sovereign-perms");
+    let scratch = TempWorkspace::new("sovereign-perms")?;
+    let config_path = write_sovereign_config(&scratch, &issuer);
+    let scope = local_scope("org_demo", "dev");
+
+    norn_testkit::finite::check_oracle([0o644_u32, 0o640, 0o604, 0o666], |mode| -> TestResult {
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(mode))?;
+        let err = load_sovereign_identity_for_serve(&config_path, &scope)
+            .err()
+            .ok_or_else(|| format!("expected refusal for mode {mode:o}"))?;
+        assert!(err.contains("0600"), "unexpected error for {mode:o}: {err}");
+        Ok(())
+    })?;
+
+    let malformed_path = scratch.write("malformed-perms.json", "{not-json")?;
+    std::fs::set_permissions(&malformed_path, std::fs::Permissions::from_mode(0o644))?;
+    let malformed_err = load_sovereign_identity_for_serve(&malformed_path, &scope)
+        .err()
+        .ok_or("expected permission refusal before reading malformed config")?;
+    assert!(
+        malformed_err.contains("0600"),
+        "expected permission refusal before parse, got: {malformed_err}"
+    );
+
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))?;
+    let _loaded = load_sovereign_identity_for_serve(&config_path, &scope)?;
     Ok(())
 }

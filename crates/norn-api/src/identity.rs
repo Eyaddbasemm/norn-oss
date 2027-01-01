@@ -9,7 +9,7 @@ pub use config::{
     GroupRoleMappingWire, IdentityConfigError, JwksSourceWire, LoadedSovereignIdentity,
     MAX_IDENTITY_CONFIG_BYTES, MIN_HMAC_KEY_BYTES, ProviderConfigWire, RoleAuthorityWire,
     ScimConfigWire, ScimKeyWire, ServiceGrantWire, SovereignIdentityConfig,
-    parse_sovereign_identity_config,
+    parse_sovereign_identity_config, parse_sovereign_identity_config_and_zeroize,
 };
 
 pub use directory::{

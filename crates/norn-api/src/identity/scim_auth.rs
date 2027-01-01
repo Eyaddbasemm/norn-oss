@@ -30,14 +30,18 @@ fn ct_eq_digest(left: &[u8; 32], right: &[u8; 32]) -> bool {
 }
 
 fn validate_secret_material(token: &str) -> Result<(), Refusal> {
-    if token.len() < MIN_SCIM_TOKEN_BYTES
-        || token.len() > MAX_SCIM_TOKEN_BYTES
-        || token
-            .bytes()
+    let bytes = token.as_bytes();
+    if bytes.len() < MIN_SCIM_TOKEN_BYTES
+        || bytes.len() > MAX_SCIM_TOKEN_BYTES
+        || bytes
+            .iter()
             .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || bytes
+            .first()
+            .is_some_and(|first| bytes.iter().all(|byte| byte == first))
     {
         return Err(Refusal::invalid(format!(
-            "secret must be {MIN_SCIM_TOKEN_BYTES}..={MAX_SCIM_TOKEN_BYTES} printable non-whitespace bytes"
+            "secret must be {MIN_SCIM_TOKEN_BYTES}..={MAX_SCIM_TOKEN_BYTES} non-uniform printable non-whitespace bytes"
         )));
     }
     Ok(())
