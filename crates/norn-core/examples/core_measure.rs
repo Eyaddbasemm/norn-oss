@@ -63,21 +63,7 @@ fn program() -> Result<CoreProgram, Box<dyn std::error::Error>> {
                 ty: match fun {
                     BinOp::Add => CoreType::Int(IntRange { lo: 1, hi: 2 }),
                     BinOp::Sub => ty.clone(),
-                    BinOp::Mul
-                    | BinOp::TryMul
-                    | BinOp::NearestQuotients
-                    | BinOp::Min
-                    | BinOp::Max
-                    | BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::And
-                    | BinOp::Or => {
-                        return Err(invalid("unexpected arithmetic benchmark operation").into());
-                    }
+                    _ => return Err(invalid("unexpected arithmetic benchmark operation").into()),
                 },
                 op: Op::Bin {
                     fun,
@@ -215,26 +201,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let rule_ns_total = rule_start.elapsed().as_nanos();
 
-    emit_metrics(
-        operations,
-        admitted.program().body.lets.len(),
-        preparation_ns_total,
-        evaluation_ns_total,
-        fuel_used,
-        rule_prepare_ns,
-        rule_ns_total,
-    )
-}
-
-fn emit_metrics(
-    operations: u64,
-    let_count: usize,
-    preparation_ns_total: u128,
-    evaluation_ns_total: u128,
-    fuel_used: u64,
-    rule_prepare_ns: u128,
-    rule_ns_total: u128,
-) -> Result<(), Box<dyn std::error::Error>> {
     let prep_ns_per_admission = preparation_ns_total
         .checked_div(u128::from(ADMISSIONS))
         .ok_or_else(|| invalid("admission sample count must be nonzero"))?;
@@ -265,7 +231,7 @@ fn emit_metrics(
         "benchmark": "norn-core-typed-arithmetic-v1",
         "workload_pairs": PAIRS,
         "ops_per_evaluation": operations,
-        "let_count": let_count,
+        "let_count": admitted.program().body.lets.len(),
         "admissions": ADMISSIONS,
         "preparation_ns_per_admission": prep_ns_per_admission,
         "evaluations": EVALUATIONS,

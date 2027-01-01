@@ -166,12 +166,6 @@ impl CompleteReads {
             .then(|| Arc::clone(&self.paths))
     }
 
-    #[inline]
-    pub(crate) fn for_masks(&self, reads: u64, exists: u64) -> Option<Arc<Footprint>> {
-        crate::observation_core::can_share(reads, exists, &[], &[], self.reads, self.exists)
-            .then(|| Arc::clone(&self.paths))
-    }
-
     pub(crate) fn new(paths: &[ReadPath], all: Footprint) -> Option<Self> {
         if paths.is_empty() || paths.len() > 64 {
             return None;
@@ -293,30 +287,11 @@ fn collect_mask_paths(lo: u64, hi: &[u64], read_paths: &[ReadPath], dest: &mut B
 
 #[inline]
 pub fn eval(core: &AdmittedCore, inputs: &ValidatedInputs) -> Result<EvalReport, ContractError> {
-    if inputs.core_digest != *core.digest() {
-        return Err(ContractError::ProgramMismatch);
-    }
-    let compiled = core.compiled();
-    let budget = core.budget();
-    if let Some(predicate) = &compiled.predicate
-        && let Some(report) = predicate.evaluate(inputs, budget)
-    {
-        return Ok(report);
-    }
-    if let Some(plan) = &compiled.fast_scalar
-        && core.report().cost_bound < u64::MAX
-        && budget >= core.report().cost_bound
-        && let Some(report) =
-            crate::fast_scalar::run_fast_scalar(compiled, plan, inputs, ElideMode::None)
-    {
-        return report;
-    }
-    run_checked(
+    run(
         core,
-        compiled,
         inputs,
         ElideMode::None,
-        budget,
+        core.budget(),
         &LazyDefaultTzdb,
         None,
     )
@@ -480,6 +455,7 @@ pub(crate) enum FrameSlot {
     },
 }
 
+#[inline]
 pub(crate) fn run(
     core: &AdmittedCore,
     inputs: &ValidatedInputs,

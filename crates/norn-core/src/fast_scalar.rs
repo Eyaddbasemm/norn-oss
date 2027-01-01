@@ -16,40 +16,36 @@ const REG_MASK: u8 = 31;
 const FLAG_ELIDABLE: u8 = 0x80;
 const NONE_IDX: u32 = u32::MAX;
 
-const FOP_BLOCK_FUEL: u8 = 0;
-const FOP_JUMP: u8 = 1;
-const FOP_JUMP_IF_FALSE: u8 = 2;
-const FOP_LOAD_BOOL: u8 = 3;
-const FOP_LOAD_IMM: u8 = 4;
-const FOP_LOAD_CONST: u8 = 5;
-const FOP_PARAM_BOOL: u8 = 6;
-const FOP_PARAM_I64: u8 = 7;
-const FOP_PARAM_I64_CHECKED: u8 = 8;
-const FOP_READ_BOOL: u8 = 9;
-const FOP_READ_I64: u8 = 10;
-const FOP_EXISTS: u8 = 11;
-const FOP_MOV_BOOL: u8 = 12;
-const FOP_MOV_I64: u8 = 13;
-const FOP_CONFORM_I64: u8 = 14;
-const FOP_NOT_BOOL: u8 = 15;
-const FOP_AND_BOOL: u8 = 16;
-const FOP_OR_BOOL: u8 = 17;
-const FOP_CMP_BOOL: u8 = 18;
-const FOP_NEG_I64: u8 = 19;
-const FOP_ABS_I64: u8 = 20;
-const FOP_ADD_REG: u8 = 21;
-const FOP_SUB_REG: u8 = 22;
-const FOP_MUL_REG: u8 = 23;
-const FOP_MIN_REG: u8 = 24;
-const FOP_MAX_REG: u8 = 25;
-const FOP_CMP_REG: u8 = 26;
-const FOP_ADD_IMM: u8 = 27;
-const FOP_SUB_IMM: u8 = 28;
-const FOP_RSUB_IMM: u8 = 29;
-const FOP_MUL_IMM: u8 = 30;
-const FOP_MIN_IMM: u8 = 31;
-const FOP_MAX_IMM: u8 = 32;
-const FOP_CMP_IMM: u8 = 33;
+const FOP_LOAD_BOOL: u8 = 0;
+const FOP_LOAD_IMM: u8 = 1;
+const FOP_LOAD_CONST: u8 = 2;
+const FOP_PARAM_BOOL: u8 = 3;
+const FOP_PARAM_I64: u8 = 4;
+const FOP_PARAM_I64_CHECKED: u8 = 5;
+const FOP_READ_BOOL: u8 = 6;
+const FOP_READ_I64: u8 = 7;
+const FOP_MOV_BOOL: u8 = 8;
+const FOP_MOV_I64: u8 = 9;
+const FOP_CONFORM_I64: u8 = 10;
+const FOP_NOT_BOOL: u8 = 11;
+const FOP_AND_BOOL: u8 = 12;
+const FOP_OR_BOOL: u8 = 13;
+const FOP_CMP_BOOL: u8 = 14;
+const FOP_NEG_I64: u8 = 15;
+const FOP_ABS_I64: u8 = 16;
+const FOP_ADD_REG: u8 = 17;
+const FOP_SUB_REG: u8 = 18;
+const FOP_MUL_REG: u8 = 19;
+const FOP_MIN_REG: u8 = 20;
+const FOP_MAX_REG: u8 = 21;
+const FOP_CMP_REG: u8 = 22;
+const FOP_ADD_IMM: u8 = 23;
+const FOP_SUB_IMM: u8 = 24;
+const FOP_RSUB_IMM: u8 = 25;
+const FOP_MUL_IMM: u8 = 26;
+const FOP_MIN_IMM: u8 = 27;
+const FOP_MAX_IMM: u8 = 28;
+const FOP_CMP_IMM: u8 = 29;
 
 const CMP_EQ: u8 = 0;
 const CMP_NE: u8 = 1;
@@ -72,18 +68,16 @@ const _: () = assert!(std::mem::size_of::<FastInstr>() == 8);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TrapMeta {
     pub(crate) at: ValueId,
-    pub(crate) block_cum_fuel: u64,
+    pub(crate) cum_fuel: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FastScalarPlan {
     pub(crate) instrs: Vec<FastInstr>,
     pub(crate) trap_meta: Vec<TrapMeta>,
-    pub(crate) block_fuels: Vec<u64>,
     pub(crate) consts_i64: Vec<i64>,
     pub(crate) ranges: Vec<(i64, i64)>,
     pub(crate) static_fuel: u64,
-    pub(crate) has_jumps: bool,
     pub(crate) result_is_bool: bool,
     pub(crate) result_reg: u8,
     pub(crate) num_i64: u8,
@@ -97,61 +91,44 @@ enum SlotVal {
     Imm32(i32),
 }
 
-struct RegSnapshot {
-    next_bool: u8,
-    next_i64: u8,
-    free_bool_mask: u32,
-    free_i64_mask: u32,
-}
-
 struct Lowerer<'a> {
     compiled: &'a CompiledProgram,
     instrs: Vec<FastInstr>,
     trap_meta: Vec<TrapMeta>,
-    block_fuels: Vec<u64>,
     consts_i64: Vec<i64>,
     ranges: Vec<(i64, i64)>,
     slot_vals: Vec<Option<SlotVal>>,
-    last_use: Vec<(u32, usize)>,
-    use_gen: u32,
+    last_use: Vec<usize>,
     next_bool: u8,
     next_i64: u8,
     max_bool: u8,
     max_i64: u8,
     free_bool_mask: u32,
     free_i64_mask: u32,
-    cur_bf_idx: Option<usize>,
-    cur_bf_sum: u64,
+    cum_fuel: u64,
 }
 
 pub(crate) fn compile_fast_scalar(compiled: &CompiledProgram) -> Option<FastScalarPlan> {
     if !compiled.tables.is_empty() || compiled.read_paths.len() > 64 {
         return None;
     }
-    let has_jumps = block_has_if(&compiled.body);
     let est = compiled.body.lets.len().saturating_add(4);
     let mut lower = Lowerer {
         compiled,
         instrs: Vec::with_capacity(est),
         trap_meta: Vec::with_capacity(est),
-        block_fuels: Vec::new(),
         consts_i64: Vec::new(),
         ranges: Vec::new(),
         slot_vals: vec![None; compiled.num_slots],
-        last_use: vec![(0, 0); compiled.num_slots],
-        use_gen: 0,
+        last_use: vec![0; compiled.num_slots],
         next_bool: 0,
         next_i64: 0,
         max_bool: 0,
         max_i64: 0,
         free_bool_mask: 0,
         free_i64_mask: 0,
-        cur_bf_idx: None,
-        cur_bf_sum: 0,
+        cum_fuel: 0,
     };
-    if has_jumps {
-        lower.begin_basic_block()?;
-    }
     let res = lower.lower_block(&compiled.body)?;
     let (result_is_bool, result_reg) = match res {
         SlotVal::Bool(r) => (true, r),
@@ -171,18 +148,12 @@ pub(crate) fn compile_fast_scalar(compiled: &CompiledProgram) -> Option<FastScal
             (false, r)
         }
     };
-    let static_fuel = lower.cur_bf_sum;
-    if has_jumps {
-        lower.end_basic_block();
-    }
     Some(FastScalarPlan {
         instrs: lower.instrs,
         trap_meta: lower.trap_meta,
-        block_fuels: lower.block_fuels,
         consts_i64: lower.consts_i64,
         ranges: lower.ranges,
-        static_fuel,
-        has_jumps,
+        static_fuel: lower.cum_fuel,
         result_is_bool,
         result_reg,
         num_i64: lower.max_i64,
@@ -190,20 +161,12 @@ pub(crate) fn compile_fast_scalar(compiled: &CompiledProgram) -> Option<FastScal
     })
 }
 
-fn block_has_if(block: &CompiledBlock) -> bool {
-    block
-        .lets
-        .iter()
-        .any(|b| matches!(b.op, CompiledOp::If { .. }))
-}
-
-fn record_op_uses(op: &CompiledOp, epoch: u32, idx: usize, last_use: &mut [(u32, usize)]) {
+fn record_op_uses(op: &CompiledOp, idx: usize, last_use: &mut [usize]) {
     let mut mark = |slot: usize| {
         if let Some(entry) = last_use.get_mut(slot)
-            && entry.0 == epoch
-            && entry.1 < idx
+            && *entry < idx
         {
-            entry.1 = idx;
+            *entry = idx;
         }
     };
     match op {
@@ -212,19 +175,11 @@ fn record_op_uses(op: &CompiledOp, epoch: u32, idx: usize, last_use: &mut [(u32,
             mark(*lhs);
             mark(*rhs);
         }
-        CompiledOp::If {
-            cond,
-            then,
-            otherwise,
-        } => {
-            mark(*cond);
-            record_block_uses(then, epoch, idx, last_use);
-            record_block_uses(otherwise, epoch, idx, last_use);
-        }
         CompiledOp::Const(_)
         | CompiledOp::Param(_)
         | CompiledOp::Read { .. }
         | CompiledOp::Exists { .. }
+        | CompiledOp::If { .. }
         | CompiledOp::Div { .. }
         | CompiledOp::ScaledBinary { .. }
         | CompiledOp::StartsWith { .. }
@@ -248,18 +203,6 @@ fn record_op_uses(op: &CompiledOp, epoch: u32, idx: usize, last_use: &mut [(u32,
         | CompiledOp::Fold { .. }
         | CompiledOp::Unwrap { .. }
         | CompiledOp::ReadSetting { .. } => {}
-    }
-}
-
-fn record_block_uses(block: &CompiledBlock, epoch: u32, idx: usize, last_use: &mut [(u32, usize)]) {
-    for binding in &block.lets {
-        record_op_uses(&binding.op, epoch, idx, last_use);
-    }
-    if let Some(entry) = last_use.get_mut(block.result)
-        && entry.0 == epoch
-        && entry.1 < idx
-    {
-        entry.1 = idx;
     }
 }
 
@@ -298,8 +241,8 @@ impl Lowerer<'_> {
         Some(reg)
     }
 
-    fn try_steal_i64(&mut self, slot: usize, reg: u8, epoch: u32, idx: usize) -> Option<u8> {
-        if self.last_use.get(slot).copied() == Some((epoch, idx)) {
+    fn try_steal_i64(&mut self, slot: usize, reg: u8, idx: usize) -> Option<u8> {
+        if self.last_use.get(slot).copied() == Some(idx) {
             if let Some(cell) = self.slot_vals.get_mut(slot) {
                 *cell = None;
             }
@@ -330,61 +273,13 @@ impl Lowerer<'_> {
         }
     }
 
-    const fn save_regs(&self) -> RegSnapshot {
-        RegSnapshot {
-            next_bool: self.next_bool,
-            next_i64: self.next_i64,
-            free_bool_mask: self.free_bool_mask,
-            free_i64_mask: self.free_i64_mask,
-        }
-    }
-
-    const fn restore_regs(&mut self, snap: &RegSnapshot) {
-        self.next_bool = snap.next_bool;
-        self.next_i64 = snap.next_i64;
-        self.free_bool_mask = snap.free_bool_mask;
-        self.free_i64_mask = snap.free_i64_mask;
-    }
-
-    fn pc(&self) -> Option<i32> {
-        i32::try_from(self.instrs.len()).ok()
-    }
-
-    fn begin_basic_block(&mut self) -> Option<()> {
-        let bf_idx = self.block_fuels.len();
-        let bf_i32 = i32::try_from(bf_idx).ok()?;
-        self.block_fuels.push(0);
-        self.cur_bf_idx = Some(bf_idx);
-        self.cur_bf_sum = 0;
-        self.push_instr(
-            FastInstr {
-                op: FOP_BLOCK_FUEL,
-                dst: 0,
-                a: 0,
-                b: 0,
-                imm: bf_i32,
-            },
-            ValueId::from_raw(0),
-        )?;
-        Some(())
-    }
-
-    fn end_basic_block(&mut self) {
-        if let Some(bf_idx) = self.cur_bf_idx.take()
-            && let Some(slot) = self.block_fuels.get_mut(bf_idx)
-        {
-            *slot = self.cur_bf_sum;
-        }
-        self.cur_bf_sum = 0;
-    }
-
     fn push_instr(&mut self, instr: FastInstr, id: ValueId) -> Option<usize> {
         let idx = self.instrs.len();
         let _ = i32::try_from(idx.checked_add(1)?).ok()?;
         self.instrs.push(instr);
         self.trap_meta.push(TrapMeta {
             at: id,
-            block_cum_fuel: self.cur_bf_sum,
+            cum_fuel: self.cum_fuel,
         });
         Some(idx)
     }
@@ -418,32 +313,23 @@ impl Lowerer<'_> {
         Some(())
     }
 
-    fn build_death_lists(&mut self, block: &CompiledBlock) -> (u32, Vec<u32>, Vec<u32>) {
-        self.use_gen = self.use_gen.wrapping_add(1);
-        if self.use_gen == 0 {
-            self.last_use.fill((0, 0));
-            self.use_gen = 1;
-        }
-        let epoch = self.use_gen;
+    fn build_death_lists(&mut self, block: &CompiledBlock) -> (Vec<u32>, Vec<u32>) {
         for (idx, binding) in block.lets.iter().enumerate() {
             if let Some(entry) = self.last_use.get_mut(binding.slot) {
-                *entry = (epoch, idx);
+                *entry = idx;
             }
         }
-        if let Some(entry) = self.last_use.get_mut(block.result)
-            && entry.0 == epoch
-        {
-            entry.1 = usize::MAX;
+        if let Some(entry) = self.last_use.get_mut(block.result) {
+            *entry = usize::MAX;
         }
         for (idx, binding) in block.lets.iter().enumerate() {
-            record_op_uses(&binding.op, epoch, idx, &mut self.last_use);
+            record_op_uses(&binding.op, idx, &mut self.last_use);
         }
         let len = block.lets.len();
         let mut head = vec![NONE_IDX; len];
         let mut next = vec![NONE_IDX; len];
         for (def_idx, binding) in block.lets.iter().enumerate() {
-            if let Some(&(g, death)) = self.last_use.get(binding.slot)
-                && g == epoch
+            if let Some(&death) = self.last_use.get(binding.slot)
                 && death < len
                 && let Ok(def_u32) = u32::try_from(def_idx)
                 && let (Some(h), Some(n)) = (head.get_mut(death), next.get_mut(def_idx))
@@ -452,14 +338,14 @@ impl Lowerer<'_> {
                 *h = def_u32;
             }
         }
-        (epoch, head, next)
+        (head, next)
     }
 
     fn lower_block(&mut self, block: &CompiledBlock) -> Option<SlotVal> {
-        let (epoch, head, next) = self.build_death_lists(block);
+        let (head, next) = self.build_death_lists(block);
         for (idx, binding) in block.lets.iter().enumerate() {
-            self.cur_bf_sum = self.cur_bf_sum.saturating_add(binding.fuel_cost);
-            self.lower_let(binding, epoch, idx)?;
+            self.cum_fuel = self.cum_fuel.saturating_add(binding.fuel_cost);
+            self.lower_let(binding, idx)?;
             let mut cursor = head.get(idx).copied().unwrap_or(NONE_IDX);
             while cursor != NONE_IDX {
                 let def_idx = usize::try_from(cursor).ok()?;
@@ -493,91 +379,17 @@ impl Lowerer<'_> {
         }
     }
 
-    fn emit_conform_into(
-        &mut self,
-        src: SlotVal,
-        dst_is_bool: bool,
-        dst_reg: u8,
-        ty: &CompiledType,
-        id: ValueId,
-        elidable: bool,
-    ) -> Option<()> {
-        let dst_flags = dst_reg | if elidable { FLAG_ELIDABLE } else { 0 };
-        match (src, dst_is_bool, ty) {
-            (SlotVal::Bool(r), true, CompiledType::Bool) => {
-                if r != dst_reg {
-                    self.push_instr(
-                        FastInstr {
-                            op: FOP_MOV_BOOL,
-                            dst: dst_reg,
-                            a: r,
-                            b: 0,
-                            imm: 0,
-                        },
-                        id,
-                    )?;
-                }
-                Some(())
-            }
-            (SlotVal::IntReg(r), false, CompiledType::Int { lo, hi }) => {
-                let r_idx = self.intern_range(*lo, *hi)?;
-                self.push_instr(
-                    FastInstr {
-                        op: FOP_CONFORM_I64,
-                        dst: dst_flags,
-                        a: r,
-                        b: r_idx,
-                        imm: 0,
-                    },
-                    id,
-                )?;
-                Some(())
-            }
-            (SlotVal::Imm32(imm), false, CompiledType::Int { lo, hi }) => {
-                let r_idx = self.intern_range(*lo, *hi)?;
-                self.push_instr(
-                    FastInstr {
-                        op: FOP_LOAD_IMM,
-                        dst: dst_reg,
-                        a: 0,
-                        b: 0,
-                        imm,
-                    },
-                    id,
-                )?;
-                self.push_instr(
-                    FastInstr {
-                        op: FOP_CONFORM_I64,
-                        dst: dst_flags,
-                        a: dst_reg,
-                        b: r_idx,
-                        imm: 0,
-                    },
-                    id,
-                )?;
-                Some(())
-            }
-            _ => None,
-        }
-    }
-
-    fn lower_let(&mut self, binding: &CompiledLet, epoch: u32, idx: usize) -> Option<()> {
+    fn lower_let(&mut self, binding: &CompiledLet, idx: usize) -> Option<()> {
         match &binding.op {
             CompiledOp::Const(c_idx) => self.lower_const(binding, *c_idx),
             CompiledOp::Param(p_idx) => self.lower_param(binding, *p_idx),
             CompiledOp::Read { read_id, optional } => self.lower_read(binding, *read_id, *optional),
-            CompiledOp::Exists { read_id } => self.lower_exists(binding, *read_id),
             CompiledOp::CopySlot { value } => self.lower_copy(binding, *value),
-            CompiledOp::Un { fun, arg } => self.lower_un(binding, *fun, *arg, epoch, idx),
-            CompiledOp::Bin { fun, lhs, rhs } => {
-                self.lower_bin(binding, *fun, (*lhs, *rhs), epoch, idx)
-            }
-            CompiledOp::If {
-                cond,
-                then,
-                otherwise,
-            } => self.lower_if(binding, *cond, then, otherwise),
-            CompiledOp::Div { .. }
+            CompiledOp::Un { fun, arg } => self.lower_un(binding, *fun, *arg, idx),
+            CompiledOp::Bin { fun, lhs, rhs } => self.lower_bin(binding, *fun, (*lhs, *rhs), idx),
+            CompiledOp::Exists { .. }
+            | CompiledOp::If { .. }
+            | CompiledOp::Div { .. }
             | CompiledOp::ScaledBinary { .. }
             | CompiledOp::StartsWith { .. }
             | CompiledOp::Take { .. }
@@ -790,27 +602,13 @@ impl Lowerer<'_> {
         }
     }
 
-    fn lower_exists(&mut self, binding: &CompiledLet, read_id: usize) -> Option<()> {
-        if !matches!(binding.ty, CompiledType::Bool) || binding.conform != ConformCheck::Skip {
-            return None;
-        }
-        let r_u8 = u8::try_from(read_id).ok()?;
-        let dst = self.alloc_bool()?;
-        self.push_instr(
-            FastInstr {
-                op: FOP_EXISTS,
-                dst,
-                a: r_u8,
-                b: 0,
-                imm: 0,
-            },
-            binding.id,
-        )?;
-        self.set_slot(binding.slot, SlotVal::Bool(dst))
-    }
-
     fn lower_copy(&mut self, binding: &CompiledLet, src_slot: usize) -> Option<()> {
         let src = self.slot_val(src_slot)?;
+        let elide_bit = if binding.proven_elidable {
+            FLAG_ELIDABLE
+        } else {
+            0
+        };
         match (&binding.ty, src) {
             (CompiledType::Bool, SlotVal::Bool(r)) => {
                 let dst = self.alloc_bool()?;
@@ -826,15 +624,43 @@ impl Lowerer<'_> {
                 )?;
                 self.set_slot(binding.slot, SlotVal::Bool(dst))
             }
-            (CompiledType::Int { .. }, SlotVal::IntReg(_) | SlotVal::Imm32(_)) => {
+            (CompiledType::Int { lo, hi }, SlotVal::IntReg(r)) => {
                 let dst = self.alloc_i64()?;
-                self.emit_conform_into(
-                    src,
-                    false,
-                    dst,
-                    &binding.ty,
+                let r_idx = self.intern_range(*lo, *hi)?;
+                self.push_instr(
+                    FastInstr {
+                        op: FOP_CONFORM_I64,
+                        dst: dst | elide_bit,
+                        a: r,
+                        b: r_idx,
+                        imm: 0,
+                    },
                     binding.id,
-                    binding.proven_elidable,
+                )?;
+                self.set_slot(binding.slot, SlotVal::IntReg(dst))
+            }
+            (CompiledType::Int { lo, hi }, SlotVal::Imm32(imm)) => {
+                let dst = self.alloc_i64()?;
+                let r_idx = self.intern_range(*lo, *hi)?;
+                self.push_instr(
+                    FastInstr {
+                        op: FOP_LOAD_IMM,
+                        dst,
+                        a: 0,
+                        b: 0,
+                        imm,
+                    },
+                    binding.id,
+                )?;
+                self.push_instr(
+                    FastInstr {
+                        op: FOP_CONFORM_I64,
+                        dst: dst | elide_bit,
+                        a: dst,
+                        b: r_idx,
+                        imm: 0,
+                    },
+                    binding.id,
                 )?;
                 self.set_slot(binding.slot, SlotVal::IntReg(dst))
             }
@@ -847,7 +673,6 @@ impl Lowerer<'_> {
         binding: &CompiledLet,
         fun: UnOp,
         arg_slot: usize,
-        epoch: u32,
         idx: usize,
     ) -> Option<()> {
         let src = self.slot_val(arg_slot)?;
@@ -874,7 +699,7 @@ impl Lowerer<'_> {
                 let (src_reg, temp) = self.materialize_i64(src, binding.id)?;
                 let dst = if temp {
                     src_reg
-                } else if let Some(reused) = self.try_steal_i64(arg_slot, src_reg, epoch, idx) {
+                } else if let Some(reused) = self.try_steal_i64(arg_slot, src_reg, idx) {
                     reused
                 } else {
                     self.alloc_i64()?
@@ -911,7 +736,6 @@ impl Lowerer<'_> {
         binding: &CompiledLet,
         fun: BinOp,
         (lhs_slot, rhs_slot): (usize, usize),
-        epoch: u32,
         idx: usize,
     ) -> Option<()> {
         let lhs = self.slot_val(lhs_slot)?;
@@ -934,7 +758,7 @@ impl Lowerer<'_> {
                     (lhs_slot, lhs),
                     (rhs_slot, rhs),
                     (*lo, *hi),
-                    (epoch, idx),
+                    idx,
                 );
             }
         }
@@ -1037,7 +861,7 @@ impl Lowerer<'_> {
         (lhs_slot, lhs): (usize, SlotVal),
         (rhs_slot, rhs): (usize, SlotVal),
         (lo, hi): (i64, i64),
-        (epoch, idx): (u32, usize),
+        idx: usize,
     ) -> Option<()> {
         let (reg_op, imm_op, rev_imm_op) = match fun {
             BinOp::Add => (FOP_ADD_REG, FOP_ADD_IMM, FOP_ADD_IMM),
@@ -1065,8 +889,8 @@ impl Lowerer<'_> {
         let dst = match (lhs, rhs) {
             (SlotVal::IntReg(a), SlotVal::IntReg(b)) => {
                 let dst = self
-                    .try_steal_i64(lhs_slot, a, epoch, idx)
-                    .or_else(|| self.try_steal_i64(rhs_slot, b, epoch, idx))
+                    .try_steal_i64(lhs_slot, a, idx)
+                    .or_else(|| self.try_steal_i64(rhs_slot, b, idx))
                     .or_else(|| self.alloc_i64())?;
                 self.push_instr(
                     FastInstr {
@@ -1082,7 +906,7 @@ impl Lowerer<'_> {
             }
             (SlotVal::IntReg(a), SlotVal::Imm32(imm)) => {
                 let dst = self
-                    .try_steal_i64(lhs_slot, a, epoch, idx)
+                    .try_steal_i64(lhs_slot, a, idx)
                     .or_else(|| self.alloc_i64())?;
                 self.push_instr(
                     FastInstr {
@@ -1098,7 +922,7 @@ impl Lowerer<'_> {
             }
             (SlotVal::Imm32(imm), SlotVal::IntReg(a)) => {
                 let dst = self
-                    .try_steal_i64(rhs_slot, a, epoch, idx)
+                    .try_steal_i64(rhs_slot, a, idx)
                     .or_else(|| self.alloc_i64())?;
                 self.push_instr(
                     FastInstr {
@@ -1139,97 +963,6 @@ impl Lowerer<'_> {
             _ => return None,
         };
         self.set_slot(binding.slot, SlotVal::IntReg(dst))
-    }
-
-    fn lower_if(
-        &mut self,
-        binding: &CompiledLet,
-        cond_slot: usize,
-        then: &CompiledBlock,
-        otherwise: &CompiledBlock,
-    ) -> Option<()> {
-        let SlotVal::Bool(cond_reg) = self.slot_val(cond_slot)? else {
-            return None;
-        };
-        let (dst_is_bool, dst_reg) = match &binding.ty {
-            CompiledType::Bool => (true, self.alloc_bool()?),
-            CompiledType::Int { .. } => (false, self.alloc_i64()?),
-            CompiledType::Dec { .. }
-            | CompiledType::Currency
-            | CompiledType::Text { .. }
-            | CompiledType::Enum(_)
-            | CompiledType::Instant
-            | CompiledType::Date
-            | CompiledType::Duration
-            | CompiledType::Option(_)
-            | CompiledType::List { .. }
-            | CompiledType::Record(_)
-            | CompiledType::JsonExt => return None,
-        };
-        let jif_idx = self.push_instr(
-            FastInstr {
-                op: FOP_JUMP_IF_FALSE,
-                dst: 0,
-                a: cond_reg,
-                b: 0,
-                imm: 0,
-            },
-            binding.id,
-        )?;
-        self.end_basic_block();
-
-        let snap = self.save_regs();
-        self.begin_basic_block()?;
-        let then_res = self.lower_block(then)?;
-        self.emit_conform_into(
-            then_res,
-            dst_is_bool,
-            dst_reg,
-            &binding.ty,
-            binding.id,
-            binding.proven_elidable,
-        )?;
-        let jmp_idx = self.push_instr(
-            FastInstr {
-                op: FOP_JUMP,
-                dst: 0,
-                a: 0,
-                b: 0,
-                imm: 0,
-            },
-            binding.id,
-        )?;
-        self.end_basic_block();
-
-        let else_pc = self.pc()?;
-        if let Some(instr) = self.instrs.get_mut(jif_idx) {
-            instr.imm = else_pc;
-        }
-        self.restore_regs(&snap);
-        self.begin_basic_block()?;
-        let else_res = self.lower_block(otherwise)?;
-        self.emit_conform_into(
-            else_res,
-            dst_is_bool,
-            dst_reg,
-            &binding.ty,
-            binding.id,
-            binding.proven_elidable,
-        )?;
-        self.end_basic_block();
-
-        let merge_pc = self.pc()?;
-        if let Some(instr) = self.instrs.get_mut(jmp_idx) {
-            instr.imm = merge_pc;
-        }
-        self.restore_regs(&snap);
-        self.begin_basic_block()?;
-        let val = if dst_is_bool {
-            SlotVal::Bool(dst_reg)
-        } else {
-            SlotVal::IntReg(dst_reg)
-        };
-        self.set_slot(binding.slot, val)
     }
 }
 
@@ -1307,7 +1040,6 @@ struct ExecState {
     ints: [i64; MAX_REGS],
     bools: u32,
     reads: u64,
-    exists: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1498,14 +1230,6 @@ fn step_misc<const ELIDE: bool>(
             };
             set_i64(&mut state.ints, instr.dst, *n);
         }
-        FOP_EXISTS => {
-            state.exists = crate::observation_core::observe(state.exists, u32::from(instr.a));
-            let present = inputs
-                .dense_reads
-                .get(usize::from(instr.a))
-                .is_some_and(Option::is_some);
-            set_bool(&mut state.bools, instr.dst, present);
-        }
         _ => return step_unary_bool::<ELIDE>(plan, ranges, state, instr),
     }
     Ok(())
@@ -1570,60 +1294,35 @@ fn step_unary_bool<const ELIDE: bool>(
 }
 
 #[inline]
-fn finish_reads(compiled: &CompiledProgram, reads: u64, exists: u64) -> ExecutedReads {
-    if reads == 0 && exists == 0 {
+fn finish_reads(compiled: &CompiledProgram, reads: u64) -> ExecutedReads {
+    if reads == 0 {
         return ExecutedReads::empty();
     }
-    if let Some(full) = &compiled.complete
-        && let Some(shared) = full.for_masks(reads, exists)
-    {
-        return ExecutedReads::shared(&shared);
-    }
-    ExecutedMask::from_words(reads, exists).into_footprint(compiled)
+    ExecutedMask::from_words(reads, 0).into_footprint(compiled)
 }
 
 #[cold]
 #[inline(never)]
-fn finish_err_words(
+fn finish_err(
     compiled: &CompiledProgram,
     plan: &FastScalarPlan,
     pc: usize,
-    block_start_fuel: u64,
     err: StepErr,
-    (reads, exists): (u64, u64),
+    reads: u64,
 ) -> Result<EvalReport, ContractError> {
     match err {
         StepErr::Trap(kind) => {
             let meta = plan.trap_meta.get(pc).copied().unwrap_or_else(|| TrapMeta {
                 at: ValueId::from_raw(0),
-                block_cum_fuel: 0,
+                cum_fuel: 0,
             });
             Ok(EvalReport {
                 exit: EvalExit::Trap(TrapSite { at: meta.at, kind }),
-                executed_reads: finish_reads(compiled, reads, exists),
-                fuel_used: block_start_fuel.saturating_add(meta.block_cum_fuel),
+                executed_reads: finish_reads(compiled, reads),
+                fuel_used: meta.cum_fuel,
             })
         }
         StepErr::Internal(why) => Err(ContractError::Internal(why)),
-    }
-}
-
-#[inline]
-fn finish_ok(
-    compiled: &CompiledProgram,
-    plan: &FastScalarPlan,
-    state: &ExecState,
-    fuel_used: u64,
-) -> EvalReport {
-    let val = if plan.result_is_bool {
-        Value::Bool(get_bool(state.bools, plan.result_reg))
-    } else {
-        Value::Int(get_i64(&state.ints, plan.result_reg))
-    };
-    EvalReport {
-        exit: EvalExit::Value(val),
-        executed_reads: finish_reads(compiled, state.reads, state.exists),
-        fuel_used,
     }
 }
 
@@ -1761,12 +1460,12 @@ fn exec_straight_acc<const ELIDE: bool>(
             _ => step_acc_misc::<ELIDE>(plan, ranges, inputs, &mut acc, &mut reads, instr),
         };
         if let Err(err) = step {
-            return finish_err_words(compiled, plan, pc, 0, err, (reads, 0));
+            return finish_err(compiled, plan, pc, err, reads);
         }
     }
     Ok(EvalReport {
         exit: EvalExit::Value(Value::Int(acc)),
-        executed_reads: finish_reads(compiled, reads, 0),
+        executed_reads: finish_reads(compiled, reads),
         fuel_used: plan.static_fuel,
     })
 }
@@ -1784,69 +1483,22 @@ fn exec_straight<const ELIDE: bool>(
         ints: [0_i64; MAX_REGS],
         bools: 0,
         reads: 0,
-        exists: 0,
     };
     for (pc, &instr) in plan.instrs.iter().enumerate() {
         if let Err(err) = step_scalar::<ELIDE>(plan, ranges, inputs, &mut state, instr) {
-            return finish_err_words(compiled, plan, pc, 0, err, (state.reads, state.exists));
+            return finish_err(compiled, plan, pc, err, state.reads);
         }
     }
-    Ok(finish_ok(compiled, plan, &state, plan.static_fuel))
-}
-
-fn exec_branching<const ELIDE: bool>(
-    compiled: &CompiledProgram,
-    plan: &FastScalarPlan,
-    inputs: &ValidatedInputs,
-) -> Result<EvalReport, ContractError> {
-    let ranges = CachedRanges::from_plan(plan);
-    let mut state = ExecState {
-        ints: [0_i64; MAX_REGS],
-        bools: 0,
-        reads: 0,
-        exists: 0,
+    let val = if plan.result_is_bool {
+        Value::Bool(get_bool(state.bools, plan.result_reg))
+    } else {
+        Value::Int(get_i64(&state.ints, plan.result_reg))
     };
-    let mut pc: usize = 0;
-    let mut fuel_used: u64 = 0;
-    let mut block_start_fuel: u64 = 0;
-    while let Some(&instr) = plan.instrs.get(pc) {
-        match instr.op {
-            FOP_BLOCK_FUEL => {
-                block_start_fuel = fuel_used;
-                let idx = usize::try_from(instr.imm).unwrap_or(usize::MAX);
-                let bf = plan.block_fuels.get(idx).copied().unwrap_or(0);
-                fuel_used = fuel_used.saturating_add(bf);
-            }
-            FOP_JUMP => {
-                pc = usize::try_from(instr.imm)
-                    .ok()
-                    .ok_or(ContractError::Internal("jump"))?;
-                continue;
-            }
-            FOP_JUMP_IF_FALSE => {
-                if !get_bool(state.bools, instr.a) {
-                    pc = usize::try_from(instr.imm)
-                        .ok()
-                        .ok_or(ContractError::Internal("jump"))?;
-                    continue;
-                }
-            }
-            _ => {
-                if let Err(err) = step_scalar::<ELIDE>(plan, ranges, inputs, &mut state, instr) {
-                    return finish_err_words(
-                        compiled,
-                        plan,
-                        pc,
-                        block_start_fuel,
-                        err,
-                        (state.reads, state.exists),
-                    );
-                }
-            }
-        }
-        pc = pc.saturating_add(1);
-    }
-    Ok(finish_ok(compiled, plan, &state, fuel_used))
+    Ok(EvalReport {
+        exit: EvalExit::Value(val),
+        executed_reads: finish_reads(compiled, state.reads),
+        fuel_used: plan.static_fuel,
+    })
 }
 
 #[inline]
@@ -1857,16 +1509,8 @@ pub(crate) fn run_fast_scalar(
     elide_mode: ElideMode<'_>,
 ) -> Option<Result<EvalReport, ContractError>> {
     match elide_mode {
-        ElideMode::None => Some(if plan.has_jumps {
-            exec_branching::<false>(compiled, plan, inputs)
-        } else {
-            exec_straight::<false>(compiled, plan, inputs)
-        }),
-        ElideMode::AllProven => Some(if plan.has_jumps {
-            exec_branching::<true>(compiled, plan, inputs)
-        } else {
-            exec_straight::<true>(compiled, plan, inputs)
-        }),
+        ElideMode::None => Some(exec_straight::<false>(compiled, plan, inputs)),
+        ElideMode::AllProven => Some(exec_straight::<true>(compiled, plan, inputs)),
         ElideMode::Subset(_) => None,
     }
 }
@@ -2183,7 +1827,7 @@ mod tests {
                 0 => Op::Const {
                     value: Literal::Bool(rng.pick(2) == 0),
                 },
-                1 => {
+                1 if depth > 0 => {
                     let p = path_of("flag_exists");
                     if !self.exists_paths.contains(&p) {
                         self.exists_paths.push(p.clone());
@@ -2246,6 +1890,7 @@ mod tests {
         params: Vec<Value>,
         reads: BTreeMap<ReadPath, Value>,
         budget: u64,
+        expect_fast: bool,
     ) {
         let Ok(expected_digest) = norn_canonical::digest_of(HashProfile::Norn1, &prog) else {
             unreachable!("canonical digest")
@@ -2258,7 +1903,9 @@ mod tests {
             unreachable!("admit valid scalar program")
         };
         assert_eq!(core.digest(), &expected_digest);
-        assert!(core.compiled().fast_scalar.is_some());
+        if expect_fast {
+            assert!(core.compiled().fast_scalar.is_some());
+        }
         let Ok(inputs) = ValidatedInputs::new(&core, params, reads) else {
             unreachable!("validate scalar inputs")
         };
@@ -2284,8 +1931,13 @@ mod tests {
             eval_bound_with_scratch(&core, &inputs, &bound, &mut scratch),
             Ok(report.clone())
         );
-        let batch = vec![inputs.clone(), inputs.clone()];
-        let expected_batch = vec![report.clone(), report.clone()];
+        let batch = vec![
+            inputs.clone(),
+            inputs.clone(),
+            inputs.clone(),
+            inputs.clone(),
+        ];
+        let expected_batch = vec![report.clone(); 4];
         assert_eq!(eval_batch(&core, &batch), Ok(expected_batch.clone()));
         assert_eq!(eval_batch_bound(&core, &batch, &bound), Ok(expected_batch));
         let cap = if report.exit == EvalExit::OutOfFuel {
@@ -2317,7 +1969,7 @@ mod tests {
             for (path, range) in read_specs {
                 reads.insert(path, Value::Int(rng.sample_in(range)));
             }
-            check_all_eval_paths(prog, Vec::new(), reads, budget);
+            check_all_eval_paths(prog, Vec::new(), reads, budget, true);
             return;
         }
         let mut b = ScalarBuilder::new();
@@ -2377,7 +2029,7 @@ mod tests {
                 reads.entry(path).or_insert(Value::Bool(true));
             }
         }
-        check_all_eval_paths(prog, params, reads, budget);
+        check_all_eval_paths(prog, params, reads, budget, mode == 1);
     }
 
     #[test]
