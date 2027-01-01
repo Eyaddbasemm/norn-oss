@@ -158,4 +158,106 @@ describe("norn-lang consumption modifiers, decimal range scale, and CLI file bou
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test("CLI accepts an exact MAX_SOURCE_BYTES file and handles a 0-byte file cleanly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "norn-lang-hardening-size-"))
+    try {
+      const exactPath = join(dir, "exact.norn")
+      const emptyPath = join(dir, "empty.norn")
+      const source = `${HEADER}
+object Seal
+  note as Text up to 16 bytes
+
+action tag
+  pins seal as Seal
+  set
+    | seal.note = "café"
+`
+      const sourceBytes = Buffer.from(source, "utf8")
+      expect(sourceBytes.length).toBeLessThan(MAX_SOURCE_BYTES)
+      expect(sourceBytes.length).not.toBe(source.length)
+      const exact = Buffer.alloc(MAX_SOURCE_BYTES, 0x0a)
+      sourceBytes.copy(exact)
+      writeFileSync(exactPath, exact)
+      writeFileSync(emptyPath, "")
+
+      const exactFmt = runCli(["fmt", exactPath])
+      expect(exactFmt.stderr).not.toContain("exceeds")
+      expect(exactFmt.exitCode).toBe(0)
+      expect(exactFmt.stdout).toContain('seal.note = "café"')
+
+      const emptyFmt = runCli(["fmt", emptyPath])
+      expect(emptyFmt.exitCode).not.toBe(0)
+      expect(emptyFmt.stderr.length).toBeGreaterThan(0)
+      expect(emptyFmt.stderr).not.toContain("exceeds")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("CLI test rejects an oversized .norn file when the scenario JSON is valid", () => {
+    const dir = mkdtempSync(join(tmpdir(), "norn-lang-hardening-test-"))
+    try {
+      const oversizeNorn = join(dir, "oversize.norn")
+      const scenarioPath = join(dir, "ok.scenario.json")
+      writeFileSync(oversizeNorn, "x".repeat(MAX_SOURCE_BYTES + 1), "utf8")
+      writeFileSync(scenarioPath, `${JSON.stringify({ name: "hardening", steps: [] })}\n`, "utf8")
+      const result = runCli(["test", oversizeNorn, scenarioPath])
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stderr).toContain("exceeds")
+      expect(result.stderr).toContain(String(MAX_SOURCE_BYTES))
+      expect(result.stderr).not.toContain("NORN-LANG-LIMIT-SIZE")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("decimal literals accept scale 18 and refuse scale 19 in expressions and goal per", () => {
+    const scale18 = `0.${"0".repeat(17)}1`
+    const scale19 = `0.${"0".repeat(18)}1`
+    const exprOk = `${HEADER}
+object Seal
+  n as 0 to 1
+  law tiny for s
+    require ${scale18} == ${scale18}
+`
+    const exprBad = `${HEADER}
+object Seal
+  n as 0 to 1
+  law tiny for s
+    require ${scale19} == ${scale19}
+`
+    const goalOk = `${HEADER}
+object Trip
+  travel as 0 to 900
+
+view totals
+  from Trip
+  |> show minutes = sum(travel)
+  |> limit 1
+
+goal balance
+  objectives
+    | driving | totals.minutes | min per ${scale18} min | weight 3 in 0 to 5
+`
+    const goalBad = `${HEADER}
+object Trip
+  travel as 0 to 900
+
+view totals
+  from Trip
+  |> show minutes = sum(travel)
+  |> limit 1
+
+goal balance
+  objectives
+    | driving | totals.minutes | min per ${scale19} min | weight 3 in 0 to 5
+`
+    expect(parseNorn(exprOk, "hardening.norn").declarations.length).toBeGreaterThan(0)
+    expect(parseNorn(goalOk, "hardening.norn").declarations.length).toBeGreaterThan(0)
+    expectParseErrorCode(exprBad, "NORN-LANG-DECIMAL-SCALE")
+    expectParseErrorCode(goalBad, "NORN-LANG-DECIMAL-SCALE")
+    expectFormatErrorCode(exprBad, "NORN-LANG-DECIMAL-SCALE")
+    expectFormatErrorCode(goalBad, "NORN-LANG-DECIMAL-SCALE")
+  })
 })

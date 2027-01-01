@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { closeSync, openSync, readSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, constants, fstatSync, openSync, readSync, writeFileSync } from "node:fs"
 import { formatNorn } from "./fmt.ts"
 import { semanticSetHash } from "./hash.ts"
 import { printIrToNorn } from "./print_ir.ts"
@@ -8,30 +8,34 @@ import { MAX_SOURCE_BYTES, NornLangError } from "./span.ts"
 
 const MAX_IR_JSON_BYTES = 16 * 1024 * 1024
 const MAX_SCENARIO_JSON_BYTES = 4 * 1024 * 1024
+const CHUNK_BYTES = 65_536
 
 function readBoundedTextFile(path: string, maxBytes: number): string {
-  const st = statSync(path)
-  if (!st.isFile()) {
-    throw new Error(`${path}: not a regular file`)
-  }
-  if (st.size > maxBytes) {
-    throw new Error(`${path}: exceeds ${maxBytes} bytes (got ${st.size})`)
-  }
-  const fd = openSync(path, "r")
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
   try {
-    const buf = Buffer.alloc(maxBytes + 1)
-    let offset = 0
-    while (offset <= maxBytes) {
-      const n = readSync(fd, buf, offset, maxBytes + 1 - offset, offset)
+    const st = fstatSync(fd)
+    if (!st.isFile()) {
+      throw new Error(`${path}: not a regular file`)
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`${path}: exceeds ${maxBytes} bytes`)
+    }
+    const chunks: Buffer[] = []
+    let total = 0
+    while (total <= maxBytes) {
+      const want = Math.min(CHUNK_BYTES, maxBytes + 1 - total)
+      const chunk = Buffer.alloc(want)
+      const n = readSync(fd, chunk, 0, want, null)
       if (n === 0) {
         break
       }
-      offset += n
+      chunks.push(chunk.subarray(0, n))
+      total += n
+      if (total > maxBytes) {
+        throw new Error(`${path}: exceeds ${maxBytes} bytes`)
+      }
     }
-    if (offset > maxBytes) {
-      throw new Error(`${path}: exceeds ${maxBytes} bytes (got more than ${maxBytes})`)
-    }
-    return buf.subarray(0, offset).toString("utf8")
+    return Buffer.concat(chunks, total).toString("utf8")
   } finally {
     closeSync(fd)
   }

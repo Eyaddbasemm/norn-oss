@@ -114,6 +114,18 @@ class Parser {
     throw new NornLangError(this.diagnostics)
   }
 
+  private assertDecimalLiteralScale(raw: string, span: Span): void {
+    const dot = raw.indexOf(".")
+    const scale = dot < 0 ? 0 : raw.length - dot - 1
+    if (scale > MAX_DECIMAL_SCALE) {
+      this.fail(
+        "NORN-LANG-DECIMAL-SCALE",
+        `decimal literal scale ${scale} must be at most ${MAX_DECIMAL_SCALE}`,
+        span,
+      )
+    }
+  }
+
   private skipNewlines(): void {
     while (this.at("NEWLINE")) {
       this.advance()
@@ -1559,6 +1571,9 @@ class Parser {
           }
           this.expect("IDENT", "per")
           const perNum = this.parseSignedNumber()
+          if (perNum.isDec) {
+            this.assertDecimalLiteralScale(perNum.text, perNum.span)
+          }
           const unitTok = this.parseDottedName()
           this.expect("PIPE")
           this.expect("IDENT", "weight")
@@ -1906,6 +1921,7 @@ class Parser {
     }
     if (tok.kind === "DEC") {
       this.advance()
+      this.assertDecimalLiteralScale(tok.text, tok.span)
       return { kind: "decimal", value: tok.text, span: tok.span }
     }
     if (tok.kind === "STRING") {
