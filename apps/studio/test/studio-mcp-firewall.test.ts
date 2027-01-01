@@ -1,9 +1,13 @@
 import { expect, test } from "bun:test"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { agentDefinition, projectAgents } from "../scripts/agent-admission.ts"
 import { readAppTemplate } from "../scripts/interface-admission.ts"
 import type { ExecutorOptions } from "../worker/studio-executor.ts"
-import { McpFirewall, assertClientIdentifierUrl, blockedAddress, type McpFirewallConfig } from "../worker/mcp-firewall.ts"
+import { McpFirewall, assertClientIdentifierUrl, blockedAddress, jsonNestingDepth, maxRpcBytes, maxRpcDepth,
+  replayLimit, type McpFirewallConfig } from "../worker/mcp-firewall.ts"
+import { createPinnedCimdFetcher } from "../worker/mcp-firewall-net.ts"
 import { withStudioTools } from "../worker/studio-mcp.ts"
 
 const dir = join(import.meta.dir,"../exact")
@@ -267,4 +271,131 @@ test("private JWKs, oversized tokens and invalid kid values are refused",async (
     headers:{authorization:"Bearer "+await rsa.token()},body:"not-json"}))
   expect(badJson.status).toBe(400)
   expect(rsa.firewall.audit.slice(before).filter(entry=>entry.decision === "refuse").length).toBeGreaterThanOrEqual(2)
+})
+
+test("replay expiry stays bounded across ten thousand unique ID-JAG verifications",async () => {
+  let now = Date.now()
+  const rsa = await setup({now:()=>now,rateLimit:false},"EdDSA")
+  const admit = async (token:string) => rsa.firewall.admit(new Request(origin+"/v1/mcp?orgId=org&environmentId=dev",{
+    method:"POST",headers:{authorization:"Bearer "+token},
+    body:JSON.stringify({jsonrpc:"2.0",id:3,method:"tools/list",params:{}}),
+  }))
+  let live = ""
+  for (let i = 0; i < 10000; i++) {
+    if (i > 0 && i % 2000 === 0) now += 40000
+    const seconds = Math.floor(now/1000)
+    const token = await rsa.token({iat:seconds,exp:seconds+5,jti:"scale-"+i})
+    expect((await admit(token)) instanceof Response).toBe(false)
+    expect(rsa.firewall.replaySize()).toBeLessThanOrEqual(replayLimit)
+    expect((await admit(token)) instanceof Response).toBe(true)
+    live = token
+  }
+  expect((await admit(live)) instanceof Response).toBe(true)
+  expect(rsa.firewall.replaySize()).toBeLessThanOrEqual(replayLimit)
+  const frozen = await setup({now:()=>now,rateLimit:false},"EdDSA")
+  const stamp = Math.floor(now/1000)
+  for (let i = 0; i < replayLimit; i++) {
+    const token = await frozen.token({iat:stamp,exp:stamp+120,jti:"cap-"+i})
+    expect((await frozen.firewall.admit(new Request(origin+"/v1/mcp",{
+      method:"POST",headers:{authorization:"Bearer "+token},
+    }))) instanceof Response).toBe(false)
+  }
+  expect(frozen.firewall.replaySize()).toBe(replayLimit)
+  const overflow = await frozen.token({iat:stamp,exp:stamp+120,jti:"cap-overflow"})
+  expect((await frozen.firewall.admit(new Request(origin+"/v1/mcp",{
+    method:"POST",headers:{authorization:"Bearer "+overflow},
+  }))) instanceof Response).toBe(true)
+  expect(frozen.firewall.replaySize()).toBe(replayLimit)
+},120000)
+
+function opensslBin() {
+  for (const candidate of ["C:\\Program Files\\Git\\usr\\bin\\openssl.exe",
+    "C:\\Program Files\\Git\\mingw64\\bin\\openssl.exe"]) {
+    if (existsSync(candidate)) return candidate
+  }
+  const found = Bun.which("openssl")
+  if (found) return found
+  throw Error("openssl unavailable")
+}
+
+function selfSigned(dns:string) {
+  const dir = mkdtempSync(join(tmpdir(),"mcp-pin-"))
+  const key = join(dir,"key.pem")
+  const cert = join(dir,"cert.pem")
+  const made = Bun.spawnSync([opensslBin(),"req","-x509","-newkey","rsa:2048","-keyout",key,"-out",cert,
+    "-days","1","-nodes","-subj","/CN="+dns,"-addext","subjectAltName=DNS:"+dns],{stdout:"pipe",stderr:"pipe"})
+  if (made.exitCode !== 0) {
+    rmSync(dir,{recursive:true,force:true})
+    throw Error("certificate unavailable")
+  }
+  return {dir,key:readFileSync(key),cert:readFileSync(cert)}
+}
+
+test("pinned CIMD fetcher binds TLS to the vetted address and hostname",async () => {
+  const issued = selfSigned("client.example.test")
+  const server = Bun.serve({
+    hostname:"127.0.0.1",
+    port:0,
+    tls:{cert:issued.cert,key:issued.key},
+    fetch(request) {
+      const path = new URL(request.url).pathname
+      if (path === "/redirect") return new Response(null,{status:302,headers:{location:"https://evil.example.test/"}})
+      if (path === "/huge") return new Response("x".repeat(20000),{headers:{"content-type":"application/json"}})
+      return Response.json({client_id:clientId})
+    },
+  })
+  const url = "https://client.example.test:"+server.port+"/oauth/client"
+  const pinned = createPinnedCimdFetcher({ca:issued.cert,timeoutMs:1500})
+  try {
+    const ok = await pinned(url,{method:"GET",headers:{accept:"application/json"}},["127.0.0.1"])
+    expect(ok.status).toBe(200)
+    expect(await ok.json()).toEqual({client_id:clientId})
+    await expect(createPinnedCimdFetcher({timeoutMs:800})(url,{method:"GET"},["127.0.0.1"])).rejects.toThrow()
+    await expect(pinned(url,{method:"GET"},["1.1.1.1"])).rejects.toThrow()
+    await expect(pinned("https://other.example.test:"+server.port+"/oauth/client",{method:"GET"},["127.0.0.1"]))
+      .rejects.toThrow()
+    await expect(pinned("https://client.example.test:"+server.port+"/redirect",{method:"GET"},["127.0.0.1"]))
+      .rejects.toThrow()
+    await expect(pinned("https://client.example.test:"+server.port+"/huge",{method:"GET"},["127.0.0.1"]))
+      .rejects.toThrow()
+    await expect(pinned(url,{method:"GET"},[])).rejects.toThrow()
+  } finally {
+    server.stop(true)
+    rmSync(issued.dir,{recursive:true,force:true})
+  }
+},60000)
+
+test("per-subject rate limit returns 429 with retry-after and an audit refusal",async () => {
+  const rsa = await setup({rateLimit:{capacity:2,refillPerSecond:0.001}})
+  expect((await rsa.rpc("Bearer "+await rsa.token(),"tools/list",{})).status).toBe(200)
+  expect((await rsa.rpc("Bearer "+await rsa.token(),"tools/list",{})).status).toBe(200)
+  const before = rsa.firewall.audit.length
+  const blocked = await rsa.rpc("Bearer "+await rsa.token(),"tools/list",{})
+  expect(blocked.status).toBe(429)
+  expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThanOrEqual(1)
+  expect(rsa.firewall.audit.slice(before).some(entry=>entry.decision === "refuse")).toBe(true)
+  const other = await rsa.token({sub:"peer"})
+  expect((await rsa.rpc("Bearer "+other,"tools/list",{})).status).toBe(200)
+})
+
+test("JSON-RPC body size and nesting depth fail closed before dispatch",async () => {
+  const rsa = await setup()
+  const token = "Bearer "+await rsa.token()
+  const huge = await rsa.host.fetch(new Request(origin+"/v1/mcp?orgId=org&environmentId=dev",{
+    method:"POST",headers:{authorization:token,"content-type":"application/json"},
+    body:"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"pad\":\""+"x".repeat(maxRpcBytes)+"\"}}",
+  }))
+  expect(huge.status).toBe(413)
+  let nested:unknown = {}
+  for (let i = 0; i < maxRpcDepth; i++) nested = [nested]
+  const deep = JSON.stringify({jsonrpc:"2.0",id:3,method:"tools/list",params:nested})
+  expect(jsonNestingDepth(deep)).toBeGreaterThan(maxRpcDepth)
+  const refused = await rsa.host.fetch(new Request(origin+"/v1/mcp?orgId=org&environmentId=dev",{
+    method:"POST",headers:{authorization:"Bearer "+await rsa.token(),"content-type":"application/json"},
+    body:deep,
+  }))
+  expect(refused.status).toBe(400)
+  expect(rsa.firewall.audit.filter(entry=>entry.decision === "refuse").length).toBeGreaterThanOrEqual(2)
+  const allowed = await rsa.rpc("Bearer "+await rsa.token(),"tools/list",{})
+  expect(allowed.status).toBe(200)
 })

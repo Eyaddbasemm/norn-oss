@@ -69,20 +69,39 @@ export function withStudioTools(host:Host, catalog:Catalog, resolveBoard?:Resolv
     if (firewall) request = stripMcpHeaders(request)
     const url = new URL(request.url)
     const origin = firewall?.origin ?? "https://norn-host"
+    let rpc:unknown
     if (firewall) {
       if (url.origin !== origin) return new Response(null,{status:404,headers:{"cache-control":"no-store"}})
       if (request.method === "GET" && firewall.metadataPath(url.pathname)) return firewall.metadataResponse()
       if (url.pathname !== "/v1/mcp") return new Response(null,{status:404,headers:{"cache-control":"no-store"}})
       if (request.method !== "POST") return new Response(null,{status:405,headers:{"cache-control":"no-store",allow:"POST"}})
+      const bytes = await firewall.readBody(request)
+      if (bytes instanceof Response) {
+        firewall.record({actor:"",clientId:"",method:"",name:"",catalogDigest:"",decision:"refuse"})
+        return bytes
+      }
+      request = new Request(request.url,{method:"POST",headers:request.headers,body:bytes})
       const admitted = await firewall.admit(request)
       if (admitted instanceof Response) {
         firewall.record({actor:"",clientId:"",method:"",name:"",catalogDigest:"",decision:"refuse"})
         return admitted
       }
       request = admitted.request
+      const limited = firewall.take(request)
+      if (limited) {
+        firewall.record({actor:firewall.actor(request),clientId:firewall.client(request),method:"",name:"",
+          catalogDigest:"",decision:"refuse"})
+        return limited
+      }
+      rpc = firewall.decodeRpc(bytes)
+      if (rpc instanceof Response) {
+        firewall.record({actor:firewall.actor(request),clientId:firewall.client(request),method:"",name:"",
+          catalogDigest:"",decision:"refuse"})
+        return rpc
+      }
     } else if (url.origin !== origin || url.pathname !== "/v1/mcp" || request.method !== "POST")
       return host.fetch(request)
-    const rpc:unknown = await request.clone().json().catch(() => null)
+    else rpc = await request.clone().json().catch(() => null)
     const audit = (method:string,name:string,catalogDigest:string,decision:"allow"|"refuse") => {
       if (!firewall) return
       firewall.record({actor:firewall.actor(request),clientId:firewall.client(request),method,name,catalogDigest,decision})
