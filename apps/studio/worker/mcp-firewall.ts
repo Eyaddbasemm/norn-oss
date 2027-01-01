@@ -407,7 +407,12 @@ export function stripMcpHeaders(request:Request) {
   headers.delete(clientHeader)
   headers.delete(scopeHeader)
   headers.delete(subjectHeader)
-  return new Request(request,{headers})
+  const stripped = new Request(request,{headers})
+  stripped.headers.delete(actorHeader)
+  stripped.headers.delete(clientHeader)
+  stripped.headers.delete(scopeHeader)
+  stripped.headers.delete(subjectHeader)
+  return stripped
 }
 
 export class McpFirewall {
@@ -610,8 +615,17 @@ export class McpFirewall {
       const authorization = headers.get("authorization")
       if (!authorization || !/^Bearer [^\s]+$/.test(authorization)) return this.challenge()
       const claims = await this.verify(authorization.slice(7))
+      this.prune(claims.now)
+      if (this.replay.has(claims.replayKey)) {
+        this.record({actor:claims.actor,clientId:claims.clientId,method:"",name:"",catalogDigest:"",decision:"refuse"})
+        return this.challenge()
+      }
       const limited = this.take(claims.subject)
       if (limited) return limited
+      if (this.replay.size >= replayLimit) {
+        this.record({actor:claims.actor,clientId:claims.clientId,method:"",name:"",catalogDigest:"",decision:"refuse"})
+        return this.challenge()
+      }
       this.replay.set(claims.replayKey,claims.until)
       this.expiry.push(claims.until,claims.replayKey)
       await this.clientDocument(claims.clientId)
@@ -636,7 +650,6 @@ export class McpFirewall {
       const expired = this.expiry.pop()
       if (expired && this.replay.get(expired.key) === expired.until) this.replay.delete(expired.key)
     }
-    if (this.replay.size >= replayLimit) fail()
   }
 
   private async verify(token:string) {
@@ -676,11 +689,8 @@ export class McpFirewall {
       }
     }
     if (!verified) fail()
-    const replayKey = JSON.stringify([iss,jti])
-    this.prune(now)
-    if (this.replay.has(replayKey)) fail()
     return {actor:JSON.stringify([iss,sub,clientId]),subject:JSON.stringify([iss,sub]),clientId,scopes,
-      replayKey,until:exp + clockSkewSeconds}
+      replayKey:JSON.stringify([iss,jti]),until:exp + clockSkewSeconds,now}
   }
 
   private remember(clientId:string,document:Record<string,unknown>) {

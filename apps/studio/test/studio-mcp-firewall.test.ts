@@ -6,7 +6,7 @@ import { agentDefinition, projectAgents } from "../scripts/agent-admission.ts"
 import { readAppTemplate } from "../scripts/interface-admission.ts"
 import type { ExecutorOptions } from "../worker/studio-executor.ts"
 import { McpFirewall, assertClientIdentifierUrl, blockedAddress, jsonNestingDepth, maxRpcBytes, maxRpcDepth,
-  replayLimit, type McpFirewallConfig } from "../worker/mcp-firewall.ts"
+  replayLimit, stripMcpHeaders, type McpFirewallConfig } from "../worker/mcp-firewall.ts"
 import { createPinnedCimdFetcher } from "../worker/mcp-firewall-net.ts"
 import { withStudioTools } from "../worker/studio-mcp.ts"
 
@@ -524,4 +524,43 @@ test("subnormal rate refill values are refused",async () => {
     keys:{[issuer]:[rsa.jwk]},resolveHost:async()=>["8.8.8.8"],
     rateLimit:{capacity:1,refillPerSecond:Number.MIN_VALUE},
   })).toThrow()
+})
+
+test("concurrent identical ID-JAG tokens admit once and never overflow replay",async () => {
+  const rsa = await setup({rateLimit:false},"EdDSA")
+  const token = await rsa.token({jti:"same-jti"})
+  const admit = (value:string) => rsa.firewall.admit(new Request(origin+"/v1/mcp",{
+    method:"POST",headers:{authorization:"Bearer "+value},
+  }))
+  const same = await Promise.all(Array.from({length:10},()=>admit(token)))
+  expect(same.filter(result=>!(result instanceof Response)).length).toBe(1)
+  expect(same.filter(result=>result instanceof Response && result.status === 401).length).toBe(9)
+  expect(rsa.firewall.replaySize()).toBe(1)
+  const fill = await setup({rateLimit:false},"EdDSA")
+  for (let i = 0; i < replayLimit-1; i++) {
+    const next = await fill.token({jti:"fill-"+i})
+    expect((await fill.firewall.admit(new Request(origin+"/v1/mcp",{
+      method:"POST",headers:{authorization:"Bearer "+next},
+    }))) instanceof Response).toBe(false)
+  }
+  expect(fill.firewall.replaySize()).toBe(replayLimit-1)
+  const burst = await Promise.all(Array.from({length:10},async (_,i)=>{
+    const next = await fill.token({jti:"burst-"+i})
+    return fill.firewall.admit(new Request(origin+"/v1/mcp",{
+      method:"POST",headers:{authorization:"Bearer "+next},
+    }))
+  }))
+  expect(burst.filter(result=>!(result instanceof Response)).length).toBe(1)
+  expect(fill.firewall.replaySize()).toBe(replayLimit)
+  expect(fill.firewall.replaySize()).toBeLessThanOrEqual(replayLimit)
+},120000)
+
+test("stripMcpHeaders removes forged MCP headers even when they are the only headers",() => {
+  const stripped = stripMcpHeaders(new Request(origin+"/v1/mcp",{
+    method:"POST",headers:{"x-norn-mcp-actor":"forged","x-norn-mcp-scope":"norn.mcp.approve"},body:"{}",
+  }))
+  expect(stripped.headers.get("x-norn-mcp-actor")).toBe(null)
+  expect(stripped.headers.get("x-norn-mcp-client")).toBe(null)
+  expect(stripped.headers.get("x-norn-mcp-scope")).toBe(null)
+  expect(stripped.headers.get("x-norn-mcp-subject")).toBe(null)
 })
