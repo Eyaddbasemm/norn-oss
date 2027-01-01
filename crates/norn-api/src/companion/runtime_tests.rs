@@ -8,9 +8,9 @@ use super::store::{
     StoreRefusal,
 };
 use crate::companion::webauthn::{
-    ChallengePurpose, FLAG_UP, FLAG_UV, MAX_CHALLENGE_TTL_MS, MAX_CHALLENGES_PER_ACTOR_WINDOW,
-    PASSKEY_ENROLL_ACTION, PASSKEY_REVOKE_ACTION, WEBAUTHN_CREATE_ACTION, WEBAUTHN_CREATE_TYPE,
-    WEBAUTHN_GET_TYPE,
+    ChallengePurpose, FLAG_AT, FLAG_ED, FLAG_UP, FLAG_UV, MAX_CHALLENGE_TTL_MS,
+    MAX_CHALLENGES_PER_ACTOR_WINDOW, PASSKEY_ENROLL_ACTION, PASSKEY_REVOKE_ACTION,
+    WEBAUTHN_CREATE_ACTION, WEBAUTHN_CREATE_TYPE, WEBAUTHN_GET_TYPE,
 };
 use crate::policy::{LEGACY_STATIC_KEY_AUTH_METHOD, LocalActor};
 use crate::runtime::{CellRuntime, DEFAULT_LOCAL_CLOCK_MS, HttpRequest, LocalCellPacks};
@@ -113,11 +113,53 @@ fn mint_body(action_id: &str) -> String {
     .to_string()
 }
 
+fn cred_id(label: &str) -> String {
+    URL_SAFE_NO_PAD.encode(label.as_bytes())
+}
+
+fn cose_es256_cbor(sk: &P256SigningKey) -> Vec<u8> {
+    let point = sk.verifying_key().to_sec1_point(false);
+    let bytes = point.as_bytes();
+    let x = bytes.get(1..33).unwrap_or_default();
+    let y = bytes.get(33..65).unwrap_or_default();
+    let mut out = Vec::with_capacity(77);
+    out.extend_from_slice(&[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+    out.extend_from_slice(x);
+    out.extend_from_slice(&[0x22, 0x58, 0x20]);
+    out.extend_from_slice(y);
+    out
+}
+
+fn cose_ed25519_cbor(sk: &Ed25519SigningKey) -> Vec<u8> {
+    let mut out = Vec::with_capacity(43);
+    out.extend_from_slice(&[0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20]);
+    out.extend_from_slice(sk.verifying_key().as_bytes());
+    out
+}
+
 fn auth_data_bytes(rp_id: &str, flags: u8, sign_count: u32) -> Vec<u8> {
     let mut auth_data = Vec::with_capacity(37);
     auth_data.extend_from_slice(Sha256::digest(rp_id.as_bytes()).as_slice());
     auth_data.push(flags);
     auth_data.extend_from_slice(&sign_count.to_be_bytes());
+    auth_data
+}
+
+fn reg_auth_data_bytes(
+    rp_id: &str,
+    flags: u8,
+    sign_count: u32,
+    raw_cred_id: &[u8],
+    cose_key: &[u8],
+    extra: &[u8],
+) -> Vec<u8> {
+    let mut auth_data = auth_data_bytes(rp_id, flags, sign_count);
+    auth_data.extend_from_slice(&[0x11_u8; 16]);
+    let len = u16::try_from(raw_cred_id.len()).unwrap_or(0);
+    auth_data.extend_from_slice(&len.to_be_bytes());
+    auth_data.extend_from_slice(raw_cred_id);
+    auth_data.extend_from_slice(cose_key);
+    auth_data.extend_from_slice(extra);
     auth_data
 }
 
@@ -136,7 +178,7 @@ fn sign_ed25519_payload(client_data: &str, auth_data: &[u8]) -> String {
 }
 
 fn registration_body(
-    credential_id: &str,
+    label: &str,
     challenge_id: &str,
     nonce: &str,
     sign_count: u32,
@@ -151,7 +193,19 @@ fn registration_body(
         "crossOrigin": false
     })
     .to_string();
-    let auth_data = auth_data_bytes(RP_ID, FLAG_UP | FLAG_UV, sign_count);
+    let cose_key = if ed25519 {
+        cose_ed25519_cbor(&ed_signing_key())
+    } else {
+        cose_es256_cbor(&signing_key())
+    };
+    let auth_data = reg_auth_data_bytes(
+        RP_ID,
+        FLAG_UP | FLAG_UV | FLAG_AT,
+        sign_count,
+        label.as_bytes(),
+        &cose_key,
+        &[],
+    );
     let (algorithm, pk_b64, sig_b64) = if ed25519 {
         (
             "ed25519",
@@ -166,7 +220,7 @@ fn registration_body(
         )
     };
     let mut body = json!({
-        "credential_id": credential_id,
+        "credential_id": cred_id(label),
         "challenge_id": challenge_id,
         "algorithm": algorithm,
         "public_key_b64": pk_b64,
@@ -446,7 +500,14 @@ fn persist_verified_session(
         .get("challenge")
         .and_then(Value::as_str)
         .ok_or_else(|| "challenge".to_owned())?;
-    let body = signed_assertion_for(&challenge_id, nonce, "cred-restart", 1, ACTION_ID, ed25519);
+    let body = signed_assertion_for(
+        &challenge_id,
+        nonce,
+        &cred_id("cred-restart"),
+        1,
+        ACTION_ID,
+        ed25519,
+    );
     let verified = runtime.dispatch(
         &request(
             "POST",
@@ -581,7 +642,14 @@ fn rollback_after_restart(
             "POST",
             routes::VERIFY_PATH,
             "orgId=org_demo&environmentId=dev",
-            signed_assertion_for(challenge_id, nonce, "cred-restart", 1, ACTION_ID, ed25519),
+            signed_assertion_for(
+                challenge_id,
+                nonce,
+                &cred_id("cred-restart"),
+                1,
+                ACTION_ID,
+                ed25519,
+            ),
         ),
         Some(actor_a),
     );
@@ -723,10 +791,11 @@ fn cross_actor_cannot_touch_foreign_passkey() -> Result<(), String> {
     let actor_a = actor(ACTOR_A);
     let actor_b = actor(ACTOR_B);
     register_passkey(&mut store, &actor_a, "cred-owned")?;
+    let path = format!("/v1/companion/passkeys/{}", cred_id("cred-owned"));
     let stolen = routes::dispatch(
         &mut store,
         "DELETE",
-        "/v1/companion/passkeys/cred-owned",
+        &path,
         DispatchQuery::default(),
         Some(&actor_b),
         "",
@@ -738,7 +807,7 @@ fn cross_actor_cannot_touch_foreign_passkey() -> Result<(), String> {
     let owner_revoke = routes::dispatch(
         &mut store,
         "DELETE",
-        "/v1/companion/passkeys/cred-owned",
+        &path,
         DispatchQuery::default(),
         Some(&owner()),
         "",
@@ -820,6 +889,14 @@ fn companion_challenge_purpose_and_registration_proof_are_enforced() {
             "bad-rp-hash",
             "missing-up",
             "missing-uv",
+            "missing-at",
+            "cred-id-mismatch",
+            "cose-key-mismatch",
+            "ed25519-cose-mismatch",
+            "trailing-garbage",
+            "ed-trailing-garbage",
+            "ed-extension-accepted",
+            "dup-client-key",
             "sign-count",
             "origin-code",
         ],
@@ -828,13 +905,16 @@ fn companion_challenge_purpose_and_registration_proof_are_enforced() {
                 "reg-to-verify" => registration_challenge_cannot_verify_step_up(),
                 "stepup-to-reg" => step_up_challenge_cannot_register_passkey(),
                 "mint-mismatch" => mint_purpose_mismatch_refused(),
-                "bad-sig" => registration_tamper_refused("bad-sig"),
-                "bad-type" => registration_tamper_refused("bad-type"),
-                "bad-origin" => registration_tamper_refused("bad-origin"),
-                "cross-origin" => registration_tamper_refused("cross-origin"),
-                "bad-rp-hash" => registration_tamper_refused("bad-rp-hash"),
-                "missing-up" => registration_tamper_refused("missing-up"),
-                "missing-uv" => registration_tamper_refused("missing-uv"),
+                "bad-sig" | "bad-type" | "bad-origin" | "cross-origin" | "bad-rp-hash"
+                | "missing-up" | "missing-uv" => registration_tamper_refused(case),
+                "missing-at"
+                | "cred-id-mismatch"
+                | "cose-key-mismatch"
+                | "ed25519-cose-mismatch"
+                | "trailing-garbage"
+                | "ed-trailing-garbage"
+                | "ed-extension-accepted"
+                | "dup-client-key" => registration_attested_data_case(case),
                 "sign-count" => registration_extracts_sign_count_from_auth_data(),
                 "origin-code" => expected_origin_mismatch_returns_origin_mismatch(),
                 _ => Err(format!("unknown case {case}")),
@@ -859,7 +939,7 @@ fn registration_challenge_cannot_verify_step_up() -> Result<(), String> {
         &signed_assertion_for(
             &reg_id,
             &reg_nonce,
-            "cred-purpose",
+            &cred_id("cred-purpose"),
             1,
             WEBAUTHN_CREATE_ACTION,
             false,
@@ -933,51 +1013,47 @@ fn registration_tamper_refused(kind: &str) -> Result<(), String> {
     let actor_a = actor(ACTOR_A);
     let (challenge_id, nonce) =
         mint_from_store(&mut store, &actor_a, WEBAUTHN_CREATE_ACTION, NOW_MS)?;
+    let full_flags = FLAG_UP | FLAG_UV | FLAG_AT;
     let (ceremony_type, origin, cross_origin, rp_id, flags, corrupt_sig) = match kind {
-        "bad-sig" => (
-            WEBAUTHN_CREATE_TYPE,
-            ORIGIN,
-            false,
-            RP_ID,
-            FLAG_UP | FLAG_UV,
-            true,
-        ),
-        "bad-type" => (
-            WEBAUTHN_GET_TYPE,
-            ORIGIN,
-            false,
-            RP_ID,
-            FLAG_UP | FLAG_UV,
-            false,
-        ),
+        "bad-sig" => (WEBAUTHN_CREATE_TYPE, ORIGIN, false, RP_ID, full_flags, true),
+        "bad-type" => (WEBAUTHN_GET_TYPE, ORIGIN, false, RP_ID, full_flags, false),
         "bad-origin" => (
             WEBAUTHN_CREATE_TYPE,
             "https://evil.example.test",
             false,
             RP_ID,
-            FLAG_UP | FLAG_UV,
+            full_flags,
             false,
         ),
-        "cross-origin" => (
-            WEBAUTHN_CREATE_TYPE,
-            ORIGIN,
-            true,
-            RP_ID,
-            FLAG_UP | FLAG_UV,
-            false,
-        ),
+        "cross-origin" => (WEBAUTHN_CREATE_TYPE, ORIGIN, true, RP_ID, full_flags, false),
         "bad-rp-hash" => (
             WEBAUTHN_CREATE_TYPE,
             ORIGIN,
             false,
             "wrong.example.test",
-            FLAG_UP | FLAG_UV,
+            full_flags,
             false,
         ),
-        "missing-up" => (WEBAUTHN_CREATE_TYPE, ORIGIN, false, RP_ID, FLAG_UV, false),
-        "missing-uv" => (WEBAUTHN_CREATE_TYPE, ORIGIN, false, RP_ID, FLAG_UP, false),
+        "missing-up" => (
+            WEBAUTHN_CREATE_TYPE,
+            ORIGIN,
+            false,
+            RP_ID,
+            FLAG_UV | FLAG_AT,
+            false,
+        ),
+        "missing-uv" => (
+            WEBAUTHN_CREATE_TYPE,
+            ORIGIN,
+            false,
+            RP_ID,
+            FLAG_UP | FLAG_AT,
+            false,
+        ),
         _ => return Err(format!("unknown tamper {kind}")),
     };
+    let label = format!("cred-{kind}");
+    let cid = cred_id(&label);
     let client_data = json!({
         "type": ceremony_type,
         "challenge": nonce,
@@ -985,7 +1061,14 @@ fn registration_tamper_refused(kind: &str) -> Result<(), String> {
         "crossOrigin": cross_origin
     })
     .to_string();
-    let auth_data = auth_data_bytes(rp_id, flags, 1);
+    let auth_data = reg_auth_data_bytes(
+        rp_id,
+        flags,
+        1,
+        label.as_bytes(),
+        &cose_es256_cbor(&signing_key()),
+        &[],
+    );
     let sig_b64 = if corrupt_sig {
         URL_SAFE_NO_PAD.encode([0x55_u8; 64])
     } else {
@@ -998,7 +1081,7 @@ fn registration_tamper_refused(kind: &str) -> Result<(), String> {
         DispatchQuery::default(),
         Some(&actor_a),
         &json!({
-            "credential_id": format!("cred-{kind}"),
+            "credential_id": cid,
             "challenge_id": challenge_id,
             "algorithm": "es256",
             "public_key_b64": public_key_b64(),
@@ -1012,8 +1095,166 @@ fn registration_tamper_refused(kind: &str) -> Result<(), String> {
     if res.status == 200 {
         return Err(format!("tamper {kind} accepted"));
     }
-    if store.has_passkey(&format!("cred-{kind}")) {
+    if store.has_passkey(&cid) {
         return Err(format!("tamper {kind} inserted passkey"));
+    }
+    Ok(())
+}
+
+fn attested_case_inputs(
+    kind: &str,
+    label: &str,
+    nonce: &str,
+) -> Result<(String, Vec<u8>, bool), String> {
+    let valid_client = json!({
+        "type": WEBAUTHN_CREATE_TYPE,
+        "challenge": nonce,
+        "origin": ORIGIN,
+        "crossOrigin": false
+    })
+    .to_string();
+    let other_p256 = P256SigningKey::from_bytes(&[0x99_u8; 32].into())
+        .map_err(|err| format!("other p256: {err}"))?;
+    let other_ed = Ed25519SigningKey::from_bytes(&[0x99_u8; 32]);
+    let es_cose = cose_es256_cbor(&signing_key());
+    let full = FLAG_UP | FLAG_UV | FLAG_AT;
+    let out = match kind {
+        "missing-at" => (
+            valid_client,
+            auth_data_bytes(RP_ID, FLAG_UP | FLAG_UV, 1),
+            false,
+        ),
+        "cred-id-mismatch" => (
+            valid_client,
+            reg_auth_data_bytes(RP_ID, full, 1, b"cred-other", &es_cose, &[]),
+            false,
+        ),
+        "cose-key-mismatch" => (
+            valid_client,
+            reg_auth_data_bytes(
+                RP_ID,
+                full,
+                1,
+                label.as_bytes(),
+                &cose_es256_cbor(&other_p256),
+                &[],
+            ),
+            false,
+        ),
+        "ed25519-cose-mismatch" => (
+            valid_client,
+            reg_auth_data_bytes(
+                RP_ID,
+                full,
+                1,
+                label.as_bytes(),
+                &cose_ed25519_cbor(&other_ed),
+                &[],
+            ),
+            true,
+        ),
+        "trailing-garbage" => (
+            valid_client,
+            reg_auth_data_bytes(RP_ID, full, 1, label.as_bytes(), &es_cose, &[0x00]),
+            false,
+        ),
+        "ed-trailing-garbage" => (
+            valid_client,
+            reg_auth_data_bytes(
+                RP_ID,
+                full | FLAG_ED,
+                1,
+                label.as_bytes(),
+                &es_cose,
+                &[0xa1, 0x01, 0xf5, 0x00],
+            ),
+            false,
+        ),
+        "ed-extension-accepted" => (
+            valid_client,
+            reg_auth_data_bytes(
+                RP_ID,
+                full | FLAG_ED,
+                1,
+                label.as_bytes(),
+                &es_cose,
+                &[0xa1, 0x01, 0xf5],
+            ),
+            false,
+        ),
+        "dup-client-key" => (
+            format!(
+                r#"{{"type":"{WEBAUTHN_CREATE_TYPE}","challenge":"{nonce}","origin":"https://evil.example.test","origin":"{ORIGIN}"}}"#
+            ),
+            reg_auth_data_bytes(RP_ID, full, 1, label.as_bytes(), &es_cose, &[]),
+            false,
+        ),
+        _ => return Err(format!("unknown attested case {kind}")),
+    };
+    Ok(out)
+}
+
+fn registration_attested_data_case(kind: &str) -> Result<(), String> {
+    let mut store = configured_store();
+    let actor_a = actor(ACTOR_A);
+    let (challenge_id, nonce) =
+        mint_from_store(&mut store, &actor_a, WEBAUTHN_CREATE_ACTION, NOW_MS)?;
+    let label = format!("cred-{kind}");
+    let cid = cred_id(&label);
+    let (client_data, auth_data, ed25519) = attested_case_inputs(kind, &label, &nonce)?;
+    let (algorithm, pk_b64, sig_b64) = if ed25519 {
+        (
+            "ed25519",
+            ed_public_key_b64(),
+            sign_ed25519_payload(&client_data, &auth_data),
+        )
+    } else {
+        (
+            "es256",
+            public_key_b64(),
+            sign_es256_payload(&client_data, &auth_data),
+        )
+    };
+    let res = routes::dispatch(
+        &mut store,
+        "POST",
+        routes::PASSKEYS_PATH,
+        DispatchQuery::default(),
+        Some(&actor_a),
+        &json!({
+            "credential_id": cid,
+            "challenge_id": challenge_id,
+            "algorithm": algorithm,
+            "public_key_b64": pk_b64,
+            "client_data_json_b64": URL_SAFE_NO_PAD.encode(client_data.as_bytes()),
+            "authenticator_data_b64": URL_SAFE_NO_PAD.encode(auth_data),
+            "proof_signature_b64": sig_b64
+        })
+        .to_string(),
+        NOW_MS,
+    );
+    if kind == "ed-extension-accepted" {
+        if res.status != 200 || !store.has_passkey(&cid) {
+            return Err(format!("ed extension refused {} {}", res.status, res.body));
+        }
+        return Ok(());
+    }
+    let (expected_status, expected_code) = match kind {
+        "cred-id-mismatch" => (403, "companion.step_up.credential_mismatch"),
+        "cose-key-mismatch" | "ed25519-cose-mismatch" => {
+            (400, "companion.step_up.invalid_public_key")
+        }
+        "dup-client-key" => (400, "companion.step_up.malformed_client_data"),
+        _ => (400, "companion.step_up.malformed_authenticator_data"),
+    };
+    if res.status != expected_status || refusal_code(&res.body) != expected_code {
+        return Err(format!(
+            "case {kind} got {} {} (expected {expected_status} {expected_code})",
+            res.status, res.body
+        ));
+    }
+    if store.has_passkey(&cid) {
+        return Err(format!("case {kind} inserted passkey"));
     }
     Ok(())
 }
@@ -1046,7 +1287,7 @@ fn registration_extracts_sign_count_from_auth_data() -> Result<(), String> {
         routes::VERIFY_PATH,
         DispatchQuery::default(),
         Some(&actor_a),
-        &signed_assertion(&step_id, &step_nonce, "cred-cnt7", 7),
+        &signed_assertion(&step_id, &step_nonce, &cred_id("cred-cnt7"), 7),
         NOW_MS,
     );
     if rollback.status != 409
@@ -1118,7 +1359,7 @@ fn self_revoke_requires_step_up() -> Result<(), String> {
     let without_token = routes::dispatch(
         &mut store,
         "DELETE",
-        "/v1/companion/passkeys/cred-self-1",
+        &format!("/v1/companion/passkeys/{}", cred_id("cred-self-1")),
         DispatchQuery::default(),
         Some(&actor_a),
         "",
@@ -1139,18 +1380,13 @@ fn self_revoke_does_not_reset_bootstrap() -> Result<(), String> {
     let mut store = configured_store();
     let actor_a = actor(ACTOR_A);
     register_passkey(&mut store, &actor_a, "cred-boot-1")?;
-    let revoke_token = obtain_step_up_token(
-        &mut store,
-        &actor_a,
-        "cred-boot-1",
-        PASSKEY_REVOKE_ACTION,
-        1,
-        NOW_MS,
-    )?;
+    let cid = cred_id("cred-boot-1");
+    let revoke_token =
+        obtain_step_up_token(&mut store, &actor_a, &cid, PASSKEY_REVOKE_ACTION, 1, NOW_MS)?;
     let revoked = routes::dispatch(
         &mut store,
         "DELETE",
-        "/v1/companion/passkeys/cred-boot-1",
+        &format!("/v1/companion/passkeys/{cid}"),
         DispatchQuery {
             actor_id: None,
             step_up_token: Some(&revoke_token),
@@ -1208,16 +1444,10 @@ fn wrong_action_step_up_token_refused() -> Result<(), String> {
     let mut store = configured_store();
     let actor_a = actor(ACTOR_A);
     register_passkey(&mut store, &actor_a, "cred-scope-1")?;
-    let general_token =
-        obtain_step_up_token(&mut store, &actor_a, "cred-scope-1", ACTION_ID, 1, NOW_MS)?;
-    let revoke_token = obtain_step_up_token(
-        &mut store,
-        &actor_a,
-        "cred-scope-1",
-        PASSKEY_REVOKE_ACTION,
-        2,
-        NOW_MS,
-    )?;
+    let cid = cred_id("cred-scope-1");
+    let general_token = obtain_step_up_token(&mut store, &actor_a, &cid, ACTION_ID, 1, NOW_MS)?;
+    let revoke_token =
+        obtain_step_up_token(&mut store, &actor_a, &cid, PASSKEY_REVOKE_ACTION, 2, NOW_MS)?;
     for bad_token in [general_token.as_str(), revoke_token.as_str()] {
         let (ch_id, nonce) = mint_from_store(&mut store, &actor_a, WEBAUTHN_CREATE_ACTION, NOW_MS)?;
         let res = routes::dispatch(
@@ -1254,7 +1484,7 @@ fn enroll_token_is_single_use() -> Result<(), String> {
     let enroll_token = obtain_step_up_token(
         &mut store,
         &actor_a,
-        "cred-use-1",
+        &cred_id("cred-use-1"),
         PASSKEY_ENROLL_ACTION,
         1,
         NOW_MS,
@@ -1488,6 +1718,7 @@ fn bounded_consumed_challenges_enforced() -> Result<(), String> {
     if reg.status != 200 {
         return Err(reg.body);
     }
+    let cap_cid = cred_id("cred-cap");
     for _ in 0..(MAX_CHALLENGES_PER_ACTOR_WINDOW.saturating_sub(1)) {
         let (ch_id, nonce) = mint_from_store(&mut store, &actor_a, ACTION_ID, NOW_MS)?;
         let bad = routes::dispatch(
@@ -1496,7 +1727,7 @@ fn bounded_consumed_challenges_enforced() -> Result<(), String> {
             routes::VERIFY_PATH,
             DispatchQuery::default(),
             Some(&actor_a),
-            &signed_assertion(&ch_id, &nonce, "cred-cap", 0),
+            &signed_assertion(&ch_id, &nonce, &cap_cid, 0),
             NOW_MS,
         );
         if bad.status != 409 {
@@ -1549,7 +1780,7 @@ fn passkey_rotation_prunes_revoked_without_lockout() -> Result<(), String> {
         let rev = routes::dispatch(
             &mut store,
             "DELETE",
-            &format!("/v1/companion/passkeys/{cred}"),
+            &format!("/v1/companion/passkeys/{}", cred_id(&cred)),
             DispatchQuery::default(),
             Some(&admin),
             "",
@@ -1621,6 +1852,9 @@ fn apply_policy_refuses_restart_bricking_changes() -> Result<(), String> {
     let mut store = configured_store();
     let actor_a = actor(ACTOR_A);
     register_passkey(&mut store, &actor_a, "cred-pin")?;
+    if store.challenges().pending_len() != 0 {
+        return Err("expected zero pending challenges after registration".to_owned());
+    }
     let other_rp = CompanionPolicy::new(
         "other.example.test",
         "https://other.example.test",
@@ -1630,18 +1864,33 @@ fn apply_policy_refuses_restart_bricking_changes() -> Result<(), String> {
     if store.apply_policy(other_rp) != Err(StoreRefusal::PolicyConflict) {
         return Err("allowed rp_id change while passkeys exist".to_owned());
     }
-    let _minted = mint_from_store(&mut store, &actor_a, ACTION_ID, NOW_MS)?;
     let other_origin = CompanionPolicy::new(
         RP_ID,
         "https://sub.cell.example.test",
         PushRelayPolicy::Disabled,
     )
     .map_err(|err| format!("{err:?}"))?;
-    if store.apply_policy(other_origin) != Err(StoreRefusal::PolicyConflict) {
-        return Err("allowed origin change while pending challenges exist".to_owned());
+    if store.apply_policy(other_origin.clone()) != Err(StoreRefusal::PolicyConflict) {
+        return Err(
+            "allowed expected_origin change while passkeys exist and zero pending challenges"
+                .to_owned(),
+        );
+    }
+    let same_identity_new_relay = CompanionPolicy::new(RP_ID, ORIGIN, PushRelayPolicy::Disabled)
+        .map_err(|err| format!("{err:?}"))?;
+    if store.apply_policy(same_identity_new_relay).is_err() {
+        return Err("refused push_relay_policy-only update with unchanged rp_id/origin".to_owned());
     }
     let runtime = configured_runtime();
     register_over_http(&runtime, &actor_a, "cred-rt-pin", 0, false)?;
+    match runtime.configure_companion(other_origin) {
+        Err(refusal) if refusal.status == 409 && refusal.code == "companion.policy_conflict" => {}
+        other => {
+            return Err(format!(
+                "expected 409 policy_conflict for origin change, got {other:?}"
+            ));
+        }
+    }
     let conflict_rp = CompanionPolicy::new(
         "other.example.test",
         "https://other.example.test",

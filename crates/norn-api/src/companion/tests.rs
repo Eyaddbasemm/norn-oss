@@ -373,7 +373,42 @@ fn assert_tamper_refusals(
         StepUpRefusal::RpIdHashMismatch,
     );
 
+    assert_duplicate_client_data_key_refused(store, cred, ctx, &good_ad)?;
     assert_crypto_and_lifecycle_refusals(store, cred, ctx, &good_ad)
+}
+
+fn assert_duplicate_client_data_key_refused(
+    store: &mut ChallengeStore,
+    cred: &mut RegisteredPasskey,
+    ctx: &TamperContext<'_>,
+    good_ad: &[u8],
+) -> Result<(), StepUpRefusal> {
+    let req = challenge_request(ctx.proposal.to_owned(), ctx.ttl_ms);
+    for (first_origin, second_origin) in [
+        (ORIGIN, "https://evil.example.test"),
+        ("https://evil.example.test", ORIGIN),
+    ] {
+        let c_dup = store.mint_challenge(&req, NOW_MS)?;
+        let dup_cd = format!(
+            r#"{{"type":"{WEBAUTHN_GET_TYPE}","challenge":"{}","origin":"{first_origin}","origin":"{second_origin}"}}"#,
+            c_dup.challenge()
+        );
+        expect_step_up_refusal(
+            store,
+            cred,
+            ctx.proposal,
+            &build_assertion(
+                ctx.signer,
+                c_dup.challenge_id(),
+                "cred-main",
+                &dup_cd,
+                good_ad,
+            ),
+            ctx.verified_at,
+            StepUpRefusal::MalformedClientData,
+        );
+    }
+    Ok(())
 }
 
 fn assert_crypto_and_lifecycle_refusals(

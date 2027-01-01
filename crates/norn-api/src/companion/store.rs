@@ -363,13 +363,20 @@ impl CompanionStore {
     }
 
     pub fn apply_policy(&mut self, policy: CompanionPolicy) -> Result<(), StoreRefusal> {
-        if !self.passkeys.is_empty()
-            && self
+        if !self.passkeys.is_empty() {
+            if self
                 .passkeys
                 .values()
                 .any(|passkey| passkey.rp_id() != policy.rp_id())
-        {
-            return Err(StoreRefusal::PolicyConflict);
+            {
+                return Err(StoreRefusal::PolicyConflict);
+            }
+            if self.policy.as_ref().is_some_and(|current| {
+                current.rp_id() != policy.rp_id()
+                    || current.expected_origin() != policy.expected_origin()
+            }) {
+                return Err(StoreRefusal::PolicyConflict);
+            }
         }
         if !self
             .challenges

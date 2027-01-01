@@ -3,11 +3,11 @@ use std::collections::BTreeSet;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey};
 use norn_api::companion::{
-    ChallengeStore, DEFAULT_CHALLENGE_TTL_MS, FLAG_UP, FLAG_UV, PasskeyPublicKey, PushRefusal,
-    PushRelayPolicy, PushSubscriptionKeys, PushSubscriptionRegistration, PushSubscriptionStore,
-    RegisteredPasskey, StepUpChallengeRequest, StepUpRefusal, VerifiedStepUpApproval,
-    WEBAUTHN_GET_TYPE, WakeEventKind, WakeupDispatch, WebAuthnAssertion, ZeroPayloadWakeup,
-    assert_zero_payload_wire_frame,
+    ChallengeStore, DEFAULT_CHALLENGE_TTL_MS, FLAG_AT, FLAG_UP, FLAG_UV, PasskeyPublicKey,
+    PushRefusal, PushRelayPolicy, PushSubscriptionKeys, PushSubscriptionRegistration,
+    PushSubscriptionStore, RegisteredPasskey, StepUpChallengeRequest, StepUpRefusal,
+    VerifiedStepUpApproval, WEBAUTHN_GET_TYPE, WakeEventKind, WakeupDispatch, WebAuthnAssertion,
+    ZeroPayloadWakeup, assert_zero_payload_wire_frame,
 };
 use p256::ecdsa::{
     DerSignature as P256DerSignature, Signature as P256Signature, SigningKey as P256SigningKey,
@@ -297,6 +297,10 @@ fn suite_passkey_registration_body(minted_body: &str) -> String {
         .unwrap_or_default();
     let passkey_sk = P256SigningKey::from_bytes(&[0x21_u8; 32].into())
         .unwrap_or_else(|err| unreachable!("{err}"));
+    let sec1 = passkey_sk.verifying_key().to_sec1_point(false);
+    let sec1_bytes = sec1.as_bytes();
+    let raw_cred_id = b"cred-suite";
+    let credential_id = URL_SAFE_NO_PAD.encode(raw_cred_id);
     let create_client_data = serde_json::json!({
         "type": norn_api::companion::WEBAUTHN_CREATE_TYPE,
         "challenge": challenge_nonce,
@@ -304,20 +308,24 @@ fn suite_passkey_registration_body(minted_body: &str) -> String {
         "crossOrigin": false
     })
     .to_string();
-    let create_auth_data = build_auth_data(RP_ID, FLAG_UP | FLAG_UV, 3);
+    let mut create_auth_data = build_auth_data(RP_ID, FLAG_UP | FLAG_UV | FLAG_AT, 3);
+    create_auth_data.extend_from_slice(&[0x11_u8; 16]);
+    create_auth_data
+        .extend_from_slice(&u16::try_from(raw_cred_id.len()).unwrap_or(0).to_be_bytes());
+    create_auth_data.extend_from_slice(raw_cred_id);
+    create_auth_data
+        .extend_from_slice(&[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+    create_auth_data.extend_from_slice(sec1_bytes.get(1..33).unwrap_or_default());
+    create_auth_data.extend_from_slice(&[0x22, 0x58, 0x20]);
+    create_auth_data.extend_from_slice(sec1_bytes.get(33..65).unwrap_or_default());
     let mut create_payload = create_auth_data.clone();
     create_payload.extend_from_slice(Sha256::digest(create_client_data.as_bytes()).as_slice());
     let create_sig: P256Signature = passkey_sk.sign(&create_payload);
     serde_json::json!({
-        "credential_id": "cred-suite",
+        "credential_id": credential_id,
         "challenge_id": challenge_id,
         "algorithm": "es256",
-        "public_key_b64": URL_SAFE_NO_PAD.encode(
-            passkey_sk
-                .verifying_key()
-                .to_sec1_point(false)
-                .as_bytes()
-        ),
+        "public_key_b64": URL_SAFE_NO_PAD.encode(sec1_bytes),
         "client_data_json_b64": URL_SAFE_NO_PAD.encode(create_client_data.as_bytes()),
         "authenticator_data_b64": URL_SAFE_NO_PAD.encode(create_auth_data),
         "proof_signature_b64": URL_SAFE_NO_PAD.encode(create_sig.to_bytes())

@@ -21,11 +21,12 @@ pub use push::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{CompanionPolicy, CompanionStore};
 pub use webauthn::{
-    CHALLENGE_NONCE_BYTES, ChallengePurpose, ChallengeStore, DEFAULT_CHALLENGE_TTL_MS, FLAG_UP,
-    FLAG_UV, MAX_CHALLENGE_TTL_MS, MIN_AUTHENTICATOR_DATA_BYTES, PASSKEY_ENROLL_ACTION,
-    PASSKEY_REVOKE_ACTION, PasskeyPublicKey, PasskeyStatus, RegisteredPasskey, StepUpAuditEvidence,
-    StepUpChallenge, StepUpChallengeRequest, StepUpRefusal, VerifiedStepUpApproval,
-    WEBAUTHN_CREATE_ACTION, WEBAUTHN_CREATE_TYPE, WEBAUTHN_GET_TYPE, WebAuthnAssertion,
+    CHALLENGE_NONCE_BYTES, ChallengePurpose, ChallengeStore, DEFAULT_CHALLENGE_TTL_MS, FLAG_AT,
+    FLAG_ED, FLAG_UP, FLAG_UV, MAX_CHALLENGE_TTL_MS, MIN_AUTHENTICATOR_DATA_BYTES,
+    PASSKEY_ENROLL_ACTION, PASSKEY_REVOKE_ACTION, PasskeyPublicKey, PasskeyStatus,
+    RegisteredPasskey, StepUpAuditEvidence, StepUpChallenge, StepUpChallengeRequest, StepUpRefusal,
+    VerifiedStepUpApproval, WEBAUTHN_CREATE_ACTION, WEBAUTHN_CREATE_TYPE, WEBAUTHN_GET_TYPE,
+    WebAuthnAssertion,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

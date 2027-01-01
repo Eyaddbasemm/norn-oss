@@ -258,6 +258,7 @@ fn register_passkey(
         .verify_registration(
             &actor.user_id,
             &RegistrationProof {
+                credential_id: &request.credential_id,
                 challenge_id: &request.challenge_id,
                 rp_id: policy.rp_id(),
                 expected_origin: policy.expected_origin(),

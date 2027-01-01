@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeSet;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
@@ -19,6 +21,8 @@ pub const MAX_CHALLENGE_TTL_MS: u64 = 300_000;
 pub const MIN_AUTHENTICATOR_DATA_BYTES: usize = 37;
 pub const FLAG_UP: u8 = 0x01;
 pub const FLAG_UV: u8 = 0x04;
+pub const FLAG_AT: u8 = 0x40;
+pub const FLAG_ED: u8 = 0x80;
 pub const WEBAUTHN_GET_TYPE: &str = "webauthn.get";
 pub const WEBAUTHN_CREATE_TYPE: &str = "webauthn.create";
 pub const WEBAUTHN_CREATE_ACTION: &str = "webauthn.create";
@@ -35,6 +39,12 @@ const MAX_ORIGIN_LEN: usize = 512;
 const MAX_CLIENT_DATA_BYTES: usize = 4096;
 const MAX_AUTH_DATA_BYTES: usize = 16_384;
 const MAX_SIGNATURE_BYTES: usize = 128;
+#[cfg(not(target_arch = "wasm32"))]
+const ATTESTED_CRED_HEADER_BYTES: usize = MIN_AUTHENTICATOR_DATA_BYTES + 16 + 2;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_ATTESTED_CRED_ID_BYTES: usize = 1023;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CBOR_EXTENSION_DEPTH: u8 = 8;
 const CHALLENGE_ID_DOMAIN: &[u8] = b"norn.stepup.challenge-id/1\0";
 const EVIDENCE_DIGEST_DOMAIN: &[u8] = b"norn.stepup.evidence/1\0";
 
@@ -639,6 +649,7 @@ struct CollectedClientData {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct RegistrationProof<'a> {
+    pub(crate) credential_id: &'a str,
     pub(crate) challenge_id: &'a str,
     pub(crate) rp_id: &'a str,
     pub(crate) expected_origin: &'a str,
@@ -925,8 +936,14 @@ impl ChallengeStore {
             &challenge,
             WEBAUTHN_CREATE_TYPE,
         )?;
-        let (auth_data, sign_count) =
+        let (auth_data, flags, sign_count) =
             verify_authenticator_data(proof.authenticator_data_b64, &challenge.rp_id)?;
+        let attested_key = verify_attested_credential_data(
+            &auth_data,
+            flags,
+            proof.credential_id,
+            proof.public_key,
+        )?;
         let signature_bytes = decode_bounded_b64(
             proof.proof_signature_b64,
             MAX_SIGNATURE_BYTES,
@@ -935,7 +952,7 @@ impl ChallengeStore {
         let mut signed_payload = Vec::with_capacity(auth_data.len().saturating_add(32));
         signed_payload.extend_from_slice(&auth_data);
         signed_payload.extend_from_slice(&client_data_hash);
-        verify_signature(proof.public_key, &signed_payload, &signature_bytes)?;
+        verify_signature(&attested_key, &signed_payload, &signature_bytes)?;
         Ok(sign_count)
     }
 
@@ -983,7 +1000,7 @@ impl ChallengeStore {
             &challenge,
             WEBAUTHN_GET_TYPE,
         )?;
-        let (auth_data, sign_count) =
+        let (auth_data, _flags, sign_count) =
             verify_authenticator_data(&assertion.authenticator_data_b64, &challenge.rp_id)?;
 
         let signature_bytes = decode_bounded_b64(
@@ -1072,6 +1089,8 @@ fn verify_client_data_for_type(
     )?;
     let client_data_str = std::str::from_utf8(&client_data_bytes)
         .map_err(|_err| StepUpRefusal::MalformedClientData)?;
+    let _verbatim = norn_ir::canonical::parse_json_verbatim(client_data_str)
+        .map_err(|_err| StepUpRefusal::MalformedClientData)?;
     let client_data: CollectedClientData =
         serde_json::from_str(client_data_str).map_err(|_err| StepUpRefusal::MalformedClientData)?;
 
@@ -1096,7 +1115,7 @@ fn verify_client_data_for_type(
 fn verify_authenticator_data(
     authenticator_data_b64: &str,
     rp_id: &str,
-) -> Result<(Vec<u8>, u32), StepUpRefusal> {
+) -> Result<(Vec<u8>, u8, u32), StepUpRefusal> {
     let auth_data = decode_bounded_b64(
         authenticator_data_b64,
         MAX_AUTH_DATA_BYTES,
@@ -1128,7 +1147,273 @@ fn verify_authenticator_data(
     if flags & FLAG_UV == 0 {
         return Err(StepUpRefusal::UserVerificationRequired);
     }
-    Ok((auth_data, sign_count))
+    Ok((auth_data, flags, sign_count))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CborCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> CborCursor<'a> {
+    fn read_byte(&mut self) -> Result<u8, StepUpRefusal> {
+        let byte = *self
+            .bytes
+            .get(self.pos)
+            .ok_or(StepUpRefusal::MalformedAuthenticatorData)?;
+        self.pos = self.pos.saturating_add(1);
+        Ok(byte)
+    }
+
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], StepUpRefusal> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(StepUpRefusal::MalformedAuthenticatorData)?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or(StepUpRefusal::MalformedAuthenticatorData)?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_head(&mut self) -> Result<(u8, u64), StepUpRefusal> {
+        let initial = self.read_byte()?;
+        let major = initial >> 5;
+        let info = initial & 0x1f;
+        let arg = match info {
+            0..=23 => u64::from(info),
+            24 => {
+                let value = u64::from(self.read_byte()?);
+                if value < 24 {
+                    return Err(StepUpRefusal::MalformedAuthenticatorData);
+                }
+                value
+            }
+            25 => {
+                let raw: [u8; 2] = self
+                    .read_slice(2)?
+                    .try_into()
+                    .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+                let value = u64::from(u16::from_be_bytes(raw));
+                if value < 256 {
+                    return Err(StepUpRefusal::MalformedAuthenticatorData);
+                }
+                value
+            }
+            26 => {
+                let raw: [u8; 4] = self
+                    .read_slice(4)?
+                    .try_into()
+                    .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+                let value = u64::from(u32::from_be_bytes(raw));
+                if u16::try_from(value).is_ok() {
+                    return Err(StepUpRefusal::MalformedAuthenticatorData);
+                }
+                value
+            }
+            27 => {
+                let raw: [u8; 8] = self
+                    .read_slice(8)?
+                    .try_into()
+                    .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+                let value = u64::from_be_bytes(raw);
+                if u32::try_from(value).is_ok() {
+                    return Err(StepUpRefusal::MalformedAuthenticatorData);
+                }
+                value
+            }
+            _ => return Err(StepUpRefusal::MalformedAuthenticatorData),
+        };
+        Ok((major, arg))
+    }
+
+    fn read_int(&mut self) -> Result<i64, StepUpRefusal> {
+        let (major, arg) = self.read_head()?;
+        match major {
+            0 => i64::try_from(arg).map_err(|_err| StepUpRefusal::MalformedAuthenticatorData),
+            1 => {
+                let magnitude =
+                    i64::try_from(arg).map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+                (-1_i64)
+                    .checked_sub(magnitude)
+                    .ok_or(StepUpRefusal::MalformedAuthenticatorData)
+            }
+            _ => Err(StepUpRefusal::MalformedAuthenticatorData),
+        }
+    }
+
+    fn read_bstr_32(&mut self) -> Result<[u8; 32], StepUpRefusal> {
+        let (major, arg) = self.read_head()?;
+        if major != 2 || arg != 32 {
+            return Err(StepUpRefusal::MalformedAuthenticatorData);
+        }
+        self.read_slice(32)?
+            .try_into()
+            .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)
+    }
+
+    fn skip_item(&mut self, depth: u8) -> Result<(), StepUpRefusal> {
+        if depth > MAX_CBOR_EXTENSION_DEPTH {
+            return Err(StepUpRefusal::MalformedAuthenticatorData);
+        }
+        let (major, arg) = self.read_head()?;
+        match major {
+            0 | 1 => Ok(()),
+            2 => {
+                let len = usize::try_from(arg)
+                    .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+                let _skipped = self.read_slice(len)?;
+                Ok(())
+            }
+            3 => {
+                let len = usize::try_from(arg)
+                    .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+                let skipped = self.read_slice(len)?;
+                if std::str::from_utf8(skipped).is_err() {
+                    return Err(StepUpRefusal::MalformedAuthenticatorData);
+                }
+                Ok(())
+            }
+            4 => {
+                let len = usize::try_from(arg)
+                    .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+                for _ in 0..len {
+                    self.skip_item(depth.saturating_add(1))?;
+                }
+                Ok(())
+            }
+            5 => {
+                let len = usize::try_from(arg)
+                    .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+                for _ in 0..len {
+                    self.skip_item(depth.saturating_add(1))?;
+                    self.skip_item(depth.saturating_add(1))?;
+                }
+                Ok(())
+            }
+            6 => self.skip_item(depth.saturating_add(1)),
+            7 if matches!(arg, 20..=23) => Ok(()),
+            _ => Err(StepUpRefusal::MalformedAuthenticatorData),
+        }
+    }
+
+    fn skip_extension_map(&mut self) -> Result<(), StepUpRefusal> {
+        let (major, arg) = self.read_head()?;
+        if major != 5 {
+            return Err(StepUpRefusal::MalformedAuthenticatorData);
+        }
+        let len = usize::try_from(arg).map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+        for _ in 0..len {
+            self.skip_item(1)?;
+            self.skip_item(1)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_cose_public_key(cursor: &mut CborCursor<'_>) -> Result<PasskeyPublicKey, StepUpRefusal> {
+    let (major, map_len) = cursor.read_head()?;
+    if major != 5 || !(4..=5).contains(&map_len) {
+        return Err(StepUpRefusal::MalformedAuthenticatorData);
+    }
+    let mut seen = BTreeSet::new();
+    let mut kty = None;
+    let mut alg = None;
+    let mut crv = None;
+    let mut x = None;
+    let mut y = None;
+    for _ in 0..map_len {
+        let key = cursor.read_int()?;
+        if !seen.insert(key) {
+            return Err(StepUpRefusal::MalformedAuthenticatorData);
+        }
+        match key {
+            1 => kty = Some(cursor.read_int()?),
+            3 => alg = Some(cursor.read_int()?),
+            -1 => crv = Some(cursor.read_int()?),
+            -2 => x = Some(cursor.read_bstr_32()?),
+            -3 => y = Some(cursor.read_bstr_32()?),
+            _ => return Err(StepUpRefusal::MalformedAuthenticatorData),
+        }
+    }
+    match (kty, alg, crv, x, y) {
+        (Some(2), Some(-7), Some(1), Some(x_bytes), Some(y_bytes)) => {
+            PasskeyPublicKey::from_es256_xy(&x_bytes, &y_bytes)
+        }
+        (Some(1), Some(-8), Some(6), Some(x_bytes), None) => {
+            PasskeyPublicKey::from_ed25519_bytes(&x_bytes)
+        }
+        _ => Err(StepUpRefusal::InvalidPublicKey),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_attested_credential_data(
+    auth_data: &[u8],
+    flags: u8,
+    expected_credential_id: &str,
+    expected_public_key: &PasskeyPublicKey,
+) -> Result<PasskeyPublicKey, StepUpRefusal> {
+    if flags & FLAG_AT == 0 {
+        return Err(StepUpRefusal::MalformedAuthenticatorData);
+    }
+    if auth_data.len() <= ATTESTED_CRED_HEADER_BYTES {
+        return Err(StepUpRefusal::MalformedAuthenticatorData);
+    }
+    let cred_len_bytes: [u8; 2] = auth_data
+        .get(53..55)
+        .ok_or(StepUpRefusal::MalformedAuthenticatorData)?
+        .try_into()
+        .map_err(|_err| StepUpRefusal::MalformedAuthenticatorData)?;
+    let cred_id_len = usize::from(u16::from_be_bytes(cred_len_bytes));
+    if cred_id_len == 0 || cred_id_len > MAX_ATTESTED_CRED_ID_BYTES {
+        return Err(StepUpRefusal::MalformedAuthenticatorData);
+    }
+    let cred_end = ATTESTED_CRED_HEADER_BYTES
+        .checked_add(cred_id_len)
+        .ok_or(StepUpRefusal::MalformedAuthenticatorData)?;
+    let raw_cred_id = auth_data
+        .get(ATTESTED_CRED_HEADER_BYTES..cred_end)
+        .ok_or(StepUpRefusal::MalformedAuthenticatorData)?;
+    let encoded_cred_id = URL_SAFE_NO_PAD.encode(raw_cred_id);
+    if !constant_time_eq(
+        encoded_cred_id.as_bytes(),
+        expected_credential_id.as_bytes(),
+    ) {
+        return Err(StepUpRefusal::CredentialMismatch);
+    }
+    let remaining = auth_data
+        .get(cred_end..)
+        .ok_or(StepUpRefusal::MalformedAuthenticatorData)?;
+    let mut cursor = CborCursor {
+        bytes: remaining,
+        pos: 0,
+    };
+    let attested_key = parse_cose_public_key(&mut cursor)?;
+    if flags & FLAG_ED == 0 {
+        if cursor.pos != cursor.bytes.len() {
+            return Err(StepUpRefusal::MalformedAuthenticatorData);
+        }
+    } else {
+        cursor.skip_extension_map()?;
+        if cursor.pos != cursor.bytes.len() {
+            return Err(StepUpRefusal::MalformedAuthenticatorData);
+        }
+    }
+    if attested_key.cose_algorithm() != expected_public_key.cose_algorithm()
+        || !constant_time_eq(
+            &attested_key.stored_bytes(),
+            &expected_public_key.stored_bytes(),
+        )
+    {
+        return Err(StepUpRefusal::InvalidPublicKey);
+    }
+    Ok(attested_key)
 }
 
 fn verify_signature(
