@@ -537,13 +537,24 @@ fn merge_object_type_markings(payload: &Value, object: &mut Value) {
     }
 }
 
-fn carried_markings_for_envelopes(envelopes: &[Value]) -> MarkingContracts {
-    let payloads = envelopes
-        .iter()
-        .filter(|envelope| envelope.get("kind").and_then(Value::as_str) == Some("entity"))
-        .filter_map(|envelope| envelope.get("payload"))
-        .filter_map(|payload| serde_json::from_value::<EntityMarkings>(payload.clone()).ok());
-    MarkingContracts::of_payloads(payloads)
+fn carried_markings_for_envelopes(envelopes: &[Value]) -> Result<MarkingContracts, String> {
+    let mut payloads = Vec::new();
+    for envelope in envelopes {
+        if envelope.get("kind").and_then(Value::as_str) != Some("entity") {
+            continue;
+        }
+        let Some(payload) = envelope.get("payload") else {
+            continue;
+        };
+        let artifact_id = envelope
+            .get("artifactId")
+            .and_then(Value::as_str)
+            .unwrap_or("entity");
+        let parsed = serde_json::from_value::<EntityMarkings>(payload.clone())
+            .map_err(|error| format!("{artifact_id}: {error}"))?;
+        payloads.push(parsed);
+    }
+    Ok(MarkingContracts::of_payloads(payloads))
 }
 
 fn merge_carried_markings(contracts: &MarkingContracts, payload: &Value, object: &mut Value) {
@@ -606,7 +617,7 @@ impl SharedV2Pack {
             .filter_map(|envelope| envelope.pointer("/payload/interface/name")?.as_str())
             .map(|name| InterfaceName(name.to_owned()))
             .collect();
-        let carried_markings = carried_markings_for_envelopes(envelopes);
+        let carried_markings = carried_markings_for_envelopes(envelopes)?;
         for envelope in envelopes {
             let Some(payload) = envelope.get("payload") else {
                 continue;

@@ -468,11 +468,7 @@ fn check_law_clearance<H: CellHost + ?Sized>(
             .into());
         }
         if row.state.exists() {
-            let props = [property];
-            let markings = ctx
-                .host
-                .fact_property_markings(&row.key, row.state.version, Some(&props))
-                .map_err(|_error| internal())?
+            let markings = stored_property_markings(ctx.host, row, property)?
                 .ok_or_else(|| fail("ifc.lineage", RefusalCategory::Internal, ""))?;
             let ids: Vec<MarkingId> = markings.into_iter().map(MarkingId).collect();
             let runtime_label = ctx
@@ -1183,6 +1179,50 @@ fn action_write_set_pc<H: CellHost + ?Sized>(
     Ok((write_set_pc, raw))
 }
 
+fn stored_property_markings<H: CellHost + ?Sized>(
+    host: &H,
+    row: &Bound,
+    property: &str,
+) -> Result<Option<BTreeSet<String>>, Box<RefusalV2>> {
+    let has_stored_value = row
+        .state
+        .values
+        .as_ref()
+        .is_some_and(|values| values.contains_key(property));
+    let props = [property];
+    if has_stored_value {
+        return host
+            .fact_property_markings(&row.key, row.state.version, Some(&props))
+            .map_err(|_error| Box::new(internal()));
+    }
+    let Some(occurrence) = host
+        .fact_property_markings(&row.key, row.state.version, Some(&[]))
+        .map_err(|_error| internal())?
+    else {
+        return Ok(None);
+    };
+    let Some(found) = host
+        .fact_property_markings(&row.key, row.state.version, Some(&props))
+        .map_err(|_error| internal())?
+    else {
+        return Ok(Some(occurrence));
+    };
+    if !found.contains(UNKNOWN_LINEAGE) || occurrence.contains(UNKNOWN_LINEAGE) {
+        return Ok(Some(found));
+    }
+    let Some(all) = host
+        .fact_property_markings(&row.key, row.state.version, None)
+        .map_err(|_error| internal())?
+    else {
+        return Ok(None);
+    };
+    if all.contains(UNKNOWN_LINEAGE) {
+        Ok(Some(found))
+    } else {
+        Ok(Some(occurrence))
+    }
+}
+
 fn stored_write_markings<H: CellHost + ?Sized>(
     host: &H,
     catalog: &LabelCatalog,
@@ -1194,11 +1234,7 @@ fn stored_write_markings<H: CellHost + ?Sized>(
     if !row.state.exists() {
         return Ok(false);
     }
-    let props = [property];
-    let Some(found) = host
-        .fact_property_markings(&row.key, row.state.version, Some(&props))
-        .map_err(|_error| internal())?
-    else {
+    let Some(found) = stored_property_markings(host, row, property)? else {
         out.insert(MarkingId(UNKNOWN_LINEAGE.to_owned()));
         return Ok(true);
     };

@@ -1778,7 +1778,7 @@ fn wasm_intervals_overlap_evaluates_and_traps_invalid_intervals() -> Res {
         .as_array_mut()
         .ok_or("definitions")?;
     for definition in authored.iter_mut() {
-        if definition["binding"] == "CashCount" {
+        if definition["binding"] == "CashShift" {
             definition["payload"]["properties"]["overlapped"] = json!({ "type": bool_ty });
         }
         if definition["binding"] == "reconcileCount" {
@@ -1790,11 +1790,11 @@ fn wasm_intervals_overlap_evaluates_and_traps_invalid_intervals() -> Res {
                 .ok_or("writes")?;
             let mut write = writes
                 .iter()
-                .find(|write| write["property"] == "band")
+                .find(|write| write["property"] == "status")
                 .cloned()
-                .ok_or("band write")?;
+                .ok_or("status write")?;
             write["property"] = json!("overlapped");
-            write["rule"]["ruleId"] = json!("treasury.reconcile_count.write.count.overlapped");
+            write["rule"]["ruleId"] = json!("treasury.reconcile_count.write.shift.overlapped");
             write["rule"]["params"] = json!({
                 "a_start": instant_ty,
                 "a_end": instant_ty,
@@ -3905,4 +3905,394 @@ fn object_interface_and_undeclared_static_markings_fail_closed() -> Res {
     };
     check_undeclared_static_marking(&key, &bundle, &defs, &policies, &chest_row)?;
     check_canonical_hierarchy_aliasing(&key, &bundle, &defs, &policies, chest_row)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AbsentOptionalMode {
+    CleanAbsent,
+    SiblingUnknownLineage,
+    StoredWithheldNote,
+    StoredMissingLineageNote,
+}
+
+fn ticket_closed_law(text_ty: &Value, bool_ty: &Value) -> Value {
+    json!({
+        "ruleId": "demo.ticket.closed_has_note",
+        "ruleVersion": "3",
+        "params": {},
+        "output": bool_ty,
+        "slice": [{ "name": "self", "objectType": "demo.Ticket", "key": "triggerObject" }],
+        "program": {
+            "params": [],
+            "body": {
+                "lets": [
+                    { "id": 0, "ty": text_ty, "op": { "kind": "read", "path": { "alias": "self", "property": "status" } } },
+                    { "id": 1, "ty": text_ty, "op": { "kind": "const", "value": { "kind": "text", "value": "closed" } } },
+                    { "id": 2, "ty": bool_ty, "op": { "kind": "bin", "fun": "ne", "lhs": 0, "rhs": 1 } },
+                    { "id": 3, "ty": bool_ty, "op": { "kind": "exists", "path": { "alias": "self", "property": "resolved_note" } } },
+                    { "id": 4, "ty": bool_ty, "op": { "kind": "bin", "fun": "or", "lhs": 2, "rhs": 3 } }
+                ],
+                "result": 4
+            }
+        }
+    })
+}
+
+fn absent_optional_fixture(key: &SigningKey) -> Res<(String, Policies)> {
+    let text_ty = json!({ "kind": "text", "maxBytes": 64 });
+    let opt_text = json!({ "kind": "option", "inner": text_ty });
+    let bool_ty = json!({ "kind": "bool" });
+    let markings = json!([
+        { "id": "untrusted.a", "label": "untrusted.a", "severity": "low", "category": "untrusted", "mask": { "kind": "redacted" } }
+    ]);
+    let text_body = |val: &str| {
+        json!({
+            "lets": [{ "id": 0, "ty": text_ty, "op": { "kind": "const", "value": { "kind": "text", "value": val } } }],
+            "result": 0
+        })
+    };
+    let definitions = json!([
+        {
+            "kind": "object",
+            "payload": {
+                "name": "demo.Ticket",
+                "properties": {
+                    "status": { "type": text_ty, "markings": [] },
+                    "resolved_note": { "type": opt_text, "markings": [] },
+                    "secret_note": { "type": opt_text, "markings": [] }
+                },
+                "invariants": [ticket_closed_law(&text_ty, &bool_ty)]
+            }
+        },
+        {
+            "kind": "action",
+            "payload": {
+                "contract": { "actionId": "demo.resolve_ticket", "actionVersion": "2", "bindings": [{ "name": "t", "objectType": "demo.Ticket", "mode": "pin" }] },
+                "writes": [
+                    demo_text_write("t", "demo.Ticket", "status", "demo.resolve_ticket.status", &text_body("closed")),
+                    demo_text_write("t", "demo.Ticket", "resolved_note", "demo.resolve_ticket.note", &text_body("RESOLVED-OK"))
+                ],
+                "access": "demo.policy", "scope": ["org"]
+            }
+        },
+        {
+            "kind": "action",
+            "payload": {
+                "contract": { "actionId": "demo.touch_status", "actionVersion": "2", "bindings": [{ "name": "t", "objectType": "demo.Ticket", "mode": "pin" }] },
+                "writes": [
+                    demo_text_write("t", "demo.Ticket", "status", "demo.touch_status.status", &text_body("triaged"))
+                ],
+                "access": "demo.policy", "scope": ["org"]
+            }
+        },
+        {
+            "kind": "action",
+            "payload": {
+                "contract": { "actionId": "demo.overwrite_secret", "actionVersion": "2", "bindings": [{ "name": "t", "objectType": "demo.Ticket", "mode": "pin" }] },
+                "writes": [
+                    demo_text_write("t", "demo.Ticket", "secret_note", "demo.overwrite_secret.note", &text_body("PUBLIC-OVERWRITE"))
+                ],
+                "access": "demo.policy", "scope": ["org"]
+            }
+        }
+    ]);
+    demo_bundle(
+        key,
+        "Ticket",
+        &[
+            "demo.resolve_ticket",
+            "demo.touch_status",
+            "demo.overwrite_secret",
+        ],
+        &markings,
+        &definitions,
+        false,
+    )
+}
+
+fn capture_absent_optional_snapshot(
+    mode: AbsentOptionalMode,
+    caller: Principal,
+) -> Res<wasm::Snapshot> {
+    let key = FactKey::new("demo.Ticket", "t1");
+    let mut values = BTreeMap::from([("status".into(), RuntimeValue::from("open"))]);
+    let mut markings = BTreeMap::from([
+        (String::new(), BTreeSet::new()),
+        ("status".into(), BTreeSet::new()),
+    ]);
+    match mode {
+        AbsentOptionalMode::CleanAbsent => {}
+        AbsentOptionalMode::SiblingUnknownLineage => {
+            values.insert("secret_note".into(), RuntimeValue::from("TOP-SECRET"));
+            markings.insert(
+                "secret_note".into(),
+                BTreeSet::from(["norn.unknown-lineage".to_owned()]),
+            );
+        }
+        AbsentOptionalMode::StoredWithheldNote => {
+            values.insert("resolved_note".into(), RuntimeValue::from("SECRET-OLD"));
+            markings.insert(
+                "resolved_note".into(),
+                BTreeSet::from(["untrusted.a".to_owned()]),
+            );
+        }
+        AbsentOptionalMode::StoredMissingLineageNote => {
+            values.insert("resolved_note".into(), RuntimeValue::from("LOST-OLD"));
+        }
+    }
+    let host = CaptureHost {
+        row: wasm::Row {
+            object_type: norn_ir::ObjectTypeName("demo.Ticket".into()),
+            key: "t1".into(),
+            version: 1,
+            values: Some(values),
+            markings,
+        },
+        omit_note_lineage: false,
+    };
+    wasm::Snapshot::capture(
+        &host,
+        caller,
+        std::slice::from_ref(&key),
+        BTreeSet::new(),
+        10,
+    )
+    .map_err(Into::into)
+}
+
+fn seeded_ticket_cell() -> Res<treasury::Cell> {
+    let ticket_type = json!({
+        "name": "demo.Ticket",
+        "properties": [
+            { "id": "status", "type": { "kind": "text" }, "constraints": { "nullable": false }, "markings": [] },
+            { "id": "resolved_note", "type": { "kind": "text" }, "constraints": { "nullable": true }, "markings": [] },
+            { "id": "secret_note", "type": { "kind": "text" }, "constraints": { "nullable": true }, "markings": [] }
+        ]
+    });
+    let types = json!([ticket_type]);
+    let set = json!([{
+        "irVersion": "0.1", "artifactId": "demo.Ticket.entity", "kind": "entity",
+        "namespace": "demo", "name": "demo.Ticket.entity", "version": "1.0.0",
+        "lifecycle": "draft", "scope": {}, "dependencies": [], "provenance": { "source": "system" },
+        "payload": { "entityVersion": "2.0", "objectType": ticket_type }
+    }]);
+    let mut defs = norn_cell::kernel_record_types_recording_claim_deltas();
+    defs.extend(serde_json::from_value::<Vec<norn_ir::ObjectTypeDef>>(
+        types,
+    )?);
+    let cs = String::from_utf8(RuntimeValue::from_json(set)?.canonical_json()?)?;
+    let model = norn_cell::Model::from_definitions(&defs, &[])?;
+    let mut store = norn_cell::HostStore::open_in_memory(model.clone())?;
+    let install =
+        json!({ "canonicalSet": cs, "receiptSha256": "ticket", "diff": {}, "installedAt": 1 });
+    store.install_definitions(
+        model,
+        serde_json::from_value(install)?,
+        Some(0),
+        treasury::SCOPE,
+    )?;
+    let mut cell = norn_cell::SqliteCell::new(store, treasury::SCOPE, |_| ())?;
+    let mut commit = CellCommit::empty();
+    commit.writes.push(FactWrite {
+        key: FactKey::new("demo.Ticket", "t1"),
+        expected: FactVersion::ABSENT,
+        mutation: FactMutation::Put {
+            values: BTreeMap::from([("status".into(), RuntimeValue::from("open"))]),
+        },
+    });
+    cell.commit(commit)?;
+    Ok(cell)
+}
+
+fn assert_resolved_preview_unmasked(preflight: &wasm::Preflight, label: &str) -> Res {
+    assert!(preflight.can_run, "{label}: {:?}", preflight.refusal);
+    assert_eq!(
+        preflight.masked_fields,
+        Vec::<wasm::MaskedField>::new(),
+        "{label}"
+    );
+    let preview = preflight
+        .optimistic_preview
+        .as_ref()
+        .ok_or("missing preview")?;
+    assert_eq!(
+        preview
+            .output
+            .get("t")
+            .and_then(|obj| obj.get("resolved_note")),
+        Some(&RuntimeValue::from("RESOLVED-OK")),
+        "{label}"
+    );
+    let change = preview
+        .changes
+        .iter()
+        .find(|change| change.property == "resolved_note")
+        .ok_or("resolved_note change")?;
+    assert_eq!(change.before, RuntimeValue::Null, "{label}");
+    assert_eq!(change.after, RuntimeValue::from("RESOLVED-OK"), "{label}");
+    Ok(())
+}
+
+fn check_absent_optional_snapshot_case(
+    bundle: &str,
+    defs: &Definitions,
+    policies: &Policies,
+    key: &SigningKey,
+    mode: AbsentOptionalMode,
+    direct_decide: bool,
+) -> Res {
+    let caller = demo_principal(&[]);
+    let snapshot = capture_absent_optional_snapshot(mode, caller.clone())?;
+    let local = LocalCell::load(bundle, &serde_json::to_string(&snapshot)?)?;
+    let host = snapshot.host();
+    let run_action = |action_id: &str, nonce: &str| -> Res<wasm::Preflight> {
+        let req = demo_action_msg(action_id, &[("t", "t1")], nonce);
+        let tok = policies.issue(
+            defs,
+            &caller,
+            &req,
+            Grant {
+                now_ms: 10,
+                ttl_ms: 20,
+                nonce: nonce.into(),
+                key,
+            },
+        )?;
+        if direct_decide {
+            let ctx = Ctx {
+                defs,
+                host: &host,
+                principal: &caller,
+                consumed: &snapshot.consumed,
+                now_ms: 10,
+                authz: policies,
+                withheld: &|_| false,
+            };
+            Ok(wasm::decide(&ctx, &req).preflight)
+        } else {
+            Ok(local.preflight(&req, Some(&tok), 10))
+        }
+    };
+    let resolve_pf = run_action(
+        "demo.resolve_ticket",
+        &format!("res-{mode:?}-{direct_decide}"),
+    )?;
+    let touch_pf = run_action(
+        "demo.touch_status",
+        &format!("tch-{mode:?}-{direct_decide}"),
+    )?;
+    match mode {
+        AbsentOptionalMode::CleanAbsent => {
+            assert_resolved_preview_unmasked(&resolve_pf, "clean resolve")?;
+            assert!(touch_pf.can_run, "clean touch: {:?}", touch_pf.refusal);
+        }
+        AbsentOptionalMode::SiblingUnknownLineage => {
+            assert_resolved_preview_unmasked(&resolve_pf, "sibling resolve")?;
+            assert!(touch_pf.can_run, "sibling touch: {:?}", touch_pf.refusal);
+            let secret_pf = run_action(
+                "demo.overwrite_secret",
+                &format!("sec-{mode:?}-{direct_decide}"),
+            )?;
+            assert!(secret_pf.can_run, "{:?}", secret_pf.refusal);
+            let preview = secret_pf.optimistic_preview.ok_or("secret preview")?;
+            assert_eq!(
+                preview
+                    .output
+                    .get("t")
+                    .and_then(|obj| obj.get("secret_note")),
+                Some(&RuntimeValue::Null)
+            );
+            assert!(secret_pf.masked_fields.iter().any(|field| {
+                field.pointer == "/t/secret_note"
+                    && field.marking.as_str() == "norn.unknown-lineage"
+            }));
+        }
+        AbsentOptionalMode::StoredWithheldNote => {
+            assert!(!resolve_pf.can_run);
+            assert_eq!(
+                resolve_pf.refusal.as_ref().map(|r| r.code.as_str()),
+                Some("ifc.uncleared")
+            );
+            assert!(!touch_pf.can_run);
+            assert_eq!(
+                touch_pf.refusal.as_ref().map(|r| r.code.as_str()),
+                Some("ifc.uncleared")
+            );
+        }
+        AbsentOptionalMode::StoredMissingLineageNote => {
+            assert!(!resolve_pf.can_run);
+            assert_eq!(
+                resolve_pf.refusal.as_ref().map(|r| r.code.as_str()),
+                Some("ifc.lineage")
+            );
+            assert!(!touch_pf.can_run);
+            assert_eq!(
+                touch_pf.refusal.as_ref().map(|r| r.code.as_str()),
+                Some("ifc.lineage")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn absent_optional_property_writes_and_laws_work_on_snapshot_and_sqlite() -> Res {
+    const MODES: [AbsentOptionalMode; 4] = [
+        AbsentOptionalMode::CleanAbsent,
+        AbsentOptionalMode::SiblingUnknownLineage,
+        AbsentOptionalMode::StoredWithheldNote,
+        AbsentOptionalMode::StoredMissingLineageNote,
+    ];
+    let key = SigningKey::from_bytes(&[47; 32]);
+    let (bundle, policies) = absent_optional_fixture(&key)?;
+    let defs = Definitions::from_json(&bundle)?;
+    let cases = MODES
+        .into_iter()
+        .flat_map(|mode| [false, true].into_iter().map(move |direct| (mode, direct)));
+    norn_testkit::finite::check_oracle(cases, |(mode, direct)| {
+        check_absent_optional_snapshot_case(&bundle, &defs, &policies, &key, mode, direct)
+    })?;
+    let cell = seeded_ticket_cell()?;
+    let caller = demo_principal(&[]);
+    let ctx = Ctx {
+        defs: &defs,
+        host: &cell,
+        principal: &caller,
+        consumed: &BTreeSet::new(),
+        now_ms: 10,
+        authz: &policies,
+        withheld: &|_| false,
+    };
+    let resolve_req = demo_action_msg("demo.resolve_ticket", &[("t", "t1")], "sql-res");
+    let touch_req = demo_action_msg("demo.touch_status", &[("t", "t1")], "sql-tch");
+    assert_resolved_preview_unmasked(
+        &wasm::decide(&ctx, &resolve_req).preflight,
+        "sqlite resolve",
+    )?;
+    let sql_touch = wasm::decide(&ctx, &touch_req).preflight;
+    assert!(sql_touch.can_run, "sqlite touch: {:?}", sql_touch.refusal);
+    let ticket_key = FactKey::new("demo.Ticket", "t1");
+    let captured = wasm::Snapshot::capture(
+        &cell,
+        caller.clone(),
+        std::slice::from_ref(&ticket_key),
+        BTreeSet::new(),
+        10,
+    )?;
+    let local = LocalCell::load(&bundle, &serde_json::to_string(&captured)?)?;
+    let tok = policies.issue(
+        &defs,
+        &caller,
+        &resolve_req,
+        Grant {
+            now_ms: 10,
+            ttl_ms: 20,
+            nonce: "sql-cap".into(),
+            key: &key,
+        },
+    )?;
+    assert_resolved_preview_unmasked(
+        &local.preflight(&resolve_req, Some(&tok), 10),
+        "sqlite captured resolve",
+    )
 }

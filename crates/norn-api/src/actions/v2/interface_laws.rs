@@ -486,5 +486,17 @@ fn the_browser_pack_carries_object_and_interface_markings() -> TestResult {
             );
         }
         Ok(())
-    })
+    })?;
+    let mut broken = docs;
+    if let Some(doc) = broken
+        .iter_mut()
+        .find(|doc| doc.pointer("/payload/objectType/name") == Some(&json!("stock.Bin")))
+    {
+        doc.pointer_mut("/payload")
+            .and_then(Value::as_object_mut)
+            .ok_or("broken payload")?
+            .insert("objectType".to_owned(), json!(42));
+    }
+    assert!(pack(&broken).is_err());
+    Ok(())
 }
