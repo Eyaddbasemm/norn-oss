@@ -82,40 +82,15 @@ fn markings_entity(scope: (&str, &str)) -> Value {
     )
 }
 
-fn reveal_access_policy(scope: (&str, &str), roles: Option<&[&str]>) -> Value {
+fn reveal_policy_rules(scope: (&str, &str), extra_rules: Vec<Value>) -> Value {
     let mut entries = vec![json!({
         "ruleId": "read_item",
         "actions": ["norn.read"],
         "resourceType": ITEM_TYPE,
         "scope": {"dimensions": ["org", "environment"]},
-        "allOf": [{"role": {"anyOf": ["owner", "auditor", "guest"]}}],
+        "allOf": [{"role": {"anyOf": ["owner", "auditor", "guest", "member"]}}],
     })];
-    match roles {
-        None => {
-            entries.push(json!({
-                "ruleId": "reveal_secret",
-                "actions": ["norn.reveal"],
-                "resourceType": "norn.Marking",
-                "scope": {"dimensions": ["org", "environment"]},
-                "allOf": [
-                    {"marking": {"anyOf": [SECRET_MARKING]}},
-                ],
-            }));
-        }
-        Some(allowed) if !allowed.is_empty() => {
-            entries.push(json!({
-                "ruleId": "reveal_secret",
-                "actions": ["norn.reveal"],
-                "resourceType": "norn.Marking",
-                "scope": {"dimensions": ["org", "environment"]},
-                "allOf": [
-                    {"role": {"anyOf": allowed}},
-                    {"marking": {"anyOf": [SECRET_MARKING]}},
-                ],
-            }));
-        }
-        Some(_) => {}
-    }
+    entries.extend(extra_rules);
     artifact(
         scope,
         "demo.desk.policy",
@@ -127,6 +102,57 @@ fn reveal_access_policy(scope: (&str, &str), roles: Option<&[&str]>) -> Value {
             "rules": entries,
         }),
     )
+}
+
+fn reveal_access_policy(scope: (&str, &str), roles: &[&str]) -> Value {
+    let extra = if roles.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "ruleId": "reveal_secret",
+            "actions": ["norn.reveal"],
+            "resourceType": "norn.Marking",
+            "scope": {"dimensions": ["org", "environment"]},
+            "allOf": [
+                {"role": {"anyOf": roles}},
+                {"marking": {"anyOf": [SECRET_MARKING]}},
+            ],
+        })]
+    };
+    reveal_policy_rules(scope, extra)
+}
+
+fn raw_install_input(docs: &[Value], installed_at: u64) -> Run<(Model, InstalledDefinitionInput)> {
+    let artifacts: Vec<ArtifactEnvelope> = serde_json::from_value(Value::Array(docs.to_vec()))?;
+    let canonical_bytes = RuntimeValue::from_json(Value::Array(docs.to_vec()))?.canonical_json()?;
+    let mut object_types: Vec<ObjectTypeDef> = Vec::new();
+    for doc in docs {
+        if let Some(obj) = doc.pointer("/payload/objectType") {
+            object_types.push(serde_json::from_value(obj.clone())?);
+        }
+    }
+    let stated = norn_cell::model::StatedMarkings::of_artifacts(&artifacts)?;
+    let snapshot = norn_cell::ModelDefinitionSnapshot {
+        object_types,
+        property_types: Vec::new(),
+        interfaces: Vec::new(),
+        binding_indexes: Vec::new(),
+        law_artifacts: Vec::new(),
+        setting_artifacts: Vec::new(),
+        membership: None,
+    };
+    let model = Model::from_snapshot(&snapshot, &stated)?;
+    let input = InstalledDefinitionInput {
+        canonical_set: String::from_utf8(canonical_bytes)?,
+        registry: Vec::new(),
+        receipt_sha256: format!("raw-receipt-{installed_at}"),
+        admission_receipt: None,
+        readmission: None,
+        diff: json!({}),
+        installed_at,
+        layout: None,
+    };
+    Ok((model, input))
 }
 
 fn model_and_input(docs: &[Value], installed_at: u64) -> Run<(Model, InstalledDefinitionInput)> {
@@ -239,7 +265,7 @@ fn assert_lineage_boundaries(
     let other_docs = vec![
         markings_entity(("org_peer", "dev")),
         item_entity(("org_peer", "dev"), true),
-        reveal_access_policy(("org_peer", "dev"), Some(&["owner", "auditor"])),
+        reveal_access_policy(("org_peer", "dev"), &["owner", "auditor"]),
     ];
     let (other_store, other_model) = provision_file(&other_path, OTHER_SCOPE, &other_docs)?;
     let other_main = as_cell(other_store, OTHER_SCOPE)?;
@@ -352,7 +378,7 @@ fn check_promotion_state_machine(tc: &TestCase) -> Run {
     let base_docs = vec![
         markings_entity(("org_demo", "dev")),
         item_entity(("org_demo", "dev"), true),
-        reveal_access_policy(("org_demo", "dev"), Some(&["owner", "auditor"])),
+        reveal_access_policy(("org_demo", "dev"), &["owner", "auditor"]),
     ];
     let (main_store, model) = provision_file(&main_path, SCOPE, &base_docs)?;
     let main = as_cell(main_store, SCOPE)?;
@@ -405,47 +431,250 @@ fn check_promotion_state_machine(tc: &TestCase) -> Run {
     )
 }
 
-fn check_access_reveal_narrow_and_widen(extra_role: &str) -> Run {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("reveal.sqlite");
-    let wildcard_docs = vec![
-        markings_entity(("org_demo", "dev")),
-        item_entity(("org_demo", "dev"), true),
-        reveal_access_policy(("org_demo", "dev"), None),
-    ];
-    let (mut store, _) = provision_file(&path, SCOPE, &wildcard_docs)?;
-
-    let narrowed_to_two = vec![
-        markings_entity(("org_demo", "dev")),
-        item_entity(("org_demo", "dev"), true),
-        reveal_access_policy(("org_demo", "dev"), Some(&["owner", "auditor"])),
-    ];
-    let (two_model, two_input) = model_and_input(&narrowed_to_two, 2)?;
-    store.install_definitions(two_model, two_input, Some(1), SCOPE)?;
-
-    let narrowed_docs = vec![
-        markings_entity(("org_demo", "dev")),
-        item_entity(("org_demo", "dev"), true),
-        reveal_access_policy(("org_demo", "dev"), Some(&["owner"])),
-    ];
-    let (narrow_model, narrow_input) = model_and_input(&narrowed_docs, 3)?;
-    store.install_definitions(narrow_model, narrow_input, Some(2), SCOPE)?;
-
-    let widened_docs = vec![
-        markings_entity(("org_demo", "dev")),
-        item_entity(("org_demo", "dev"), true),
-        reveal_access_policy(("org_demo", "dev"), Some(&["owner", extra_role])),
-    ];
-    let (wide_model, wide_input) = model_and_input(&widened_docs, 4)?;
-    let refused = store.install_definitions(wide_model, wide_input, Some(3), SCOPE);
+fn assert_widening_refused(
+    store: &mut HostStore,
+    model: Model,
+    input: InstalledDefinitionInput,
+    expected_version: u64,
+    expected_marking: &str,
+) {
+    let refused = store.install_definitions(model, input, Some(expected_version), SCOPE);
     assert!(
         matches!(
             refused,
             Err(CellError::DefinitionMigrationRefused(ref reason))
-                if reason.contains("widens reveal roles") && reason.contains(SECRET_MARKING)
+                if reason.contains("widens reveal roles") && reason.contains(expected_marking)
         ),
         "unexpected outcome: {refused:?}"
     );
+}
+
+fn check_access_reveal_narrow_and_widen(extra_role: &str) -> Run {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("reveal.sqlite");
+    let initial_docs = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_access_policy(("org_demo", "dev"), &["owner", "auditor"]),
+    ];
+    let (mut store, _) = provision_file(&path, SCOPE, &initial_docs)?;
+
+    let narrowed_docs = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_access_policy(("org_demo", "dev"), &["owner"]),
+    ];
+    let (narrow_model, narrow_input) = model_and_input(&narrowed_docs, 2)?;
+    store.install_definitions(narrow_model, narrow_input, Some(1), SCOPE)?;
+
+    let widened_docs = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_access_policy(("org_demo", "dev"), &["owner", extra_role]),
+    ];
+    let (wide_model, wide_input) = model_and_input(&widened_docs, 3)?;
+    assert_widening_refused(&mut store, wide_model, wide_input, 2, SECRET_MARKING);
+
+    let multi_conjunct_widen = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_policy_rules(
+            ("org_demo", "dev"),
+            vec![json!({
+                "ruleId": "reveal_multi_widen",
+                "actions": ["norn.reveal"],
+                "resourceType": "norn.Marking",
+                "scope": {"dimensions": ["org", "environment"]},
+                "allOf": [
+                    {"role": {"anyOf": [extra_role]}},
+                    {"role": {"anyOf": ["member"]}},
+                    {"marking": {"anyOf": [SECRET_MARKING]}},
+                ],
+            })],
+        ),
+    ];
+    let (multi_model, multi_input) = model_and_input(&multi_conjunct_widen, 4)?;
+    assert_widening_refused(&mut store, multi_model, multi_input, 2, SECRET_MARKING);
+
+    let multi_conjunct_narrow = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_policy_rules(
+            ("org_demo", "dev"),
+            vec![json!({
+                "ruleId": "reveal_owner_and_member",
+                "actions": ["norn.reveal"],
+                "resourceType": "norn.Marking",
+                "scope": {"dimensions": ["org", "environment"]},
+                "allOf": [
+                    {"role": {"anyOf": ["owner"]}},
+                    {"role": {"anyOf": ["member"]}},
+                    {"marking": {"anyOf": [SECRET_MARKING]}},
+                ],
+            })],
+        ),
+    ];
+    let (conj_model, conj_input) = model_and_input(&multi_conjunct_narrow, 5)?;
+    store.install_definitions(conj_model, conj_input, Some(2), SCOPE)?;
+
+    let (drop_conj_model, drop_conj_input) = model_and_input(&narrowed_docs, 6)?;
+    assert_widening_refused(
+        &mut store,
+        drop_conj_model,
+        drop_conj_input,
+        3,
+        SECRET_MARKING,
+    );
+    Ok(())
+}
+
+fn direct_reveal_docs(rule_id: &str, resource_type: &str, all_of: &Value) -> Vec<Value> {
+    vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_policy_rules(
+            ("org_demo", "dev"),
+            vec![json!({
+                "ruleId": rule_id,
+                "actions": ["norn.reveal"],
+                "resourceType": resource_type,
+                "scope": {"dimensions": ["org", "environment"]},
+                "allOf": all_of,
+            })],
+        ),
+    ]
+}
+
+fn check_direct_resource_and_inert_reveal_rules(extra_role: &str) -> Run {
+    let dir = tempfile::tempdir()?;
+    let direct_path = dir.path().join("direct.sqlite");
+    let wildcard_docs = direct_reveal_docs(
+        "reveal_star",
+        "*",
+        &json!([{"role": {"anyOf": ["owner", "auditor"]}}]),
+    );
+    let (wild_model, wild_input) = raw_install_input(&wildcard_docs, 1)?;
+    let engine = NativeEngine::open(&direct_path, StoreOptions::default())?;
+    let mut store = HostStore::provision_definitions(engine, wild_model, &wild_input, SCOPE)?;
+
+    let direct_owner_docs = direct_reveal_docs(
+        "reveal_direct",
+        SECRET_MARKING,
+        &json!([{"role": {"anyOf": ["owner"]}}]),
+    );
+    let (direct_model, direct_input) = raw_install_input(&direct_owner_docs, 2)?;
+    store.install_definitions(direct_model, direct_input, Some(1), SCOPE)?;
+
+    let direct_widen_docs = direct_reveal_docs(
+        "reveal_direct_widen",
+        SECRET_MARKING,
+        &json!([{"role": {"anyOf": ["owner", extra_role]}}]),
+    );
+    let (widen_model, widen_input) = raw_install_input(&direct_widen_docs, 3)?;
+    assert_widening_refused(&mut store, widen_model, widen_input, 2, SECRET_MARKING);
+
+    let direct_uncond_docs = direct_reveal_docs("reveal_direct_any", SECRET_MARKING, &json!([]));
+    let (uncond_model, uncond_input) = raw_install_input(&direct_uncond_docs, 4)?;
+    assert_widening_refused(&mut store, uncond_model, uncond_input, 2, SECRET_MARKING);
+
+    let widen_to_star_docs = direct_reveal_docs(
+        "reveal_star_again",
+        "*",
+        &json!([{"role": {"anyOf": ["owner"]}}]),
+    );
+    let (star_model, star_input) = raw_install_input(&widen_to_star_docs, 5)?;
+    assert_widening_refused(&mut store, star_model, star_input, 2, "*");
+
+    let migrated_marking_docs = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_access_policy(("org_demo", "dev"), &["owner"]),
+    ];
+    let (mig_model, mig_input) = model_and_input(&migrated_marking_docs, 6)?;
+    store.install_definitions(mig_model, mig_input, Some(2), SCOPE)?;
+
+    let v1_path = dir.path().join("v1_to_v2.sqlite");
+    let v1_policy = artifact(
+        ("org_demo", "dev"),
+        "demo.legacy.policy",
+        "policy",
+        "legacy",
+        &json!({"markingReveals": [{"marking": SECRET_MARKING, "roles": ["owner"]}]}),
+    );
+    let v1_docs = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        v1_policy,
+    ];
+    let (legacy_model, legacy_input) = raw_install_input(&v1_docs, 1)?;
+    let v1_engine = NativeEngine::open(&v1_path, StoreOptions::default())?;
+    let mut v1_store =
+        HostStore::provision_definitions(v1_engine, legacy_model, &legacy_input, SCOPE)?;
+    let v2_wide_docs = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_access_policy(("org_demo", "dev"), &["owner", extra_role]),
+    ];
+    let (broader_model, broader_input) = model_and_input(&v2_wide_docs, 2)?;
+    assert_widening_refused(
+        &mut v1_store,
+        broader_model,
+        broader_input,
+        1,
+        SECRET_MARKING,
+    );
+    let (same_model, same_input) = model_and_input(&migrated_marking_docs, 3)?;
+    v1_store.install_definitions(same_model, same_input, Some(1), SCOPE)?;
+    Ok(())
+}
+
+fn check_inert_previous_rules_cannot_authorize_widening(inert_kind: &str) -> Run {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("inert.sqlite");
+    let inert_rule = match inert_kind {
+        "role_less" => json!({
+            "ruleId": "reveal_role_less",
+            "actions": ["norn.reveal"],
+            "resourceType": "norn.Marking",
+            "scope": {"dimensions": ["org", "environment"]},
+            "allOf": [{"marking": {"anyOf": [SECRET_MARKING]}}],
+        }),
+        "extra_scope" => json!({
+            "ruleId": "reveal_extra_scope",
+            "actions": ["norn.reveal"],
+            "resourceType": "norn.Marking",
+            "scope": {"dimensions": ["org", "tenant"]},
+            "allOf": [
+                {"role": {"anyOf": ["owner"]}},
+                {"marking": {"anyOf": [SECRET_MARKING]}},
+            ],
+        }),
+        _ => json!({
+            "ruleId": "reveal_with_context",
+            "actions": ["norn.reveal"],
+            "resourceType": "norn.Marking",
+            "scope": {"dimensions": ["org", "environment"]},
+            "allOf": [
+                {"role": {"anyOf": ["owner"]}},
+                {"marking": {"anyOf": [SECRET_MARKING]}},
+                {"context": {"name": "channel", "op": "eq", "value": "web"}},
+            ],
+        }),
+    };
+    let initial_docs = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_policy_rules(("org_demo", "dev"), vec![inert_rule]),
+    ];
+    let (mut store, _) = provision_file(&path, SCOPE, &initial_docs)?;
+
+    let active_docs = vec![
+        markings_entity(("org_demo", "dev")),
+        item_entity(("org_demo", "dev"), true),
+        reveal_access_policy(("org_demo", "dev"), &["owner"]),
+    ];
+    let (active_model, active_input) = model_and_input(&active_docs, 2)?;
+    assert_widening_refused(&mut store, active_model, active_input, 1, SECRET_MARKING);
     Ok(())
 }
 
@@ -460,4 +689,16 @@ fn fork_promotion_lifecycle_freezes_aborts_completes_and_enforces_lineage() {
 #[test]
 fn access_ir_reveal_roles_can_narrow_and_never_widen_on_reinstall() -> Run {
     norn_testkit::finite::check_oracle(["auditor", "guest"], check_access_reveal_narrow_and_widen)
+}
+
+#[test]
+fn direct_marking_resource_and_inert_rules_enforce_reveal_monotonicity() -> Run {
+    norn_testkit::finite::check_oracle(
+        ["auditor", "guest"],
+        check_direct_resource_and_inert_reveal_rules,
+    )?;
+    norn_testkit::finite::check_oracle(
+        ["role_less", "extra_scope", "context_cond"],
+        check_inert_previous_rules_cannot_authorize_widening,
+    )
 }

@@ -1205,7 +1205,7 @@ pub(crate) fn apply_definitions<E: SqlEngine>(
     let installed = change
         .install_if_changed(host, &active, plan.unchanged)
         .map_err(|error| guard.disclose(error))?;
-    let Some(installed) = installed else {
+    let Some((installed, live_law_checked)) = installed else {
         return Ok(DefinitionsApplied {
             outcome: ApplyOutcome::Unchanged,
             definitions_version: active.version,
@@ -1216,7 +1216,7 @@ pub(crate) fn apply_definitions<E: SqlEngine>(
         });
     };
     if let Some(checked) = &mut plan.checked_objects {
-        *checked = host.cell()?.owner().live_law_checked();
+        *checked = live_law_checked;
     }
     Ok(DefinitionsApplied {
         outcome: ApplyOutcome::Installed,
@@ -1269,7 +1269,7 @@ impl DefinitionInstall<'_> {
         host: &DevHost<E>,
         active: &InstalledDefinitionSet,
         unchanged: bool,
-    ) -> Result<Option<InstalledDefinitionSet>, Refusal> {
+    ) -> Result<Option<(InstalledDefinitionSet, u64)>, Refusal> {
         let still_active = |store: &norn_cell::HostStore<E>| {
             store
                 .check_active(active.version, active.commit_seq)

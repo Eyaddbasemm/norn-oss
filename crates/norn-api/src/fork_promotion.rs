@@ -443,18 +443,20 @@ pub(crate) fn promote_fork_definitions<E: SqlEngine>(
         match mark_fork_committing(fork, &active_head, next_version, next_receipt) {
             Ok(committing_head) => active_head = committing_head,
             Err(refusal) => {
-                abort_fork(fork, &active_head)?;
+                if matches!(refusal.status, 400 | 403 | 409 | 413 | 422) {
+                    abort_fork(fork, &active_head)?;
+                }
                 return Err(refusal);
             }
         }
     }
     let applied = match main.commit_checked_change(scope, actor, checked) {
         Ok(applied) => applied,
-        Err(CommitCheckedError::BeforeCommit(refusal)) => {
+        Err(CommitCheckedError::ConfirmedPreCommit(refusal)) => {
             abort_fork(fork, &active_head)?;
             return Err(refusal);
         }
-        Err(CommitCheckedError::AfterCommit(refusal)) => {
+        Err(CommitCheckedError::UnconfirmedOrAfterCommit(refusal)) => {
             return Err(refusal);
         }
     };

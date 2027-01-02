@@ -627,6 +627,57 @@ fn assert_dry_run_leaves_cells_unchanged(
     Ok(dry)
 }
 
+fn assert_promoted_main_isolation(
+    main: &Cell,
+    entity_name: &str,
+    promoted: &norn_api::fork_promotion::ForkPromotionApplied,
+) -> Test {
+    let scope = query_of(ORG_DEMO, ENV_DEV);
+    let owner = owner_actor();
+    let export = main
+        .host()
+        .active_definitions()
+        .map_err(|r| r.explanation)?
+        .ok_or("no active definitions")?;
+    assert_eq!(export.version, promoted.applied.definitions_version);
+
+    let main_items = said(main.query_objects(
+        &scope,
+        Some(&owner),
+        "demo.Item",
+        &ObjectQueryParams::default(),
+    ))?;
+    let item_ids: Vec<&str> = main_items
+        .records
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(item_ids, vec!["main-1"]);
+
+    let main_notes = said(main.query_objects(
+        &scope,
+        Some(&owner),
+        &format!("demo.{entity_name}"),
+        &ObjectQueryParams::default(),
+    ))?;
+    let note_ids: Vec<&str> = main_notes
+        .records
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(note_ids, Vec::<&str>::new());
+
+    said(create_extra(
+        main,
+        ORG_DEMO,
+        entity_name,
+        "main-entry-1",
+        "live-after-promote",
+        "k-main-2",
+    ))?;
+    Ok(())
+}
+
 fn check_isolation_and_dry_run(entity_name: &str, main_amount: i64, fork_amount: i64) -> Test {
     let dir = tempfile::tempdir()?;
     let main_path = dir.path().join("main.sqlite");
@@ -697,48 +748,9 @@ fn check_isolation_and_dry_run(entity_name: &str, main_amount: i64, fork_amount:
         main_version.saturating_add(1)
     );
     assert_eq!(promoted.applied.receipt_sha256, dry.plan.receipt_sha256);
+    assert!(promoted.applied.plan.checked_objects.is_some());
 
-    let export = main
-        .host()
-        .active_definitions()
-        .map_err(|r| r.explanation)?
-        .ok_or("no active definitions")?;
-    assert_eq!(export.version, promoted.applied.definitions_version);
-
-    let main_items = said(main.query_objects(
-        &scope,
-        Some(&owner),
-        "demo.Item",
-        &ObjectQueryParams::default(),
-    ))?;
-    let item_ids: Vec<&str> = main_items
-        .records
-        .iter()
-        .map(|row| row.id.as_str())
-        .collect();
-    assert_eq!(item_ids, vec!["main-1"]);
-
-    let main_notes = said(main.query_objects(
-        &scope,
-        Some(&owner),
-        &format!("demo.{entity_name}"),
-        &ObjectQueryParams::default(),
-    ))?;
-    let note_ids: Vec<&str> = main_notes
-        .records
-        .iter()
-        .map(|row| row.id.as_str())
-        .collect();
-    assert_eq!(note_ids, Vec::<&str>::new());
-
-    said(create_extra(
-        &main,
-        ORG_DEMO,
-        entity_name,
-        "main-entry-1",
-        "live-after-promote",
-        "k-main-2",
-    ))?;
+    assert_promoted_main_isolation(&main, entity_name, &promoted)?;
     drop(main);
 
     verify_promoted_main_durability(
@@ -1345,7 +1357,192 @@ fn promoted_fork_refuses_double_promotion_and_all_writes() -> Test {
     )
 }
 
+fn desk_policy_multi_conjunct_reveal(
+    scope: (&str, &str),
+    version: &str,
+    extra_role: &str,
+) -> Value {
+    let mut policy = desk_policy(scope, version, &[], &["owner"]);
+    let rules = policy
+        .pointer_mut("/payload/rules")
+        .and_then(Value::as_array_mut);
+    if let Some(rules) = rules {
+        rules.push(json!({
+            "ruleId": "reveal_multi_conjunct",
+            "actions": ["norn.reveal"],
+            "resourceType": "norn.Marking",
+            "scope": {"dimensions": ["org", "environment"]},
+            "allOf": [
+                {"role": {"anyOf": [extra_role]}},
+                {"role": {"anyOf": ["member"]}},
+                {"marking": {"anyOf": [SECRET_MARKING]}},
+            ],
+        }));
+    }
+    policy
+}
+
+fn check_multi_conjunct_reveal_widening(extra_role: &str) -> Test {
+    let dir = tempfile::tempdir()?;
+    let main_path = dir.path().join("main.sqlite");
+    let fork_path = dir.path().join("fork.sqlite");
+    let scope = query_of(ORG_DEMO, ENV_DEV);
+    let owner = owner_actor();
+
+    let initial_pack = vec![
+        markings_entity((ORG_DEMO, ENV_DEV)),
+        item_entity((ORG_DEMO, ENV_DEV), "1.0.0", false),
+        create_item_action((ORG_DEMO, ENV_DEV)),
+        desk_policy_multi_conjunct_reveal((ORG_DEMO, ENV_DEV), "1.0.0", extra_role),
+    ];
+    let main = open_durable(&main_path, scope_of(ORG_DEMO, ENV_DEV), &initial_pack)?;
+    let fork = said(main.fork_to_file("multi-reveal", &fork_path))?;
+    let _ = apply_change(
+        &fork,
+        ORG_DEMO,
+        &[extra_entity((ORG_DEMO, ENV_DEV), "Ledger")],
+    )?;
+
+    let narrowed_v = apply_change(
+        &main,
+        ORG_DEMO,
+        &[desk_policy((ORG_DEMO, ENV_DEV), "1.0.1", &[], &["owner"])],
+    )?;
+    let req = ForkPromotionRequest {
+        expected_version: Some(narrowed_v),
+        ..ForkPromotionRequest::default()
+    };
+    let plan_err = main
+        .plan_fork_promotion(&fork, &scope, Some(&owner), &req)
+        .err()
+        .ok_or("multi-conjunct reveal widening plan succeeded")?;
+    assert_eq!(plan_err.status, 409);
+    assert_eq!(plan_err.code, "defs.migration_refused");
+    assert!(plan_err.explanation.contains("widens reveal roles"));
+
+    let promote_err = main
+        .promote_fork_definitions(&fork, &scope, Some(&owner), &req)
+        .err()
+        .ok_or("multi-conjunct reveal widening promote succeeded")?;
+    assert_eq!(promote_err.status, 409);
+    assert_eq!(promote_err.code, "defs.migration_refused");
+    assert!(promote_err.explanation.contains("widens reveal roles"));
+    assert_eq!(said(main.active_definitions_version())?, Some(narrowed_v));
+    assert_eq!(said(fork.fork_state())?, Some(ForkState::Open));
+    assert_eq!(said(fork.promoting_head())?, None);
+    said(create_item(
+        &fork,
+        ORG_DEMO,
+        "after-multi-refusal",
+        9,
+        "ok",
+        "k-multi",
+    ))?;
+    Ok(())
+}
+
+fn check_reconcile_advanced_or_diverged(advance_after_match: bool) -> Test {
+    let dir = tempfile::tempdir()?;
+    let main_path = dir.path().join("main.sqlite");
+    let fork_path = dir.path().join("fork.sqlite");
+    let scope = query_of(ORG_DEMO, ENV_DEV);
+    let owner = owner_actor();
+
+    let main = open_durable(
+        &main_path,
+        scope_of(ORG_DEMO, ENV_DEV),
+        &base_pack((ORG_DEMO, ENV_DEV), &["owner"]),
+    )?;
+    let main_v1 = said(main.active_definitions_version())?.ok_or("missing main v1")?;
+    let fork = said(main.fork_to_file("reconcile-history", &fork_path))?;
+    let fork_upgrade = vec![extra_entity((ORG_DEMO, ENV_DEV), "Memo")];
+    let _ = apply_change(&fork, ORG_DEMO, &fork_upgrade)?;
+
+    let req = ForkPromotionRequest {
+        expected_version: Some(main_v1),
+        ..ForkPromotionRequest::default()
+    };
+    let planned = said(main.plan_fork_promotion(&fork, &scope, Some(&owner), &req))?;
+    let main_active = said(main.host().active_definitions())?.ok_or("missing main active")?;
+    let fork_active = said(fork.host().active_definitions())?.ok_or("missing fork active")?;
+    let checking_head = ForkPromotionHead {
+        main_version: main_active.version,
+        main_receipt_sha256: main_active.receipt_sha256,
+        fork_version: fork_active.version,
+        fork_receipt_sha256: fork_active.receipt_sha256,
+        stage: ForkPromotionStage::Checking,
+    };
+    drop(fork);
+
+    freeze_fork_in_committing_stage(
+        &fork_path,
+        &checking_head,
+        planned.plan.next_version,
+        &planned.plan.receipt_sha256,
+    )?;
+
+    if advance_after_match {
+        let target_v = apply_change(&main, ORG_DEMO, &fork_upgrade)?;
+        assert_eq!(target_v, planned.plan.next_version);
+        let later_v = apply_change(
+            &main,
+            ORG_DEMO,
+            &[extra_entity((ORG_DEMO, ENV_DEV), "Later")],
+        )?;
+        assert_eq!(later_v, target_v.saturating_add(1));
+
+        let stuck_fork = open_durable(&fork_path, scope_of(ORG_DEMO, ENV_DEV), &[])?;
+        let reconciled = said(main.reconcile_fork_promotion(&stuck_fork, &scope, Some(&owner)))?;
+        assert_eq!(
+            reconciled,
+            ForkPromotionReconciliation::Completed {
+                fork_world: "reconcile-history".to_owned(),
+                fork_state: ForkState::Promoted,
+                main_version: target_v,
+                receipt_sha256: planned.plan.receipt_sha256,
+            }
+        );
+        assert_eq!(said(stuck_fork.fork_state())?, Some(ForkState::Promoted));
+        assert_eq!(said(stuck_fork.promoting_head())?, None);
+        assert!(create_item(&stuck_fork, ORG_DEMO, "blocked-v3", 1, "no", "k-v3").is_err());
+    } else {
+        let diverged_v2 = apply_change(
+            &main,
+            ORG_DEMO,
+            &[extra_entity((ORG_DEMO, ENV_DEV), "Different")],
+        )?;
+        assert_eq!(diverged_v2, planned.plan.next_version);
+
+        let stuck_fork = open_durable(&fork_path, scope_of(ORG_DEMO, ENV_DEV), &[])?;
+        let reconciled = said(main.reconcile_fork_promotion(&stuck_fork, &scope, Some(&owner)))?;
+        assert_eq!(
+            reconciled,
+            ForkPromotionReconciliation::Aborted {
+                fork_world: "reconcile-history".to_owned(),
+                fork_state: ForkState::Open,
+            }
+        );
+        assert_eq!(said(stuck_fork.fork_state())?, Some(ForkState::Open));
+        assert_eq!(said(stuck_fork.promoting_head())?, None);
+        said(create_item(
+            &stuck_fork,
+            ORG_DEMO,
+            "unfrozen-diverged",
+            2,
+            "ok",
+            "k-div",
+        ))?;
+    }
+    Ok(())
+}
+
 #[test]
 fn cross_tenant_cross_cell_wrong_pin_and_crash_recovery_fail_closed() -> Test {
     norn_testkit::finite::check_oracle([false, true], check_boundaries_and_crash_recovery)
+}
+
+#[test]
+fn crash_recovery_reconciles_advanced_main_and_diverged_target() -> Test {
+    norn_testkit::finite::check_oracle([true, false], check_reconcile_advanced_or_diverged)?;
+    norn_testkit::finite::check_oracle(["auditor", "guest"], check_multi_conjunct_reveal_widening)
 }

@@ -67,8 +67,12 @@ const PROVISIONED_DEFINITIONS_VERSION: u64 = 1;
 pub(crate) const PLAN_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) enum CommitCheckedError {
-    BeforeCommit(Refusal),
-    AfterCommit(Refusal),
+    ConfirmedPreCommit(Refusal),
+    UnconfirmedOrAfterCommit(Refusal),
+}
+
+const fn is_confirmed_pre_commit_refusal(refusal: &Refusal) -> bool {
+    matches!(refusal.status, 400 | 403 | 409 | 413 | 422)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -728,8 +732,8 @@ impl<E: SqlEngine> CellRuntime<E> {
         drop(checking);
         self.commit_checked_change(scope, actor, checked)
             .map_err(|error| match error {
-                CommitCheckedError::BeforeCommit(refusal)
-                | CommitCheckedError::AfterCommit(refusal) => refusal,
+                CommitCheckedError::ConfirmedPreCommit(refusal)
+                | CommitCheckedError::UnconfirmedOrAfterCommit(refusal) => refusal,
             })
     }
 
@@ -744,19 +748,25 @@ impl<E: SqlEngine> CellRuntime<E> {
         let _epoch = self
             .definitions_epoch
             .write()
-            .map_err(|error| CommitCheckedError::BeforeCommit(Refusal::host(error)))?;
+            .map_err(|error| CommitCheckedError::UnconfirmedOrAfterCommit(Refusal::host(error)))?;
         let replaced = self.host.compiled_pack();
         let applied = with_actor(actor, || {
             let now_ms = self.clock_ms();
             apply_definitions(&self.host, scope, actor_id, checked, now_ms)
         })
-        .map_err(CommitCheckedError::BeforeCommit)?;
+        .map_err(|refusal| {
+            if is_confirmed_pre_commit_refusal(&refusal) {
+                CommitCheckedError::ConfirmedPreCommit(refusal)
+            } else {
+                CommitCheckedError::UnconfirmedOrAfterCommit(refusal)
+            }
+        })?;
         if applied.outcome == ApplyOutcome::Installed {
             self.installs
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         self.refresh_with(|store| intern_active_pack(store, ahead))
-            .map_err(CommitCheckedError::AfterCommit)?;
+            .map_err(CommitCheckedError::UnconfirmedOrAfterCommit)?;
         let current = self.host.compiled_pack();
         if let Some(replaced) = replaced
             && !current.is_some_and(|pack| Arc::ptr_eq(&pack, &replaced))
