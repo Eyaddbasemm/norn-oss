@@ -1,5 +1,7 @@
 import type { Span } from "./span.ts"
 
+export const MAX_VIEW_LIMIT = 10_000
+
 export interface NornFile {
   readonly file: string
   readonly domain: DomainNode

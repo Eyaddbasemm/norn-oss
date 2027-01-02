@@ -1184,8 +1184,9 @@ object Measure
           },
           () => {
             const printedAllGrant = printIrToNorn([actionNamedAllPolicy])
-            expect(printedAllGrant).toContain("| can run d.all")
-            expect(printedAllGrant).not.toContain("| can run all\n")
+            expect(printedAllGrant).toContain("  role clerk\n    | can run all\n")
+            expect(printedAllGrant).toContain("  role viewer\n    | can run d.all\n")
+            expect(printedAllGrant).not.toContain("  role viewer\n    | can run all\n")
             const emittedAllGrant = emitTs(parseNorn(printedAllGrant, "all_grant.norn"))
             expect(emittedAllGrant.code).toContain('grants: { "viewer": ["d.all"] }')
             expect(emittedAllGrant.code).not.toContain('roles: ["clerk", "viewer"]')
@@ -1379,7 +1380,9 @@ permissions desk
                 { role: "auditor", runAll: false, run: [] },
                 { role: "operator", runAll: false, run: ["touch"] },
               ])
-              expect(formatNorn(src, "sec.norn")).toBe(src)
+              const formatted = formatNorn(src, "sec.norn")
+              expect(formatted).toContain("  role clerk\n    | can run all\n")
+              expect(formatNorn(formatted, "sec.norn")).toBe(formatted)
               const emitted = emitTs(ast)
               expect(emitted.code).toContain('roles: ["clerk", "admin"]')
               expect(emitted.code).toContain('grants: { "operator": [touch] }')
@@ -1499,6 +1502,43 @@ view bad_lim
 `,
               "NORN-LANG-VIEW-LIMIT",
             )
+            expectParseErrorCode(
+              `domain v version 1.0.0
+  access v.desk
+object Item
+  n as 0 to 10
+view bad_cap_def
+  from Item
+  |> show n
+  |> limit 10001
+`,
+              "NORN-LANG-VIEW-LIMIT",
+            )
+            expectParseErrorCode(
+              `domain v version 1.0.0
+  access v.desk
+object Item
+  n as 0 to 10
+view bad_cap_max
+  from Item
+  |> show n
+  |> limit 10 max 10001
+`,
+              "NORN-LANG-VIEW-LIMIT",
+            )
+            const maxBoundaryView = parseNorn(
+              `domain v version 1.0.0
+  access v.desk
+object Item
+  n as 0 to 10
+view ok_cap
+  from Item
+  |> show n
+  |> limit 10000 max 10000
+`,
+              "v_cap.norn",
+            )
+            expect(formatAst(maxBoundaryView)).toContain("|> limit 10000")
             const validViewAst = parseNorn(
               `domain v version 1.0.0
   access v.desk
@@ -1535,7 +1575,7 @@ view ok_lim
             }
             expect(emitMaxOnlyCode).toBe("NORN-LANG-VIEW-LIMIT")
 
-            const badLimitValues = [0, -1, 10.5, Number.NaN, Number.POSITIVE_INFINITY, 1e21] as const
+            const badLimitValues = [0, -1, 10_001, 10.5, Number.NaN, Number.POSITIVE_INFINITY, 1e21] as const
             for (const badVal of badLimitValues) {
               const badDefAst = {
                 ...validViewAst,

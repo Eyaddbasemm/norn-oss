@@ -1,3 +1,4 @@
+import { MAX_VIEW_LIMIT } from "./ast.ts"
 import type {
   ActionBindingNode,
   ActionInputNode,
@@ -1088,6 +1089,16 @@ export function printIrToNorn(envelopes: readonly Record<string, unknown>[]): st
         })
         const limitDefault = asNum(v["defaultLimit"])
         const limitMax = asNum(v["maxLimit"]) ?? limitDefault
+        if (
+          (limitDefault !== undefined && (!Number.isSafeInteger(limitDefault) || limitDefault < 1 || limitDefault > MAX_VIEW_LIMIT)) ||
+          (limitMax !== undefined && (!Number.isSafeInteger(limitMax) || limitMax < 1 || limitMax > MAX_VIEW_LIMIT)) ||
+          (limitDefault === undefined && limitMax !== undefined) ||
+          (limitDefault !== undefined && limitMax !== undefined && limitMax < limitDefault)
+        ) {
+          throw new Error(
+            `cannot print IR view '${String(v["viewId"] ?? "")}': view limits must satisfy 1 <= default <= max <= ${MAX_VIEW_LIMIT}`,
+          )
+        }
         views.push({
           kind: "view",
           name: validateIdent(stripNamespace(asStr(v["viewId"]) ?? "", namespace), "view name"),

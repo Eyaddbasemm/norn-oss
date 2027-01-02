@@ -1,15 +1,16 @@
-import type {
-  ActionNode,
-  ExprNode,
-  GoalNode,
-  LabelsNode,
-  NornFile,
-  ObjectNode,
-  PermissionsNode,
-  RefusalsNode,
-  TypeNode,
-  ViewNode,
-  ViewSelectExpr,
+import {
+  MAX_VIEW_LIMIT,
+  type ActionNode,
+  type ExprNode,
+  type GoalNode,
+  type LabelsNode,
+  type NornFile,
+  type ObjectNode,
+  type PermissionsNode,
+  type RefusalsNode,
+  type TypeNode,
+  type ViewNode,
+  type ViewSelectExpr,
 } from "./ast.ts"
 import {
   assertSafeFiniteNumber,
@@ -1069,18 +1070,24 @@ function emitView(
       .join(", ")
     push(`  orderBy: [${orders}],`, decl.span)
   }
-  if (decl.limitDefault !== undefined && (!Number.isSafeInteger(decl.limitDefault) || decl.limitDefault < 1)) {
+  if (
+    decl.limitDefault !== undefined &&
+    (!Number.isSafeInteger(decl.limitDefault) || decl.limitDefault < 1 || decl.limitDefault > MAX_VIEW_LIMIT)
+  ) {
     diagnostics.push({
       code: "NORN-LANG-VIEW-LIMIT",
       severity: "error",
-      message: `view '${decl.name}' limitDefault (${String(decl.limitDefault)}) must be a positive safe integer`,
+      message: `view '${decl.name}' limitDefault (${String(decl.limitDefault)}) must be an integer between 1 and ${MAX_VIEW_LIMIT}`,
       span: decl.span,
     })
-  } else if (decl.limitMax !== undefined && (!Number.isSafeInteger(decl.limitMax) || decl.limitMax < 1)) {
+  } else if (
+    decl.limitMax !== undefined &&
+    (!Number.isSafeInteger(decl.limitMax) || decl.limitMax < 1 || decl.limitMax > MAX_VIEW_LIMIT)
+  ) {
     diagnostics.push({
       code: "NORN-LANG-VIEW-LIMIT",
       severity: "error",
-      message: `view '${decl.name}' limitMax (${String(decl.limitMax)}) must be a positive safe integer`,
+      message: `view '${decl.name}' limitMax (${String(decl.limitMax)}) must be an integer between 1 and ${MAX_VIEW_LIMIT}`,
       span: decl.span,
     })
   } else if (decl.limitDefault === undefined && decl.limitMax !== undefined) {

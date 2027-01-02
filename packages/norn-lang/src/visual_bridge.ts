@@ -1,3 +1,4 @@
+import { MAX_VIEW_LIMIT } from "./ast.ts"
 import type {
   ActionBindingNode,
   ActionInputNode,
@@ -2091,11 +2092,23 @@ function validateInsertNode(
         const onlyErr = validateExprNode(raw["only"])
         if (onlyErr !== null) return { ok: false, error: onlyErr }
       }
-      if (raw["limitDefault"] !== undefined && (typeof raw["limitDefault"] !== "number" || !Number.isSafeInteger(raw["limitDefault"]) || raw["limitDefault"] < 1)) {
-        return { ok: false, error: "view.limitDefault must be a positive safe integer" }
+      if (
+        raw["limitDefault"] !== undefined &&
+        (typeof raw["limitDefault"] !== "number" ||
+          !Number.isSafeInteger(raw["limitDefault"]) ||
+          raw["limitDefault"] < 1 ||
+          raw["limitDefault"] > MAX_VIEW_LIMIT)
+      ) {
+        return { ok: false, error: `view.limitDefault must be an integer between 1 and ${MAX_VIEW_LIMIT}` }
       }
-      if (raw["limitMax"] !== undefined && (typeof raw["limitMax"] !== "number" || !Number.isSafeInteger(raw["limitMax"]) || raw["limitMax"] < 1)) {
-        return { ok: false, error: "view.limitMax must be a positive safe integer" }
+      if (
+        raw["limitMax"] !== undefined &&
+        (typeof raw["limitMax"] !== "number" ||
+          !Number.isSafeInteger(raw["limitMax"]) ||
+          raw["limitMax"] < 1 ||
+          raw["limitMax"] > MAX_VIEW_LIMIT)
+      ) {
+        return { ok: false, error: `view.limitMax must be an integer between 1 and ${MAX_VIEW_LIMIT}` }
       }
       if (raw["limitDefault"] === undefined && raw["limitMax"] !== undefined) {
         return { ok: false, error: "view.limitMax cannot be set without view.limitDefault" }
@@ -2710,9 +2723,11 @@ function validateEditableFieldValue(nodeKind: string, fieldPath: string, value: 
 
     case "view.limitDefault":
     case "view.limitMax":
-      return value === undefined || value === null || (typeof value === "number" && Number.isSafeInteger(value) && value >= 1)
+      return value === undefined ||
+        value === null ||
+        (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_VIEW_LIMIT)
         ? null
-        : `${nodeKind}.${fieldPath} must be a positive safe integer or null`
+        : `${nodeKind}.${fieldPath} must be an integer between 1 and ${MAX_VIEW_LIMIT} or null`
 
     case "uniqueKey.fields":
       return isNonEmptyStringArray(value) && value.length > 0

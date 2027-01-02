@@ -1,16 +1,17 @@
-import type {
-  ActionNode,
-  DomainNode,
-  ExprNode,
-  GoalNode,
-  LabelsNode,
-  NornFile,
-  ObjectNode,
-  PermissionsNode,
-  RefusalsNode,
-  TypeNode,
-  ViewNode,
-  ViewSelectExpr,
+import {
+  MAX_VIEW_LIMIT,
+  type ActionNode,
+  type DomainNode,
+  type ExprNode,
+  type GoalNode,
+  type LabelsNode,
+  type NornFile,
+  type ObjectNode,
+  type PermissionsNode,
+  type RefusalsNode,
+  type TypeNode,
+  type ViewNode,
+  type ViewSelectExpr,
 } from "./ast.ts"
 import { lexWithMeta, RESERVED_EXPR_WORDS } from "./lexer.ts"
 import { parseNorn } from "./parser.ts"
@@ -310,22 +311,28 @@ function formatView(node: ViewNode): string {
     const items = node.sortBy.map((o) => (o.direction === "asc" ? o.column : `${o.column} descending`))
     lines.push(`  |> sort by ${items.join(", ")}`)
   }
-  if (node.limitDefault !== undefined && (!Number.isSafeInteger(node.limitDefault) || node.limitDefault < 1)) {
+  if (
+    node.limitDefault !== undefined &&
+    (!Number.isSafeInteger(node.limitDefault) || node.limitDefault < 1 || node.limitDefault > MAX_VIEW_LIMIT)
+  ) {
     throw new NornLangError([
       {
         code: "NORN-LANG-VIEW-LIMIT",
         severity: "error",
-        message: `view '${node.name}' limitDefault (${String(node.limitDefault)}) must be a positive safe integer`,
+        message: `view '${node.name}' limitDefault (${String(node.limitDefault)}) must be an integer between 1 and ${MAX_VIEW_LIMIT}`,
         span: node.span,
       },
     ])
   }
-  if (node.limitMax !== undefined && (!Number.isSafeInteger(node.limitMax) || node.limitMax < 1)) {
+  if (
+    node.limitMax !== undefined &&
+    (!Number.isSafeInteger(node.limitMax) || node.limitMax < 1 || node.limitMax > MAX_VIEW_LIMIT)
+  ) {
     throw new NornLangError([
       {
         code: "NORN-LANG-VIEW-LIMIT",
         severity: "error",
-        message: `view '${node.name}' limitMax (${String(node.limitMax)}) must be a positive safe integer`,
+        message: `view '${node.name}' limitMax (${String(node.limitMax)}) must be an integer between 1 and ${MAX_VIEW_LIMIT}`,
         span: node.span,
       },
     ])
@@ -411,9 +418,7 @@ function formatPermissions(node: PermissionsNode): string {
     }
     lines.push(`  role ${r.role}`)
     if (r.runAll === true) {
-      if (r.reveal.length > 0 || r.declassify.length > 0) {
-        lines.push("    | can run all")
-      }
+      lines.push("    | can run all")
     } else if (r.run.length > 0) {
       lines.push(`    | can run ${r.run.join(", ")}`)
     }

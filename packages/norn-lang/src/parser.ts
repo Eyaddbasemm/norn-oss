@@ -1,3 +1,4 @@
+import { MAX_VIEW_LIMIT } from "./ast.ts"
 import type {
   ActionBindingNode,
   ActionInputNode,
@@ -1474,10 +1475,16 @@ class Parser {
           }
           const n = this.expect("INT")
           limitDefault = this.parseSafeInt(n.text, n.span, "view limit", { min: 1 })
+          if (limitDefault > MAX_VIEW_LIMIT) {
+            this.fail("NORN-LANG-VIEW-LIMIT", `view default limit (${limitDefault}) cannot exceed ${MAX_VIEW_LIMIT}`, n.span)
+          }
           endSpan = n.span
           if (this.match("IDENT", "max")) {
             const m = this.expect("INT")
             limitMax = this.parseSafeInt(m.text, m.span, "view max limit", { min: 1 })
+            if (limitMax > MAX_VIEW_LIMIT) {
+              this.fail("NORN-LANG-VIEW-LIMIT", `view max limit (${limitMax}) cannot exceed ${MAX_VIEW_LIMIT}`, m.span)
+            }
             if (limitMax < limitDefault) {
               this.fail("NORN-LANG-VIEW-LIMIT", `view max limit (${limitMax}) cannot be less than default limit (${limitDefault})`, m.span)
             }

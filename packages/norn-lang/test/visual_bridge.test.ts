@@ -2047,6 +2047,7 @@ permissions desk
               expect(perm.kind).toBe("permissions")
               expect(perm.id).toBe("ops")
               expect(perm.roles[0]?.runAll).toBe(true)
+              expect(snap.draftSource.norn).toContain("| can run all")
               return
             }
 
@@ -2201,7 +2202,7 @@ permissions desk
               expect(insertBadOrderLimits.ok).toBe(false)
               if (!insertBadOrderLimits.ok) expect(insertBadOrderLimits.code).toBe("NORN-BRIDGE-INSERT-INVALID")
 
-              for (const unsafeVal of [1e21, Number.MAX_SAFE_INTEGER + 1, 10.5, 0, -1, Number.NaN] as const) {
+              for (const unsafeVal of [10_001, 1e21, Number.MAX_SAFE_INTEGER + 1, 10.5, 0, -1, Number.NaN] as const) {
                 const expectedUpdCode = Number.isFinite(unsafeVal) ? "NORN-BRIDGE-UPDATE-INVALID" : "NORN-BRIDGE-INVALID-OP"
                 const expectedInsCode = Number.isFinite(unsafeVal) ? "NORN-BRIDGE-INSERT-INVALID" : "NORN-BRIDGE-INVALID-OP"
                 const badUpdateLimit = await session.applyCommand({
