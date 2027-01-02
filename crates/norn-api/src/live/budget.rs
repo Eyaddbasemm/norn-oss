@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 
 use sha2::{Digest as _, Sha256};
 
@@ -217,21 +217,9 @@ impl Queues {
         self.sweep_at = self.entries().saturating_mul(2).saturating_add(SWEEP_FROM);
     }
 
-    fn pop_over_share(
-        &mut self,
-        limit: usize,
-        exclude: Option<u64>,
-        allow_larger_idle: bool,
-    ) -> Option<(Entry, Queue)> {
-        let threshold = match exclude {
-            Some(requester) => {
-                let fair = self.fair_share_for(limit, requester);
-                if allow_larger_idle {
-                    fair.min(self.shelf_bytes(requester))
-                } else {
-                    fair
-                }
-            }
+    fn pop_over_share(&mut self, limit: usize, exclude: Option<u64>) -> Option<(Entry, Queue)> {
+        let fair = match exclude {
+            Some(requester) => self.fair_share_for(limit, requester),
             None => self.fair_share(limit),
         };
         let victim = self
@@ -239,7 +227,7 @@ impl Queues {
             .iter()
             .filter(|(id, track)| {
                 exclude.is_none_or(|requester| **id != requester)
-                    && track.bytes > threshold
+                    && track.bytes > fair
                     && track.entries() > 0
             })
             .max_by_key(|(_, track)| track.bytes)
@@ -557,15 +545,10 @@ impl HeldBudget {
                     return None;
                 }
                 let fair = queues.fair_share_for(self.limit, requester);
-                let threshold = if used <= self.limit {
-                    fair.min(queues.shelf_bytes(requester))
-                } else {
-                    fair
-                };
                 let has_victim = queues
                     .shelves
                     .iter()
-                    .any(|(id, track)| *id != requester && track.bytes > threshold);
+                    .any(|(id, track)| *id != requester && track.bytes > fair);
                 if !has_victim {
                     return None;
                 }
@@ -623,7 +606,7 @@ impl HeldBudget {
         }
     }
 
-    fn next(&self, goal: WalkGoal, shortens: bool) -> Option<(Entry, Queue)> {
+    fn next(&self, goal: WalkGoal) -> Option<(Entry, Queue)> {
         let mut queues = self.queues();
         let used = Ledger::used(&queues.ledger);
         match goal {
@@ -631,14 +614,13 @@ impl HeldBudget {
                 if used <= self.limit {
                     return None;
                 }
-                queues.pop_over_share(self.limit, None, false)
+                queues.pop_over_share(self.limit, None)
             }
             WalkGoal::Reserve { requester, need } => {
                 if used <= self.limit.saturating_sub(need) {
                     return None;
                 }
-                let allow_larger_idle = !shortens && used <= self.limit;
-                queues.pop_over_share(self.limit, Some(requester), allow_larger_idle)
+                queues.pop_over_share(self.limit, Some(requester))
             }
         }
     }
@@ -673,7 +655,7 @@ impl Walk<'_> {
 
     fn lets_go(&mut self, visits: usize, shortens: bool) -> bool {
         for _ in 0..visits {
-            let Some((entry, queue)) = self.budget.next(self.goal, shortens) else {
+            let Some((entry, queue)) = self.budget.next(self.goal) else {
                 return true;
             };
             let Some(holder) = entry.shelf.upgrade() else {
@@ -729,9 +711,18 @@ impl Drop for Walk<'_> {
         let mut queues = budget.queues();
         self.put_back(&mut queues);
         let used = Ledger::used(&queues.ledger);
-        if matches!(self.goal, WalkGoal::Limit) {
-            let settled = used > budget.limit && !self.cut_short;
-            queues.trimmed = if settled { used } else { 0 };
+        match self.goal {
+            WalkGoal::Limit => {
+                let settled = used > budget.limit && !self.cut_short;
+                queues.trimmed = if settled { used } else { 0 };
+            }
+            WalkGoal::Reserve { .. } => {
+                queues.trimmed = if used <= budget.limit {
+                    0
+                } else {
+                    queues.trimmed.min(used)
+                };
+            }
         }
         queues.walking = false;
     }
@@ -814,20 +805,50 @@ impl Shelf {
     }
 
     fn trim_detached(&self) {
-        let pending: Vec<Arc<Line>> = {
+        let pending: Vec<(usize, Arc<Line>)> = {
             let mut state = self.detached_state();
             let dirty = std::mem::take(&mut state.dirty);
             dirty
                 .into_iter()
-                .filter_map(|key| state.lines.get(&key).and_then(Weak::upgrade))
+                .filter_map(|key| {
+                    state
+                        .lines
+                        .get(&key)
+                        .and_then(Weak::upgrade)
+                        .map(|line| (key, line))
+                })
                 .collect()
         };
-        for line in pending {
-            if let Ok(mut held) = line.held.try_lock()
-                && held.answers.len() > 1
-            {
-                held.keep_latest();
+        let mut retry = Vec::new();
+        for (key, line) in pending {
+            match line.held.try_lock() {
+                Ok(mut held) => {
+                    if held.answers.len() > 1 {
+                        held.keep_latest();
+                    }
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    let mut held = poisoned.into_inner();
+                    if held.answers.len() > 1 {
+                        held.keep_latest();
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {
+                    retry.push(key);
+                }
             }
+        }
+        if !retry.is_empty() {
+            retry.sort_unstable();
+            retry.dedup();
+            let mut state = self.detached_state();
+            for key in retry {
+                if !state.dirty.contains(&key) {
+                    state.dirty.push(key);
+                }
+            }
+            drop(state);
+            self.budget.mark_detached_dirty(self.id);
         }
     }
 
@@ -1010,7 +1031,11 @@ impl Shelf {
             self.budget.reweigh(self.id, ticket, held.size());
         } else if held.answers.len() > 1 {
             let key = std::ptr::from_ref(line).addr();
-            self.detached_state().dirty.push(key);
+            let mut state = self.detached_state();
+            if !state.dirty.contains(&key) {
+                state.dirty.push(key);
+            }
+            drop(state);
             self.budget.mark_detached_dirty(self.id);
         }
     }
@@ -1907,12 +1932,12 @@ mod laws {
         let mut peers = Vec::new();
         for idx in 0..7_usize {
             let holder = Shelf::new(Arc::clone(&multi_budget));
-            let page = holder.line(padded_question(idx, 120), u64::try_from(idx).unwrap_or(0));
+            let page = holder.line(padded_question(idx, 150), u64::try_from(idx).unwrap_or(0));
             drop(page);
             peers.push(holder);
         }
         let newcomer = Shelf::new(Arc::clone(&multi_budget));
-        let page_new = newcomer.line(padded_question(99, 130), 99);
+        let page_new = newcomer.line(padded_question(99, 160), 99);
         assert!(page_new.line.ticket.is_some());
         peers.push(Arc::clone(&newcomer));
         assert_accounting(&multi_budget, &peers);
@@ -1961,6 +1986,93 @@ mod laws {
 
         drop(resident);
         assert!(budget.bytes_used() <= 2_000);
+        drop(shelf);
+        assert_eq!(budget.bytes_used(), 0);
+        assert_eq!(budget.shelf_bytes_sum(), 0);
+    }
+
+    #[hegel::test(crate::hegel_cases(40))]
+    fn reserve_never_evicts_or_strips_under_share_peer(tc: hegel::TestCase) {
+        let limit = tc.draw(crate::ints(6_000_usize, 14_000));
+        let peer_pinned = tc.draw(gs::booleans());
+        let fair = limit.checked_div(2).unwrap_or(limit);
+        let budget = Arc::new(HeldBudget::new(limit));
+        let peer = Shelf::new(Arc::clone(&budget));
+
+        let peer_page = peer.line(distinct_question(1), 1);
+        let first = record_body(&peer, &peer_page, 1, 120);
+        let second = record_body(&peer, &peer_page, 2, 120);
+        cache_diff(&peer, &first, &second);
+        let peer_ptr = Arc::as_ptr(&peer_page.line);
+        let peer_bytes = peer.held_bytes();
+        let peer_changes = peer.memory().changes_size();
+        assert!(peer_bytes <= fair);
+        assert!(peer_changes > 0);
+        let held_peer = peer_pinned.then_some(peer_page);
+
+        let requester = Shelf::new(Arc::clone(&budget));
+        let query_pad = limit
+            .saturating_sub(peer_bytes)
+            .saturating_add(300)
+            .min(limit.saturating_sub(400));
+        assert!(query_pad > fair.saturating_sub(300));
+        let req_page = requester.line(padded_question(2, query_pad), 2);
+        assert!(req_page.line.ticket.is_none());
+        assert_eq!(peer.lines().count(), 1);
+        assert_eq!(peer.memory().changes_size(), peer_changes);
+        assert_eq!(peer.held_bytes(), peer_bytes);
+        let reopened = peer.line(distinct_question(1), 3);
+        assert_eq!(Arc::as_ptr(&reopened.line), peer_ptr);
+        assert_accounting(&budget, &[Arc::clone(&peer), Arc::clone(&requester)]);
+
+        drop((
+            reopened, held_peer, req_page, first, second, peer, requester,
+        ));
+        assert_eq!(budget.bytes_used(), 0);
+        assert_eq!(budget.shelf_bytes_sum(), 0);
+    }
+
+    #[hegel::test(crate::hegel_cases(30))]
+    fn trim_detached_requeues_locked_line_and_drains_on_next_stay_within(tc: hegel::TestCase) {
+        let extra = tc.draw(crate::ints(2_usize, 6));
+        let budget = Arc::new(HeldBudget::new(2_000));
+        let shelf = Shelf::new(Arc::clone(&budget));
+        let resident = shelf.line(distinct_question(0), 0);
+        let _res_ans = record_body(&shelf, &resident, 0, 1_900);
+
+        let detached = shelf.line(distinct_question(1), 1);
+        assert!(detached.line.ticket.is_none());
+        let _initial = record_body(&shelf, &detached, 0, 64);
+        assert_eq!(detached.line.held().answers.len(), 1);
+
+        let mut locked = detached.line.held();
+        for version in 1..=extra {
+            let reply = Reply {
+                status: 200,
+                body: format!(r#"{{"items":[{{"id":"r1","v":{version}}}]}}"#),
+                marked: false,
+            };
+            let answer = Arc::new(Answer::new(
+                reply,
+                &detached.line.question,
+                (0, shelf.memory()),
+            ));
+            locked.keep(&answer);
+            shelf.weigh(&detached.line, &locked);
+        }
+        assert!(locked.answers.len() > 1);
+        budget.stay_within();
+        assert!(locked.answers.len() > 1);
+        assert!(budget.detached_dirty.load(Ordering::Acquire));
+
+        drop(locked);
+        budget.stay_within();
+        assert_eq!(detached.line.held().answers.len(), 1);
+        assert!(!budget.detached_dirty.load(Ordering::Acquire));
+
+        drop(detached);
+        assert_eq!(shelf.detached_count(), 0);
+        drop(resident);
         drop(shelf);
         assert_eq!(budget.bytes_used(), 0);
         assert_eq!(budget.shelf_bytes_sum(), 0);
