@@ -72,7 +72,7 @@ pub(crate) fn answer(
     version: u64,
     query: &Query,
 ) -> Answer {
-    let Ok(clearance_label) = defs.catalog.clearance_label(clearance) else {
+    let Ok(clearance_label) = defs.catalog.reading_label(clearance) else {
         return Answer {
             scope_key: scope_key.to_owned(),
             version,
@@ -158,8 +158,7 @@ fn visible(defs: &Definitions, row: &Row, clearance: &LabelSet) -> Option<QueryR
         .into_iter()
         .map(|(name, value)| {
             let shown = defs
-                .types
-                .get(&(row.object_type.clone(), name.clone()))
+                .field_type(&row.object_type, name)
                 .map_or_else(|| value.clone(), |ty| wire_typed(ty, value));
             (name.clone(), shown)
         })
@@ -173,13 +172,15 @@ fn visible(defs: &Definitions, row: &Row, clearance: &LabelSet) -> Option<QueryR
 }
 
 fn row_is_cleared(defs: &Definitions, row: &Row, clearance: &LabelSet) -> bool {
-    row.markings.get("").is_some_and(|marked| {
-        markings_flow(
-            &defs.catalog,
-            marked.iter().cloned().map(MarkingId),
-            clearance,
-        )
-    })
+    let declared = defs.object_markings(&row.object_type);
+    markings_flow(&defs.catalog, declared, clearance)
+        && row.markings.get("").is_some_and(|marked| {
+            markings_flow(
+                &defs.catalog,
+                marked.iter().cloned().map(MarkingId),
+                clearance,
+            )
+        })
 }
 
 pub(crate) fn apply_overlay(
@@ -188,16 +189,24 @@ pub(crate) fn apply_overlay(
     host: &mut SnapshotHost,
     patches: Vec<Patch>,
 ) {
-    let Ok(clearance_label) = defs.catalog.clearance_label(clearance) else {
+    let Ok(clearance_label) = defs.catalog.reading_label(clearance) else {
         return;
     };
     for patch in patches {
+        let declared_object = defs.object_markings(&patch.object_type);
+        if !markings_flow(&defs.catalog, declared_object.clone(), &clearance_label) {
+            continue;
+        }
         let fact_key = FactKey {
             object_type: patch.object_type.clone(),
             key: patch.key.clone(),
         };
         let patch_type = patch.object_type.clone();
         let patch_key = patch.key;
+        let object_marks: BTreeSet<String> = declared_object
+            .into_iter()
+            .map(|marking| marking.0)
+            .collect();
         let Some(row) = host.entry_mut_cow(
             fact_key,
             |existing| row_is_cleared(defs, existing, &clearance_label),
@@ -206,7 +215,7 @@ pub(crate) fn apply_overlay(
                 key: patch_key,
                 version: 1,
                 values: None,
-                markings: BTreeMap::from([(String::new(), BTreeSet::new())]),
+                markings: BTreeMap::from([(String::new(), object_marks)]),
             },
         ) else {
             continue;
@@ -215,8 +224,16 @@ pub(crate) fn apply_overlay(
             if name.is_empty() {
                 continue;
             }
+            let declared_ids = defs.field_markings(&patch.object_type, &name);
+            if !markings_flow(
+                &defs.catalog,
+                declared_ids.iter().cloned(),
+                &clearance_label,
+            ) {
+                continue;
+            }
             let had_value = row.values.as_ref().is_some_and(|v| v.contains_key(&name));
-            if let Some(existing_markings) = row.markings.get(&name) {
+            if let Some(existing_markings) = row.markings.get_mut(&name) {
                 if !markings_flow(
                     &defs.catalog,
                     existing_markings.iter().cloned().map(MarkingId),
@@ -224,23 +241,13 @@ pub(crate) fn apply_overlay(
                 ) {
                     continue;
                 }
+                existing_markings.extend(declared_ids.into_iter().map(|marking| marking.0));
             } else {
-                let key = (patch.object_type.clone(), name.clone());
-                if had_value || !defs.types.contains_key(&key) {
+                if had_value || defs.field_type(&patch.object_type, &name).is_none() {
                     continue;
                 }
-                let declared: BTreeSet<String> = defs
-                    .field_markings(&patch.object_type, &name)
-                    .into_iter()
-                    .map(|marking| marking.0)
-                    .collect();
-                if !markings_flow(
-                    &defs.catalog,
-                    declared.iter().cloned().map(MarkingId),
-                    &clearance_label,
-                ) {
-                    continue;
-                }
+                let declared: BTreeSet<String> =
+                    declared_ids.into_iter().map(|marking| marking.0).collect();
                 row.markings.insert(name.clone(), declared);
             }
             row.values

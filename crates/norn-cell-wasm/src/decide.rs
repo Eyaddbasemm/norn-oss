@@ -325,9 +325,9 @@ fn run<H: CellHost + ?Sized>(
         traced: &traced,
     };
     mask_runtime_preview(
-        (ctx, action, catalog),
+        (ctx, action, catalog, key_scope),
         (&rows, &snapshot),
-        &clearance,
+        effective_clearance,
         preview,
     )
 }
@@ -467,13 +467,7 @@ fn check_law_clearance<H: CellHost + ?Sized>(
             )
             .into());
         }
-        if row.state.exists()
-            && row
-                .state
-                .values
-                .as_ref()
-                .is_some_and(|existing| existing.contains_key(property))
-        {
+        if row.state.exists() {
             let props = [property];
             let markings = ctx
                 .host
@@ -1107,7 +1101,7 @@ fn masking(
     clearance: &[MarkingId],
     catalog: Option<&TypeCatalog<'_>>,
 ) -> (Vec<MaskedField>, Option<RevealPrompt>) {
-    let clearance_label = defs.catalog.clearance_label(clearance).ok();
+    let clearance_label = defs.catalog.reading_label(clearance).ok();
     let mut masked = Vec::new();
     let mut reveal = None;
     let mut seen = BTreeSet::new();
@@ -1200,49 +1194,17 @@ fn stored_write_markings<H: CellHost + ?Sized>(
     if !row.state.exists() {
         return Ok(false);
     }
-    let has_stored_value = row
-        .state
-        .values
-        .as_ref()
-        .is_some_and(|values| values.contains_key(property));
-    if has_stored_value {
-        let props = [property];
-        let Some(found) = host
-            .fact_property_markings(&row.key, row.state.version, Some(&props))
-            .map_err(|_error| internal())?
-        else {
-            return Ok(true);
-        };
-        let ids: Vec<MarkingId> = found.into_iter().map(MarkingId).collect();
-        let blocked = !markings_cleared(catalog, &ids, clearance);
-        out.extend(ids);
-        return Ok(blocked);
-    }
-    let Some(occ) = host
-        .fact_property_markings(&row.key, row.state.version, Some(&[]))
-        .map_err(|_error| internal())?
-    else {
-        return Ok(true);
-    };
-    let occ_has_unknown = occ.contains(UNKNOWN_LINEAGE);
-    let occ_ids: Vec<MarkingId> = occ.into_iter().map(MarkingId).collect();
-    let mut blocked = !markings_cleared(catalog, &occ_ids, clearance);
-    out.extend(occ_ids);
     let props = [property];
-    if let Some(found) = host
+    let Some(found) = host
         .fact_property_markings(&row.key, row.state.version, Some(&props))
         .map_err(|_error| internal())?
-    {
-        let extra_ids: Vec<MarkingId> = found
-            .into_iter()
-            .filter(|id| occ_has_unknown || id != UNKNOWN_LINEAGE)
-            .map(MarkingId)
-            .collect();
-        if !markings_cleared(catalog, &extra_ids, clearance) {
-            blocked = true;
-        }
-        out.extend(extra_ids);
-    }
+    else {
+        out.insert(MarkingId(UNKNOWN_LINEAGE.to_owned()));
+        return Ok(true);
+    };
+    let ids: Vec<MarkingId> = found.into_iter().map(MarkingId).collect();
+    let blocked = !markings_cleared(catalog, &ids, clearance);
+    out.extend(ids);
     Ok(blocked)
 }
 
@@ -1252,12 +1214,91 @@ type MaskTargets<'a> = (
     &'a BTreeSet<(ObjectTypeName, String, String)>,
 );
 
+fn canonical_object_type(
+    defs: &Definitions,
+    key_scope: KeyScope<'_>,
+    object_type: &ObjectTypeName,
+) -> ObjectTypeName {
+    key_scope
+        .try_canonical_key(&FactKey::new(object_type.as_str(), ""))
+        .map_or_else(
+            || defs.canonical_type(object_type),
+            |canonical| canonical.object_type().clone(),
+        )
+}
+
+fn write_computed_markings<H: CellHost + ?Sized>(
+    (action, catalog): (&Action, &LabelCatalog),
+    (snapshot, write_set_pc, write_set_markings): (
+        &HostSnapshot<'_, H>,
+        &LabelSet,
+        &BTreeSet<MarkingId>,
+    ),
+    (pos, write, clearance): (usize, &crate::defs::WriteDef, &LabelSet),
+    out: &mut BTreeSet<MarkingId>,
+) -> Result<bool, Box<RefusalV2>> {
+    let Some(site) =
+        action.summary.writes.get(pos).filter(|site| {
+            site.object_type == write.object_type && site.property == write.property
+        })
+    else {
+        out.insert(MarkingId(UNKNOWN_LINEAGE.to_owned()));
+        return Ok(true);
+    };
+    let site_label =
+        instantiate(&site.label, snapshot, catalog).map_err(|_error| Box::new(internal()))?;
+    let effective_write = catalog.join(&site_label, write_set_pc);
+    let blocked = !catalog.flows_to(&effective_write, clearance);
+    out.extend(catalog.ids(&effective_write).cloned());
+    collect_expr_markings(&site.label, snapshot, catalog, out)?;
+    out.extend(write_set_markings.iter().cloned());
+    Ok(blocked)
+}
+
+type MaskedByKey = BTreeMap<(ObjectTypeName, String, String), BTreeSet<MarkingId>>;
+
+fn record_aliased_masked(
+    (defs, action, key_scope, rows): (&Definitions, &Action, KeyScope<'_>, &BTreeMap<&str, &Bound>),
+    masked_by_key: &MaskedByKey,
+    seen: &mut BTreeSet<(String, MarkingId)>,
+    masked: &mut Vec<MaskedField>,
+    reveal: &mut Option<RevealPrompt>,
+) -> Result<(), Box<RefusalV2>> {
+    for (index, _) in &action.writes {
+        let write = action.def.writes.get(*index).ok_or_else(internal)?;
+        let row = rows.get(write.binding.as_str()).ok_or_else(internal)?;
+        let property = write.property.as_str();
+        let canon = (
+            canonical_object_type(defs, key_scope, &row.key.object_type),
+            row.key.key.clone(),
+            property.to_owned(),
+        );
+        if let Some(key_markings) = masked_by_key.get(&canon) {
+            let pointer = format!("/{}/{}", write.binding, property);
+            for marking in key_markings {
+                record_masked(defs, &pointer, marking, seen, masked, reveal);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn mask_runtime_preview<H: CellHost + ?Sized>(
-    (ctx, action, catalog): (&Ctx<'_, H>, &Action, Option<&TypeCatalog<'_>>),
+    (ctx, action, catalog, key_scope): (
+        &Ctx<'_, H>,
+        &Action,
+        Option<&TypeCatalog<'_>>,
+        KeyScope<'_>,
+    ),
     (rows, snapshot): (&BTreeMap<&str, &Bound>, &HostSnapshot<'_, H>),
-    clearance: &LabelSet,
+    effective_clearance: &[MarkingId],
     preview: Preview,
 ) -> Result<RunPreview, Box<RefusalV2>> {
+    let clearance = ctx
+        .defs
+        .catalog
+        .reading_label(effective_clearance)
+        .map_err(|_error| internal())?;
     let (write_set_pc, write_set_markings) =
         action_write_set_pc(action, snapshot, &ctx.defs.catalog)?;
     let mut masked = Vec::new();
@@ -1265,7 +1306,7 @@ fn mask_runtime_preview<H: CellHost + ?Sized>(
     let mut seen = BTreeSet::new();
     let mut masked_indices = BTreeSet::new();
     let mut masked_outputs = BTreeSet::new();
-    let mut masked_keys = BTreeSet::new();
+    let mut masked_by_key = MaskedByKey::new();
     for (pos, (index, _)) in action.writes.iter().enumerate() {
         let write = action.def.writes.get(*index).ok_or_else(internal)?;
         let row = rows.get(write.binding.as_str()).ok_or_else(internal)?;
@@ -1277,43 +1318,30 @@ fn mask_runtime_preview<H: CellHost + ?Sized>(
             Some(&row.key.object_type),
             property,
         );
-        let mut must_mask = !markings_cleared(&ctx.defs.catalog, &static_ids, clearance);
         let mut extra_markings = BTreeSet::new();
-        if stored_write_markings(
+        let stored_blocked = stored_write_markings(
             ctx.host,
             &ctx.defs.catalog,
             row,
             property,
-            clearance,
+            &clearance,
             &mut extra_markings,
-        )? {
-            must_mask = true;
-        }
-        if let Some(site) =
-            action.summary.writes.get(pos).filter(|site| {
-                site.object_type == write.object_type && site.property == write.property
-            })
-        {
-            let site_label = instantiate(&site.label, snapshot, &ctx.defs.catalog)
-                .map_err(|_error| Box::new(internal()))?;
-            let effective_write = ctx.defs.catalog.join(&site_label, &write_set_pc);
-            if !ctx.defs.catalog.flows_to(&effective_write, clearance) {
-                must_mask = true;
-            }
-            extra_markings.extend(ctx.defs.catalog.ids(&effective_write).cloned());
-            collect_expr_markings(
-                &site.label,
-                snapshot,
-                &ctx.defs.catalog,
-                &mut extra_markings,
-            )?;
-            extra_markings.extend(write_set_markings.iter().cloned());
-        } else {
-            must_mask = true;
-        }
+        )?;
+        let computed_blocked = write_computed_markings(
+            (action, &ctx.defs.catalog),
+            (snapshot, &write_set_pc, &write_set_markings),
+            (pos, write, &clearance),
+            &mut extra_markings,
+        )?;
+        let mut must_mask = !markings_cleared(&ctx.defs.catalog, &static_ids, &clearance)
+            || stored_blocked
+            || computed_blocked;
         let pointer = format!("/{}/{}", write.binding, property);
+        let mut uncleared = BTreeSet::new();
         for marking in static_ids.iter().chain(&extra_markings) {
-            if !marking_cleared(&ctx.defs.catalog, marking, Some(clearance)) {
+            if !marking_cleared(&ctx.defs.catalog, marking, Some(&clearance)) {
+                must_mask = true;
+                uncleared.insert(marking.clone());
                 record_masked(
                     ctx.defs,
                     &pointer,
@@ -1325,18 +1353,40 @@ fn mask_runtime_preview<H: CellHost + ?Sized>(
             }
         }
         if must_mask {
+            if uncleared.is_empty() {
+                let unknown = MarkingId(UNKNOWN_LINEAGE.to_owned());
+                uncleared.insert(unknown.clone());
+                record_masked(
+                    ctx.defs,
+                    &pointer,
+                    &unknown,
+                    &mut seen,
+                    &mut masked,
+                    &mut reveal,
+                );
+            }
             masked_indices.insert(pos);
             masked_outputs.insert((write.binding.clone(), property.to_owned()));
-            masked_keys.insert((
-                row.key.object_type.clone(),
+            let canon = (
+                canonical_object_type(ctx.defs, key_scope, &row.key.object_type),
                 row.key.key.clone(),
                 property.to_owned(),
-            ));
+            );
+            masked_by_key.entry(canon).or_default().extend(uncleared);
         }
     }
+    record_aliased_masked(
+        (ctx.defs, action, key_scope, rows),
+        &masked_by_key,
+        &mut seen,
+        &mut masked,
+        &mut reveal,
+    )?;
+    let masked_keys: BTreeSet<(ObjectTypeName, String, String)> =
+        masked_by_key.into_keys().collect();
     let preview = apply_preview_masks(
         preview,
-        rows,
+        (ctx.defs, key_scope, rows),
         (&masked_indices, &masked_outputs, &masked_keys),
     );
     Ok((preview, masked, reveal))
@@ -1344,7 +1394,7 @@ fn mask_runtime_preview<H: CellHost + ?Sized>(
 
 fn apply_preview_masks(
     mut preview: Preview,
-    rows: &BTreeMap<&str, &Bound>,
+    (defs, key_scope, rows): (&Definitions, KeyScope<'_>, &BTreeMap<&str, &Bound>),
     (indices, outputs, keys): MaskTargets<'_>,
 ) -> Preview {
     for (binding, fields) in &mut preview.output {
@@ -1352,7 +1402,11 @@ fn apply_preview_masks(
         for (property, value) in fields {
             let masked = outputs.contains(&(binding.clone(), property.clone()))
                 || row_key.is_some_and(|key| {
-                    keys.contains(&(key.object_type.clone(), key.key.clone(), property.clone()))
+                    keys.contains(&(
+                        canonical_object_type(defs, key_scope, &key.object_type),
+                        key.key.clone(),
+                        property.clone(),
+                    ))
                 });
             if masked {
                 *value = RuntimeValue::Null;
@@ -1362,7 +1416,7 @@ fn apply_preview_masks(
     for (pos, change) in preview.changes.iter_mut().enumerate() {
         let masked = indices.contains(&pos)
             || keys.contains(&(
-                change.object_type.clone(),
+                canonical_object_type(defs, key_scope, &change.object_type),
                 change.object_id.clone(),
                 change.property.clone(),
             ));
