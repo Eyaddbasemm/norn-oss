@@ -19,7 +19,7 @@ use crate::pat::CompiledPat;
 use crate::value::Value;
 
 pub(crate) use dispatch::{CompiledArm, CompiledTable, ScalarDispatch};
-use dispatch::{block_uses_slot, build_match_dag, build_scalar_dispatch, op_uses_slot};
+use dispatch::{block_uses_slot, build_match_dag, build_scalar_dispatch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CompiledType {
@@ -328,7 +328,7 @@ pub(crate) fn compile_program(
         record_schemas: Vec::new(),
         record_schema_map: BTreeMap::new(),
     };
-    let body = compiler.block(&program.body, None)?;
+    let (body, _) = compiler.block(&program.body, None, false)?;
     let tables: Vec<CompiledTable> = compiler
         .tables
         .into_iter()
@@ -429,48 +429,75 @@ impl Compiler<'_> {
         &mut self,
         block: &Block,
         movable_extra: Option<usize>,
-    ) -> Result<CompiledBlock, CheckError> {
+        need_uses: bool,
+    ) -> Result<(CompiledBlock, SlotSet), CheckError> {
         let first_local = self.next_slot;
         let mut lets = Vec::with_capacity(block.lets.len());
-        for binding in &block.lets {
-            lets.push(self.binding(binding)?);
+        let mut nested_uses: Vec<(usize, SlotSet)> = Vec::new();
+        let mut has_list_concat = false;
+        for (idx, binding) in block.lets.iter().enumerate() {
+            let (compiled_let, child_uses) = self.binding(binding)?;
+            if matches!(compiled_let.op, CompiledOp::ListConcat { .. }) {
+                has_list_concat = true;
+            }
+            if let Some(child) = child_uses {
+                nested_uses.push((idx, child));
+            }
+            lets.push(compiled_let);
         }
         let result = self.slot_of(None, block.result)?;
         let result_is_local = result >= first_local;
 
-        for idx in 0..lets.len() {
-            let candidate = match lets.get(idx).map(|b| &b.op) {
-                Some(CompiledOp::ListConcat { lhs, rhs, .. }) if *lhs != *rhs => Some(*lhs),
-                _ => None,
-            };
-            if let Some(lhs) = candidate {
-                let movable_scope = lhs >= first_local || Some(lhs) == movable_extra;
-                if movable_scope && lhs != result {
-                    let tail = lets.get(idx.saturating_add(1)..).unwrap_or(&[]);
-                    let used_later = tail
-                        .iter()
-                        .any(|later| op_uses_slot(&later.op, lhs, &self.tables));
-                    if !used_later
-                        && let Some(CompiledOp::ListConcat { lhs_last_use, .. }) =
-                            lets.get_mut(idx).map(|b| &mut b.op)
+        let mut used = if has_list_concat || need_uses {
+            SlotSet::with_slots(self.max_slots)
+        } else {
+            SlotSet::new()
+        };
+        if has_list_concat || need_uses {
+            used.insert(result);
+            let mut nested_cursor = nested_uses.len();
+            for (idx, binding) in lets.iter_mut().enumerate().rev() {
+                if let CompiledOp::ListConcat {
+                    lhs,
+                    rhs,
+                    lhs_last_use,
+                    ..
+                } = &mut binding.op
+                    && *lhs != *rhs
+                    && (*lhs >= first_local || Some(*lhs) == movable_extra)
+                    && !used.contains(*lhs)
+                {
+                    *lhs_last_use = true;
+                }
+                mark_op_direct_uses(&binding.op, &mut used);
+                while nested_cursor > 0 {
+                    let prev = nested_cursor.saturating_sub(1);
+                    if let Some((nested_idx, child_set)) = nested_uses.get(prev)
+                        && *nested_idx == idx
                     {
-                        *lhs_last_use = true;
+                        used.union_with(child_set);
+                        nested_cursor = prev;
+                    } else {
+                        break;
                     }
                 }
             }
         }
 
-        Ok(CompiledBlock {
-            lets,
-            result,
-            result_is_local,
-        })
+        Ok((
+            CompiledBlock {
+                lets,
+                result,
+                result_is_local,
+            },
+            used,
+        ))
     }
 
-    fn binding(&mut self, binding: &Let) -> Result<CompiledLet, CheckError> {
+    fn binding(&mut self, binding: &Let) -> Result<(CompiledLet, Option<SlotSet>), CheckError> {
         let at = Some(binding.id);
         let ty = CompiledType::of(&binding.ty).map_err(|detail| schema_err(at, detail))?;
-        let (op, skip_conform) = self.compile_op(binding, &ty)?;
+        let (op, skip_conform, child_uses) = self.compile_op(binding, &ty)?;
         let slot = self.alloc_slot(binding.id);
         self.value_types.insert(binding.id, ty.clone());
         let fuel_cost = self.costs.get(&binding.id).copied().unwrap_or(u64::MAX);
@@ -480,15 +507,18 @@ impl Compiler<'_> {
         } else {
             ConformCheck::Required
         };
-        Ok(CompiledLet {
-            id: binding.id,
-            slot,
-            fuel_cost,
-            proven_elidable,
-            conform,
-            ty,
-            op,
-        })
+        Ok((
+            CompiledLet {
+                id: binding.id,
+                slot,
+                fuel_cost,
+                proven_elidable,
+                conform,
+                ty,
+                op,
+            },
+            child_uses,
+        ))
     }
 
     #[allow(
@@ -499,7 +529,7 @@ impl Compiler<'_> {
         &mut self,
         binding: &Let,
         ty: &CompiledType,
-    ) -> Result<(CompiledOp, bool), CheckError> {
+    ) -> Result<(CompiledOp, bool, Option<SlotSet>), CheckError> {
         let at = Some(binding.id);
         let get = |this: &Self, id: ValueId| this.slot_of(at, id);
         match &binding.op {
@@ -508,10 +538,10 @@ impl Compiler<'_> {
                     ops::literal_value(value).ok_or_else(|| schema_err(at, "invalid literal"))?;
                 if let Ok(conformed) = abs::conform(raw.clone(), ty) {
                     let idx = self.intern_const(conformed)?;
-                    Ok((CompiledOp::Const(idx), true))
+                    Ok((CompiledOp::Const(idx), true, None))
                 } else {
                     let idx = self.intern_const(raw)?;
-                    Ok((CompiledOp::Const(idx), false))
+                    Ok((CompiledOp::Const(idx), false, None))
                 }
             }
             Op::Param { param } => {
@@ -522,7 +552,7 @@ impl Compiler<'_> {
                     .params
                     .get(*param)
                     .is_some_and(|declared| declared.ty == binding.ty);
-                Ok((CompiledOp::Param(index), same_ty))
+                Ok((CompiledOp::Param(index), same_ty, None))
             }
             Op::Read { path } => {
                 let read_id = self.read_id_of(at, path)?;
@@ -532,32 +562,42 @@ impl Compiler<'_> {
                         optional: matches!(ty, CompiledType::Option(_)),
                     },
                     true,
+                    None,
                 ))
             }
             Op::Exists { path } => {
                 let read_id = self.read_id_of(at, path)?;
                 let plain_bool = matches!(ty, CompiledType::Bool);
-                Ok((CompiledOp::Exists { read_id }, plain_bool))
+                Ok((CompiledOp::Exists { read_id }, plain_bool, None))
             }
             Op::Un { .. }
             | Op::Bin { .. }
             | Op::Div { .. }
             | Op::ScaledBinary { .. }
             | Op::StartsWith { .. }
-            | Op::Take { .. } => self.compile_scalar(binding),
+            | Op::Take { .. } => {
+                let (op, skip) = self.compile_scalar(binding)?;
+                Ok((op, skip, None))
+            }
             Op::DateAddMonths { .. }
             | Op::IntervalsOverlap { .. }
             | Op::DaysBetween { .. }
             | Op::SecondsBetween { .. }
             | Op::AddDays { .. }
             | Op::AddSeconds { .. }
-            | Op::ResolveLocalTimestamp { .. } => self.compile_temporal(binding),
+            | Op::ResolveLocalTimestamp { .. } => {
+                let (op, skip) = self.compile_temporal(binding)?;
+                Ok((op, skip, None))
+            }
             Op::Record { .. }
             | Op::List { .. }
             | Op::ListConcat { .. }
             | Op::Tokens { .. }
             | Op::Tally { .. }
-            | Op::Field { .. } => self.compile_aggregate(binding, ty),
+            | Op::Field { .. } => {
+                let (op, skip) = self.compile_aggregate(binding, ty)?;
+                Ok((op, skip, None))
+            }
             Op::If {
                 cond,
                 then,
@@ -565,10 +605,11 @@ impl Compiler<'_> {
             } => {
                 let cond_slot = get(self, *cond)?;
                 let saved_slot = self.next_slot;
-                let compiled_then = self.block(then, None)?;
+                let (compiled_then, mut child_uses) = self.block(then, None, true)?;
                 self.next_slot = saved_slot;
-                let compiled_otherwise = self.block(otherwise, None)?;
+                let (compiled_otherwise, else_uses) = self.block(otherwise, None, true)?;
                 self.next_slot = saved_slot;
+                child_uses.union_with(&else_uses);
                 Ok((
                     CompiledOp::If {
                         cond: cond_slot,
@@ -576,6 +617,7 @@ impl Compiler<'_> {
                         otherwise: Box::new(compiled_otherwise),
                     },
                     false,
+                    Some(child_uses),
                 ))
             }
             Op::Match { table, scrutinees } => self.compile_match(at, *table, scrutinees),
@@ -594,6 +636,7 @@ impl Compiler<'_> {
                     },
                 },
                 false,
+                None,
             )),
             Op::AgreeBy {
                 list,
@@ -613,12 +656,14 @@ impl Compiler<'_> {
                     value: get(self, *value)?,
                 },
                 false,
+                None,
             )),
             Op::Declassify { value, .. } | Op::Endorse { value, .. } => Ok((
                 CompiledOp::CopySlot {
                     value: get(self, *value)?,
                 },
                 false,
+                None,
             )),
             Op::ReadSetting { key, as_of } => {
                 let as_of = as_of.map(|id| get(self, id)).transpose()?;
@@ -629,6 +674,7 @@ impl Compiler<'_> {
                         optional: matches!(ty, CompiledType::Option(_)),
                     },
                     false,
+                    None,
                 ))
             }
         }
@@ -954,7 +1000,7 @@ impl Compiler<'_> {
         at: Option<ValueId>,
         table_id: TableId,
         scrutinees: &[ValueId],
-    ) -> Result<(CompiledOp, bool), CheckError> {
+    ) -> Result<(CompiledOp, bool, Option<SlotSet>), CheckError> {
         let scrutinees = scrutinees
             .iter()
             .map(|id| self.slot_of(at, *id))
@@ -966,7 +1012,7 @@ impl Compiler<'_> {
             .ok_or_else(|| schema_err(at, "unknown table"))?;
         let table_index = usize::try_from(table_id.raw())
             .map_err(|_overflow| schema_err(at, "table index overflow"))?;
-        let compiled_table = self.compile_table(at, table)?;
+        let (compiled_table, table_uses) = self.compile_table(at, table)?;
         if let Some(slot) = self.tables.get_mut(table_index) {
             *slot = Some(compiled_table);
         }
@@ -976,6 +1022,7 @@ impl Compiler<'_> {
                 scrutinees,
             },
             false,
+            Some(table_uses),
         ))
     }
 
@@ -983,7 +1030,7 @@ impl Compiler<'_> {
         &mut self,
         at: Option<ValueId>,
         table: &MatchTable,
-    ) -> Result<CompiledTable, CheckError> {
+    ) -> Result<(CompiledTable, SlotSet), CheckError> {
         let collect = table.hit_policy == HitPolicyV3::Collect;
         let width = u64::try_from(table.columns.len())
             .unwrap_or(u64::MAX)
@@ -994,17 +1041,22 @@ impl Compiler<'_> {
             .map(|col| CompiledType::of(col).map_err(|detail| schema_err(at, detail)))
             .collect::<Result<Vec<_>, CheckError>>()?;
         let mut arms = Vec::with_capacity(table.arms.len());
+        let mut table_uses = SlotSet::new();
         let saved_slot = self.next_slot;
         for arm in table.arms.iter() {
             let pats = arm.pats.iter().map(CompiledPat::compile).collect();
             self.next_slot = saved_slot;
-            let guard = arm
-                .guard
-                .as_ref()
-                .map(|block| self.block(block, None))
-                .transpose()?;
+            let guard = match &arm.guard {
+                Some(block) => {
+                    let (compiled, uses) = self.block(block, None, true)?;
+                    table_uses.union_with(&uses);
+                    Some(compiled)
+                }
+                None => None,
+            };
             self.next_slot = saved_slot;
-            let body = self.block(&arm.body, None)?;
+            let (body, body_uses) = self.block(&arm.body, None, true)?;
+            table_uses.union_with(&body_uses);
             self.next_slot = saved_slot;
             arms.push(CompiledArm { pats, guard, body });
         }
@@ -1021,14 +1073,17 @@ impl Compiler<'_> {
         } else {
             None
         };
-        Ok(CompiledTable {
-            collect,
-            width,
-            columns,
-            arms,
-            fast_dispatch,
-            dag,
-        })
+        Ok((
+            CompiledTable {
+                collect,
+                width,
+                columns,
+                arms,
+                fast_dispatch,
+                dag,
+            },
+            table_uses,
+        ))
     }
 
     fn list_cost(&self, id: ValueId) -> Result<u64, CheckError> {
@@ -1045,14 +1100,14 @@ impl Compiler<'_> {
         fields: &[String],
         elem: ValueId,
         step: &Block,
-    ) -> Result<(CompiledOp, bool), CheckError> {
+    ) -> Result<(CompiledOp, bool, Option<SlotSet>), CheckError> {
         let saved_slot = self.next_slot;
         let elem_slot = self.alloc_slot(elem);
         let Some(CompiledType::List { elem: item, .. }) = self.value_types.get(&list) else {
             return Err(schema_err(Some(id), "agreement input is not a list"));
         };
         self.value_types.insert(elem, (**item).clone());
-        let compiled_step = self.block(step, None)?;
+        let (compiled_step, step_uses) = self.block(step, None, true)?;
         self.next_slot = saved_slot;
         Ok((
             CompiledOp::AgreeBy {
@@ -1063,6 +1118,7 @@ impl Compiler<'_> {
                 per_item: self.list_cost(id)?,
             },
             false,
+            Some(step_uses),
         ))
     }
 
@@ -1072,7 +1128,7 @@ impl Compiler<'_> {
         (list, init): (ValueId, ValueId),
         (acc, elem): (ValueId, ValueId),
         step: &Block,
-    ) -> Result<(CompiledOp, bool), CheckError> {
+    ) -> Result<(CompiledOp, bool, Option<SlotSet>), CheckError> {
         let at = Some(binding.id);
         let list_slot = self.slot_of(at, list)?;
         let init_slot = self.slot_of(at, init)?;
@@ -1088,7 +1144,7 @@ impl Compiler<'_> {
         if let Some(ty) = elem_ty {
             self.value_types.insert(elem, ty);
         }
-        let compiled_step = self.block(step, Some(acc_slot))?;
+        let (compiled_step, step_uses) = self.block(step, Some(acc_slot), true)?;
         let step_result_same_ty = self
             .value_types
             .get(&step.result)
@@ -1111,7 +1167,177 @@ impl Compiler<'_> {
                 step_result_same_ty,
             },
             true,
+            Some(step_uses),
         ))
+    }
+}
+
+struct SlotSet {
+    lo: u64,
+    hi: Vec<u64>,
+}
+
+impl SlotSet {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            lo: 0,
+            hi: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn with_slots(max_slots: usize) -> Self {
+        if max_slots <= 64 {
+            Self::new()
+        } else {
+            Self {
+                lo: 0,
+                hi: vec![0_u64; max_slots.saturating_sub(64).div_ceil(64)],
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: usize) {
+        if let Some(bit) = u32::try_from(slot).ok().filter(|&b| b < 64) {
+            if let Some(mask) = 1_u64.checked_shl(bit) {
+                self.lo |= mask;
+            }
+        } else {
+            let offset = slot.saturating_sub(64);
+            let word = offset >> 6;
+            let bit = u32::try_from(offset & 63).unwrap_or(0);
+            if self.hi.len() <= word {
+                self.hi.resize(word.saturating_add(1), 0);
+            }
+            if let (Some(target), Some(mask)) = (self.hi.get_mut(word), 1_u64.checked_shl(bit)) {
+                *target |= mask;
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, slot: usize) -> bool {
+        if let Some(bit) = u32::try_from(slot).ok().filter(|&b| b < 64) {
+            1_u64
+                .checked_shl(bit)
+                .is_some_and(|mask| (self.lo & mask) != 0)
+        } else {
+            let offset = slot.saturating_sub(64);
+            let word = offset >> 6;
+            let bit = u32::try_from(offset & 63).unwrap_or(0);
+            self.hi
+                .get(word)
+                .zip(1_u64.checked_shl(bit))
+                .is_some_and(|(&w, mask)| (w & mask) != 0)
+        }
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: &Self) {
+        self.lo |= other.lo;
+        if other.hi.len() > self.hi.len() {
+            self.hi.resize(other.hi.len(), 0);
+        }
+        for (dst, &src) in self.hi.iter_mut().zip(&other.hi) {
+            *dst |= src;
+        }
+    }
+}
+
+fn mark_op_direct_uses(op: &CompiledOp, used: &mut SlotSet) {
+    match op {
+        CompiledOp::Const(_)
+        | CompiledOp::Param(_)
+        | CompiledOp::Read { .. }
+        | CompiledOp::Exists { .. } => {}
+        CompiledOp::Un { arg: slot, .. }
+        | CompiledOp::Take { text: slot, .. }
+        | CompiledOp::Tokens { text: slot, .. }
+        | CompiledOp::Field { record: slot, .. }
+        | CompiledOp::Unwrap { value: slot }
+        | CompiledOp::CopySlot { value: slot }
+        | CompiledOp::AgreeBy { list: slot, .. }
+        | CompiledOp::If { cond: slot, .. } => {
+            used.insert(*slot);
+        }
+        CompiledOp::ReadSetting { as_of, .. } => {
+            if let Some(slot) = *as_of {
+                used.insert(slot);
+            }
+        }
+        CompiledOp::Bin { lhs: a, rhs: b, .. }
+        | CompiledOp::Div { num: a, den: b, .. }
+        | CompiledOp::ScaledBinary { lhs: a, rhs: b, .. }
+        | CompiledOp::StartsWith { text: a, prefix: b }
+        | CompiledOp::DateAddMonths {
+            date: a, months: b, ..
+        }
+        | CompiledOp::DaysBetween { from: a, to: b }
+        | CompiledOp::SecondsBetween { from: a, to: b }
+        | CompiledOp::AddDays { date: a, days: b }
+        | CompiledOp::AddSeconds {
+            instant: a,
+            seconds: b,
+        }
+        | CompiledOp::ListConcat { lhs: a, rhs: b, .. }
+        | CompiledOp::Fold {
+            list: a, init: b, ..
+        } => {
+            used.insert(*a);
+            used.insert(*b);
+        }
+        CompiledOp::IntervalsOverlap {
+            a_start,
+            a_end,
+            b_start,
+            b_end,
+        } => {
+            used.insert(*a_start);
+            used.insert(*a_end);
+            used.insert(*b_start);
+            used.insert(*b_end);
+        }
+        CompiledOp::ResolveLocalTimestamp {
+            local,
+            zone,
+            policy,
+        } => {
+            used.insert(*local);
+            used.insert(*zone);
+            used.insert(*policy);
+        }
+        CompiledOp::Record {
+            field_slots: slots, ..
+        }
+        | CompiledOp::List { items: slots }
+        | CompiledOp::Match {
+            scrutinees: slots, ..
+        } => {
+            for &slot in slots {
+                used.insert(slot);
+            }
+        }
+        CompiledOp::ListQuery { list, operand, .. } => {
+            used.insert(*list);
+            if let Some(slot) = *operand {
+                used.insert(slot);
+            }
+        }
+        CompiledOp::Tally {
+            list,
+            filter,
+            measure,
+        } => {
+            used.insert(*list);
+            if let Some(f) = filter {
+                used.insert(f.rhs);
+            }
+            if let CompiledTallyMeasure::SumCompare { rhs, .. } = measure {
+                used.insert(*rhs);
+            }
+        }
     }
 }
 

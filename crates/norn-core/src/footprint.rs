@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use norn_ir::LinkId;
 use norn_ir::v2::core::{Block, CoreProgram, Footprint, FootprintMap, Op, ReadPath, ReadSource};
-use norn_ir::v2::idx::{TableId, ValueId};
+use norn_ir::v2::idx::{Idx, TableId, ValueId};
 
 use crate::tally;
 
@@ -69,17 +69,291 @@ pub struct Footprints {
     pub output: ReadSet,
 }
 
-fn union(a: &Footprint, b: &Footprint) -> Footprint {
-    Footprint {
-        reads: a.reads.union(&b.reads).cloned().collect(),
-        exists: a.exists.union(&b.exists).cloned().collect(),
+#[derive(Clone)]
+enum BitFp {
+    Inline(u64, u64),
+    Spill(Box<[u64]>),
+}
+
+impl BitFp {
+    #[inline]
+    const fn empty() -> Self {
+        Self::Inline(0, 0)
     }
 }
 
-fn opt_union(a: Option<Footprint>, b: Option<Footprint>) -> Option<Footprint> {
-    match (a, b) {
-        (None, other) | (other, None) => other,
-        (Some(x), Some(y)) => Some(union(&x, &y)),
+struct Universe<'a> {
+    reads: Vec<&'a ReadPath>,
+    exists: Vec<&'a ReadPath>,
+    read_words: usize,
+    exists_words: usize,
+}
+
+impl<'a> Universe<'a> {
+    fn new(all: &'a Footprint) -> Self {
+        let reads: Vec<&'a ReadPath> = all.reads.iter().collect();
+        let exists: Vec<&'a ReadPath> = all.exists.iter().collect();
+        let read_words = reads.len().div_ceil(64);
+        let exists_words = exists.len().div_ceil(64);
+        Self {
+            reads,
+            exists,
+            read_words,
+            exists_words,
+        }
+    }
+
+    fn single_read(&self, path: &ReadPath) -> BitFp {
+        let Ok(idx) = self.reads.binary_search(&path) else {
+            return BitFp::empty();
+        };
+        if let Some(bit) = u32::try_from(idx).ok().filter(|&b| b < 64) {
+            return BitFp::Inline(1_u64.checked_shl(bit).unwrap_or(0), 0);
+        }
+        let mut words =
+            vec![0_u64; self.read_words.saturating_add(self.exists_words)].into_boxed_slice();
+        let word = idx.checked_div(64).unwrap_or(0);
+        let bit = u32::try_from(idx.checked_rem(64).unwrap_or(0)).unwrap_or(0);
+        if let (Some(slot), Some(mask)) = (words.get_mut(word), 1_u64.checked_shl(bit)) {
+            *slot = mask;
+        }
+        BitFp::Spill(words)
+    }
+
+    fn single_exists(&self, path: &ReadPath) -> BitFp {
+        let Ok(idx) = self.exists.binary_search(&path) else {
+            return BitFp::empty();
+        };
+        if let Some(bit) = u32::try_from(idx).ok().filter(|&b| b < 64) {
+            return BitFp::Inline(0, 1_u64.checked_shl(bit).unwrap_or(0));
+        }
+        let mut words =
+            vec![0_u64; self.read_words.saturating_add(self.exists_words)].into_boxed_slice();
+        let word = self
+            .read_words
+            .saturating_add(idx.checked_div(64).unwrap_or(0));
+        let bit = u32::try_from(idx.checked_rem(64).unwrap_or(0)).unwrap_or(0);
+        if let (Some(slot), Some(mask)) = (words.get_mut(word), 1_u64.checked_shl(bit)) {
+            *slot = mask;
+        }
+        BitFp::Spill(words)
+    }
+
+    #[inline]
+    fn union_assign(&self, dst: &mut BitFp, src: &BitFp) -> bool {
+        match (dst, src) {
+            (BitFp::Inline(dr, de), BitFp::Inline(sr, se)) => {
+                let nr = *dr | *sr;
+                let ne = *de | *se;
+                let changed = nr != *dr || ne != *de;
+                *dr = nr;
+                *de = ne;
+                changed
+            }
+            (BitFp::Spill(dwords), BitFp::Inline(sr, se)) => {
+                let mut changed = false;
+                if *sr != 0
+                    && self.read_words > 0
+                    && let Some(slot) = dwords.first_mut()
+                {
+                    let n = *slot | *sr;
+                    if n != *slot {
+                        *slot = n;
+                        changed = true;
+                    }
+                }
+                if *se != 0
+                    && self.exists_words > 0
+                    && let Some(slot) = dwords.get_mut(self.read_words)
+                {
+                    let n = *slot | *se;
+                    if n != *slot {
+                        *slot = n;
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            (BitFp::Spill(dwords), BitFp::Spill(swords)) => {
+                let mut changed = false;
+                for (d, &s) in dwords.iter_mut().zip(swords.iter()) {
+                    let n = *d | s;
+                    if n != *d {
+                        *d = n;
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            (slot @ BitFp::Inline(_, _), BitFp::Spill(swords)) => {
+                let BitFp::Inline(old_r, old_e) = *slot else {
+                    return false;
+                };
+                let r0 = if self.read_words > 0 {
+                    swords.first().copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let e0 = if self.exists_words > 0 {
+                    swords.get(self.read_words).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut changed = (old_r | r0) != old_r || (old_e | e0) != old_e;
+                let mut has_hi = false;
+                for (i, &w) in swords.iter().enumerate() {
+                    let is_read_head = self.read_words > 0 && i == 0;
+                    let is_exists_head = self.exists_words > 0 && i == self.read_words;
+                    if !is_read_head && !is_exists_head && w != 0 {
+                        has_hi = true;
+                        changed = true;
+                    }
+                }
+                if has_hi {
+                    let mut dwords = swords.clone();
+                    if self.read_words > 0
+                        && let Some(first) = dwords.first_mut()
+                    {
+                        *first |= old_r;
+                    }
+                    if self.exists_words > 0
+                        && let Some(first_e) = dwords.get_mut(self.read_words)
+                    {
+                        *first_e |= old_e;
+                    }
+                    *slot = BitFp::Spill(dwords);
+                } else {
+                    *slot = BitFp::Inline(old_r | r0, old_e | e0);
+                }
+                changed
+            }
+        }
+    }
+
+    #[inline]
+    fn opt_union_assign(&self, dst: &mut Option<BitFp>, src: Option<BitFp>) -> bool {
+        match (dst, src) {
+            (_, None) => false,
+            (slot @ None, Some(fp)) => {
+                *slot = Some(fp);
+                true
+            }
+            (Some(target), Some(fp)) => self.union_assign(target, &fp),
+        }
+    }
+
+    #[inline]
+    fn opt_union_assign_ref(&self, dst: &mut Option<BitFp>, src: &BitFp) {
+        match dst {
+            None => *dst = Some(src.clone()),
+            Some(target) => {
+                self.union_assign(target, src);
+            }
+        }
+    }
+
+    fn materialize(&self, fp: &BitFp) -> Footprint {
+        let mut out = Footprint::default();
+        match fp {
+            BitFp::Inline(r, e) => {
+                collect_bits(*r, 0, &self.reads, &mut out.reads);
+                collect_bits(*e, 0, &self.exists, &mut out.exists);
+            }
+            BitFp::Spill(words) => {
+                if let Some(read_slice) = words.get(..self.read_words) {
+                    for (word_idx, &word) in read_slice.iter().enumerate() {
+                        collect_bits(
+                            word,
+                            word_idx.saturating_mul(64),
+                            &self.reads,
+                            &mut out.reads,
+                        );
+                    }
+                }
+                if let Some(exists_slice) = words.get(self.read_words..) {
+                    for (word_idx, &word) in exists_slice.iter().enumerate() {
+                        collect_bits(
+                            word,
+                            word_idx.saturating_mul(64),
+                            &self.exists,
+                            &mut out.exists,
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn collect_bits(mut mask: u64, base: usize, paths: &[&ReadPath], out: &mut BTreeSet<ReadPath>) {
+    while mask != 0 {
+        let bit = base.saturating_add(usize::try_from(mask.trailing_zeros()).unwrap_or(0));
+        if let Some(path) = paths.get(bit) {
+            out.insert((*path).clone());
+        }
+        mask &= mask.wrapping_sub(1);
+    }
+}
+
+enum ValueStore {
+    Dense(Vec<BitFp>),
+    Sparse(BTreeMap<ValueId, BitFp>),
+}
+
+impl ValueStore {
+    fn new(max_id: usize, let_count: usize) -> Self {
+        let dense_cap = let_count.saturating_mul(4).saturating_add(64).min(16_384);
+        if let Some(len) = max_id.checked_add(1)
+            && len <= dense_cap
+        {
+            Self::Dense(vec![BitFp::empty(); len])
+        } else {
+            Self::Sparse(BTreeMap::new())
+        }
+    }
+
+    #[inline]
+    fn get_ref(&self, id: ValueId) -> Option<&BitFp> {
+        match self {
+            Self::Dense(values) => usize::try_from(id.raw())
+                .ok()
+                .and_then(|idx| values.get(idx)),
+            Self::Sparse(values) => values.get(&id),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: ValueId, fp: BitFp) {
+        match self {
+            Self::Dense(values) => {
+                if let Ok(idx) = usize::try_from(id.raw())
+                    && let Some(slot) = values.get_mut(idx)
+                {
+                    *slot = fp;
+                    return;
+                }
+                let mut map = BTreeMap::new();
+                for (idx, item) in std::mem::take(values).into_iter().enumerate() {
+                    if let Ok(raw) = u32::try_from(idx) {
+                        map.insert(ValueId::from_raw(raw), item);
+                    }
+                }
+                map.insert(id, fp);
+                *self = Self::Sparse(map);
+            }
+            Self::Sparse(values) => {
+                values.insert(id, fp);
+            }
+        }
+    }
+}
+
+fn note_id(max_id: &mut usize, id: ValueId) {
+    if let Ok(raw) = usize::try_from(id.raw())
+        && raw > *max_id
+    {
+        *max_id = raw;
     }
 }
 
@@ -89,6 +363,8 @@ pub(crate) fn infer(
     trapping: &BTreeSet<ValueId>,
 ) -> (Footprints, Footprint) {
     let mut all = Footprint::default();
+    let mut max_id = 0_usize;
+    let mut let_count = 0_usize;
     let mut blocks = vec![&program.body];
     for table in program.tables.iter() {
         for arm in table.arms.iter() {
@@ -97,7 +373,10 @@ pub(crate) fn infer(
         }
     }
     while let Some(block) = blocks.pop() {
+        note_id(&mut max_id, block.result);
+        let_count = let_count.saturating_add(block.lets.len());
         for binding in &block.lets {
+            note_id(&mut max_id, binding.id);
             match &binding.op {
                 Op::Read { path } => {
                     all.reads.insert(path.clone());
@@ -108,7 +387,17 @@ pub(crate) fn infer(
                 Op::If {
                     then, otherwise, ..
                 } => blocks.extend([then, otherwise]),
-                Op::Fold { step, .. } | Op::AgreeBy { step, .. } => blocks.push(step),
+                Op::Fold {
+                    acc, elem, step, ..
+                } => {
+                    note_id(&mut max_id, *acc);
+                    note_id(&mut max_id, *elem);
+                    blocks.push(step);
+                }
+                Op::AgreeBy { elem, step, .. } => {
+                    note_id(&mut max_id, *elem);
+                    blocks.push(step);
+                }
                 Op::Const { .. }
                 | Op::Param { .. }
                 | Op::Un { .. }
@@ -142,12 +431,15 @@ pub(crate) fn infer(
     if all.reads.is_empty() && all.exists.is_empty() {
         return (Footprints::default(), all);
     }
+    let universe = Universe::new(&all);
     let mut deps = Deps {
         program,
         trapping,
-        by_value: BTreeMap::new(),
+        universe: &universe,
+        by_value: ValueStore::new(max_id, let_count),
     };
-    let (output, _) = deps.block(&program.body);
+    let (output_bits, _) = deps.block(&program.body);
+    let output = universe.materialize(&output_bits);
     (
         Footprints {
             prefetch: ReadSet::classify(&all, aliases),
@@ -157,65 +449,76 @@ pub(crate) fn infer(
     )
 }
 
-struct Deps<'p> {
+struct Deps<'p, 'u> {
     program: &'p CoreProgram,
     trapping: &'p BTreeSet<ValueId>,
-    by_value: BTreeMap<ValueId, Footprint>,
+    universe: &'u Universe<'u>,
+    by_value: ValueStore,
 }
 
-impl Deps<'_> {
-    fn get(&self, id: ValueId) -> Footprint {
-        self.by_value.get(&id).cloned().unwrap_or_default()
+impl Deps<'_, '_> {
+    #[inline]
+    fn get(&self, id: ValueId) -> BitFp {
+        self.by_value
+            .get_ref(id)
+            .cloned()
+            .unwrap_or_else(BitFp::empty)
     }
 
-    fn all(&self, ids: &[ValueId]) -> Footprint {
-        ids.iter()
-            .fold(Footprint::default(), |acc, id| union(&acc, &self.get(*id)))
+    #[inline]
+    fn union_from(&self, dst: &mut BitFp, id: ValueId) {
+        if let Some(src) = self.by_value.get_ref(id) {
+            self.universe.union_assign(dst, src);
+        }
     }
 
+    fn union_ids(&self, ids: impl IntoIterator<Item = ValueId>) -> BitFp {
+        let mut acc = BitFp::empty();
+        for id in ids {
+            self.union_from(&mut acc, id);
+        }
+        acc
+    }
+
+    #[inline]
+    fn union_pair(&self, a: ValueId, b: ValueId) -> BitFp {
+        let mut acc = self.get(a);
+        self.union_from(&mut acc, b);
+        acc
+    }
+
+    #[inline]
     fn is_trapping(&self, id: ValueId) -> bool {
         self.trapping.contains(&id)
     }
 
-    fn block(&mut self, block: &Block) -> (Footprint, Option<Footprint>) {
-        let mut traps: Option<Footprint> = None;
+    fn block(&mut self, block: &Block) -> (BitFp, Option<BitFp>) {
+        let mut traps: Option<BitFp> = None;
         for binding in &block.lets {
             let (footprint, nested_traps) = self.op(&binding.op);
             if self.is_trapping(binding.id) {
-                traps = opt_union(traps, Some(footprint.clone()));
+                self.universe.opt_union_assign_ref(&mut traps, &footprint);
             }
-            traps = opt_union(traps, nested_traps);
+            self.universe.opt_union_assign(&mut traps, nested_traps);
             self.by_value.insert(binding.id, footprint);
         }
-        let result = self.get(block.result);
-        let output = traps
-            .as_ref()
-            .map_or_else(|| result.clone(), |t| union(&result, t));
+        let mut output = self.get(block.result);
+        if let Some(t) = &traps {
+            self.universe.union_assign(&mut output, t);
+        }
         (output, traps)
     }
 
-    fn op(&mut self, op: &Op) -> (Footprint, Option<Footprint>) {
+    fn op(&mut self, op: &Op) -> (BitFp, Option<BitFp>) {
         match op {
             Op::Const { .. } | Op::Param { .. } | Op::ReadSetting { as_of: None, .. } => {
-                (Footprint::default(), None)
+                (BitFp::empty(), None)
             }
             Op::ReadSetting {
                 as_of: Some(date), ..
             } => (self.get(*date), None),
-            Op::Read { path } => (
-                Footprint {
-                    reads: BTreeSet::from([path.clone()]),
-                    exists: BTreeSet::new(),
-                },
-                None,
-            ),
-            Op::Exists { path } => (
-                Footprint {
-                    reads: BTreeSet::new(),
-                    exists: BTreeSet::from([path.clone()]),
-                },
-                None,
-            ),
+            Op::Read { path } => (self.universe.single_read(path), None),
+            Op::Exists { path } => (self.universe.single_exists(path), None),
             Op::Un { arg: value, .. }
             | Op::Take { text: value, .. }
             | Op::Tokens { text: value, .. }
@@ -223,11 +526,8 @@ impl Deps<'_> {
             | Op::Field { record: value, .. }
             | Op::Declassify { value, .. }
             | Op::Endorse { value, .. } => (self.get(*value), None),
-            Op::Record { fields } => (
-                self.all(&fields.values().copied().collect::<Vec<_>>()),
-                None,
-            ),
-            Op::List { items } => (self.all(items), None),
+            Op::Record { fields } => (self.union_ids(fields.values().copied()), None),
+            Op::List { items } => (self.union_ids(items.iter().copied()), None),
             Op::Bin { .. }
             | Op::ListConcat { .. }
             | Op::ScaledBinary { .. }
@@ -238,45 +538,49 @@ impl Deps<'_> {
             | Op::SecondsBetween { .. }
             | Op::AddDays { .. }
             | Op::AddSeconds { .. } => (self.binary_op(op), None),
-            Op::ListQuery { list, query } => {
-                let mut operands = vec![*list];
-                operands.extend(query.operand());
-                (self.all(&operands), None)
-            }
+            Op::ListQuery { list, query } => (
+                self.union_ids(std::iter::once(*list).chain(query.operand())),
+                None,
+            ),
             Op::AgreeBy {
                 list, elem, step, ..
             } => {
                 let items = self.get(*list);
                 self.by_value.insert(*elem, items.clone());
-                let (out, traps) = self.block(step);
-                (union(&items, &out), traps.map(|fp| union(&items, &fp)))
+                let (mut out, mut traps) = self.block(step);
+                self.universe.union_assign(&mut out, &items);
+                if let Some(fp) = &mut traps {
+                    self.universe.union_assign(fp, &items);
+                }
+                (out, traps)
             }
             Op::Tally {
                 list,
                 filter,
                 measure,
-            } => {
-                let operands: Vec<ValueId> = [
-                    Some(*list),
-                    filter.as_ref().map(|filter| filter.rhs),
-                    tally::measure_rhs(measure),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                (self.all(&operands), None)
-            }
+            } => (
+                self.union_ids(
+                    [
+                        Some(*list),
+                        filter.as_ref().map(|filter| filter.rhs),
+                        tally::measure_rhs(measure),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                ),
+                None,
+            ),
             Op::IntervalsOverlap {
                 a_start,
                 a_end,
                 b_start,
                 b_end,
-            } => (self.all(&[*a_start, *a_end, *b_start, *b_end]), None),
+            } => (self.union_ids([*a_start, *a_end, *b_start, *b_end]), None),
             Op::ResolveLocalTimestamp {
                 local,
                 zone,
                 policy,
-            } => (self.all(&[*local, *zone, *policy]), None),
+            } => (self.union_ids([*local, *zone, *policy]), None),
             Op::If {
                 cond,
                 then,
@@ -293,17 +597,17 @@ impl Deps<'_> {
         }
     }
 
-    fn binary_op(&self, op: &Op) -> Footprint {
-        let pair = match op {
+    fn binary_op(&self, op: &Op) -> BitFp {
+        let (a, b) = match op {
             Op::Bin { lhs, rhs, .. }
             | Op::ListConcat { lhs, rhs }
-            | Op::ScaledBinary { lhs, rhs, .. } => [*lhs, *rhs],
-            Op::Div { num, den, .. } => [*num, *den],
-            Op::DateAddMonths { date, months, .. } => [*date, *months],
-            Op::StartsWith { text, prefix } => [*text, *prefix],
-            Op::DaysBetween { from, to } | Op::SecondsBetween { from, to } => [*from, *to],
-            Op::AddDays { date, days } => [*date, *days],
-            Op::AddSeconds { instant, seconds } => [*instant, *seconds],
+            | Op::ScaledBinary { lhs, rhs, .. } => (*lhs, *rhs),
+            Op::Div { num, den, .. } => (*num, *den),
+            Op::DateAddMonths { date, months, .. } => (*date, *months),
+            Op::StartsWith { text, prefix } => (*text, *prefix),
+            Op::DaysBetween { from, to } | Op::SecondsBetween { from, to } => (*from, *to),
+            Op::AddDays { date, days } => (*date, *days),
+            Op::AddSeconds { instant, seconds } => (*instant, *seconds),
             Op::Const { .. }
             | Op::Param { .. }
             | Op::Read { .. }
@@ -325,49 +629,53 @@ impl Deps<'_> {
             | Op::If { .. }
             | Op::Match { .. }
             | Op::Fold { .. }
-            | Op::AgreeBy { .. } => return Footprint::default(),
+            | Op::AgreeBy { .. } => return BitFp::empty(),
         };
-        self.all(&pair)
+        self.union_pair(a, b)
     }
 
-    fn if_op(
-        &mut self,
-        cond: ValueId,
-        then: &Block,
-        otherwise: &Block,
-    ) -> (Footprint, Option<Footprint>) {
+    fn if_op(&mut self, cond: ValueId, then: &Block, otherwise: &Block) -> (BitFp, Option<BitFp>) {
         let cond_fp = self.get(cond);
-        let (then_fp, then_traps) = self.block(then);
+        let (mut then_fp, mut traps) = self.block(then);
         let (else_fp, else_traps) = self.block(otherwise);
-        let both = union(&then_fp, &else_fp);
-        let traps = opt_union(then_traps, else_traps).map(|fp| union(&cond_fp, &fp));
-        (union(&cond_fp, &both), traps)
+        self.universe.union_assign(&mut then_fp, &else_fp);
+        self.universe.union_assign(&mut then_fp, &cond_fp);
+        self.universe.opt_union_assign(&mut traps, else_traps);
+        if let Some(fp) = &mut traps {
+            self.universe.union_assign(fp, &cond_fp);
+        }
+        (then_fp, traps)
     }
 
-    fn match_op(
-        &mut self,
-        table: TableId,
-        scrutinees: &[ValueId],
-    ) -> (Footprint, Option<Footprint>) {
-        let scrut = self.all(scrutinees);
+    fn match_op(&mut self, table: TableId, scrutinees: &[ValueId]) -> (BitFp, Option<BitFp>) {
+        let scrut = self.union_ids(scrutinees.iter().copied());
         let mut out = scrut.clone();
-        let mut traps: Option<Footprint> = None;
+        let mut traps: Option<BitFp> = None;
         let program = self.program;
         if let Some(table) = program.tables.get(table) {
-            let mut guard_prefix = Footprint::default();
+            let mut guard_prefix = BitFp::empty();
             for arm in table.arms.iter() {
                 if let Some(guard) = &arm.guard {
                     let (guard_fp, guard_traps) = self.block(guard);
-                    out = union(&out, &guard_fp);
-                    traps = opt_union(traps, guard_traps.map(|fp| union(&guard_prefix, &fp)));
-                    guard_prefix = union(&guard_prefix, &guard_fp);
+                    self.universe.union_assign(&mut out, &guard_fp);
+                    if let Some(mut fp) = guard_traps {
+                        self.universe.union_assign(&mut fp, &guard_prefix);
+                        self.universe.opt_union_assign(&mut traps, Some(fp));
+                    }
+                    self.universe.union_assign(&mut guard_prefix, &guard_fp);
                 }
                 let (body_fp, body_traps) = self.block(&arm.body);
-                out = union(&out, &body_fp);
-                traps = opt_union(traps, body_traps.map(|fp| union(&guard_prefix, &fp)));
+                self.universe.union_assign(&mut out, &body_fp);
+                if let Some(mut fp) = body_traps {
+                    self.universe.union_assign(&mut fp, &guard_prefix);
+                    self.universe.opt_union_assign(&mut traps, Some(fp));
+                }
             }
         }
-        (out, traps.map(|fp| union(&scrut, &fp)))
+        if let Some(fp) = &mut traps {
+            self.universe.union_assign(fp, &scrut);
+        }
+        (out, traps)
     }
 
     fn fold_op(
@@ -375,21 +683,25 @@ impl Deps<'_> {
         (list, init): (ValueId, ValueId),
         (acc, elem): (ValueId, ValueId),
         step: &Block,
-    ) -> (Footprint, Option<Footprint>) {
+    ) -> (BitFp, Option<BitFp>) {
         let items = self.get(list);
-        let mut state = union(&items, &self.get(init));
-        let mut traps: Option<Footprint> = None;
+        let mut state = items.clone();
+        self.union_from(&mut state, init);
+        let mut traps: Option<BitFp> = None;
+        self.by_value.insert(elem, items);
         loop {
             self.by_value.insert(acc, state.clone());
-            self.by_value.insert(elem, items.clone());
             let (step_fp, step_traps) = self.block(step);
-            let next_traps = opt_union(traps.clone(), step_traps.map(|fp| union(&state, &fp)));
-            let next = union(&state, &step_fp);
-            if next == state && next_traps == traps {
+            let traps_changed = if let Some(mut fp) = step_traps {
+                self.universe.union_assign(&mut fp, &state);
+                self.universe.opt_union_assign(&mut traps, Some(fp))
+            } else {
+                false
+            };
+            let state_changed = self.universe.union_assign(&mut state, &step_fp);
+            if !state_changed && !traps_changed {
                 break (state, traps);
             }
-            state = next;
-            traps = next_traps;
         }
     }
 }

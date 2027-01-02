@@ -189,3 +189,5 @@ fn generator_reaches_every_trap_kind_and_total_programs() {
 
 #[path = "observations.rs"]
 mod observations;
+#[path = "perf_regressions.rs"]
+mod perf_regressions;
