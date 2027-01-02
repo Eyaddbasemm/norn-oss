@@ -963,7 +963,7 @@ fn mc_reversal_case() -> Vec<(norn_ir::ArtifactEnvelope, serde_json::Value)> {
                         "rev_entry": { "type": { "kind": "int", "lo": 0, "hi": 10 } }
                     }
                 },
-                "laws": [mc_int_cap_law("acme.account.rev_cap", "acme.Account", "rev_entry", 3)]
+                "laws": [mc_int_cap_law("acme.Account.rev_cap", "acme.Account", "rev_entry", 3)]
             }
         }
     });
@@ -994,7 +994,7 @@ fn mc_reversal_case() -> Vec<(norn_ir::ArtifactEnvelope, serde_json::Value)> {
                         "revisionProperty": "rev_entry"
                     }
                 },
-                "laws": [mc_bool_false_law("acme.entry.not_reversed", "acme.Entry", "reversed")]
+                "laws": [mc_bool_false_law("acme.Entry.not_reversed", "acme.Entry", "reversed")]
             }
         }
     });
@@ -1043,7 +1043,7 @@ fn mc_inheritance_case() -> Vec<(norn_ir::ArtifactEnvelope, serde_json::Value)> 
                         "active_count": { "type": { "kind": "int", "lo": 0, "hi": 10 } }
                     }
                 },
-                "laws": [mc_int_cap_law("acme.sub_bucket.cap", "acme.SubBucket", "active_count", 2)]
+                "laws": [mc_int_cap_law("acme.SubBucket.cap", "acme.SubBucket", "active_count", 2)]
             }
         }
     });
@@ -1076,7 +1076,7 @@ fn v2_mc_reports_bounded_incomplete_for_derived_aggregates_and_reversals() {
                 mc_bucket_entity(
                     "acme.Line",
                     &[mc_int_cap_law(
-                        "acme.bucket.cap",
+                        "acme.Bucket.cap",
                         "acme.Bucket",
                         "active_count",
                         2,
@@ -1099,7 +1099,7 @@ fn v2_mc_reports_bounded_incomplete_for_derived_aggregates_and_reversals() {
                 mc_bucket_entity(
                     "acme.Line",
                     &[mc_int_cap_law(
-                        "acme.bucket.cap",
+                        "acme.Bucket.cap",
                         "acme.Bucket",
                         "active_count",
                         2,
@@ -1125,7 +1125,7 @@ fn v2_mc_reports_bounded_incomplete_for_derived_aggregates_and_reversals() {
                     None,
                     "safe",
                     &[mc_bool_false_law(
-                        "acme.plain.not_safe",
+                        "acme.Plain.not_safe",
                         "acme.PlainRow",
                         "safe",
                     )],
@@ -1155,7 +1155,7 @@ fn v2_mc_reports_bounded_incomplete_for_derived_aggregates_and_reversals() {
         match case {
             0 | 1 => {
                 assert!(
-                    bounded.contains(&("unsupported_rule_shape", Some("acme.bucket.cap"))),
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.Bucket.cap"))),
                     "case {case} must report BoundedIncomplete for derived aggregate law: {findings:?}"
                 );
                 assert!(
@@ -1165,11 +1165,11 @@ fn v2_mc_reports_bounded_incomplete_for_derived_aggregates_and_reversals() {
             }
             2 => {
                 assert!(
-                    bounded.contains(&("unsupported_rule_shape", Some("acme.entry.not_reversed"))),
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.Entry.not_reversed"))),
                     "reversal event law must report BoundedIncomplete: {findings:?}"
                 );
                 assert!(
-                    bounded.contains(&("unsupported_rule_shape", Some("acme.account.rev_cap"))),
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.Account.rev_cap"))),
                     "reversal chain revision law must report BoundedIncomplete: {findings:?}"
                 );
                 assert!(
@@ -1179,7 +1179,7 @@ fn v2_mc_reports_bounded_incomplete_for_derived_aggregates_and_reversals() {
             }
             3 => {
                 assert!(
-                    bounded.contains(&("unsupported_rule_shape", Some("acme.sub_bucket.cap"))),
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.SubBucket.cap"))),
                     "subtype derived aggregate law must report BoundedIncomplete: {findings:?}"
                 );
                 assert!(
@@ -1211,7 +1211,7 @@ fn mc_malformed_named_case() -> Vec<(norn_ir::ArtifactEnvelope, serde_json::Valu
                     }
                 },
                 "derivedAggregates": { "broken": true },
-                "laws": [mc_int_cap_law("acme.bucket.cap", "acme.Bucket", "active_count", 2)]
+                "laws": [mc_int_cap_law("acme.Bucket.cap", "acme.Bucket", "active_count", 2)]
             }
         }
     });
@@ -1255,7 +1255,7 @@ fn mc_malformed_nameless_case() -> Vec<(norn_ir::ArtifactEnvelope, serde_json::V
             "acme.PlainRow",
             None,
             "safe",
-            &[mc_bool_false_law("acme.plain.cap", "acme.PlainRow", "safe")],
+            &[mc_bool_false_law("acme.Plain.cap", "acme.PlainRow", "safe")],
         ),
         mc_write_action(
             "acme.touch_plain",
@@ -1273,7 +1273,7 @@ fn mc_owned_rows_unlisted_child_case() -> Vec<(norn_ir::ArtifactEnvelope, serde_
         mc_bucket_entity(
             "acme.Line",
             &[mc_int_cap_law(
-                "acme.bucket.cap",
+                "acme.Bucket.cap",
                 "acme.Bucket",
                 "active_count",
                 2,
@@ -1311,7 +1311,7 @@ fn mc_interface_law_case() -> Vec<(norn_ir::ArtifactEnvelope, serde_json::Value)
         "interface": { "name": "acme.IBucket", "extends": ["acme.IRoot"] },
         "extensions": {
             (ext_key): {
-                "laws": [mc_int_cap_law("acme.ibucket.cap", "acme.IBucket", "active_count", 2)]
+                "laws": [mc_int_cap_law("acme.IBucket.cap", "acme.IBucket", "active_count", 2)]
             }
         }
     });
@@ -1423,9 +1423,9 @@ fn mc_transitive_chain_case(
         "acme.Group"
     };
     let group_law_id = if via_interface_and_base {
-        "acme.igroup.cap"
+        "acme.IGroup.cap"
     } else {
-        "acme.group.cap"
+        "acme.Group.cap"
     };
     let igroup_p = serde_json::json!({
         "entityVersion": "2.0",
@@ -1551,7 +1551,7 @@ fn v2_mc_closes_malformed_owned_interface_and_transitive_gaps() {
         match case {
             0 => {
                 assert!(
-                    bounded.contains(&("unsupported_rule_shape", Some("acme.bucket.cap"))),
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.Bucket.cap"))),
                     "malformed aggregate must report BoundedIncomplete for Bucket law: {findings:?}"
                 );
                 assert!(
@@ -1570,7 +1570,7 @@ fn v2_mc_closes_malformed_owned_interface_and_transitive_gaps() {
             }
             2 => {
                 assert!(
-                    bounded.contains(&("unsupported_rule_shape", Some("acme.bucket.cap"))),
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.Bucket.cap"))),
                     "ownedRows unlisted child must report BoundedIncomplete for Bucket law: {findings:?}"
                 );
                 assert!(
@@ -1582,7 +1582,7 @@ fn v2_mc_closes_malformed_owned_interface_and_transitive_gaps() {
                 assert!(
                     bounded
                         .iter()
-                        .any(|(_, id)| *id == Some("acme.ibucket.cap")),
+                        .any(|(_, id)| *id == Some("acme.IBucket.cap")),
                     "interface law must report BoundedIncomplete: {findings:?}"
                 );
                 assert!(
@@ -1592,7 +1592,7 @@ fn v2_mc_closes_malformed_owned_interface_and_transitive_gaps() {
             }
             4 => {
                 assert!(
-                    bounded.contains(&("unsupported_rule_shape", Some("acme.group.cap"))),
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.Group.cap"))),
                     "transitive Group law must report BoundedIncomplete: {findings:?}"
                 );
                 assert!(
@@ -1602,7 +1602,7 @@ fn v2_mc_closes_malformed_owned_interface_and_transitive_gaps() {
             }
             _ => {
                 assert!(
-                    bounded.iter().any(|(_, id)| *id == Some("acme.igroup.cap")),
+                    bounded.iter().any(|(_, id)| *id == Some("acme.IGroup.cap")),
                     "transitive interface law IGroup must report BoundedIncomplete: {findings:?}"
                 );
                 assert!(
