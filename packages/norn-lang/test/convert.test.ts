@@ -725,4 +725,81 @@ permissions desk
         },
       ),
     ))
+
+  test("convertSource sanitizes default and hostile virtual filenames cleanly on Windows and preserves diagnostic file names", () =>
+    Effect.runPromise(
+      checkContract(
+        "convertSource succeeds with omitted and Windows-unsafe virtual filenames and preserves readable spans on parse errors",
+        [
+          { label: "default_omitted", file: undefined },
+          { label: "angle_colon_query", file: "<unsafe>:name?.norn" },
+          { label: "legacy_default", file: "<convert>.norn" },
+          { label: "traversal_pipe_star", file: "..\\..\\bad|file*.norn" },
+          { label: "reserved_con", file: "CON.norn" },
+          { label: "reserved_nul", file: "nul" },
+          { label: "blank", file: "   " },
+          { label: "overlong", file: `${"a".repeat(200)}.norn` },
+        ] as const,
+        ({ file }) =>
+          Effect.tryPromise(async () => {
+            const baseline = await compileNorn(TILL_NORN, { file: "till.norn" })
+            const opts = file !== undefined ? { file } : undefined
+            const nornToTs = await convertSource({
+              from: "norn",
+              to: "ts",
+              source: TILL_NORN,
+              ...(opts !== undefined ? { options: opts } : {}),
+            })
+            const nornToIr = await convertSource({
+              from: "norn",
+              to: "ir",
+              source: TILL_NORN,
+              ...(opts !== undefined ? { options: opts } : {}),
+            })
+            const irToNorn = await convertSource({
+              from: "ir",
+              to: "norn",
+              source: nornToIr.output,
+              ...(opts !== undefined ? { options: opts } : {}),
+            })
+
+            let errorFile: string | undefined
+            let errorCode: string | undefined
+            try {
+              await convertSource({
+                from: "norn",
+                to: "ts",
+                source: "invalid syntax\n",
+                ...(opts !== undefined ? { options: opts } : {}),
+              })
+            } catch (err) {
+              if (err instanceof NornLangError) {
+                errorCode = err.diagnostics[0]?.code
+                errorFile = err.diagnostics[0]?.span.file
+              }
+            }
+
+            return {
+              expectedHash: baseline.semanticHash,
+              tsHash: nornToTs.semanticHash,
+              irHash: nornToIr.semanticHash,
+              nornHash: irToNorn.semanticHash,
+              verifiedAll: nornToTs.verified && nornToIr.verified && irToNorn.verified,
+              errorCode,
+              errorFile,
+            }
+          }),
+        ({ file }, out) =>
+          Effect.sync(() => {
+            expect(out.verifiedAll).toBe(true)
+            expect(out.tsHash).toBe(out.expectedHash)
+            expect(out.irHash).toBe(out.expectedHash)
+            expect(out.nornHash).toBe(out.expectedHash)
+            expect(out.errorCode).toBe("NORN-LANG-TOP-LEVEL")
+            const expectedErrFile =
+              file !== undefined && file.trim().length > 0 ? file : "convert.norn"
+            expect(out.errorFile).toBe(expectedErrFile)
+          }),
+      ),
+    ))
 })
