@@ -5,9 +5,9 @@ use norn_cell::engine::{
 use norn_cell::fork::ForkEngine as _;
 use norn_cell::store::StoreOptions;
 
-fn assert_write_refused<T: std::fmt::Debug>(outcome: Result<T, CellError>, context: &str) {
+fn assert_write_refused<T: std::fmt::Debug>(outcome: &Result<T, CellError>, context: &str) {
     assert!(
-        matches!(&outcome, Err(CellError::Engine(why)) if why == "a read may not save"),
+        matches!(outcome, Err(CellError::Engine(why)) if why == "a read may not save"),
         "{context}: expected write refusal, got {outcome:?}"
     );
 }
@@ -57,8 +57,8 @@ fn pragma_optimize_tvf_is_refused_across_engines_without_mutating_schema_or_revi
             let native = NativeEngine::open_in_memory()?;
             native.execute_batch(setup)?;
             native.refuse_writes(true);
-            assert_write_refused(native.query(sql, &[]), sql);
-            assert_write_refused(native.execute(sql, &[]), sql);
+            assert_write_refused(&native.query(sql, &[]), sql);
+            assert_write_refused(&native.execute(sql, &[]), sql);
             let native_stat = native.query(
                 "SELECT name FROM sqlite_schema WHERE name = 'sqlite_stat1'",
                 &[],
@@ -72,7 +72,7 @@ fn pragma_optimize_tvf_is_refused_across_engines_without_mutating_schema_or_revi
                 let revision = WriteRevision::new();
                 revision.refuse(true);
                 let before_rev = revision.current(false);
-                assert_write_refused(revision.note(sql), sql);
+                assert_write_refused(&revision.note(sql), sql);
                 assert_eq!(revision.current(false), before_rev, "{sql}");
 
                 let cb_native = NativeEngine::open_in_memory()?;
@@ -80,8 +80,8 @@ fn pragma_optimize_tvf_is_refused_across_engines_without_mutating_schema_or_revi
                 let cb = CallbackEngine::new(CallbackStorageEmulator::new(cb_native));
                 let cb_before = cb.read_cache_revision()?;
                 cb.refuse_writes(true);
-                assert_write_refused(cb.query(sql, &[]), sql);
-                assert_write_refused(cb.execute(sql, &[]), sql);
+                assert_write_refused(&cb.query(sql, &[]), sql);
+                assert_write_refused(&cb.execute(sql, &[]), sql);
                 assert_eq!(cb.read_cache_revision()?, cb_before, "{sql}");
                 let cb_stat = cb.query(
                     "SELECT name FROM sqlite_schema WHERE name = 'sqlite_stat1'",
@@ -106,7 +106,7 @@ fn pragma_optimize_tvf_is_refused_across_engines_without_mutating_schema_or_revi
         let revision = WriteRevision::new();
         revision.refuse(true);
         let before_rev = revision.current(false);
-        assert_write_refused(revision.note(sql), sql);
+        assert_write_refused(&revision.note(sql), sql);
         assert_eq!(revision.current(false), before_rev, "{sql}");
 
         let native = NativeEngine::open_in_memory()?;
@@ -121,7 +121,7 @@ fn pragma_optimize_tvf_is_refused_across_engines_without_mutating_schema_or_revi
     let _warmed = prewarmed.query("SELECT * FROM pragma_optimize(0x10002)", &[])?;
     prewarmed.refuse_writes(true);
     assert_write_refused(
-        prewarmed.query("SELECT * FROM pragma_optimize(0x10002)", &[]),
+        &prewarmed.query("SELECT * FROM pragma_optimize(0x10002)", &[]),
         "prewarmed pragma_optimize",
     );
 
@@ -185,7 +185,7 @@ fn benign_pragma_literals_identifiers_ctes_and_pragma_list_succeed_under_read_re
     let pragmas = native.query("PRAGMA pragma_list", &[])?;
     assert!(!pragmas.is_empty(), "PRAGMA pragma_list must succeed");
     assert_write_refused(
-        native.query("PRAGMA journal_mode", &[]),
+        &native.query("PRAGMA journal_mode", &[]),
         "PRAGMA journal_mode",
     );
     Ok(())
@@ -212,11 +212,11 @@ fn cached_drop_trigger_if_exists_is_refused_and_trigger_survives() -> Result<(),
             engine.refuse_writes(true);
         }
         assert_write_refused(
-            engine.query("DROP TRIGGER IF EXISTS trg", &[]),
+            &engine.query("DROP TRIGGER IF EXISTS trg", &[]),
             "query cached DROP TRIGGER IF EXISTS",
         );
         assert_write_refused(
-            engine.execute("DROP TRIGGER IF EXISTS trg", &[]),
+            &engine.execute("DROP TRIGGER IF EXISTS trg", &[]),
             "execute cached DROP TRIGGER IF EXISTS",
         );
         let triggers = engine.query(
@@ -260,15 +260,15 @@ fn mutating_pragmas_attach_and_maintenance_are_refused_while_reads_succeed() -> 
             "SAVEPOINT sp",
         ];
         for sql in refused_statements {
-            assert_write_refused(engine.query(sql, &[]), sql);
-            assert_write_refused(engine.execute(sql, &[]), sql);
+            assert_write_refused(&engine.query(sql, &[]), sql);
+            assert_write_refused(&engine.execute(sql, &[]), sql);
         }
-        assert_write_refused(engine.checkpoint_wal(), "checkpoint_wal");
-        assert_write_refused(engine.checkpoint_wal_passive(), "checkpoint_wal_passive");
-        assert_write_refused(engine.checkpoint_wal_truncate(), "checkpoint_wal_truncate");
-        assert_write_refused(engine.cap_bytes(65_536), "cap_bytes");
-        assert_write_refused(engine.admitted(), "admitted");
-        assert_write_refused(engine.definition_writes(|| Ok(())), "definition_writes");
+        assert_write_refused(&engine.checkpoint_wal(), "checkpoint_wal");
+        assert_write_refused(&engine.checkpoint_wal_passive(), "checkpoint_wal_passive");
+        assert_write_refused(&engine.checkpoint_wal_truncate(), "checkpoint_wal_truncate");
+        assert_write_refused(&engine.cap_bytes(65_536), "cap_bytes");
+        assert_write_refused(&engine.admitted(), "admitted");
+        assert_write_refused(&engine.definition_writes(|| Ok(())), "definition_writes");
 
         let fk = engine.query("PRAGMA foreign_keys", &[])?;
         assert_eq!(fk, vec![vec![SqlValue::Integer(1)]]);
