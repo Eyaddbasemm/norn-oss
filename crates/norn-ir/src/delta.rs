@@ -2,10 +2,12 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use norn_canonical::{HashProfile, canonical_json_of, canonicalize_json, digest_of, hex};
+use norn_canonical::{
+    HashProfile, canonical_json_of, canonicalize_json, digest_of, hex, is_nfc_str,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::ArtifactEnvelope;
+use crate::{ArtifactEnvelope, JsonValue};
 
 pub const DEFINITION_MANIFEST_FORMAT: &str = "norn.defs.manifest/1";
 pub const DEFINITION_DELTA_FORMAT: &str = "norn.defs.delta/1";
@@ -13,6 +15,7 @@ pub const DEFINITION_DELTA_FORMAT: &str = "norn.defs.delta/1";
 pub const MAX_DELTA_ENTRIES: usize = 8_192;
 pub const MAX_DELTA_PUT_BYTES: usize = 4_194_304;
 pub const MAX_DELTA_TOTAL_PUT_BYTES: usize = 16_777_216;
+pub const MAX_DELTA_JSON_DEPTH: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -76,6 +79,9 @@ pub enum DeltaError {
     InvalidSha256 {
         field: &'static str,
     },
+    InvalidArtifactId {
+        artifact_id: String,
+    },
     DuplicateArtifactId {
         artifact_id: String,
     },
@@ -85,6 +91,11 @@ pub enum DeltaError {
     },
     EntryLimitExceeded {
         count: usize,
+        max: usize,
+    },
+    NestingDepthExceeded {
+        artifact_id: String,
+        depth: usize,
         max: usize,
     },
     PutBytesExceeded {
@@ -146,6 +157,12 @@ impl fmt::Display for DeltaError {
             Self::InvalidSha256 { field } => {
                 write!(f, "invalid lowercase sha256 hex in {field}")
             }
+            Self::InvalidArtifactId { artifact_id } => {
+                write!(
+                    f,
+                    "artifact id {artifact_id:?} must be non-empty NFC Unicode"
+                )
+            }
             Self::DuplicateArtifactId { artifact_id } => {
                 write!(f, "duplicate artifact id {artifact_id:?}")
             }
@@ -158,6 +175,14 @@ impl fmt::Display for DeltaError {
             Self::EntryLimitExceeded { count, max } => {
                 write!(f, "entry count {count} exceeds maximum {max}")
             }
+            Self::NestingDepthExceeded {
+                artifact_id,
+                depth,
+                max,
+            } => write!(
+                f,
+                "artifact {artifact_id:?} JSON nesting depth {depth} exceeds maximum {max}"
+            ),
             Self::PutBytesExceeded {
                 artifact_id,
                 bytes,
@@ -230,7 +255,94 @@ fn is_valid_sha256_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn check_artifact_id(artifact_id: &str) -> Result<(), DeltaError> {
+    if artifact_id.trim().is_empty() || !is_nfc_str(artifact_id) {
+        return Err(DeltaError::InvalidArtifactId {
+            artifact_id: artifact_id.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_envelope_depth(envelope: &ArtifactEnvelope) -> Result<(), DeltaError> {
+    let mut stack: Vec<(&JsonValue, usize)> = envelope
+        .payload
+        .as_object_map()
+        .values()
+        .map(|value| (value, 2_usize))
+        .collect();
+    while let Some((value, parent_depth)) = stack.pop() {
+        match value {
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::String(_) => {}
+            JsonValue::Array(items) => {
+                let next_depth = parent_depth.saturating_add(1);
+                if next_depth > MAX_DELTA_JSON_DEPTH {
+                    return Err(DeltaError::NestingDepthExceeded {
+                        artifact_id: envelope.artifact_id.clone(),
+                        depth: next_depth,
+                        max: MAX_DELTA_JSON_DEPTH,
+                    });
+                }
+                for item in items {
+                    stack.push((item, next_depth));
+                }
+            }
+            JsonValue::Object(entries) => {
+                let next_depth = parent_depth.saturating_add(1);
+                if next_depth > MAX_DELTA_JSON_DEPTH {
+                    return Err(DeltaError::NestingDepthExceeded {
+                        artifact_id: envelope.artifact_id.clone(),
+                        depth: next_depth,
+                        max: MAX_DELTA_JSON_DEPTH,
+                    });
+                }
+                for child in entries.values() {
+                    stack.push((child, next_depth));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_json_text_depth(artifact_id: &str, text: &str) -> Result<(), DeltaError> {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in text.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth = depth.saturating_add(1);
+                    if depth > MAX_DELTA_JSON_DEPTH {
+                        return Err(DeltaError::NestingDepthExceeded {
+                            artifact_id: artifact_id.to_owned(),
+                            depth,
+                            max: MAX_DELTA_JSON_DEPTH,
+                        });
+                    }
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_entry_order(previous: Option<&str>, current: &str) -> Result<(), DeltaError> {
+    check_artifact_id(current)?;
     if let Some(prev) = previous {
         match prev.cmp(current) {
             Ordering::Less => {}
@@ -251,6 +363,8 @@ fn check_entry_order(previous: Option<&str>, current: &str) -> Result<(), DeltaE
 }
 
 fn envelope_sha256(envelope: &ArtifactEnvelope) -> Result<String, DeltaError> {
+    check_artifact_id(&envelope.artifact_id)?;
+    check_envelope_depth(envelope)?;
     let digest =
         digest_of(HashProfile::Norn1, envelope).map_err(|error| DeltaError::EnvelopeEncode {
             artifact_id: envelope.artifact_id.clone(),
@@ -282,6 +396,7 @@ fn index_envelopes(
     }
     let mut index = BTreeMap::new();
     for envelope in envelopes {
+        check_artifact_id(&envelope.artifact_id)?;
         if index.contains_key(envelope.artifact_id.as_str()) {
             return Err(DeltaError::DuplicateArtifactId {
                 artifact_id: envelope.artifact_id.clone(),
@@ -304,6 +419,8 @@ fn index_envelopes(
 pub fn envelope_canonical_json_and_sha256(
     envelope: &ArtifactEnvelope,
 ) -> Result<(String, String), DeltaError> {
+    check_artifact_id(&envelope.artifact_id)?;
+    check_envelope_depth(envelope)?;
     let bytes = canonical_json_of(envelope).map_err(|error| DeltaError::EnvelopeEncode {
         artifact_id: envelope.artifact_id.clone(),
         detail: error.to_string(),
@@ -325,6 +442,7 @@ pub fn build_manifest(envelopes: &[ArtifactEnvelope]) -> Result<DefinitionManife
     }
     let mut indexed = BTreeMap::new();
     for envelope in envelopes {
+        check_artifact_id(&envelope.artifact_id)?;
         if indexed.contains_key(envelope.artifact_id.as_str()) {
             return Err(DeltaError::DuplicateArtifactId {
                 artifact_id: envelope.artifact_id.clone(),
@@ -460,6 +578,8 @@ fn decode_verified_put(
     sha256: &str,
     canonical_json: &str,
 ) -> Result<ArtifactEnvelope, DeltaError> {
+    check_artifact_id(artifact_id)?;
+    check_json_text_depth(artifact_id, canonical_json)?;
     let Ok(canonical_bytes) = canonicalize_json(canonical_json.as_bytes()) else {
         return Err(DeltaError::NonCanonicalPut {
             artifact_id: artifact_id.to_owned(),
@@ -515,6 +635,7 @@ fn apply_entry(
             artifact_id,
             sha256,
         } => {
+            check_artifact_id(artifact_id)?;
             if !is_valid_sha256_hex(sha256) {
                 return Err(DeltaError::InvalidSha256 {
                     field: "entries[].sha256",
@@ -545,6 +666,7 @@ fn apply_entry(
             sha256,
             canonical_json,
         } => {
+            check_artifact_id(artifact_id)?;
             if !is_valid_sha256_hex(sha256) {
                 return Err(DeltaError::InvalidSha256 {
                     field: "entries[].sha256",

@@ -6,9 +6,9 @@ use norn_ir::{
     ArtifactDependency, ArtifactEnvelope, ArtifactKind, ArtifactLifecycle, ArtifactPayload,
     ArtifactProvenance, DEFINITION_DELTA_FORMAT, DEFINITION_MANIFEST_FORMAT, DefinitionDelta,
     DefinitionManifest, DeltaEntry, DeltaError, DeltaStats, JsonValue, MAX_DELTA_ENTRIES,
-    MAX_DELTA_PUT_BYTES, MAX_DELTA_TOTAL_PUT_BYTES, ManifestEntry, ProvenanceSource, ScopeRef,
-    apply_delta, build_manifest, compute_delta, envelope_canonical_json_and_sha256,
-    verify_manifest,
+    MAX_DELTA_JSON_DEPTH, MAX_DELTA_PUT_BYTES, MAX_DELTA_TOTAL_PUT_BYTES, ManifestEntry,
+    ProvenanceSource, ScopeRef, apply_delta, build_manifest, compute_delta,
+    envelope_canonical_json_and_sha256, verify_manifest,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -812,7 +812,8 @@ fn check_put_size_refusals(zero_sha: &str) -> TestResult {
     );
     assert!(matches!(
         envelope_canonical_json_and_sha256(&deep_env),
-        Err(DeltaError::EnvelopeEncode { .. })
+        Err(DeltaError::NestingDepthExceeded { depth, max, .. })
+            if depth == MAX_DELTA_JSON_DEPTH.saturating_add(1) && max == MAX_DELTA_JSON_DEPTH
     ));
     Ok(())
 }
@@ -889,4 +890,247 @@ fn delta_wire_size_meets_kpi_apply_wire_delta_roofline() {
         let actual_manifest = build_manifest(&reconstructed).expect("reconstructed manifest");
         assert_eq!(actual_manifest, expected_manifest);
     });
+}
+
+fn check_bad_artifact_id_everywhere(bad_id: &str) -> TestResult {
+    let valid_env = make_envelope(
+        "alpha.\u{00e9}",
+        &ArtifactKind::Entity,
+        "1.0.0",
+        ArtifactLifecycle::Active,
+        simple_payload("nfc", 1, true),
+    );
+    let bad_env = make_envelope(
+        bad_id,
+        &ArtifactKind::Entity,
+        "1.0.0",
+        ArtifactLifecycle::Active,
+        simple_payload("bad", 1, true),
+    );
+    let raw_bytes = canonical_json_of(&bad_env)?;
+    let raw_json = String::from_utf8(raw_bytes)?;
+    let raw_sha = HashProfile::Norn1.hash_canonical_bytes(raw_json.as_bytes());
+    let empty_manifest_sha = manifest_digest(&[])?;
+    let bad_entries = [ManifestEntry {
+        artifact_id: bad_id.to_owned(),
+        sha256: raw_sha.clone(),
+    }];
+    let bad_manifest_sha = manifest_digest(&bad_entries)?;
+    let bad_manifest = DefinitionManifest {
+        format: DEFINITION_MANIFEST_FORMAT.to_owned(),
+        entries: bad_entries.to_vec(),
+        manifest_sha256: bad_manifest_sha.clone(),
+    };
+    let bad_put_delta = DefinitionDelta {
+        format: DEFINITION_DELTA_FORMAT.to_owned(),
+        base_manifest_sha256: empty_manifest_sha.clone(),
+        target_manifest_sha256: bad_manifest_sha.clone(),
+        entries: vec![DeltaEntry::Put {
+            artifact_id: bad_id.to_owned(),
+            sha256: raw_sha.clone(),
+            canonical_json: raw_json,
+        }],
+    };
+    let bad_keep_delta = DefinitionDelta {
+        format: DEFINITION_DELTA_FORMAT.to_owned(),
+        base_manifest_sha256: empty_manifest_sha,
+        target_manifest_sha256: bad_manifest_sha,
+        entries: vec![DeltaEntry::Keep {
+            artifact_id: bad_id.to_owned(),
+            sha256: raw_sha,
+        }],
+    };
+
+    assert!(matches!(
+        envelope_canonical_json_and_sha256(&bad_env),
+        Err(DeltaError::InvalidArtifactId { .. })
+    ));
+    assert!(matches!(
+        build_manifest(std::slice::from_ref(&bad_env)),
+        Err(DeltaError::InvalidArtifactId { .. })
+    ));
+    assert!(matches!(
+        build_manifest(&[bad_env.clone(), valid_env]),
+        Err(DeltaError::InvalidArtifactId { .. })
+    ));
+    assert!(matches!(
+        verify_manifest(&bad_manifest),
+        Err(DeltaError::InvalidArtifactId { .. })
+    ));
+    assert!(matches!(
+        compute_delta(&[], std::slice::from_ref(&bad_env)),
+        Err(DeltaError::InvalidArtifactId { .. })
+    ));
+    assert!(matches!(
+        compute_delta(std::slice::from_ref(&bad_env), &[]),
+        Err(DeltaError::InvalidArtifactId { .. })
+    ));
+    assert!(matches!(
+        apply_delta(&[], &bad_put_delta),
+        Err(DeltaError::InvalidArtifactId { .. })
+    ));
+    assert!(matches!(
+        apply_delta(&[], &bad_keep_delta),
+        Err(DeltaError::InvalidArtifactId { .. })
+    ));
+    assert!(matches!(
+        apply_delta(std::slice::from_ref(&bad_env), &bad_keep_delta),
+        Err(DeltaError::InvalidArtifactId { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn delta_refuses_non_nfc_and_blank_artifact_ids() {
+    let fixed_bad_ids = [
+        "alpha.e\u{0301}",
+        "e\u{0301}",
+        "",
+        " ",
+        " \t\r\n ",
+        "\u{00a0}",
+    ];
+    crate::check_property(fixed_bad_ids, |bad_id| {
+        check_bad_artifact_id_everywhere(bad_id).expect("bad artifact id rejected");
+    });
+
+    let valid_nfc = [
+        make_envelope(
+            "alpha.f",
+            &ArtifactKind::Entity,
+            "1.0.0",
+            ArtifactLifecycle::Active,
+            simple_payload("f", 1, true),
+        ),
+        make_envelope(
+            "alpha.\u{00e9}",
+            &ArtifactKind::Entity,
+            "1.0.0",
+            ArtifactLifecycle::Active,
+            simple_payload("e-acute", 1, true),
+        ),
+    ];
+    check_roundtrip_parity(&[], &valid_nfc).expect("nfc roundtrip");
+
+    crate::assert_hegel(64, |tc| {
+        let prefix = tc.draw(gs::from_regex("[a-z]{1,6}"));
+        let nfd = format!("{prefix}.e\u{0301}");
+        check_bad_artifact_id_everywhere(&nfd).expect("nfd rejected");
+        let spaces = " ".repeat(usize::from(tc.draw(gs::integers::<u8>().max_value(6))));
+        check_bad_artifact_id_everywhere(&spaces).expect("blank rejected");
+    });
+}
+
+#[derive(Clone, Copy)]
+enum NestShape {
+    Arrays,
+    Objects,
+    Alternating,
+}
+
+fn nested_json_value(shape: NestShape, levels: usize) -> JsonValue {
+    let mut current = JsonValue::Null;
+    for step in 0..levels {
+        current = match shape {
+            NestShape::Arrays => JsonValue::Array(vec![current]),
+            NestShape::Objects => JsonValue::Object(BTreeMap::from([("n".to_owned(), current)])),
+            NestShape::Alternating => {
+                if step.is_multiple_of(2) {
+                    JsonValue::Array(vec![current])
+                } else {
+                    JsonValue::Object(BTreeMap::from([("n".to_owned(), current)]))
+                }
+            }
+        };
+    }
+    current
+}
+
+fn check_depth_symmetry_for_shape(shape: NestShape) -> TestResult {
+    let max_payload_levels = MAX_DELTA_JSON_DEPTH.saturating_sub(2);
+    let at_limit = make_envelope(
+        "alpha.depth_ok",
+        &ArtifactKind::Entity,
+        "1.0.0",
+        ArtifactLifecycle::Active,
+        BTreeMap::from([
+            (
+                "tree".to_owned(),
+                nested_json_value(shape, max_payload_levels),
+            ),
+            (
+                "escaped".to_owned(),
+                JsonValue::String(format!(r#""\{}\"\"#, "[".repeat(200))),
+            ),
+        ]),
+    );
+    check_roundtrip_parity(&[], &[at_limit])?;
+
+    let over_limit = make_envelope(
+        "alpha.depth_over",
+        &ArtifactKind::Entity,
+        "1.0.0",
+        ArtifactLifecycle::Active,
+        BTreeMap::from([(
+            "tree".to_owned(),
+            nested_json_value(shape, max_payload_levels.saturating_add(1)),
+        )]),
+    );
+    let expected_depth = MAX_DELTA_JSON_DEPTH.saturating_add(1);
+    assert!(matches!(
+        envelope_canonical_json_and_sha256(&over_limit),
+        Err(DeltaError::NestingDepthExceeded { depth, max, .. })
+            if depth == expected_depth && max == MAX_DELTA_JSON_DEPTH
+    ));
+    assert!(matches!(
+        build_manifest(std::slice::from_ref(&over_limit)),
+        Err(DeltaError::NestingDepthExceeded { depth, max, .. })
+            if depth == expected_depth && max == MAX_DELTA_JSON_DEPTH
+    ));
+    assert!(matches!(
+        compute_delta(&[], std::slice::from_ref(&over_limit)),
+        Err(DeltaError::NestingDepthExceeded { depth, max, .. })
+            if depth == expected_depth && max == MAX_DELTA_JSON_DEPTH
+    ));
+    assert!(matches!(
+        compute_delta(std::slice::from_ref(&over_limit), &[]),
+        Err(DeltaError::NestingDepthExceeded { depth, max, .. })
+            if depth == expected_depth && max == MAX_DELTA_JSON_DEPTH
+    ));
+
+    let raw_bytes = canonical_json_of(&over_limit)?;
+    let raw_json = String::from_utf8(raw_bytes)?;
+    let raw_sha = HashProfile::Norn1.hash_canonical_bytes(raw_json.as_bytes());
+    let target_entries = [ManifestEntry {
+        artifact_id: over_limit.artifact_id.clone(),
+        sha256: raw_sha.clone(),
+    }];
+    let smuggled_deep_delta = DefinitionDelta {
+        format: DEFINITION_DELTA_FORMAT.to_owned(),
+        base_manifest_sha256: manifest_digest(&[])?,
+        target_manifest_sha256: manifest_digest(&target_entries)?,
+        entries: vec![DeltaEntry::Put {
+            artifact_id: over_limit.artifact_id,
+            sha256: raw_sha,
+            canonical_json: raw_json,
+        }],
+    };
+    assert!(matches!(
+        apply_delta(&[], &smuggled_deep_delta),
+        Err(DeltaError::NestingDepthExceeded { depth, max, .. })
+            if depth == expected_depth && max == MAX_DELTA_JSON_DEPTH
+    ));
+    Ok(())
+}
+
+#[test]
+fn delta_enforces_symmetric_json_nesting_depth_boundary() {
+    crate::check_property(
+        [
+            NestShape::Arrays,
+            NestShape::Objects,
+            NestShape::Alternating,
+        ],
+        |shape| check_depth_symmetry_for_shape(shape).expect("depth boundary symmetry"),
+    );
 }

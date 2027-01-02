@@ -85,9 +85,9 @@ pub use aggregate_input::{ActionAggregateInput, AggregateFunction, AggregateWind
 pub use data_quality::{DataQualityOutcome, DataQualityRuleRef, InvariantOwner};
 pub use delta::{
     DEFINITION_DELTA_FORMAT, DEFINITION_MANIFEST_FORMAT, DefinitionDelta, DefinitionManifest,
-    DeltaEntry, DeltaError, DeltaStats, MAX_DELTA_ENTRIES, MAX_DELTA_PUT_BYTES,
-    MAX_DELTA_TOTAL_PUT_BYTES, ManifestEntry, apply_delta, build_manifest, compute_delta,
-    envelope_canonical_json_and_sha256, verify_manifest,
+    DeltaEntry, DeltaError, DeltaStats, MAX_DELTA_ENTRIES, MAX_DELTA_JSON_DEPTH,
+    MAX_DELTA_PUT_BYTES, MAX_DELTA_TOTAL_PUT_BYTES, ManifestEntry, apply_delta, build_manifest,
+    compute_delta, envelope_canonical_json_and_sha256, verify_manifest,
 };
 pub use entitlement::{
     Entitlement, EntitlementCondition, EntitlementGrantee, EntitlementSource, EntitlementStatus,
