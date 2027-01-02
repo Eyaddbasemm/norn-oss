@@ -24,7 +24,7 @@ export class JsonScanner<N> {
     this.text = text
     this.len = text.length
     this.onNumber = onNumber
-    this.trackPath = onNumber !== null && onNumber.length >= 2
+    this.trackPath = onNumber !== null
     this.path = this.trackPath ? [] : (EMPTY_PATH as string[])
   }
 

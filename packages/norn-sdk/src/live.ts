@@ -379,8 +379,8 @@ export class LiveClient {
     for (const entry of this.#entries.values()) this.#setBehind(entry, null)
     const stale: Array<{ readonly entry: Entry; readonly subscriber: Subscriber }> = []
     for (const entry of this.#entries.values()) {
-      if (!entry.last) continue
       entry.published += 1
+      if (!entry.last) continue
       entry.last = undefined
       for (const subscriber of entry.subscribers) stale.push({ entry, subscriber })
     }
@@ -481,14 +481,6 @@ export class LiveClient {
       if (!this.#speaksChanges()) return this.#stopWaiting()
       for (const id of this.#waiting.keys()) this.#send({ type: "catchUp", id })
     })
-    socket.addEventListener("message", () => {
-      if (this.#socket === socket) {
-        this.#failures = 0
-        this.#authRetries = 0
-        this.#heard = Date.now()
-        this.#sequence += 1
-      }
-    })
     socket.addEventListener("message", (event) => {
       if (this.#socket !== socket) return
       const { data } = event
@@ -501,19 +493,27 @@ export class LiveClient {
         this.#lost(1006)
         return
       }
-      this.#pendingReads += 1
+      const previous = this.#reading
       const text = typeof data === "string" ? Promise.resolve(data) : unpacked(data)
-      const reading = Promise.all([text, this.#reading]).then(([message]) => {
-        if (this.#socket !== socket) return
-        this.#pendingReads = Math.max(0, this.#pendingReads - 1)
-        if (this.#reading === reading) this.#reading = null
-        if (message !== undefined) return this.#read(socket, message)
-        this.#socket = null
-        this.#reading = null
-        this.#pendingReads = 0
-        socket.close(4000, "unreadable")
-        this.#lost(1006)
-      })
+      this.#pendingReads += 1
+      const reading = Promise.all([text, previous?.catch(() => undefined)])
+        .then(([message]) => {
+          if (this.#socket !== socket) return
+          this.#pendingReads = Math.max(0, this.#pendingReads - 1)
+          if (this.#reading === reading) this.#reading = null
+          if (message !== undefined) {
+            this.#read(socket, message)
+            return
+          }
+          this.#socket = null
+          this.#reading = null
+          this.#pendingReads = 0
+          socket.close(4000, "unreadable")
+          this.#lost(1006)
+        })
+        .catch(() => {
+          if (this.#socket === socket && this.#reading === reading) this.#reading = null
+        })
       this.#reading = reading
     })
     socket.addEventListener("close", (event) => {
@@ -526,6 +526,10 @@ export class LiveClient {
   #read(socket: SocketLike, text: string) {
     const parsed = parseDualJson(text)
     if (parsed === undefined || !isFrame(parsed.exact) || !isPlainFrame(parsed.value)) return
+    this.#failures = 0
+    this.#authRetries = 0
+    this.#heard = Date.now()
+    this.#sequence += 1
     const frame = parsed.exact
     const message = parsed.value
     const at = typeof message.at === "number" ? message.at : undefined
@@ -533,7 +537,7 @@ export class LiveClient {
     const explicitKeep: LiveSnapshot["keep"] =
       message.keep === "device" || message.keep === "memory" || message.keep === "none"
         ? message.keep
-        : typeof message.keep === "string"
+        : message.keep !== undefined
           ? "none"
           : undefined
     if (message.type === "confirm") return this.#send({ type: "confirmed" })
@@ -664,21 +668,24 @@ export class LiveClient {
 }
 
 function unpacked(data: unknown): Promise<string | undefined> {
-  const bytes = data instanceof ArrayBuffer || data instanceof Blob || ArrayBuffer.isView(data) ? new Response(data as BodyInit).body : null
-  if (bytes === null) return Promise.resolve(undefined)
-  const reader = bytes.pipeThrough(new DecompressionStream("deflate-raw")).getReader()
-  const decoder = new TextDecoder("utf-8", { fatal: true })
-  let total = 0
-  let text = ""
-  const read = (): Promise<string | undefined> =>
-    reader.read().then(({ done, value }) => {
-      if (done) return text + decoder.decode()
-      total += value.byteLength
-      if (total > MAX_UNPACKED_BYTES) {
-        return reader.cancel().catch(() => undefined).then(() => undefined)
-      }
-      text += decoder.decode(value, { stream: true })
-      return read()
-    })
-  return read().catch(() => reader.cancel().catch(() => undefined).then(() => undefined))
+  if (!(data instanceof ArrayBuffer || data instanceof Blob || ArrayBuffer.isView(data))) return Promise.resolve(undefined)
+  return Promise.resolve().then(() => {
+    const bytes = new Response(data as BodyInit).body
+    if (bytes === null) return undefined
+    const reader = bytes.pipeThrough(new DecompressionStream("deflate-raw")).getReader()
+    const decoder = new TextDecoder("utf-8", { fatal: true })
+    let total = 0
+    let text = ""
+    const read = (): Promise<string | undefined> =>
+      reader.read().then(({ done, value }) => {
+        if (done) return text + decoder.decode()
+        total += value.byteLength
+        if (total > MAX_UNPACKED_BYTES) {
+          return reader.cancel().catch(() => undefined).then(() => undefined)
+        }
+        text += decoder.decode(value, { stream: true })
+        return read()
+      })
+    return read().catch(() => reader.cancel().catch(() => undefined).then(() => undefined))
+  }).catch(() => undefined)
 }

@@ -356,7 +356,7 @@ test("snapshot retention applies without at, drops keep none immediately, and cl
   "retention never upgrades or leaks held state across keep changes, resume none, 4401, or unavailable",
   Arbitrary.all({
     withAt: literals([true, false]),
-    nextKeep: constantFrom(["memory", "none", "unknown-mode", undefined] as const),
+    nextKeep: constantFrom(["memory", "none", "unknown-mode", null, 0, false, undefined] as const),
     dropKind: literals(["auth", "unavailable"] as const),
   }),
   ({ withAt, nextKeep, dropKind }) => Effect.gen(function* () {
@@ -392,7 +392,7 @@ test("snapshot retention applies without at, drops keep none immediately, and cl
     if (nextKeep !== undefined) changeMsg["keep"] = nextKeep
     first.emit("message", { data: JSON.stringify(changeMsg) })
 
-    const expectedKeep = nextKeep === "none" || nextKeep === "unknown-mode" ? "none" : "memory"
+    const expectedKeep = nextKeep === undefined || nextKeep === "memory" ? "memory" : "none"
     const latest = observed.at(-1)!
     assert.equal(latest.keep, expectedKeep)
     if (expectedKeep === "none") {
@@ -425,15 +425,17 @@ test("snapshot retention applies without at, drops keep none immediately, and cl
     }
     stop()
   }),
-  { runs: 24 },
+  { runs: 28 },
 )))
 
 test("live client bounds decompressed payloads, pending frames, reconnect since overflow, and iterable queues", () => Effect.runPromise(checkContract(
-  "oversize deflate frames, pending frame bursts, and slow iterable consumers stay bounded",
-  ["bomb", "pending", "iterable", "sinceOverflow"] as const,
+  "oversize deflate frames, pending frame bursts, subscriber errors, scope moves, and slow iterable consumers stay bounded",
+  ["bomb", "pending", "readerThrow", "keepNoneScopeMove", "iterable", "sinceOverflow"] as const,
   scenario => Effect.gen(function* () {
+    const settle = (ms = 2) => Effect.promise(() => new Promise(done => { setTimeout(done, ms) }))
     if (scenario === "bomb") {
       const sockets: FakeSocket[] = []
+      const timers: Array<{ readonly run: () => void; readonly ms: number }> = []
       const client = new LiveClient({
         url: () => "wss://studio/api/host/v1/subscribe",
         connect: (target) => {
@@ -441,23 +443,71 @@ test("live client bounds decompressed payloads, pending frames, reconnect since 
           sockets.push(socket)
           return socket
         },
-        schedule: () => 0,
-        maxFailures: 1,
+        schedule: (run, ms) => timers.push({ run, ms }),
+        maxFailures: 3,
       })
       const received: LiveSnapshot[] = []
       const stop = client.subscribe("/bomb", s => received.push(s))
-      yield* Effect.promise(() => new Promise(done => { setTimeout(done, 2) }))
-      const socket = sockets[0]!
-      socket.emit("open")
       const bomb = Bun.deflateSync(Buffer.alloc(16 * 1024 * 1024 + 64, 0x20))
-      socket.emit("message", { data: bomb })
-      yield* Effect.promise(() => new Promise(done => { setTimeout(done, 150) }))
-      const out = { closed: socket.closed, received: received.length, state: client.state }
+      const backoffMs: number[] = []
+      const closed: Array<number | null> = []
+      for (let attempt = 0; attempt < 3; attempt++) {
+        yield* settle()
+        const socket = sockets.at(-1)!
+        socket.emit("open")
+        timers.length = 0
+        socket.emit("message", { data: bomb })
+        yield* settle(150)
+        closed.push(socket.closed)
+        if (attempt < 2) {
+          const retry = timers.pop()!
+          backoffMs.push(retry.ms)
+          retry.run()
+        }
+      }
+      const out = { closed, backoffMs, sockets: sockets.length, received: received.length, state: client.state }
       stop()
       return out
     }
     if (scenario === "pending") {
       const sockets: FakeSocket[] = []
+      const timers: Array<{ readonly run: () => void; readonly ms: number }> = []
+      const client = new LiveClient({
+        url: () => "wss://studio/api/host/v1/subscribe",
+        connect: (target) => {
+          const socket = Object.assign(new FakeSocket(target), { protocol: LIVE_CHANGES_PROTOCOL })
+          sockets.push(socket)
+          return socket
+        },
+        schedule: (run, ms) => timers.push({ run, ms }),
+        maxFailures: 3,
+      })
+      const stop = client.subscribe("/burst", () => {})
+      const tiny = Bun.deflateSync(Buffer.from('{"type":"confirm"}'))
+      const backoffMs: number[] = []
+      const closed: Array<number | null> = []
+      for (let attempt = 0; attempt < 3; attempt++) {
+        yield* settle()
+        const socket = sockets.at(-1)!
+        socket.emit("open")
+        timers.length = 0
+        for (let i = 0; i < 260; i++) socket.emit("message", { data: tiny })
+        closed.push(socket.closed)
+        if (attempt < 2) {
+          const retry = timers.pop()!
+          backoffMs.push(retry.ms)
+          retry.run()
+        }
+      }
+      const out = { closed, backoffMs, sockets: sockets.length, state: client.state }
+      stop()
+      return out
+    }
+    if (scenario === "readerThrow") {
+      const sockets: FakeSocket[] = []
+      const unhandled: unknown[] = []
+      const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+      process.on("unhandledRejection", onUnhandled)
       const client = new LiveClient({
         url: () => "wss://studio/api/host/v1/subscribe",
         connect: (target) => {
@@ -466,16 +516,70 @@ test("live client bounds decompressed payloads, pending frames, reconnect since 
           return socket
         },
         schedule: () => 0,
-        maxFailures: 1,
       })
-      const stop = client.subscribe("/burst", () => {})
-      yield* Effect.promise(() => new Promise(done => { setTimeout(done, 2) }))
+      const received: string[] = []
+      let shouldThrowOnPacked = false
+      const stop = client.subscribe("/throw", snapshot => {
+        received.push(snapshot.digest)
+        if (snapshot.digest === "d1" || shouldThrowOnPacked) throw new Error("subscriber failed")
+      })
+      yield* settle()
       const socket = sockets[0]!
       socket.emit("open")
-      const tiny = Bun.deflateSync(Buffer.from('{"type":"confirm"}'))
-      for (let i = 0; i < 260; i++) socket.emit("message", { data: tiny })
-      const out = { closed: socket.closed, state: client.state }
+      const pack = (digest: string) => Bun.deflateSync(Buffer.from(JSON.stringify({
+        type: "snapshot", id: "s1", status: 200, digest, at: 1, keep: "memory", body: { digest },
+      })))
+      socket.emit("message", { data: pack("d1") })
+      socket.emit("message", { data: pack("d2") })
+      yield* settle(30)
+      socket.emit("message", { data: JSON.stringify({ type: "snapshot", id: "s1", status: 200, digest: "d3", at: 2, keep: "memory", body: { digest: "d3" } }) })
+      shouldThrowOnPacked = true
+      for (let i = 0; i < 260; i++) {
+        socket.emit("message", { data: pack(`err-${i}`) })
+        yield* settle(1)
+      }
+      shouldThrowOnPacked = false
+      socket.emit("message", { data: pack("d-final") })
+      yield* settle(30)
+      const out = {
+        head: received.slice(0, 3),
+        tail: received.at(-1),
+        closed: socket.closed,
+        unhandled: unhandled.length,
+      }
       stop()
+      process.off("unhandledRejection", onUnhandled)
+      return out
+    }
+    if (scenario === "keepNoneScopeMove") {
+      const sockets: FakeSocket[] = []
+      const client = new LiveClient({
+        url: () => "wss://studio/api/host/v1/subscribe",
+        connect: (target) => {
+          const socket = Object.assign(new FakeSocket(target), { protocol: LIVE_CHANGES_PROTOCOL })
+          sockets.push(socket)
+          return socket
+        },
+        schedule: () => 0,
+      })
+      const firstSeen: string[] = []
+      const secondSeen: string[] = []
+      let socket!: FakeSocket
+      const stop1 = client.subscribe("/secret", snapshot => {
+        firstSeen.push(snapshot.digest)
+        socket.emit("message", { data: JSON.stringify({ type: "access", scope: "scope-2", model: 2 }) })
+      })
+      const stop2 = client.subscribe("/secret", snapshot => {
+        secondSeen.push(snapshot.digest)
+      })
+      yield* settle()
+      socket = sockets[0]!
+      socket.emit("open")
+      socket.emit("message", { data: JSON.stringify({ type: "access", scope: "scope-1", model: 1 }) })
+      socket.emit("message", { data: JSON.stringify({ type: "snapshot", id: "s1", status: 200, digest: "d-secret", at: 1, keep: "none", body: { s: 1 } }) })
+      const out = { firstSeen, secondSeen, cached: client.snapshot("/secret") }
+      stop2()
+      stop1()
       return out
     }
     if (scenario === "iterable") {
@@ -498,7 +602,7 @@ test("live client bounds decompressed payloads, pending frames, reconnect since 
       const preAbortedOpened = sockets.length + timers.length + urlCalls
 
       const iter = liveSubscriptionIterable(client, "/flood")[Symbol.asyncIterator]()
-      yield* Effect.promise(() => new Promise(done => { setTimeout(done, 2) }))
+      yield* settle()
       const socket = sockets[0]!
       socket.emit("open")
       for (let i = 0; i < 320; i++) socket.snapshot("s1", `d${i}`, { n: i })
@@ -532,20 +636,22 @@ test("live client bounds decompressed payloads, pending frames, reconnect since 
     const baseFrame = JSON.stringify({ type: "subscribe", id: "s1", path: "/" })
     const path = "/" + "a".repeat(4096 - Buffer.byteLength(baseFrame))
     const stop = client.subscribe(path, () => {}, { onRefused: r => refused.push(r) })
-    yield* Effect.promise(() => new Promise(done => { setTimeout(done, 2) }))
+    yield* settle()
     sockets[0]!.emit("open")
     sockets[0]!.emit("message", { data: JSON.stringify({ type: "snapshot", id: "s1", status: 200, digest: "0123456789abcdef01234567", at: 1, keep: "memory", body: {} }) })
     sockets[0]!.emit("close", { code: 1006 })
     timers.splice(0).forEach(run => run())
-    yield* Effect.promise(() => new Promise(done => { setTimeout(done, 2) }))
+    yield* settle()
     sockets[1]!.emit("open")
     const reSub = sockets[1]!.sent.find(m => (m as { readonly type: string }).type === "subscribe") as { readonly path?: string; readonly since?: string } | undefined
     stop()
     return { refusedCount: refused.length, resubPath: reSub?.path === path, resubSince: reSub?.since }
   }),
   (scenario, result) => Effect.sync(() => {
-    if (scenario === "bomb") assert.deepEqual(result, { closed: 4000, received: 0, state: "unavailable" })
-    else if (scenario === "pending") assert.deepEqual(result, { closed: 4008, state: "unavailable" })
+    if (scenario === "bomb") assert.deepEqual(result, { closed: [4000, 4000, 4000], backoffMs: [1000, 2000], sockets: 3, received: 0, state: "unavailable" })
+    else if (scenario === "pending") assert.deepEqual(result, { closed: [4008, 4008, 4008], backoffMs: [1000, 2000], sockets: 3, state: "unavailable" })
+    else if (scenario === "readerThrow") assert.deepEqual(result, { head: ["d1", "d2", "d3"], tail: "d-final", closed: null, unhandled: 0 })
+    else if (scenario === "keepNoneScopeMove") assert.deepEqual(result, { firstSeen: ["d-secret"], secondSeen: [], cached: undefined })
     else if (scenario === "iterable") assert.deepEqual(result, { deadDone: true, preAbortedOpened: 0, drainedCount: 256, firstDigest: "d64", lastDigest: "d319" })
     else assert.deepEqual(result, { refusedCount: 0, resubPath: true, resubSince: undefined })
   }),

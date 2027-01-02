@@ -104,30 +104,51 @@ test("single-pass dual parsing matches JSON.parse and parseExactJson across vali
   },
 )))
 
-test("readJson enforces MAX_DEPTH and tracks paths only when requested", () => Effect.runPromise(checkContract(
-  "nesting up to 1000 succeeds, 1001 fails, and 2-arg callbacks receive exact member paths",
+test("readJson enforces MAX_DEPTH and tracks paths for standard, default-param, and rest-param callbacks", () => Effect.runPromise(checkContract(
+  "nesting up to 1000 succeeds, 1001 fails, and all readJson callback shapes receive exact member paths",
   [
     { depth: 1000, allowed: true },
     { depth: 1001, allowed: false },
   ] as const,
   ({ depth }) => Effect.sync(() => {
     const nested = "[".repeat(depth) + "1" + "]".repeat(depth)
+    const sample = '{"rows":[{"amount":12.50},{"amount":3.00}]}'
     const paths: string[] = []
-    const tracked = readJson('{"rows":[{"amount":12.50},{"amount":3.00}]}', (tok, p) => {
+    const defaultPaths: string[] = []
+    const restPaths: string[] = []
+    const tracked = readJson(sample, (tok, p) => {
       paths.push(p.join("."))
+      return tok
+    })
+    const defaultTracked = readJson(sample, (tok, p: readonly string[] = []) => {
+      defaultPaths.push(p.join("."))
+      return tok
+    })
+    const restTracked = readJson(sample, (...args) => {
+      const [tok, p] = args
+      restPaths.push(p.join("."))
       return tok
     })
     return {
       exact: parseExactJson(nested),
       dual: parseDualJson(nested),
       tracked,
+      defaultTracked,
+      restTracked,
       paths,
+      defaultPaths,
+      restPaths,
     }
   }),
   ({ allowed }, out) => Effect.sync(() => {
     assert.equal(out.exact !== undefined, allowed)
     assert.equal(out.dual !== undefined, allowed)
+    const expected = { rows: [{ amount: "12.50" }, { amount: "3.00" }] }
     assert.deepEqual(out.paths, ["rows.0.amount", "rows.1.amount"])
-    assert.deepEqual(out.tracked, { rows: [{ amount: "12.50" }, { amount: "3.00" }] })
+    assert.deepEqual(out.defaultPaths, ["rows.0.amount", "rows.1.amount"])
+    assert.deepEqual(out.restPaths, ["rows.0.amount", "rows.1.amount"])
+    assert.deepEqual(out.tracked, expected)
+    assert.deepEqual(out.defaultTracked, expected)
+    assert.deepEqual(out.restTracked, expected)
   }),
 )))

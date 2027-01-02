@@ -131,6 +131,18 @@ test("callEncoded rejects non-JSON and envelope-injection inputs and preserves v
       catch: cause => new CallFailure({ cause }),
     }))
     assert(cause instanceof TypeError)
+    const nonJsonOptions: ReadonlyArray<{ readonly idempotencyKey: string; readonly trace?: { readonly traceId: string } }> = [
+      { idempotencyKey: undefined as unknown as string },
+      { idempotencyKey: { toJSON: () => undefined } as unknown as string },
+      { idempotencyKey: key, trace: { toJSON: () => undefined } as unknown as { readonly traceId: string } },
+    ]
+    for (const opts of nonJsonOptions) {
+      const { cause: metaCause } = yield* Effect.flip(Effect.tryPromise({
+        try: () => client.callEncoded("payout.approve", good, opts),
+        catch: err => new CallFailure({ cause: err }),
+      }))
+      assert(metaCause instanceof TypeError)
+    }
     assert.equal(bodies.length, 0)
 
     const ok = yield* Effect.promise(() => client.callEncoded("payout.approve", good, { idempotencyKey: key, trace: { traceId: "trace-1" } }))

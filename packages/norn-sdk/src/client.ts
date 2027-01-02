@@ -400,11 +400,12 @@ function makeClient<M extends ActionMapShape<M>, O extends ObjectMapShape<O>>(op
         return yield* Effect.fail(new TypeError("encoded action input must be a single valid JSON value"))
       }
       const version = call.definitionsVersion ?? pin
-      const trace = call.trace === undefined ? "" : `,"trace":${JSON.stringify(call.trace)}`
+      const idempotencyKey = json(call.idempotencyKey, "idempotencyKey")
+      const trace = call.trace === undefined ? "" : `,"trace":${json(call.trace, "trace")}`
       const { status, ok, text } = yield* request(`/v1/actions/${encodedAction}`, version === undefined ? [] : [["version", String(version)]], {
         method: "POST",
         headers: { accept: "application/json", "content-type": "application/json" },
-        body: `{"input":${input},"idempotencyKey":${JSON.stringify(call.idempotencyKey)}${trace}}`,
+        body: `{"input":${input},"idempotencyKey":${idempotencyKey}${trace}}`,
         ...call.signal === undefined ? {} : { signal: call.signal },
       }, true)
       if (status === 202) {
