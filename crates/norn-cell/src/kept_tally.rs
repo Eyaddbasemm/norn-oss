@@ -313,17 +313,18 @@ impl Lists {
 
 impl Buckets {
     fn find(&self, place: &Place) -> Option<usize> {
+        bucket_bytes(&place.bucket, BUCKET_BYTES)?;
         self.places.get(&place.bucket).copied()
     }
 
     fn takes(&self, place: &Place) -> bool {
-        self.find(place).is_some()
-            || (self.places.len() < BUCKETS_PER_GROUP
-                && bucket_bytes(&place.bucket, BUCKET_BYTES).is_some())
+        bucket_bytes(&place.bucket, BUCKET_BYTES).is_some()
+            && (self.places.len() < BUCKETS_PER_GROUP || self.places.contains_key(&place.bucket))
     }
 
     fn opened(&mut self, place: &Place) -> Option<usize> {
-        if let Some(at) = self.find(place) {
+        bucket_bytes(&place.bucket, BUCKET_BYTES)?;
+        if let Some(&at) = self.places.get(&place.bucket) {
             return Some(at);
         }
         let at = if let Some(at) = self.free.pop() {
@@ -1110,12 +1111,41 @@ mod tests {
         }
     }
 
-    fn assert_bucket_refused(buckets: &Buckets, place: &Place) {
+    fn assert_bucket_refused(buckets: &mut Buckets, place: &Place) {
         assert!(bucket_bytes(&place.bucket, BUCKET_BYTES).is_none());
+        assert!(buckets.find(place).is_none());
         assert!(!buckets.takes(place));
+        assert!(!buckets.write(None, Some(place)));
+        assert!(!buckets.write(Some(place), None));
     }
 
-    fn assert_oversized_values(tc: &TestCase, plan: &TallyPlan, buckets: &Buckets, extra: usize) {
+    fn assert_kept_refuses_in_populated_group(plan: &TallyPlan, resident: &Place, place: &Place) {
+        let mut kept = Kept::within(BUCKETS_PER_GROUP);
+        assert!(kept.write(plan, None, Some(resident)));
+        assert!(!kept.write(plan, Some(place), None));
+        assert!(kept.write(plan, Some(place), Some(place)));
+        assert!(
+            kept.groups()
+                .all(|(_, group_buckets)| group_buckets.is_none())
+        );
+
+        let mut kept_insert = Kept::within(BUCKETS_PER_GROUP);
+        assert!(kept_insert.write(plan, None, Some(resident)));
+        assert!(kept_insert.write(plan, None, Some(place)));
+        assert!(
+            kept_insert
+                .groups()
+                .all(|(_, group_buckets)| group_buckets.is_none())
+        );
+    }
+
+    fn assert_oversized_values(
+        tc: &TestCase,
+        plan: &TallyPlan,
+        resident: &Place,
+        buckets: &mut Buckets,
+        extra: usize,
+    ) {
         let elem = match draw(tc, 0..3_u8) {
             0 => RuntimeValue::Null,
             1 => RuntimeValue::Bool(true),
@@ -1135,13 +1165,7 @@ mod tests {
             BTreeMap::new(),
         );
         assert_bucket_refused(buckets, &wide_array);
-
-        let mut kept = Kept::within(BUCKETS_PER_GROUP);
-        assert!(kept.write(plan, None, Some(&wide_array)));
-        assert!(
-            kept.groups()
-                .all(|(_, group_buckets)| group_buckets.is_none())
-        );
+        assert_kept_refuses_in_populated_group(plan, resident, &wide_array);
 
         let nested_key = "a".repeat(BUCKET_BYTES.saturating_add(extra));
         let nested_big_key = place_with(
@@ -1176,7 +1200,12 @@ mod tests {
         assert_bucket_refused(buckets, &prop_big_key);
     }
 
-    fn assert_oversized_markings(tc: &TestCase, plan: &TallyPlan, buckets: &Buckets, extra: usize) {
+    fn assert_oversized_markings(
+        tc: &TestCase,
+        plan: &TallyPlan,
+        buckets: &mut Buckets,
+        extra: usize,
+    ) {
         let long_marking_id = place_with(
             plan,
             RuntimeObject::from([("code".to_owned(), RuntimeValue::from("ok"))]),
@@ -1232,8 +1261,8 @@ mod tests {
         assert!(buckets.takes(&resident));
 
         let extra = draw(tc, 1..256_usize);
-        assert_oversized_values(tc, &plan, &buckets, extra);
-        assert_oversized_markings(tc, &plan, &buckets, extra);
+        assert_oversized_values(tc, &plan, &resident, &mut buckets, extra);
+        assert_oversized_markings(tc, &plan, &mut buckets, extra);
 
         for index in 1..BUCKETS_PER_GROUP {
             let fill = place_with(
@@ -1254,12 +1283,28 @@ mod tests {
             BTreeMap::new(),
         );
         assert!(!buckets.takes(&overflow));
+        let oversized_at_full = place_with(
+            &plan,
+            RuntimeObject::from([(
+                "code".to_owned(),
+                RuntimeValue::Array(vec![RuntimeValue::Null; 250]),
+            )]),
+            BTreeMap::new(),
+        );
+        assert_bucket_refused(&mut buckets, &oversized_at_full);
     }
 
     fn deeply_nested_values_are_refused(tc: &TestCase) {
         let plan = test_plan();
-        let buckets = empty_buckets(&plan);
-        let depth = draw(tc, 2_000..2_400_usize);
+        let mut buckets = empty_buckets(&plan);
+        let resident = place_with(
+            &plan,
+            RuntimeObject::from([("code".to_owned(), RuntimeValue::from("ok"))]),
+            BTreeMap::new(),
+        );
+        assert!(buckets.write(None, Some(&resident)));
+
+        let depth = draw(tc, 8_000..10_000_usize);
         let kind = draw(tc, 0..3_u8);
         let leaf = match draw(tc, 0..4_u8) {
             0 => RuntimeValue::Null,
@@ -1278,14 +1323,8 @@ mod tests {
             RuntimeObject::from([("code".to_owned(), nested)]),
             BTreeMap::new(),
         );
-        assert!(!buckets.takes(&place));
-
-        let mut kept = Kept::within(BUCKETS_PER_GROUP);
-        assert!(kept.write(&plan, None, Some(&place)));
-        assert!(
-            kept.groups()
-                .all(|(_, group_buckets)| group_buckets.is_none())
-        );
+        assert_bucket_refused(&mut buckets, &place);
+        assert_kept_refuses_in_populated_group(&plan, &resident, &place);
         drain_place(place);
     }
 
