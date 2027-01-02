@@ -790,12 +790,34 @@ impl Definitions {
         .map_or_else(|| object_type.clone(), |key| key.object_type().clone())
     }
 
+    pub(crate) fn field_markings(
+        &self,
+        object_type: &ObjectTypeName,
+        property: &str,
+    ) -> Vec<MarkingId> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut name = object_type;
+        for _ in 0..=self.object_parents.len() {
+            if let Some(ids) = self.properties.get(&(name.clone(), property.to_owned())) {
+                for id in ids {
+                    if seen.insert(id.clone()) {
+                        out.push(id.clone());
+                    }
+                }
+            }
+            let Some(Some(parent)) = self.object_parents.get(name) else {
+                break;
+            };
+            name = parent;
+        }
+        out
+    }
+
     #[must_use]
     pub fn field_label(&self, object_type: &ObjectTypeName, property: &str) -> LabelSet {
-        self.properties
-            .get(&(object_type.clone(), property.to_owned()))
-            .and_then(|ids| self.catalog.reading_label(ids).ok())
-            .unwrap_or_default()
+        let ids = self.field_markings(object_type, property);
+        self.catalog.reading_label(&ids).unwrap_or_default()
     }
 
     fn admit(&self, def: ActionDef, ledger: Option<&str>) -> Result<Action, DefsError> {

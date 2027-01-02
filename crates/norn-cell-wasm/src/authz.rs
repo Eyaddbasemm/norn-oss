@@ -319,14 +319,14 @@ pub(crate) fn bound_clearance(
     principal: &[MarkingId],
     token: &[MarkingId],
 ) -> Vec<MarkingId> {
-    let Ok(token_label) = catalog.reading_label(token) else {
+    let Ok(token_label) = catalog.clearance_label(token) else {
         return Vec::new();
     };
     let principal_known: Vec<&MarkingId> = principal
         .iter()
         .filter(|id| catalog.reading_label([*id]).is_ok())
         .collect();
-    let Ok(principal_label) = catalog.reading_label(principal_known.iter().copied()) else {
+    let Ok(principal_label) = catalog.clearance_label(principal_known.iter().copied()) else {
         return Vec::new();
     };
     let mut bounded = BTreeSet::new();

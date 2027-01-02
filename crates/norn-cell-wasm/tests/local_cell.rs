@@ -2268,3 +2268,885 @@ fn a_preview_needs_each_marking_it_decides_by_or_releases() -> Res {
         Ok(())
     })
 }
+
+fn demo_bundle(
+    key: &SigningKey,
+    entity_name: &str,
+    actions: &[&str],
+    markings: &Value,
+    definitions: &Value,
+    endorse_granted: bool,
+) -> Res<(String, Policies)> {
+    let scope = BTreeMap::from([("org".to_owned(), "branch-1".to_owned())]);
+    let action_list = actions
+        .iter()
+        .map(|id| format!("\"{id}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cedar = format!(
+        "namespace demo {{ entity {entity_name} = {{ scope: Norn::Scope }}; }}\n\
+         namespace Norn {{\n  entity Actor in [Role] = {{ scope: Scope }};\n  \
+         action {action_list} appliesTo {{ principal: [Actor], resource: [demo::{entity_name}], context: {{ scope: Scope }} }};\n}}"
+    );
+    let access: Vec<norn_ir::access::AccessIr> = serde_json::from_value(json!([{
+        "accessVersion": "0.1",
+        "policyId": "demo.policy",
+        "rules": [{
+            "ruleId": "allow_demo",
+            "actions": actions,
+            "resourceType": format!("demo.{entity_name}"),
+            "scope": { "dimensions": ["org"] },
+            "allOf": [{ "role": { "anyOf": ["operator"] } }]
+        }]
+    }]))?;
+    let policies = Policies::compile(&cedar, &access, &scope)?;
+    let pk = wasm::hex(key.verifying_key().as_bytes());
+    let bundle = json!({
+        "authoring": { "definitions": definitions },
+        "markings": markings,
+        "declassify": {
+            "ledgerCategory": "demo",
+            "endorseGranted": endorse_granted
+        },
+        "authz": { "key": pk, "policies": policies.hashes() },
+        "scope": scope,
+        "checkerReceipt": "norn-checker/receipt@2:demo-fixture"
+    });
+    Ok((bundle.to_string(), policies))
+}
+
+fn demo_principal(clearance: &[&str]) -> Principal {
+    Principal {
+        subject: "op-1".into(),
+        kind: "user".into(),
+        roles: vec!["operator".into()],
+        clearance: clearance
+            .iter()
+            .map(|id| norn_ir::MarkingId((*id).to_owned()))
+            .collect(),
+    }
+}
+
+fn demo_action_msg(action_id: &str, ids: &[(&str, &str)], turn: &str) -> ActionMsg {
+    ActionMsg {
+        action_id: action_id.to_owned(),
+        ids: ids
+            .iter()
+            .map(|(binding, id)| ((*binding).to_owned(), (*id).to_owned()))
+            .collect(),
+        input: BTreeMap::new(),
+        idempotency_key: turn.to_owned(),
+    }
+}
+
+fn demo_text_write(
+    binding: &str,
+    object_type: &str,
+    property: &str,
+    rule_id: &str,
+    body: &Value,
+) -> Value {
+    let text_ty = json!({ "kind": "text", "maxBytes": 64 });
+    json!({
+        "binding": binding,
+        "objectType": object_type,
+        "property": property,
+        "rule": {
+            "ruleId": rule_id,
+            "ruleVersion": "3",
+            "params": {},
+            "output": text_ty,
+            "slice": [],
+            "program": {
+                "params": [],
+                "body": body
+            }
+        }
+    })
+}
+
+fn demo_snapshot_json(principal: Principal, rows: Vec<wasm::Row>) -> Res<String> {
+    let snapshot = wasm::Snapshot {
+        principal,
+        rows,
+        consumed: BTreeSet::new(),
+        now_ms: 10,
+        scope_key: SCOPE.into(),
+        version: 1,
+        unpredictable: false,
+    };
+    Ok(serde_json::to_string(&snapshot)?)
+}
+
+fn untrusted_copy_fixture(key: &SigningKey) -> Res<(String, Policies)> {
+    let text_ty = json!({ "kind": "text", "maxBytes": 64 });
+    let markings = json!([
+        { "id": "untrusted.a", "label": "untrusted.a", "severity": "low", "category": "untrusted", "mask": { "kind": "redacted" } },
+        { "id": "untrusted.b", "label": "untrusted.b", "severity": "low", "category": "untrusted", "mask": { "kind": "redacted" } },
+        { "id": "desk.low", "label": "desk.low", "severity": "low", "category": "desk", "mask": { "kind": "redacted" } }
+    ]);
+    let copy_body = json!({
+        "lets": [{ "id": 0, "ty": text_ty, "op": { "kind": "read", "path": { "alias": "v", "property": "secret" } } }],
+        "result": 0
+    });
+    let endorse_body = json!({
+        "lets": [
+            { "id": 0, "ty": text_ty, "op": { "kind": "read", "path": { "alias": "v", "property": "secret" } } },
+            { "id": 1, "ty": text_ty, "op": { "kind": "endorse", "value": 0, "rule": "schema/check" } }
+        ],
+        "result": 1
+    });
+    let definitions = json!([
+        {
+            "kind": "object",
+            "payload": {
+                "name": "demo.Vault",
+                "properties": {
+                    "secret": { "type": text_ty, "markings": ["untrusted.a"] },
+                    "note": { "type": text_ty, "markings": ["untrusted.b"] },
+                    "trusted_note": { "type": text_ty, "markings": ["desk.low"] }
+                }
+            }
+        },
+        {
+            "kind": "action",
+            "payload": {
+                "contract": {
+                    "actionId": "demo.copy_note",
+                    "actionVersion": "2",
+                    "bindings": [{ "name": "v", "objectType": "demo.Vault", "mode": "pin" }]
+                },
+                "writes": [demo_text_write("v", "demo.Vault", "note", "demo.copy_note.write", &copy_body)],
+                "access": "demo.policy",
+                "scope": ["org"]
+            }
+        },
+        {
+            "kind": "action",
+            "payload": {
+                "contract": {
+                    "actionId": "demo.endorse_note",
+                    "actionVersion": "2",
+                    "bindings": [{ "name": "v", "objectType": "demo.Vault", "mode": "pin" }]
+                },
+                "writes": [demo_text_write("v", "demo.Vault", "trusted_note", "demo.endorse_note.write", &endorse_body)],
+                "access": "demo.policy",
+                "scope": ["org"]
+            }
+        }
+    ]);
+    demo_bundle(
+        key,
+        "Vault",
+        &["demo.copy_note", "demo.endorse_note"],
+        &markings,
+        &definitions,
+        true,
+    )
+}
+
+#[test]
+fn untrusted_copy_and_endorsed_writes_mask_source_plaintext_in_preview() -> Res {
+    const MARKS: [&str; 3] = ["untrusted.a", "untrusted.b", "desk.low"];
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let (bundle, policies) = untrusted_copy_fixture(&key)?;
+    let defs = Definitions::from_json(&bundle)?;
+    let cases = (0_usize..8)
+        .flat_map(|held| [false, true].map(move |omit_runtime_secret| (held, omit_runtime_secret)));
+    norn_testkit::finite::check_oracle(cases, |(held, omit_runtime_secret)| -> Res {
+        let cleared: Vec<&str> = MARKS
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| held & (1_usize << idx) != 0)
+            .map(|(_, id)| *id)
+            .collect();
+        let caller = demo_principal(&cleared);
+        let secret_marks = if omit_runtime_secret {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from(["untrusted.a".to_owned()])
+        };
+        let row = wasm::Row {
+            object_type: norn_ir::ObjectTypeName("demo.Vault".into()),
+            key: "v1".into(),
+            version: 1,
+            values: Some(BTreeMap::from([
+                ("secret".into(), RuntimeValue::from("TOP-SECRET-A")),
+                ("note".into(), RuntimeValue::from("PRIOR-NOTE-B")),
+                ("trusted_note".into(), RuntimeValue::from("PRIOR-TRUSTED")),
+            ])),
+            markings: BTreeMap::from([
+                (String::new(), BTreeSet::new()),
+                ("secret".into(), secret_marks),
+                ("note".into(), BTreeSet::from(["untrusted.b".to_owned()])),
+                (
+                    "trusted_note".into(),
+                    BTreeSet::from(["desk.low".to_owned()]),
+                ),
+            ]),
+        };
+        let snapshot = demo_snapshot_json(caller.clone(), vec![row])?;
+        let local = LocalCell::load(&bundle, &snapshot)?;
+        for (action_id, prop, target_bit, prior_val) in [
+            ("demo.copy_note", "note", 1_usize, "PRIOR-NOTE-B"),
+            (
+                "demo.endorse_note",
+                "trusted_note",
+                2_usize,
+                "PRIOR-TRUSTED",
+            ),
+        ] {
+            let req = demo_action_msg(action_id, &[("v", "v1")], "t1");
+            let grant = Grant {
+                now_ms: 10,
+                ttl_ms: 20,
+                nonce: format!("{action_id}-{held}-{omit_runtime_secret}"),
+                key: &key,
+            };
+            let token = policies.issue(&defs, &caller, &req, grant)?;
+            let preflight = local.preflight(&req, Some(&token), 10);
+            assert!(
+                preflight.can_run,
+                "{action_id} {held:03b}: {:?}",
+                preflight.refusal
+            );
+            let preview = preflight
+                .optimistic_preview
+                .as_ref()
+                .ok_or("missing preview")?;
+            let change = preview
+                .changes
+                .iter()
+                .find(|change| change.property == prop)
+                .ok_or("missing change")?;
+            let output_val = preview.output.get("v").and_then(|obj| obj.get(prop));
+            let has_source = held & 1_usize != 0;
+            let has_target = held & (1_usize << target_bit) != 0;
+            let wire = serde_json::to_string(&preflight)?;
+            if has_source && has_target {
+                assert_eq!(output_val, Some(&RuntimeValue::from("TOP-SECRET-A")));
+                assert_eq!(change.before, RuntimeValue::from(prior_val));
+                assert_eq!(change.after, RuntimeValue::from("TOP-SECRET-A"));
+                assert_eq!(preflight.masked_fields, Vec::<wasm::MaskedField>::new());
+            } else {
+                assert_eq!(output_val, Some(&RuntimeValue::Null));
+                assert_eq!(change.before, RuntimeValue::Null);
+                assert_eq!(change.after, RuntimeValue::Null);
+                assert!(!wire.contains("TOP-SECRET-A"), "leaked secret: {wire}");
+                assert!(!wire.contains(prior_val), "leaked before: {wire}");
+                let masked_ids: BTreeSet<&str> = preflight
+                    .masked_fields
+                    .iter()
+                    .filter(|field| field.pointer == format!("/v/{prop}"))
+                    .map(|field| field.marking.as_str())
+                    .collect();
+                assert_eq!(masked_ids.contains("untrusted.a"), !has_source);
+                let target_name = MARKS.get(target_bit).copied().ok_or("target")?;
+                assert_eq!(masked_ids.contains(target_name), !has_target);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn runtime_overwrite_fixture(key: &SigningKey) -> Res<(String, Policies)> {
+    let text_ty = json!({ "kind": "text", "maxBytes": 64 });
+    let markings = json!([
+        { "id": "untrusted.a", "label": "untrusted.a", "severity": "low", "category": "untrusted", "mask": { "kind": "redacted" } },
+        { "id": "pii.secret", "label": "pii.secret", "severity": "high", "category": "privacy", "mask": { "kind": "redacted" } }
+    ]);
+    let const_body = |val: &str| {
+        json!({
+            "lets": [{ "id": 0, "ty": text_ty, "op": { "kind": "const", "value": { "kind": "text", "value": val } } }],
+            "result": 0
+        })
+    };
+    let definitions = json!([
+        {
+            "kind": "object",
+            "payload": {
+                "name": "demo.Vault",
+                "properties": {
+                    "note": { "type": text_ty, "markings": [] },
+                    "label": { "type": text_ty, "markings": [] }
+                }
+            }
+        },
+        {
+            "kind": "action",
+            "payload": {
+                "contract": {
+                    "actionId": "demo.overwrite_note",
+                    "actionVersion": "2",
+                    "bindings": [{ "name": "v", "objectType": "demo.Vault", "mode": "pin" }]
+                },
+                "writes": [
+                    demo_text_write("v", "demo.Vault", "note", "demo.overwrite_note.note", &const_body("NEW-PUBLIC-VALUE")),
+                    demo_text_write("v", "demo.Vault", "label", "demo.overwrite_note.label", &const_body("OPEN-LABEL"))
+                ],
+                "access": "demo.policy",
+                "scope": ["org"]
+            }
+        },
+        {
+            "kind": "action",
+            "payload": {
+                "contract": {
+                    "actionId": "demo.overwrite_pair",
+                    "actionVersion": "2",
+                    "bindings": [
+                        { "name": "first", "objectType": "demo.Vault", "mode": "pin" },
+                        { "name": "second", "objectType": "demo.Vault", "mode": "pin" }
+                    ]
+                },
+                "writes": [
+                    demo_text_write("first", "demo.Vault", "note", "demo.overwrite_pair.first", &const_body("NEW-FIRST")),
+                    demo_text_write("second", "demo.Vault", "note", "demo.overwrite_pair.second", &const_body("NEW-SECOND"))
+                ],
+                "access": "demo.policy",
+                "scope": ["org"]
+            }
+        }
+    ]);
+    demo_bundle(
+        key,
+        "Vault",
+        &["demo.overwrite_note", "demo.overwrite_pair"],
+        &markings,
+        &definitions,
+        false,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RuntimeMarkingCase {
+    FieldUntrusted,
+    FieldPii,
+    OccurrenceUntrusted,
+    MissingLineage,
+    UnknownMarking,
+}
+
+fn runtime_row_markings(case: RuntimeMarkingCase) -> BTreeMap<String, BTreeSet<String>> {
+    match case {
+        RuntimeMarkingCase::FieldUntrusted => BTreeMap::from([
+            (String::new(), BTreeSet::new()),
+            ("note".into(), BTreeSet::from(["untrusted.a".to_owned()])),
+            ("label".into(), BTreeSet::new()),
+        ]),
+        RuntimeMarkingCase::FieldPii => BTreeMap::from([
+            (String::new(), BTreeSet::new()),
+            ("note".into(), BTreeSet::from(["pii.secret".to_owned()])),
+            ("label".into(), BTreeSet::new()),
+        ]),
+        RuntimeMarkingCase::OccurrenceUntrusted => BTreeMap::from([
+            (String::new(), BTreeSet::from(["untrusted.a".to_owned()])),
+            ("note".into(), BTreeSet::new()),
+            ("label".into(), BTreeSet::new()),
+        ]),
+        RuntimeMarkingCase::MissingLineage => BTreeMap::from([
+            (String::new(), BTreeSet::new()),
+            ("label".into(), BTreeSet::new()),
+        ]),
+        RuntimeMarkingCase::UnknownMarking => BTreeMap::from([
+            (String::new(), BTreeSet::new()),
+            ("note".into(), BTreeSet::from(["ghost.secret".to_owned()])),
+            ("label".into(), BTreeSet::new()),
+        ]),
+    }
+}
+
+fn assert_runtime_overwrite_preview(
+    preflight: &wasm::Preflight,
+    note_cleared: bool,
+    label_cleared: bool,
+) -> Res {
+    let preview = preflight
+        .optimistic_preview
+        .as_ref()
+        .ok_or("missing preview")?;
+    let note_change = preview
+        .changes
+        .iter()
+        .find(|change| change.property == "note")
+        .ok_or("note change")?;
+    let label_change = preview
+        .changes
+        .iter()
+        .find(|change| change.property == "label")
+        .ok_or("label change")?;
+    let wire = serde_json::to_string(preflight)?;
+    if note_cleared {
+        assert_eq!(
+            preview.output.get("v").and_then(|obj| obj.get("note")),
+            Some(&RuntimeValue::from("NEW-PUBLIC-VALUE"))
+        );
+        assert_eq!(
+            note_change.before,
+            RuntimeValue::from("PRIOR-RUNTIME-SECRET")
+        );
+        assert_eq!(note_change.after, RuntimeValue::from("NEW-PUBLIC-VALUE"));
+    } else {
+        assert_eq!(
+            preview.output.get("v").and_then(|obj| obj.get("note")),
+            Some(&RuntimeValue::Null)
+        );
+        assert_eq!(note_change.before, RuntimeValue::Null);
+        assert_eq!(note_change.after, RuntimeValue::Null);
+        assert!(
+            !wire.contains("PRIOR-RUNTIME-SECRET"),
+            "leaked before: {wire}"
+        );
+        assert!(!wire.contains("NEW-PUBLIC-VALUE"), "leaked after: {wire}");
+    }
+    if label_cleared {
+        assert_eq!(label_change.before, RuntimeValue::from("PRIOR-OPEN-LABEL"));
+        assert_eq!(label_change.after, RuntimeValue::from("OPEN-LABEL"));
+    } else {
+        assert_eq!(label_change.before, RuntimeValue::Null);
+        assert_eq!(label_change.after, RuntimeValue::Null);
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_runtime_markings_mask_preview_before_after_and_output() -> Res {
+    const CLEARANCES: [&[&str]; 4] = [
+        &[],
+        &["untrusted.a"],
+        &["pii.secret"],
+        &["untrusted.a", "pii.secret"],
+    ];
+    const MODES: [RuntimeMarkingCase; 5] = [
+        RuntimeMarkingCase::FieldUntrusted,
+        RuntimeMarkingCase::FieldPii,
+        RuntimeMarkingCase::OccurrenceUntrusted,
+        RuntimeMarkingCase::MissingLineage,
+        RuntimeMarkingCase::UnknownMarking,
+    ];
+    let key = SigningKey::from_bytes(&[33; 32]);
+    let (bundle, policies) = runtime_overwrite_fixture(&key)?;
+    let defs = Definitions::from_json(&bundle)?;
+    let cases = MODES
+        .into_iter()
+        .flat_map(|mode| (0_usize..CLEARANCES.len()).map(move |idx| (mode, idx)));
+    norn_testkit::finite::check_oracle(cases, |(mode, idx)| -> Res {
+        let held = *CLEARANCES.get(idx).ok_or("clearance")?;
+        let caller = demo_principal(held);
+        let row = wasm::Row {
+            object_type: norn_ir::ObjectTypeName("demo.Vault".into()),
+            key: "v1".into(),
+            version: 2,
+            values: Some(BTreeMap::from([
+                ("note".into(), RuntimeValue::from("PRIOR-RUNTIME-SECRET")),
+                ("label".into(), RuntimeValue::from("PRIOR-OPEN-LABEL")),
+            ])),
+            markings: runtime_row_markings(mode),
+        };
+        let req = demo_action_msg("demo.overwrite_note", &[("v", "v1")], "t1");
+        let token = policies.issue(
+            &defs,
+            &caller,
+            &req,
+            Grant {
+                now_ms: 10,
+                ttl_ms: 20,
+                nonce: format!("rt-{mode:?}-{idx}"),
+                key: &key,
+            },
+        )?;
+        let local = LocalCell::load(&bundle, &demo_snapshot_json(caller, vec![row])?)?;
+        let preflight = local.preflight(&req, Some(&token), 10);
+        assert!(
+            preflight.can_run,
+            "{mode:?} {held:?}: {:?}",
+            preflight.refusal
+        );
+        let note_cleared = match mode {
+            RuntimeMarkingCase::FieldUntrusted | RuntimeMarkingCase::OccurrenceUntrusted => {
+                held.contains(&"untrusted.a")
+            }
+            RuntimeMarkingCase::FieldPii => held.contains(&"pii.secret"),
+            RuntimeMarkingCase::MissingLineage | RuntimeMarkingCase::UnknownMarking => false,
+        };
+        let label_cleared = !matches!(mode, RuntimeMarkingCase::OccurrenceUntrusted)
+            || held.contains(&"untrusted.a");
+        assert_runtime_overwrite_preview(&preflight, note_cleared, label_cleared)
+    })?;
+    check_pair_isolation(&key, &bundle, &defs, &policies)
+}
+
+fn check_pair_isolation(
+    key: &SigningKey,
+    bundle: &str,
+    defs: &Definitions,
+    policies: &Policies,
+) -> Res {
+    let caller = demo_principal(&[]);
+    let marked_row = wasm::Row {
+        object_type: norn_ir::ObjectTypeName("demo.Vault".into()),
+        key: "v1".into(),
+        version: 1,
+        values: Some(BTreeMap::from([(
+            "note".into(),
+            RuntimeValue::from("SECRET-V1"),
+        )])),
+        markings: BTreeMap::from([
+            (String::new(), BTreeSet::new()),
+            ("note".into(), BTreeSet::from(["untrusted.a".to_owned()])),
+        ]),
+    };
+    let open_row = wasm::Row {
+        object_type: norn_ir::ObjectTypeName("demo.Vault".into()),
+        key: "v2".into(),
+        version: 1,
+        values: Some(BTreeMap::from([(
+            "note".into(),
+            RuntimeValue::from("OPEN-V2"),
+        )])),
+        markings: BTreeMap::from([
+            (String::new(), BTreeSet::new()),
+            ("note".into(), BTreeSet::new()),
+        ]),
+    };
+    let local = LocalCell::load(
+        bundle,
+        &demo_snapshot_json(caller.clone(), vec![marked_row, open_row])?,
+    )?;
+    let distinct = demo_action_msg(
+        "demo.overwrite_pair",
+        &[("first", "v1"), ("second", "v2")],
+        "pair-distinct",
+    );
+    let distinct_tok = policies.issue(
+        defs,
+        &caller,
+        &distinct,
+        Grant {
+            now_ms: 10,
+            ttl_ms: 20,
+            nonce: "pair-distinct".into(),
+            key,
+        },
+    )?;
+    let distinct_pf = local.preflight(&distinct, Some(&distinct_tok), 10);
+    assert!(distinct_pf.can_run, "{:?}", distinct_pf.refusal);
+    let distinct_preview = distinct_pf.optimistic_preview.ok_or("distinct preview")?;
+    assert_eq!(
+        distinct_preview
+            .output
+            .get("first")
+            .and_then(|obj| obj.get("note")),
+        Some(&RuntimeValue::Null)
+    );
+    assert_eq!(
+        distinct_preview
+            .output
+            .get("second")
+            .and_then(|obj| obj.get("note")),
+        Some(&RuntimeValue::from("NEW-SECOND"))
+    );
+    let aliased = demo_action_msg(
+        "demo.overwrite_pair",
+        &[("first", "v1"), ("second", "v1")],
+        "pair-aliased",
+    );
+    let aliased_tok = policies.issue(
+        defs,
+        &caller,
+        &aliased,
+        Grant {
+            now_ms: 10,
+            ttl_ms: 20,
+            nonce: "pair-aliased".into(),
+            key,
+        },
+    )?;
+    let aliased_pf = local.preflight(&aliased, Some(&aliased_tok), 10);
+    assert!(aliased_pf.can_run, "{:?}", aliased_pf.refusal);
+    let aliased_preview = aliased_pf.optimistic_preview.ok_or("aliased preview")?;
+    assert_eq!(
+        aliased_preview
+            .output
+            .get("first")
+            .and_then(|obj| obj.get("note")),
+        Some(&RuntimeValue::Null)
+    );
+    assert_eq!(
+        aliased_preview
+            .output
+            .get("second")
+            .and_then(|obj| obj.get("note")),
+        Some(&RuntimeValue::Null)
+    );
+    Ok(())
+}
+
+fn hierarchy_consistency_fixture(key: &SigningKey) -> Res<(String, Policies)> {
+    let text_ty = json!({ "kind": "text", "maxBytes": 64 });
+    let bool_ty = json!({ "kind": "bool" });
+    let markings = json!([
+        { "id": "pii", "label": "pii", "severity": "high", "category": "privacy", "mask": { "kind": "redacted" } },
+        { "id": "pii.raw", "label": "pii.raw", "severity": "low", "category": "untrusted", "mask": { "kind": "redacted" } },
+        { "id": "pii.top", "label": "pii.top", "severity": "critical", "category": "untrusted", "mask": { "kind": "redacted" } },
+        { "id": "yard", "label": "yard", "severity": "high", "category": "untrusted", "mask": { "kind": "redacted" } },
+        { "id": "yard.c", "label": "yard.c", "severity": "low", "category": "yard", "mask": { "kind": "redacted" } }
+    ]);
+    let mut defs = vec![
+        json!({
+            "kind": "object",
+            "payload": {
+                "name": "demo.Record",
+                "properties": {
+                    "raw_field": { "type": text_ty, "markings": ["pii.raw"] },
+                    "top_field": { "type": text_ty, "markings": ["pii.top"] },
+                    "yard_field": { "type": text_ty, "markings": ["yard.c"] },
+                    "flag": { "type": text_ty, "markings": [] }
+                }
+            }
+        }),
+        json!({
+            "kind": "refusal",
+            "payload": {
+                "code": "demo.mismatch",
+                "category": "precondition",
+                "message": "Record value does not match."
+            }
+        }),
+    ];
+    let mut action_names = Vec::new();
+    for field in ["raw_field", "top_field", "yard_field"] {
+        let decide_id = format!("demo.decide_{field}");
+        let write_id = format!("demo.write_{field}");
+        let const_body = |val: &str| {
+            json!({
+                "lets": [{ "id": 0, "ty": text_ty, "op": { "kind": "const", "value": { "kind": "text", "value": val } } }],
+                "result": 0
+            })
+        };
+        let guard_body = json!({
+            "lets": [
+                { "id": 0, "ty": text_ty, "op": { "kind": "read", "path": { "alias": "r", "property": field } } },
+                { "id": 1, "ty": text_ty, "op": { "kind": "const", "value": { "kind": "text", "value": "expected" } } },
+                { "id": 2, "ty": bool_ty, "op": { "kind": "bin", "fun": "ne", "lhs": 0, "rhs": 1 } }
+            ],
+            "result": 2
+        });
+        defs.push(json!({
+            "kind": "action",
+            "payload": {
+                "contract": {
+                    "actionId": decide_id,
+                    "actionVersion": "2",
+                    "bindings": [{ "name": "r", "objectType": "demo.Record", "mode": "pin" }]
+                },
+                "preconditions": [{
+                    "refusal": "demo.mismatch",
+                    "rule": {
+                        "ruleId": format!("{decide_id}.guard"),
+                        "ruleVersion": "3",
+                        "params": {},
+                        "output": bool_ty,
+                        "slice": [],
+                        "program": { "params": [], "body": guard_body }
+                    }
+                }],
+                "refusals": ["demo.mismatch"],
+                "writes": [demo_text_write("r", "demo.Record", field, &format!("{decide_id}.write"), &const_body("ok"))],
+                "access": "demo.policy",
+                "scope": ["org"]
+            }
+        }));
+        defs.push(json!({
+            "kind": "action",
+            "payload": {
+                "contract": {
+                    "actionId": write_id,
+                    "actionVersion": "2",
+                    "bindings": [{ "name": "r", "objectType": "demo.Record", "mode": "pin" }]
+                },
+                "writes": [demo_text_write("r", "demo.Record", field, &format!("{write_id}.write"), &const_body("updated"))],
+                "access": "demo.policy",
+                "scope": ["org"]
+            }
+        }));
+        action_names.push(decide_id);
+        action_names.push(write_id);
+    }
+    let refs: Vec<&str> = action_names.iter().map(String::as_str).collect();
+    let definitions = Value::Array(defs);
+    demo_bundle(key, "Record", &refs, &markings, &definitions, false)
+}
+
+fn oracle_covers_target(held: &[&str], target: &str) -> bool {
+    let (target_level, target_untrusted) = match target {
+        "pii.raw" => (1_u8, true),
+        "pii.top" => (4_u8, true),
+        "yard.c" => (1_u8, false),
+        _ => (u8::MAX, false),
+    };
+    let meta = |id: &str| match id {
+        "pii" => (3_u8, false),
+        "pii.raw" => (1_u8, true),
+        "pii.top" => (4_u8, true),
+        "yard" => (3_u8, true),
+        "yard.c" => (1_u8, false),
+        _ => (0_u8, true),
+    };
+    let under = |grant: &str, child: &str| {
+        child
+            .strip_prefix(grant)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))
+    };
+    let max_level = held.iter().map(|id| meta(id).0).max().unwrap_or(0);
+    max_level >= target_level
+        && held
+            .iter()
+            .any(|id| under(id, target) && (target_untrusted || !meta(id).1))
+}
+
+fn assert_hierarchy_field(
+    (local, defs, policies, key): (&LocalCell, &Definitions, &Policies, &SigningKey),
+    query: &wasm::Query,
+    (p_marks, t_marks): (&[&str], &[&str]),
+    (field, target_mark, tag): (&str, &str, &str),
+) -> Res {
+    let expected =
+        oracle_covers_target(p_marks, target_mark) && oracle_covers_target(t_marks, target_mark);
+    let token_principal = demo_principal(t_marks);
+    let decide_msg = demo_action_msg(&format!("demo.decide_{field}"), &[("r", "r1")], "d1");
+    let write_msg = demo_action_msg(&format!("demo.write_{field}"), &[("r", "r1")], "w1");
+    let decide_tok = policies.issue(
+        defs,
+        &token_principal,
+        &decide_msg,
+        Grant {
+            now_ms: 10,
+            ttl_ms: 20,
+            nonce: format!("dec-{field}-{tag}"),
+            key,
+        },
+    )?;
+    let write_tok = policies.issue(
+        defs,
+        &token_principal,
+        &write_msg,
+        Grant {
+            now_ms: 10,
+            ttl_ms: 20,
+            nonce: format!("wr-{field}-{tag}"),
+            key,
+        },
+    )?;
+    let query_ans = local.query_with_token(query, Some(&write_tok), 10);
+    let query_sees = query_ans
+        .rows
+        .first()
+        .is_some_and(|found| found.values.contains_key(field));
+    let decide_pf = local.preflight(&decide_msg, Some(&decide_tok), 10);
+    let write_pf = local.preflight(&write_msg, Some(&write_tok), 10);
+    assert!(
+        write_pf.can_run,
+        "{field} {p_marks:?} {t_marks:?}: {:?}",
+        write_pf.refusal
+    );
+    let write_preview = write_pf
+        .optimistic_preview
+        .as_ref()
+        .ok_or("write preview")?;
+    let preview_open = write_preview.output.get("r").and_then(|obj| obj.get(field))
+        == Some(&RuntimeValue::from("updated"));
+    let change = write_preview
+        .changes
+        .iter()
+        .find(|change| change.property == field)
+        .ok_or("change")?;
+    assert_eq!(
+        query_sees, expected,
+        "query {field} {p_marks:?} {t_marks:?}"
+    );
+    assert_eq!(
+        decide_pf.can_run, expected,
+        "decide {field} {p_marks:?} {t_marks:?}"
+    );
+    assert_eq!(
+        preview_open, expected,
+        "preview {field} {p_marks:?} {t_marks:?}"
+    );
+    assert_eq!(
+        write_pf.masked_fields.is_empty(),
+        expected,
+        "masked {field} {p_marks:?} {t_marks:?}"
+    );
+    if expected {
+        assert_eq!(change.before, RuntimeValue::from("expected"));
+        assert_eq!(change.after, RuntimeValue::from("updated"));
+    } else {
+        assert_eq!(
+            decide_pf.refusal.as_ref().map(|r| r.code.as_str()),
+            Some("ifc.uncleared")
+        );
+        assert_eq!(change.before, RuntimeValue::Null);
+        assert_eq!(change.after, RuntimeValue::Null);
+    }
+    Ok(())
+}
+
+#[test]
+fn trusted_parent_and_untrusted_child_clearance_agrees_across_surfaces() -> Res {
+    const SETS: [&[&str]; 6] = [
+        &[],
+        &["pii"],
+        &["pii.raw"],
+        &["pii.top"],
+        &["yard"],
+        &["yard.c"],
+    ];
+    const TARGETS: [(&str, &str); 3] = [
+        ("raw_field", "pii.raw"),
+        ("top_field", "pii.top"),
+        ("yard_field", "yard.c"),
+    ];
+    let key = SigningKey::from_bytes(&[37; 32]);
+    let (bundle, policies) = hierarchy_consistency_fixture(&key)?;
+    let defs = Definitions::from_json(&bundle)?;
+    let row = wasm::Row {
+        object_type: norn_ir::ObjectTypeName("demo.Record".into()),
+        key: "r1".into(),
+        version: 1,
+        values: Some(BTreeMap::from([
+            ("raw_field".into(), RuntimeValue::from("expected")),
+            ("top_field".into(), RuntimeValue::from("expected")),
+            ("yard_field".into(), RuntimeValue::from("expected")),
+            ("flag".into(), RuntimeValue::from("init")),
+        ])),
+        markings: BTreeMap::from([
+            (String::new(), BTreeSet::new()),
+            ("raw_field".into(), BTreeSet::from(["pii.raw".to_owned()])),
+            ("top_field".into(), BTreeSet::from(["pii.top".to_owned()])),
+            ("yard_field".into(), BTreeSet::from(["yard.c".to_owned()])),
+            ("flag".into(), BTreeSet::new()),
+        ]),
+    };
+    let query: wasm::Query = serde_json::from_value(json!({
+        "objectType": "demo.Record",
+        "keys": ["r1"]
+    }))?;
+    let cases = (0_usize..SETS.len()).flat_map(|p| (0_usize..SETS.len()).map(move |t| (p, t)));
+    norn_testkit::finite::check_oracle(cases, |(p_idx, t_idx)| -> Res {
+        let p_marks = *SETS.get(p_idx).ok_or("principal marks")?;
+        let t_marks = *SETS.get(t_idx).ok_or("token marks")?;
+        let principal = demo_principal(p_marks);
+        let local = LocalCell::load(&bundle, &demo_snapshot_json(principal, vec![row.clone()])?)?;
+        let tag = format!("{p_idx}-{t_idx}");
+        for (field, target_mark) in TARGETS {
+            assert_hierarchy_field(
+                (&local, &defs, &policies, &key),
+                &query,
+                (p_marks, t_marks),
+                (field, target_mark, &tag),
+            )?;
+        }
+        Ok(())
+    })
+}

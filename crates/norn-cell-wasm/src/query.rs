@@ -72,7 +72,7 @@ pub(crate) fn answer(
     version: u64,
     query: &Query,
 ) -> Answer {
-    let Ok(clearance_label) = defs.catalog.reading_label(clearance) else {
+    let Ok(clearance_label) = defs.catalog.clearance_label(clearance) else {
         return Answer {
             scope_key: scope_key.to_owned(),
             version,
@@ -132,19 +132,22 @@ fn visible(defs: &Definitions, row: &Row, clearance: &LabelSet) -> Option<QueryR
         .values
         .as_ref()
         .filter(|_| row_is_cleared(defs, row, clearance))?;
+    let declared_by_field: Vec<Vec<MarkingId>> = values
+        .keys()
+        .map(|name| defs.field_markings(&row.object_type, name))
+        .collect();
     let fields: Vec<_> = values
         .iter()
-        .map(|(name, value)| {
-            let property = (row.object_type.clone(), name.clone());
-            let declared = defs.properties.get(&property).into_iter().flatten();
-            RowField {
-                key: name,
-                value,
-                markings: row.markings.get(name).map(|marked| {
-                    let marked = marked.iter().map(String::as_str);
-                    marked.chain(declared.map(MarkingId::as_str)).collect()
-                }),
-            }
+        .zip(&declared_by_field)
+        .map(|((name, value), declared)| RowField {
+            key: name,
+            value,
+            markings: row.markings.get(name).map(|marked| {
+                let marked = marked.iter().map(String::as_str);
+                marked
+                    .chain(declared.iter().map(MarkingId::as_str))
+                    .collect()
+            }),
         })
         .collect();
     let permits = |id: &&str| {
@@ -185,7 +188,7 @@ pub(crate) fn apply_overlay(
     host: &mut SnapshotHost,
     patches: Vec<Patch>,
 ) {
-    let Ok(clearance_label) = defs.catalog.reading_label(clearance) else {
+    let Ok(clearance_label) = defs.catalog.clearance_label(clearance) else {
         return;
     };
     for patch in patches {
@@ -226,9 +229,11 @@ pub(crate) fn apply_overlay(
                 if had_value || !defs.types.contains_key(&key) {
                     continue;
                 }
-                let declared = defs.properties.get(&key).map_or_else(BTreeSet::new, |ids| {
-                    ids.iter().map(|marking| marking.0.clone()).collect()
-                });
+                let declared: BTreeSet<String> = defs
+                    .field_markings(&patch.object_type, &name)
+                    .into_iter()
+                    .map(|marking| marking.0)
+                    .collect();
                 if !markings_flow(
                     &defs.catalog,
                     declared.iter().cloned().map(MarkingId),
