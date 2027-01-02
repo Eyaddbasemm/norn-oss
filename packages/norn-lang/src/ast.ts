@@ -305,6 +305,7 @@ export interface GoalNode {
 
 export interface RoleGrantNode {
   readonly role: string
+  readonly runAll: boolean
   readonly run: readonly string[]
   readonly reveal: readonly string[]
   readonly declassify: readonly string[]

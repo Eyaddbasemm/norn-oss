@@ -1478,6 +1478,9 @@ class Parser {
           if (this.match("IDENT", "max")) {
             const m = this.expect("INT")
             limitMax = this.parseSafeInt(m.text, m.span, "view max limit", { min: 1 })
+            if (limitMax < limitDefault) {
+              this.fail("NORN-LANG-VIEW-LIMIT", `view max limit (${limitMax}) cannot be less than default limit (${limitDefault})`, m.span)
+            }
             endSpan = m.span
           } else {
             limitMax = limitDefault
@@ -1627,25 +1630,27 @@ class Parser {
       const rKw = this.expect("IDENT", "role")
       const rName = this.parseName()
       this.expectNewlineOrEof()
-      const run: string[] = []
+      const rawRun: string[] = []
       const reveal: string[] = []
       const declassify: string[] = []
       let rEnd = rName.span
+      let hasClause = false
 
       if (this.match("INDENT")) {
         while (!this.at("DEDENT") && !this.at("EOF")) {
           this.skipNewlines()
           if (this.at("DEDENT") || this.at("EOF")) break
+          hasClause = true
           this.expect("PIPE")
           this.expect("IDENT", "can")
           const verb = this.expect("IDENT")
           if (verb.text === "run") {
             const first = this.parseDottedName()
-            run.push(first.text)
+            rawRun.push(first.text)
             rEnd = first.span
             while (this.match("COMMA")) {
               const next = this.parseDottedName()
-              run.push(next.text)
+              rawRun.push(next.text)
               rEnd = next.span
             }
           } else if (verb.text === "reveal") {
@@ -1673,7 +1678,11 @@ class Parser {
         }
         this.expect("DEDENT")
       }
-      roles.push({ role: rName.text, run, reveal, declassify, span: mergeSpans(rKw.span, rEnd) })
+      const isBareWildcard = !hasClause && rawRun.length === 0 && reveal.length === 0 && declassify.length === 0
+      const isExplicitAll = rawRun.length === 1 && rawRun[0] === "all"
+      const runAll = isBareWildcard || isExplicitAll
+      const run = isExplicitAll ? [] : rawRun
+      roles.push({ role: rName.text, runAll, run, reveal, declassify, span: mergeSpans(rKw.span, rEnd) })
       endSpan = rEnd
     }
     this.expect("DEDENT")

@@ -310,6 +310,26 @@ function formatView(node: ViewNode): string {
     const items = node.sortBy.map((o) => (o.direction === "asc" ? o.column : `${o.column} descending`))
     lines.push(`  |> sort by ${items.join(", ")}`)
   }
+  if (node.limitDefault === undefined && node.limitMax !== undefined) {
+    throw new NornLangError([
+      {
+        code: "NORN-LANG-VIEW-LIMIT",
+        severity: "error",
+        message: `view '${node.name}' cannot specify limitMax without limitDefault`,
+        span: node.span,
+      },
+    ])
+  }
+  if (node.limitDefault !== undefined && node.limitMax !== undefined && node.limitMax < node.limitDefault) {
+    throw new NornLangError([
+      {
+        code: "NORN-LANG-VIEW-LIMIT",
+        severity: "error",
+        message: `view '${node.name}' limitMax (${node.limitMax}) cannot be less than limitDefault (${node.limitDefault})`,
+        span: node.span,
+      },
+    ])
+  }
   if (node.limitDefault !== undefined) {
     lines.push(
       node.limitMax !== undefined && node.limitMax !== node.limitDefault
@@ -339,8 +359,34 @@ function formatGoal(node: GoalNode): string {
 function formatPermissions(node: PermissionsNode): string {
   const lines = [`permissions ${node.id}`]
   for (const r of node.roles) {
+    if (r.runAll === true && r.run.length > 0) {
+      throw new NornLangError([
+        {
+          code: "NORN-LANG-PERM-WILDCARD",
+          severity: "error",
+          message: `role '${r.role}' cannot combine wildcard runAll with explicit run actions`,
+          span: r.span,
+        },
+      ])
+    }
+    if (r.runAll !== true && r.run.length === 0 && r.reveal.length === 0 && r.declassify.length === 0) {
+      throw new NornLangError([
+        {
+          code: "NORN-LANG-EMPTY-ROLE",
+          severity: "error",
+          message: `role '${r.role}' has no grants (run, reveal, or declassify) and runAll is false`,
+          span: r.span,
+        },
+      ])
+    }
     lines.push(`  role ${r.role}`)
-    if (r.run.length > 0) lines.push(`    | can run ${r.run.join(", ")}`)
+    if (r.runAll === true) {
+      if (r.reveal.length > 0 || r.declassify.length > 0) {
+        lines.push("    | can run all")
+      }
+    } else if (r.run.length > 0) {
+      lines.push(`    | can run ${r.run.join(", ")}`)
+    }
     if (r.reveal.length > 0) lines.push(`    | can reveal ${r.reveal.join(", ")}`)
     if (r.declassify.length > 0) lines.push(`    | can declassify ${r.declassify.join(", ")}`)
   }

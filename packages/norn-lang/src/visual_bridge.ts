@@ -39,7 +39,7 @@ import type {
 import { emitTs, type EmittedTs } from "./emit_ts.ts"
 import { formatAst } from "./fmt.ts"
 import { canonicalJson, sha256Hex } from "./hash.ts"
-import { lexWithMeta } from "./lexer.ts"
+import { lexWithMeta, RESERVED_EXPR_WORDS } from "./lexer.ts"
 import { parseNorn } from "./parser.ts"
 import { printIrToNorn } from "./print_ir.ts"
 import { checkNorn, compileNorn, compileTsFile, testNorn, type RunOptions, type ScenarioTestResult } from "./runner.ts"
@@ -52,6 +52,29 @@ const ZERO_SPAN: Span = { file: "<visual>", start: 0, end: 0, line: 1, col: 1, e
 const MAX_COMMAND_ID_LEN = 128
 const MAX_COMMAND_LOG = 256
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype", "nodeId", "kind", "span"])
+const INIT_IDENT_RE = /^[a-z_]\w*$/i
+const INIT_DOTTED_ACCESS_RE = /^[a-z_]\w*(?:\.[a-z_]\w*)+$/i
+const INIT_SEMVER_RE = /^\d+\.\d+\.\d+$/
+const INIT_TIMEZONE_RE = /^[a-z][\w+/-]{0,63}$/i
+const MAX_SAFE_SEMVER_PART = 9_007_199_254_740_991n
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+function isValidIanaTimezone(tz: string): boolean {
+  if (!INIT_TIMEZONE_RE.test(tz)) return false
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz })
+    return true
+  } catch {
+    return false
+  }
+}
 
 export type VisualNodeId = string
 
@@ -347,6 +370,7 @@ export type CommandResult =
       readonly ok: true
       readonly idempotentReplay: boolean
       readonly revision: number
+      readonly appliedRevision: number
       readonly changedNodeIds: readonly VisualNodeId[]
       readonly insertedNodeId?: VisualNodeId
       readonly diagnostics: readonly VisualDiagnostic[]
@@ -422,7 +446,7 @@ const ALLOWED_FIELDS_BY_NODE_KIND: ReadonlyMap<string, ReadonlySet<string>> = ne
   ["goal", new Set(["id", "constraints"])],
   ["goalObjective", new Set(["name", "view", "column", "unit", "per", "direction", "weight", "minWeight", "maxWeight"])],
   ["permissions", new Set(["id"])],
-  ["roleGrant", new Set(["role", "run", "reveal", "declassify"])],
+  ["roleGrant", new Set(["role", "runAll", "run", "reveal", "declassify"])],
   ["labels", new Set(["id", "layer", "requiredLocales"])],
   ["labelEntry", new Set(["targetKind", "target", "translations"])],
 ])
@@ -769,22 +793,49 @@ function canonicalizeLifecycleStates(lc: {
 function normalizeDocument(doc: VisualDocument): VisualDocument {
   let changed = false
   const nextDecls = doc.declarations.map((decl) => {
-    if (decl.kind !== "object" || decl.lifecycle === undefined) return decl
-    const canonicalStates = canonicalizeLifecycleStates(decl.lifecycle)
-    const statesChanged =
-      canonicalStates.length !== decl.lifecycle.states.length ||
-      canonicalStates.some((s, i) => s !== decl.lifecycle!.states[i])
-    const endingsMissing = !Array.isArray(decl.lifecycle.endings)
-    if (!statesChanged && !endingsMissing) return decl
-    changed = true
-    return {
-      ...decl,
-      lifecycle: {
-        ...decl.lifecycle,
-        states: canonicalStates,
-        endings: endingsMissing ? [] : decl.lifecycle.endings,
-      },
+    if (decl.kind === "object" && decl.lifecycle !== undefined) {
+      const canonicalStates = canonicalizeLifecycleStates(decl.lifecycle)
+      const statesChanged =
+        canonicalStates.length !== decl.lifecycle.states.length ||
+        canonicalStates.some((s, i) => s !== decl.lifecycle!.states[i])
+      const endingsMissing = !Array.isArray(decl.lifecycle.endings)
+      if (!statesChanged && !endingsMissing) return decl
+      changed = true
+      return {
+        ...decl,
+        lifecycle: {
+          ...decl.lifecycle,
+          states: canonicalStates,
+          endings: endingsMissing ? [] : decl.lifecycle.endings,
+        },
+      }
     }
+    if (decl.kind === "view" && decl.limitDefault !== undefined && decl.limitMax === undefined) {
+      changed = true
+      return {
+        ...decl,
+        limitMax: decl.limitDefault,
+      }
+    }
+    if (decl.kind === "permissions") {
+      let rolesChanged = false
+      const nextRoles = decl.roles.map((r) => {
+        const isSingleAll = r.run.length === 1 && r.run[0] === "all"
+        const nextRunAll = r.runAll === true || isSingleAll
+        const nextRun = isSingleAll ? [] : r.run
+        if (r.runAll === nextRunAll && nextRun === r.run) return r
+        rolesChanged = true
+        return {
+          ...r,
+          runAll: nextRunAll,
+          run: nextRun,
+        }
+      })
+      if (!rolesChanged) return decl
+      changed = true
+      return { ...decl, roles: nextRoles }
+    }
+    return decl
   })
   return changed ? { ...doc, declarations: nextDecls } : doc
 }
@@ -1892,7 +1943,7 @@ const INSERT_CHILD_KEYS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["viewSelect", new Set(["alias", "expr", "nodeId", "span"])],
   ["viewOrder", new Set(["column", "direction", "nodeId", "span"])],
   ["goalObjective", new Set(["name", "view", "column", "unit", "per", "direction", "weight", "minWeight", "maxWeight", "nodeId", "span"])],
-  ["roleGrant", new Set(["role", "run", "reveal", "declassify", "nodeId", "span"])],
+  ["roleGrant", new Set(["role", "runAll", "run", "reveal", "declassify", "nodeId", "span"])],
   ["labelEntry", new Set(["targetKind", "target", "translations", "nodeId", "span"])],
 ])
 
@@ -2031,6 +2082,16 @@ function validateInsertNode(
       }
       if (raw["limitMax"] !== undefined && (!isFiniteNumber(raw["limitMax"]) || !Number.isInteger(raw["limitMax"]) || raw["limitMax"] < 1)) {
         return { ok: false, error: "view.limitMax must be a positive integer" }
+      }
+      if (raw["limitDefault"] === undefined && raw["limitMax"] !== undefined) {
+        return { ok: false, error: "view.limitMax cannot be set without view.limitDefault" }
+      }
+      if (
+        typeof raw["limitDefault"] === "number" &&
+        typeof raw["limitMax"] === "number" &&
+        raw["limitMax"] < raw["limitDefault"]
+      ) {
+        return { ok: false, error: "view.limitMax cannot be less than view.limitDefault" }
       }
       if (!isStringArray(raw["groupBy"]) || !Array.isArray(raw["show"]) || !Array.isArray(raw["sortBy"])) {
         return { ok: false, error: "view declaration requires groupBy, show, and sortBy arrays" }
@@ -2271,8 +2332,39 @@ function validateInsertNode(
     return { ok: true }
   }
   if (collection === "roles") {
-    if (typeof raw["role"] !== "string" || !isStringArray(raw["run"]) || !isStringArray(raw["reveal"]) || !isStringArray(raw["declassify"])) {
-      return { ok: false, error: "role grant requires role, run, reveal, and declassify arrays" }
+    if (
+      !isNonEmptyString(raw["role"]) ||
+      (raw["runAll"] !== undefined && typeof raw["runAll"] !== "boolean") ||
+      !isNonEmptyStringArray(raw["run"]) ||
+      !isNonEmptyStringArray(raw["reveal"]) ||
+      !isNonEmptyStringArray(raw["declassify"])
+    ) {
+      return {
+        ok: false,
+        error: "role grant requires non-empty role, optional boolean runAll, and non-empty string arrays run, reveal, and declassify",
+      }
+    }
+    const run = raw["run"]
+    const reveal = raw["reveal"]
+    const declassify = raw["declassify"]
+    const hasAllToken = run.includes("all")
+    const isSingleAllToken = run.length === 1 && run[0] === "all"
+    if (hasAllToken && !isSingleAllToken) {
+      return { ok: false, error: "role grant cannot mix wildcard 'all' with explicit actions" }
+    }
+    if (raw["runAll"] === false && hasAllToken) {
+      return { ok: false, error: "role grant cannot include wildcard 'all' when runAll is false" }
+    }
+    if (raw["runAll"] === true && run.length > 0 && !isSingleAllToken) {
+      return { ok: false, error: "role grant cannot combine runAll: true with explicit 'run' actions" }
+    }
+    const effectiveRunAll = raw["runAll"] === true || isSingleAllToken
+    const effectiveRunLen = isSingleAllToken ? 0 : run.length
+    if (!effectiveRunAll && effectiveRunLen === 0 && reveal.length === 0 && declassify.length === 0) {
+      return {
+        ok: false,
+        error: "role grant must specify at least one grant in 'run', 'reveal', or 'declassify', or set 'runAll: true'; use deleteNode to remove a role",
+      }
     }
     return { ok: true }
   }
@@ -2352,6 +2444,20 @@ function withFreshIds<T extends Record<string, unknown>>(raw: T, gen: OpaqueIdGe
     if (isPlainRecord(base[astKey])) {
       base[astKey] = attachAstSpansDeep(base[astKey])
     }
+  }
+  if (
+    typeof base["role"] === "string" &&
+    Array.isArray(base["run"]) &&
+    Array.isArray(base["reveal"]) &&
+    Array.isArray(base["declassify"])
+  ) {
+    const runArr = base["run"] as readonly unknown[]
+    const isSingleAll = runArr.length === 1 && runArr[0] === "all"
+    base["runAll"] = base["runAll"] === true || isSingleAll
+    base["run"] = isSingleAll ? [] : [...runArr]
+  }
+  if (base["kind"] === "view" && typeof base["limitDefault"] === "number" && base["limitMax"] === undefined) {
+    base["limitMax"] = base["limitDefault"]
   }
   return base as T & { readonly nodeId: VisualNodeId }
 }
@@ -2453,8 +2559,12 @@ function isNonEmptyString(v: unknown): v is string {
   return typeof v === "string" && v.length > 0
 }
 
-function isOptionalString(v: unknown): boolean {
-  return v === undefined || v === null || typeof v === "string"
+function isNonEmptyStringArray(v: unknown): v is readonly string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === "string" && x.length > 0)
+}
+
+function isOptionalNonEmptyString(v: unknown): boolean {
+  return v === undefined || v === null || (typeof v === "string" && v.length > 0)
 }
 
 function isFiniteNumber(v: unknown): v is number {
@@ -2535,7 +2645,7 @@ function validateEditableFieldValue(nodeKind: string, fieldPath: string, value: 
     case "ledger.unit":
     case "action.access":
     case "view.access":
-      return isOptionalString(value) ? null : `${nodeKind}.${fieldPath} must be a string or null`
+      return isOptionalNonEmptyString(value) ? null : `${nodeKind}.${fieldPath} must be a non-empty string or null`
 
     case "refusalEntry.category":
       return value === undefined || value === null || (typeof value === "string" && VALID_REFUSAL_CATEGORIES.has(value))
@@ -2570,6 +2680,7 @@ function validateEditableFieldValue(nodeKind: string, fieldPath: string, value: 
 
     case "ownedRow.cascade":
     case "ledger.negative":
+    case "roleGrant.runAll":
       return typeof value === "boolean" ? null : `${nodeKind}.${fieldPath} must be a boolean`
 
     case "ownedRow.max":
@@ -2601,6 +2712,8 @@ function validateEditableFieldValue(nodeKind: string, fieldPath: string, value: 
     case "roleGrant.run":
     case "roleGrant.reveal":
     case "roleGrant.declassify":
+      return isNonEmptyStringArray(value) ? null : `${nodeKind}.${fieldPath} must be an array of non-empty strings`
+
     case "labels.requiredLocales":
       return isStringArray(value) ? null : `${nodeKind}.${fieldPath} must be a string array`
 
@@ -2682,6 +2795,73 @@ function updateRecordField<T extends Record<string, unknown>>(
   } else {
     next[fieldPath] = cloneSafe(value)
   }
+  if (nodeKind === "roleGrant") {
+    if (fieldPath === "runAll") {
+      if (value === true) {
+        next["runAll"] = true
+        next["run"] = []
+      } else {
+        next["runAll"] = false
+      }
+    } else if (fieldPath === "run") {
+      const arr = value as readonly string[]
+      if (arr.includes("all")) {
+        if (arr.length > 1) {
+          return { ok: false, error: "role grant cannot mix wildcard 'all' with explicit actions" }
+        }
+        next["runAll"] = true
+        next["run"] = []
+      } else if (arr.length > 0) {
+        next["runAll"] = false
+        next["run"] = [...arr]
+      } else {
+        next["runAll"] = false
+        next["run"] = []
+      }
+    }
+    const nextRunAll = next["runAll"] === true
+    const nextRun = Array.isArray(next["run"]) ? (next["run"] as readonly string[]) : []
+    const nextReveal = Array.isArray(next["reveal"]) ? (next["reveal"] as readonly string[]) : []
+    const nextDeclassify = Array.isArray(next["declassify"]) ? (next["declassify"] as readonly string[]) : []
+    if (!nextRunAll && nextRun.length === 0 && nextReveal.length === 0 && nextDeclassify.length === 0) {
+      return {
+        ok: false,
+        error: "role grant cannot have empty run, reveal, and declassify unless runAll is true; use deleteNode to remove the role",
+      }
+    }
+  }
+  if (nodeKind === "view") {
+    if (fieldPath === "limitDefault") {
+      if (value === undefined || value === null) {
+        delete next["limitDefault"]
+        delete next["limitMax"]
+      } else {
+        const nextDef = value as number
+        const curMax = typeof next["limitMax"] === "number" ? next["limitMax"] : undefined
+        if (curMax === undefined) {
+          next["limitMax"] = nextDef
+        } else if (curMax < nextDef) {
+          return { ok: false, error: "view.limitMax cannot be less than view.limitDefault" }
+        }
+      }
+    } else if (fieldPath === "limitMax") {
+      const curDef = typeof next["limitDefault"] === "number" ? next["limitDefault"] : undefined
+      if (value === undefined || value === null) {
+        if (curDef !== undefined) {
+          next["limitMax"] = curDef
+        } else {
+          delete next["limitMax"]
+        }
+      } else {
+        if (curDef === undefined) {
+          return { ok: false, error: "view.limitMax cannot be set without view.limitDefault" }
+        }
+        if ((value as number) < curDef) {
+          return { ok: false, error: "view.limitMax cannot be less than view.limitDefault" }
+        }
+      }
+    }
+  }
   return { ok: true, next: next as T }
 }
 
@@ -2705,12 +2885,12 @@ function validateOpRuntime(raw: unknown): { readonly ok: true; readonly op: Brid
         }
       }
       const p = raw["patch"]
-      if (p["namespace"] !== undefined && typeof p["namespace"] !== "string") return { ok: false, error: "domain.namespace must be a string" }
-      if (p["version"] !== undefined && typeof p["version"] !== "string") return { ok: false, error: "domain.version must be a string" }
-      if (p["access"] !== undefined && typeof p["access"] !== "string") return { ok: false, error: "domain.access must be a string" }
-      if (p["scope"] !== undefined && !isStringArray(p["scope"])) return { ok: false, error: "domain.scope must be a string array" }
-      if (p["timezone"] !== undefined && p["timezone"] !== null && typeof p["timezone"] !== "string") {
-        return { ok: false, error: "domain.timezone must be a string or null" }
+      if (p["namespace"] !== undefined && !isNonEmptyString(p["namespace"])) return { ok: false, error: "domain.namespace must be a non-empty string" }
+      if (p["version"] !== undefined && !isNonEmptyString(p["version"])) return { ok: false, error: "domain.version must be a non-empty string" }
+      if (p["access"] !== undefined && !isNonEmptyString(p["access"])) return { ok: false, error: "domain.access must be a non-empty string" }
+      if (p["scope"] !== undefined && !isNonEmptyStringArray(p["scope"])) return { ok: false, error: "domain.scope must be an array of non-empty strings" }
+      if (p["timezone"] !== undefined && p["timezone"] !== null && !isNonEmptyString(p["timezone"])) {
+        return { ok: false, error: "domain.timezone must be a non-empty string or null" }
       }
       return { ok: true, op: cloneSafe(raw) as unknown as BridgeCommandOp }
     }
@@ -2879,11 +3059,89 @@ export class VisualBuilderSession {
     },
     options: RunOptions = {},
   ): VisualBuilderSession {
+    const failInit = (message: string): never => {
+      throw new NornLangError([
+        {
+          code: "NORN-BRIDGE-INVALID-INIT",
+          severity: "error",
+          message,
+          span: ZERO_SPAN,
+        },
+      ])
+    }
+    if (!isPlainRecord(init)) {
+      failInit("init must be an object")
+    }
+    if (typeof init.namespace !== "string" || !INIT_IDENT_RE.test(init.namespace) || RESERVED_EXPR_WORDS.has(init.namespace)) {
+      failInit("init.namespace must be a valid non-reserved identifier")
+    }
+    const version = init.version ?? "1.0.0"
+    if (
+      typeof version !== "string" ||
+      !INIT_SEMVER_RE.test(version) ||
+      version.split(".").some((part) => BigInt(part) > MAX_SAFE_SEMVER_PART)
+    ) {
+      failInit("init.version must be strict three-part semver (for example 1.0.0)")
+    }
+    const scope = init.scope ?? []
+    if (
+      !Array.isArray(scope) ||
+      !scope.every((entry) => typeof entry === "string" && INIT_IDENT_RE.test(entry) && !RESERVED_EXPR_WORDS.has(entry))
+    ) {
+      failInit("init.scope entries must be valid non-reserved identifiers")
+    }
+    const access = init.access ?? `${init.namespace}.desk`
+    const accessParts = typeof access === "string" ? access.split(".") : []
+    if (
+      typeof access !== "string" ||
+      !INIT_DOTTED_ACCESS_RE.test(access) ||
+      accessParts.some((part) => RESERVED_EXPR_WORDS.has(part))
+    ) {
+      failInit("init.access must be a valid dotted identifier (namespace.policy) without whitespace or control characters")
+    }
+    if (init.timezone !== undefined && (typeof init.timezone !== "string" || !isValidIanaTimezone(init.timezone))) {
+      failInit("init.timezone must be a valid IANA timezone without whitespace or control characters")
+    }
     const file = init.file ?? `${init.namespace}.norn`
-    const scopeLine = init.scope && init.scope.length > 0 ? `  scoped_by ${init.scope.join(", ")}\n` : ""
-    const tzLine = init.timezone ? `  timezone ${JSON.stringify(init.timezone)}\n` : ""
-    const src = `domain ${init.namespace} version ${init.version ?? "1.0.0"}\n${scopeLine}  access ${init.access ?? `${init.namespace}.desk`}\n${tzLine}\npermissions desk\n  role clerk\n`
-    return VisualBuilderSession.fromNorn(src, { ...options, file })
+    if (typeof file !== "string" || file.length === 0 || hasControlChar(file)) {
+      failInit("init.file must be a non-empty string without control characters")
+    }
+    const localPolicySuffix = access.startsWith(`${init.namespace}.`) ? access.slice(init.namespace.length + 1) : ""
+    const policyId =
+      localPolicySuffix.length > 0 && INIT_IDENT_RE.test(localPolicySuffix) && !RESERVED_EXPR_WORDS.has(localPolicySuffix)
+        ? localPolicySuffix
+        : "desk"
+    const ast: NornFile = {
+      file,
+      domain: {
+        kind: "domain",
+        namespace: init.namespace,
+        version,
+        scope: [...scope],
+        access,
+        ...(init.timezone !== undefined ? { timezone: init.timezone } : {}),
+        span: ZERO_SPAN,
+      },
+      declarations: [
+        {
+          kind: "permissions",
+          id: policyId,
+          roles: [
+            {
+              role: "clerk",
+              runAll: true,
+              run: [],
+              reveal: [],
+              declassify: [],
+              span: ZERO_SPAN,
+            },
+          ],
+          span: ZERO_SPAN,
+        },
+      ],
+      span: ZERO_SPAN,
+    }
+    return VisualBuilderSession.fromNorn(formatAst(ast), { ...options, file })
   }
 
   getSnapshot(): VisualSessionSnapshot {
@@ -3031,6 +3289,7 @@ export class VisualBuilderSession {
           ok: true,
           idempotentReplay: true,
           revision: this.revision,
+          appliedRevision: prior.revision,
           changedNodeIds: [...prior.changedNodeIds],
           ...(prior.insertedNodeId !== undefined ? { insertedNodeId: prior.insertedNodeId } : {}),
           diagnostics: cloneSafe(this.diagnostics),
@@ -3104,6 +3363,7 @@ export class VisualBuilderSession {
         ok: true,
         idempotentReplay: false,
         revision: this.revision,
+        appliedRevision: this.revision,
         changedNodeIds: [...applied.changedNodeIds],
         ...(applied.insertedNodeId !== undefined ? { insertedNodeId: applied.insertedNodeId } : {}),
         diagnostics: cloneSafe(this.diagnostics),

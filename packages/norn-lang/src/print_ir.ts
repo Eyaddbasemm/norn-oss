@@ -1087,7 +1087,7 @@ export function printIrToNorn(envelopes: readonly Record<string, unknown>[]): st
           }
         })
         const limitDefault = asNum(v["defaultLimit"])
-        const limitMax = asNum(v["maxLimit"])
+        const limitMax = asNum(v["maxLimit"]) ?? limitDefault
         views.push({
           kind: "view",
           name: validateIdent(stripNamespace(asStr(v["viewId"]) ?? "", namespace), "view name"),
@@ -1425,13 +1425,7 @@ export function printIrToNorn(envelopes: readonly Record<string, unknown>[]): st
         if (roleSet.has(role) && explicitRun.length > 0) {
           throw new Error(`cannot print IR policy '${id}': role '${role}' combines both wildcard roles[] and explicit grants[]`)
         }
-        const run =
-          explicitRun.length > 0
-            ? explicitRun
-            : roleSet.has(role) && (reveal.length > 0 || declassify.length > 0)
-              ? ["all"]
-              : []
-        return { role, run, reveal, declassify, span: ZERO_SPAN }
+        return { role, runAll: roleSet.has(role), run: explicitRun, reveal, declassify, span: ZERO_SPAN }
       })
       permissions.push({ kind: "permissions", id, roles, span: ZERO_SPAN })
     }
