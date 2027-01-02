@@ -265,7 +265,13 @@ fn artifact_has_non_finite(artifact: &ArtifactEnvelope) -> bool {
     false
 }
 
-fn collect_exact_unique_digests(
+fn sorted_artifacts(artifacts: &[ArtifactEnvelope]) -> Vec<&ArtifactEnvelope> {
+    let mut ordered: Vec<&ArtifactEnvelope> = artifacts.iter().collect();
+    ordered.sort_by(|lhs, rhs| lhs.artifact_id.as_str().cmp(rhs.artifact_id.as_str()));
+    ordered
+}
+
+fn validate_and_digest_unique_set(
     artifacts: &[ArtifactEnvelope],
     side: &str,
 ) -> Result<BTreeMap<String, String>, String> {
@@ -273,7 +279,7 @@ fn collect_exact_unique_digests(
         return Err(format!("duplicate artifactId in {side} set: {dup}"));
     }
     let mut out = BTreeMap::new();
-    for artifact in artifacts {
+    for artifact in sorted_artifacts(artifacts) {
         if artifact_has_non_finite(artifact) {
             return Err(format!(
                 "unreadable canonical digest for {side} artifact: {}",
@@ -295,8 +301,8 @@ fn try_diff_changed_artifact_ids(
     before: &[ArtifactEnvelope],
     after: &[ArtifactEnvelope],
 ) -> Result<Vec<String>, String> {
-    let before_map = collect_exact_unique_digests(before, "before")?;
-    let after_map = collect_exact_unique_digests(after, "after")?;
+    let before_map = validate_and_digest_unique_set(before, "before")?;
+    let after_map = validate_and_digest_unique_set(after, "after")?;
     let mut all_ids: BTreeSet<&str> = BTreeSet::new();
     all_ids.extend(before_map.keys().map(String::as_str));
     all_ids.extend(after_map.keys().map(String::as_str));
@@ -361,7 +367,7 @@ pub fn compute_pack_ripple_with_budget(
         Ok(ids) => ids,
         Err(reason) => return RippleReport::unknown_reason(Vec::new(), reason),
     };
-    compute_ripple_effects_with_budget(before_artifacts, after_artifacts, &changed, budget)
+    compute_ripple_effects_validated(before_artifacts, after_artifacts, &changed, budget)
 }
 
 #[must_use]
@@ -397,6 +403,26 @@ pub fn compute_ripple_effects_with_budget(
     changed_artifact_ids: &[String],
     budget: Budget,
 ) -> RippleReport {
+    let root_list = collect_root_list(before_artifacts, after_artifacts, changed_artifact_ids).0;
+    if let Err(reason) = validate_and_digest_unique_set(before_artifacts, "before") {
+        return RippleReport::unknown_reason(root_list, reason);
+    }
+    if let Err(reason) = validate_and_digest_unique_set(after_artifacts, "after") {
+        return RippleReport::unknown_reason(root_list, reason);
+    }
+    compute_ripple_effects_validated(
+        before_artifacts,
+        after_artifacts,
+        changed_artifact_ids,
+        budget,
+    )
+}
+
+fn collect_root_list(
+    before_artifacts: &[ArtifactEnvelope],
+    after_artifacts: &[ArtifactEnvelope],
+    changed_artifact_ids: &[String],
+) -> (Vec<String>, BTreeSet<String>, BTreeSet<String>) {
     let before_ids: BTreeSet<&str> = before_artifacts
         .iter()
         .map(|a| a.artifact_id.as_str())
@@ -413,19 +439,17 @@ pub fn compute_ripple_effects_with_budget(
     let mut roots: BTreeSet<String> = changed_artifact_ids.iter().cloned().collect();
     roots.extend(removed.iter().cloned());
     let root_list: Vec<String> = roots.iter().cloned().collect();
+    (root_list, removed, roots)
+}
 
-    if let Some(dup) = find_duplicate_artifact_id(before_artifacts) {
-        return RippleReport::unknown_reason(
-            root_list,
-            format!("duplicate artifactId in before set: {dup}"),
-        );
-    }
-    if let Some(dup) = find_duplicate_artifact_id(after_artifacts) {
-        return RippleReport::unknown_reason(
-            root_list,
-            format!("duplicate artifactId in after set: {dup}"),
-        );
-    }
+fn compute_ripple_effects_validated(
+    before_artifacts: &[ArtifactEnvelope],
+    after_artifacts: &[ArtifactEnvelope],
+    changed_artifact_ids: &[String],
+    budget: Budget,
+) -> RippleReport {
+    let (root_list, removed, roots) =
+        collect_root_list(before_artifacts, after_artifacts, changed_artifact_ids);
     if root_list.is_empty() {
         return RippleReport {
             status: RippleStatus::Exact,
@@ -479,6 +503,7 @@ struct GraphBuilder<'a> {
     kinds: BTreeMap<String, ArtifactKind>,
     node_set: BTreeSet<&'a str>,
     edge_set: BTreeSet<(&'a str, &'a str)>,
+    steps: usize,
     broken_dependents: BTreeSet<String>,
     after_lifecycle_subjects: BTreeMap<String, BTreeSet<String>>,
     after_defined_types: BTreeMap<String, BTreeSet<String>>,
@@ -486,6 +511,17 @@ struct GraphBuilder<'a> {
 }
 
 impl<'a> GraphBuilder<'a> {
+    fn charge_step(&mut self, budget: Budget) -> Result<(), BudgetRefusal> {
+        let Some(next) = self.steps.checked_add(1) else {
+            return Err(BudgetRefusal::from_limit(Limit::Steps, budget.max_steps));
+        };
+        if next > budget.max_steps {
+            return Err(BudgetRefusal::from_limit(Limit::Steps, budget.max_steps));
+        }
+        self.steps = next;
+        Ok(())
+    }
+
     fn insert_node(&mut self, node: &'a str, budget: Budget) -> Result<(), BudgetRefusal> {
         if !self.node_set.contains(node) && self.node_set.len() >= budget.max_nodes {
             return Err(BudgetRefusal::from_limit(Limit::Nodes, budget.max_nodes));
@@ -542,6 +578,7 @@ impl<'a> GraphBuilder<'a> {
         }
 
         for dep in &artifact.dependencies {
+            self.charge_step(budget)?;
             let dep_id = dep.artifact_id.as_str();
             self.insert_edge(art_id, dep_id, budget)?;
             if is_after && dep_id != art_id {
@@ -554,6 +591,7 @@ impl<'a> GraphBuilder<'a> {
         for reference in &symbols.references {
             if let Some(providers) = defs.get(reference) {
                 for &provider_id in providers {
+                    self.charge_step(budget)?;
                     self.insert_edge(art_id, provider_id, budget)?;
                 }
             }
@@ -575,14 +613,16 @@ fn build_ripple_graph<'a>(
             budget.max_nodes,
         )));
     }
-    let before_extracted: Vec<(&'a ArtifactEnvelope, ArtifactSymbols)> = before_artifacts
-        .iter()
-        .map(|artifact| (artifact, extract_artifact_symbols(artifact)))
-        .collect();
-    let after_extracted: Vec<(&'a ArtifactEnvelope, ArtifactSymbols)> = after_artifacts
-        .iter()
-        .map(|artifact| (artifact, extract_artifact_symbols(artifact)))
-        .collect();
+    let before_extracted: Vec<(&'a ArtifactEnvelope, ArtifactSymbols)> =
+        sorted_artifacts(before_artifacts)
+            .into_iter()
+            .map(|artifact| (artifact, extract_artifact_symbols(artifact)))
+            .collect();
+    let after_extracted: Vec<(&'a ArtifactEnvelope, ArtifactSymbols)> =
+        sorted_artifacts(after_artifacts)
+            .into_iter()
+            .map(|artifact| (artifact, extract_artifact_symbols(artifact)))
+            .collect();
 
     let before_defs = index_definitions(&before_extracted);
     let after_defs = index_definitions(&after_extracted);
@@ -908,11 +948,18 @@ fn detect_lifecycle_changes(
     })
 }
 
-fn build_enum_property_types(artifacts: &[ArtifactEnvelope]) -> BTreeMap<String, Vec<String>> {
+struct ResolvedEnumPropertyType {
+    states: Vec<String>,
+    chain: BTreeSet<String>,
+}
+
+fn build_enum_property_types(
+    artifacts: &[ArtifactEnvelope],
+) -> BTreeMap<String, ResolvedEnumPropertyType> {
     let mut direct: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
 
-    for artifact in artifacts {
+    for artifact in sorted_artifacts(artifacts) {
         let ArtifactPayload::Entity(payload) = &artifact.payload else {
             continue;
         };
@@ -959,16 +1006,33 @@ fn build_enum_property_types(artifacts: &[ArtifactEnvelope]) -> BTreeMap<String,
         }
     }
 
-    let mut resolved = direct.clone();
+    let mut resolved: BTreeMap<String, ResolvedEnumPropertyType> = direct
+        .iter()
+        .map(|(name, states)| {
+            (
+                name.clone(),
+                ResolvedEnumPropertyType {
+                    states: states.clone(),
+                    chain: BTreeSet::from([name.clone()]),
+                },
+            )
+        })
+        .collect();
     for start in aliases.keys() {
         let mut cursor = start.as_str();
-        let mut visited = BTreeSet::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
         for _ in 0..MAX_PROPERTY_TYPE_REF_DEPTH {
-            if !visited.insert(cursor) {
+            if !visited.insert(cursor.to_owned()) {
                 break;
             }
             if let Some(states) = direct.get(cursor) {
-                resolved.insert(start.clone(), states.clone());
+                resolved.insert(
+                    start.clone(),
+                    ResolvedEnumPropertyType {
+                        states: states.clone(),
+                        chain: visited,
+                    },
+                );
                 break;
             }
             let Some(next) = aliases.get(cursor) else {
@@ -982,10 +1046,10 @@ fn build_enum_property_types(artifacts: &[ArtifactEnvelope]) -> BTreeMap<String,
 
 fn collect_lifecycle_entries(
     artifacts: &[ArtifactEnvelope],
-    enum_prop_types: &BTreeMap<String, Vec<String>>,
+    enum_prop_types: &BTreeMap<String, ResolvedEnumPropertyType>,
 ) -> Result<BTreeMap<LifecycleKey, LifecycleBucket>, String> {
     let mut out: BTreeMap<LifecycleKey, LifecycleBucket> = BTreeMap::new();
-    for artifact in artifacts {
+    for artifact in sorted_artifacts(artifacts) {
         if let Some((key, entry)) = extract_lifecycle_entry(artifact, enum_prop_types)? {
             let bucket = out.entry(key).or_insert_with(|| LifecycleBucket {
                 digests: Vec::new(),
@@ -1055,12 +1119,12 @@ struct LifecycleExtractCtx<'a> {
     artifact_id: &'a str,
     has_ext: bool,
     ext_obj: Option<&'a BTreeMap<String, JsonValue>>,
-    enum_prop_types: &'a BTreeMap<String, Vec<String>>,
+    enum_prop_types: &'a BTreeMap<String, ResolvedEnumPropertyType>,
 }
 
 fn extract_lifecycle_entry(
     artifact: &ArtifactEnvelope,
-    enum_prop_types: &BTreeMap<String, Vec<String>>,
+    enum_prop_types: &BTreeMap<String, ResolvedEnumPropertyType>,
 ) -> Result<Option<(LifecycleKey, LifecycleEntry)>, String> {
     let ArtifactPayload::Entity(payload) = &artifact.payload else {
         return Ok(None);
@@ -1252,7 +1316,7 @@ fn collect_ext_lifecycle_props(
 fn typed_lifecycle_enum_states<'a>(
     lc_props: &BTreeSet<String>,
     properties: impl Iterator<Item = (&'a str, &'a PropertyType)>,
-    enum_prop_types: &BTreeMap<String, Vec<String>>,
+    enum_prop_types: &BTreeMap<String, ResolvedEnumPropertyType>,
 ) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
     let mut states = BTreeMap::new();
     let mut refs = BTreeSet::new();
@@ -1269,7 +1333,8 @@ fn typed_lifecycle_enum_states<'a>(
             PropertyType::Ref { name, .. } => {
                 refs.insert(name.0.clone());
                 if let Some(resolved) = enum_prop_types.get(&name.0) {
-                    states.insert(id.to_owned(), resolved.clone());
+                    states.insert(id.to_owned(), resolved.states.clone());
+                    refs.extend(resolved.chain.iter().cloned());
                 }
             }
             PropertyType::Text { .. }
@@ -1290,7 +1355,7 @@ fn typed_lifecycle_enum_states<'a>(
 fn merge_json_property_array_enums(
     lc_props: &BTreeSet<String>,
     properties: Option<&JsonValue>,
-    enum_prop_types: &BTreeMap<String, Vec<String>>,
+    enum_prop_types: &BTreeMap<String, ResolvedEnumPropertyType>,
     states: &mut BTreeMap<String, Vec<String>>,
     refs: &mut BTreeSet<String>,
 ) {
@@ -1310,7 +1375,7 @@ fn merge_json_property_array_enums(
 fn merge_ext_lifecycle_enum_states(
     lc_props: &BTreeSet<String>,
     ext_obj: Option<&BTreeMap<String, JsonValue>>,
-    enum_prop_types: &BTreeMap<String, Vec<String>>,
+    enum_prop_types: &BTreeMap<String, ResolvedEnumPropertyType>,
     states: &mut BTreeMap<String, Vec<String>>,
     refs: &mut BTreeSet<String>,
 ) {
@@ -1337,7 +1402,7 @@ fn merge_ext_lifecycle_enum_states(
 fn record_json_enum_or_ref(
     id: &str,
     ty: &BTreeMap<String, JsonValue>,
-    enum_prop_types: &BTreeMap<String, Vec<String>>,
+    enum_prop_types: &BTreeMap<String, ResolvedEnumPropertyType>,
     states: &mut BTreeMap<String, Vec<String>>,
     refs: &mut BTreeSet<String>,
 ) {
@@ -1348,7 +1413,8 @@ fn record_json_enum_or_ref(
     {
         refs.insert(target.to_owned());
         if let Some(resolved) = enum_prop_types.get(target) {
-            states.insert(id.to_owned(), resolved.clone());
+            states.insert(id.to_owned(), resolved.states.clone());
+            refs.extend(resolved.chain.iter().cloned());
         }
     }
 }
@@ -1778,14 +1844,21 @@ fn extract_json_property_refs(prop: &BTreeMap<String, JsonValue>, out: &mut Arti
         out.references.insert(Symbol::Marking(marking.to_owned()));
     }
     if let Some(ty) = prop.get("type").and_then(JsonValue::as_object) {
-        extract_json_property_type_refs(ty, out);
+        extract_json_property_type_refs(ty, out, 0);
     }
     if let Some(computed) = prop.get("computed") {
         extract_json_core_program_refs(computed, out);
     }
 }
 
-fn extract_json_property_type_refs(ty: &BTreeMap<String, JsonValue>, out: &mut ArtifactSymbols) {
+fn extract_json_property_type_refs(
+    ty: &BTreeMap<String, JsonValue>,
+    out: &mut ArtifactSymbols,
+    depth: usize,
+) {
+    if depth >= MAX_JSON_WALK_DEPTH {
+        return;
+    }
     if str_field(ty, "kind") == Some("ref")
         && let Some(name) = str_field(ty, "name")
     {
@@ -1793,7 +1866,7 @@ fn extract_json_property_type_refs(ty: &BTreeMap<String, JsonValue>, out: &mut A
     }
     for member in obj_array(ty.get("members")) {
         if let Some(member_ty) = member.get("type").and_then(JsonValue::as_object) {
-            extract_json_property_type_refs(member_ty, out);
+            extract_json_property_type_refs(member_ty, out, depth.saturating_add(1));
         }
     }
 }
@@ -2635,12 +2708,17 @@ fn extract_v2_ext_derived_aggregates(value: Option<&JsonValue>, out: &mut Artifa
             .and_then(JsonValue::as_object)
             .and_then(|op| op.get("negateWhen"))
         {
-            extract_json_core_program_refs(negate_when, out);
+            extract_json_program_or_rule_refs(negate_when, out);
         }
         if let Some(filter) = agg.get("filter") {
-            extract_json_core_program_refs(filter, out);
+            extract_json_program_or_rule_refs(filter, out);
         }
     }
+}
+
+fn extract_json_program_or_rule_refs(value: &JsonValue, out: &mut ArtifactSymbols) {
+    extract_json_core_program_refs(value, out);
+    extract_json_rule_v3_refs(value, out, false);
 }
 
 fn extract_v2_ext_reversal(value: Option<&JsonValue>, out: &mut ArtifactSymbols) {

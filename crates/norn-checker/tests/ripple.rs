@@ -1721,3 +1721,260 @@ fn pack_ripple_diff_is_reflexive_order_invariant_and_fails_closed_on_budget() {
         }
     });
 }
+
+fn nan_entity(id: &str, name: &str) -> ArtifactEnvelope {
+    let mut art = envelope(id, "entity", &entity(object_type(name, json!([]))));
+    if let norn_ir::ArtifactPayload::Entity(ref mut p) = art.payload {
+        p.0.insert("badNum".to_owned(), JsonValue::Number(f64::NAN));
+    }
+    art
+}
+
+fn deep_entity(id: &str, name: &str, depth: usize) -> ArtifactEnvelope {
+    let mut deep = JsonValue::Bool(true);
+    for _ in 0..depth {
+        let mut m = BTreeMap::new();
+        m.insert("n".to_owned(), deep);
+        deep = JsonValue::Object(m);
+    }
+    let mut art = envelope(id, "entity", &entity(object_type(name, json!([]))));
+    if let norn_ir::ArtifactPayload::Entity(ref mut p) = art.payload {
+        p.0.insert("deep".to_owned(), deep);
+    }
+    art
+}
+
+#[test]
+fn chained_property_type_ref_lifecycle_tracks_leaf_enum_mutations() {
+    check_property(0_u8..2, |via_v2_ext| {
+        let base_before = envelope(
+            "sample.base_types.entity",
+            "entity",
+            &json!({
+                "entityVersion": "2.0",
+                "propertyTypes": [{ "name": "sample.base_status", "type": enum_type(&["open", "closed"]) }]
+            }),
+        );
+        let base_after = envelope(
+            "sample.base_types.entity",
+            "entity",
+            &json!({
+                "entityVersion": "2.0",
+                "propertyTypes": [{ "name": "sample.base_status", "type": enum_type(&["open", "paused", "closed"]) }]
+            }),
+        );
+        let alias = envelope(
+            "sample.alias_types.entity",
+            "entity",
+            &json!({
+                "entityVersion": "2.0",
+                "propertyTypes": [{ "name": "sample.ticket_status", "type": { "kind": "ref", "name": "sample.base_status" } }]
+            }),
+        );
+        let ticket = if via_v2_ext == 0 {
+            envelope(
+                "sample.Ticket.entity",
+                "entity",
+                &entity(json!({
+                    "name": "sample.Ticket",
+                    "properties": [property("status", json!({ "kind": "ref", "name": "sample.ticket_status" }))],
+                    "lifecycles": [lifecycle("status", &["open"], &["closed"], json!([transition("close", &["open"], "closed")]))]
+                })),
+            )
+        } else {
+            envelope(
+                "sample.Ticket.entity",
+                "entity",
+                &json!({
+                    "entityVersion": "2.0",
+                    "objectType": { "name": "sample.Ticket", "properties": [] },
+                    "extensions": {
+                        "norn.v2/1.0.0": {
+                            "object": {
+                                "name": "sample.Ticket",
+                                "lifecycle": { "property": "status", "initial": "open" },
+                                "properties": { "status": { "type": { "kind": "ref", "name": "sample.ticket_status" } } }
+                            }
+                        }
+                    }
+                }),
+            )
+        };
+        let action = envelope(
+            "sample.act.action",
+            "action",
+            &action_with_write("sample.act", "sample.Ticket"),
+        );
+        let report = compute_pack_ripple(
+            &[base_before, alias.clone(), ticket.clone(), action.clone()],
+            &[base_after, alias, ticket, action],
+        );
+        assert_eq!(report.status, RippleStatus::Exact);
+        let impacts = impact_map(&report);
+        assert_eq!(
+            impacts.get("sample.base_types.entity"),
+            Some(&ImpactKind::DirectChange)
+        );
+        assert_eq!(
+            impacts.get("sample.Ticket.entity"),
+            Some(&ImpactKind::LifecycleAffected),
+            "via_v2_ext={via_v2_ext} impacts={impacts:?}"
+        );
+        assert_eq!(
+            impacts.get("sample.act.action"),
+            Some(&ImpactKind::LifecycleAffected),
+            "via_v2_ext={via_v2_ext} impacts={impacts:?}"
+        );
+    });
+}
+
+#[test]
+fn graph_builder_meters_duplicate_edge_fanout_and_readability_is_order_independent() {
+    check_property(0_u8..4, |case| match case {
+        0 => {
+            let markings: Vec<Value> = (0..120)
+                .map(|i| {
+                    json!({
+                        "id": format!("sample.m{i}"),
+                        "category": "sample",
+                        "label": format!("M{i}"),
+                        "severity": "low",
+                        "mask": { "kind": "redacted" }
+                    })
+                })
+                .collect();
+            let refs: Vec<String> = (0..120).map(|i| format!("sample.m{i}")).collect();
+            let catalog = envelope(
+                "sample.catalog.entity",
+                "entity",
+                &json!({ "entityVersion": "2.0", "markings": markings }),
+            );
+            let consumer = envelope(
+                "sample.consumer.entity",
+                "entity",
+                &entity(json!({ "name": "sample.consumer", "markings": refs, "properties": [] })),
+            );
+            let arts = [catalog, consumer];
+            let refused = compute_ripple_effects_with_budget(
+                &arts,
+                &arts,
+                &["sample.catalog.entity".to_owned()],
+                Budget {
+                    max_nodes: 100,
+                    max_edges: 100,
+                    max_steps: 50,
+                },
+            );
+            assert_eq!(refused.status, RippleStatus::Unknown);
+            assert_eq!(
+                refused
+                    .budget_exceeded
+                    .as_ref()
+                    .map(|b| (b.resource.as_str(), b.limit)),
+                Some(("steps", 50))
+            );
+            let ok = compute_ripple_effects_with_budget(
+                &arts,
+                &arts,
+                &["sample.catalog.entity".to_owned()],
+                Budget {
+                    max_nodes: 100,
+                    max_edges: 100,
+                    max_steps: 1_000,
+                },
+            );
+            assert_eq!(ok.status, RippleStatus::Exact);
+        }
+        1 => {
+            let a = nan_entity("sample.A.entity", "sample.A");
+            let b = nan_entity("sample.B.entity", "sample.B");
+            let ab = compute_pack_ripple(&[a.clone(), b.clone()], &[a.clone(), b.clone()]);
+            let ba = compute_pack_ripple(&[b.clone(), a.clone()], &[b.clone(), a.clone()]);
+            assert_eq!(ab.status, RippleStatus::Unknown);
+            assert_eq!(ba.status, RippleStatus::Unknown);
+            assert_eq!(ab.reason, ba.reason);
+            assert!(
+                ab.reason
+                    .as_deref()
+                    .is_some_and(|text| text.contains("sample.A.entity")),
+                "{:?}",
+                ab.reason
+            );
+            let direct_ab =
+                compute_ripple_effects(&[a.clone(), b.clone()], &[a.clone(), b.clone()], &[]);
+            let direct_ba = compute_ripple_effects(&[b.clone(), a.clone()], &[b, a], &[]);
+            assert_eq!(direct_ab.status, RippleStatus::Unknown);
+            assert_eq!(direct_ab.reason, direct_ba.reason);
+            assert_eq!(direct_ab.reason, ab.reason);
+        }
+        2 => {
+            let deep = deep_entity("sample.Deep.entity", "sample.Deep", 270);
+            let r = compute_ripple_effects(
+                std::slice::from_ref(&deep),
+                std::slice::from_ref(&deep),
+                &["sample.Deep.entity".to_owned()],
+            );
+            assert_eq!(r.status, RippleStatus::Unknown);
+            assert_eq!(r.ripples, Vec::new());
+        }
+        _ => {
+            let setting = envelope(
+                "sample.agg_s.setting",
+                "setting",
+                &json!({
+                    "settingVersion": "0.1",
+                    "settingKey": "sample.agg_s",
+                    "valueType": "number",
+                    "value": "5",
+                    "effectiveFrom": "2026-01-01T00:00:00Z",
+                    "review": { "state": "draft" },
+                    "scopeRequired": ["orgId"]
+                }),
+            );
+            let slice_target = envelope(
+                "sample.SliceTarget.entity",
+                "entity",
+                &entity(object_type("sample.SliceTarget", json!([]))),
+            );
+            let rule_v3 = json!({
+                "ruleId": "sample.agg.filter",
+                "ruleVersion": "3",
+                "params": {},
+                "output": { "kind": "bool" },
+                "slice": [{ "name": "row", "objectType": "sample.SliceTarget", "key": "triggerObject" }],
+                "program": core_read_setting_program("sample.agg_s")
+            });
+            let holder = envelope(
+                "sample.RuleAgg.entity",
+                "entity",
+                &json!({
+                    "entityVersion": "2.0",
+                    "objectType": { "name": "sample.RuleAgg", "properties": [] },
+                    "extensions": {
+                        "norn.v2/1.0.0": {
+                            "derivedAggregates": [{
+                                "parent": "sample.RuleAgg",
+                                "property": "cnt",
+                                "from": "sample.SliceTarget",
+                                "via": "parent",
+                                "op": { "kind": "sum", "field": "x", "negateWhen": rule_v3 },
+                                "filter": rule_v3
+                            }]
+                        }
+                    }
+                }),
+            );
+            let arts = [setting, slice_target, holder];
+            for root in ["sample.agg_s.setting", "sample.SliceTarget.entity"] {
+                let r = compute_ripple_effects(&arts, &arts, &[root.to_owned()]);
+                assert_eq!(r.status, RippleStatus::Exact);
+                let reached: BTreeSet<&str> =
+                    r.ripples.iter().map(|e| e.artifact_id.as_str()).collect();
+                assert!(
+                    reached.contains("sample.RuleAgg.entity"),
+                    "root={root} reached={reached:?}"
+                );
+            }
+        }
+    });
+}
