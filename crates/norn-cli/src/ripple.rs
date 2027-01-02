@@ -316,7 +316,7 @@ mod tests {
         })
     }
 
-    fn action_artifact(id: &str, target_type: Option<&str>) -> Value {
+    fn action_artifact(id: &str, version: &str, target_type: Option<&str>) -> Value {
         let writes = match target_type {
             Some(ty) => json!([{ "entityKind": ty, "change": "modified" }]),
             None => json!([]),
@@ -327,7 +327,7 @@ mod tests {
             "kind": "action",
             "namespace": "sample",
             "name": "advance",
-            "version": "1.0.0",
+            "version": version,
             "lifecycle": "draft",
             "scope": { "orgId": "org_demo", "environmentId": "dev" },
             "dependencies": [],
@@ -344,21 +344,160 @@ mod tests {
         })
     }
 
+    fn verify_ripple_output(
+        out: &crate::authoring::CommandOutput,
+        as_json: bool,
+        remove_entity: bool,
+        expect_broken: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if as_json {
+            let report: Value = serde_json::from_str(&out.stdout)?;
+            assert_eq!(
+                report.get("format").and_then(Value::as_str),
+                Some("norn-checker/ripple@1")
+            );
+            assert_eq!(report.get("status").and_then(Value::as_str), Some("exact"));
+            let ripples = report
+                .get("ripples")
+                .and_then(Value::as_array)
+                .ok_or("ripples array")?;
+            let action_impact = ripples
+                .iter()
+                .find(|item| {
+                    item.get("artifactId").and_then(Value::as_str) == Some("sample.advance.action")
+                })
+                .and_then(|item| item.get("impactKind"))
+                .and_then(Value::as_str);
+            let want = if expect_broken {
+                "removed_dependency_broken"
+            } else if remove_entity {
+                "direct_change"
+            } else {
+                "lifecycle_affected"
+            };
+            assert_eq!(action_impact, Some(want), "report={report}");
+            return Ok(());
+        }
+        assert!(
+            out.stdout.contains("Ripple status: exact"),
+            "{}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("sample.Task.entity"), "{}", out.stdout);
+        if expect_broken {
+            assert!(
+                out.stdout
+                    .contains("[removed_dependency_broken] sample.advance.action"),
+                "{}",
+                out.stdout
+            );
+        } else if !remove_entity {
+            assert!(
+                out.stdout
+                    .contains("[lifecycle_affected] sample.advance.action"),
+                "{}",
+                out.stdout
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_error_and_explicit_paths(
+        ws: &TempWorkspace,
+        before_str: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let explicit = parse_and_run(&[
+            "norn",
+            "ripple",
+            "--before",
+            before_str,
+            "--after",
+            before_str,
+            "--changed",
+            "sample.Task.entity",
+            "--json",
+        ])?;
+        assert_eq!(explicit.exit_code, 0, "{}", explicit.stderr);
+        let explicit_report: Value = serde_json::from_str(&explicit.stdout)?;
+        assert_eq!(
+            explicit_report.get("roots"),
+            Some(&json!(["sample.Task.entity"]))
+        );
+
+        let unknown_root = parse_and_run(&[
+            "norn",
+            "ripple",
+            "--before",
+            before_str,
+            "--after",
+            before_str,
+            "--changed",
+            "sample.Missing.entity",
+            "--json",
+        ])?;
+        assert_eq!(unknown_root.exit_code, 1);
+        let unknown_report: Value = serde_json::from_str(&unknown_root.stdout)?;
+        assert_eq!(
+            unknown_report.get("status").and_then(Value::as_str),
+            Some("unknown")
+        );
+
+        let missing_path = ws.path().join("does-not-exist.json");
+        let missing_str = missing_path.to_str().ok_or("missing utf8")?;
+        let missing_err = parse_and_run(&[
+            "norn",
+            "ripple",
+            "--before",
+            missing_str,
+            "--after",
+            before_str,
+            "--json",
+        ])?;
+        assert_eq!(missing_err.exit_code, 2);
+        let err_doc: Value = serde_json::from_str(&missing_err.stdout)?;
+        assert_eq!(
+            err_doc.get("format").and_then(Value::as_str),
+            Some("norn.cli.error/1")
+        );
+
+        let invalid_json = ws.write("broken.json", "not json")?;
+        let invalid_str = invalid_json.to_str().ok_or("invalid utf8")?;
+        let parse_err = parse_and_run(&[
+            "norn",
+            "ripple",
+            "--before",
+            invalid_str,
+            "--after",
+            before_str,
+        ])?;
+        assert_eq!(parse_err.exit_code, 2);
+        assert_ne!(parse_err.stderr, "");
+        Ok(())
+    }
+
     #[test]
     fn cli_ripple_covers_text_json_formats_fail_on_broken_and_error_paths() {
-        assert_hegel(12, |tc| {
+        assert_hegel(16, |tc| {
             let ws = TempWorkspace::new("cli-ripple")?;
             let as_json = flag(&tc);
             let fail_on_broken = flag(&tc);
             let remove_entity = flag(&tc);
             let migrate_action = flag(&tc);
+            let edit_broken_action = flag(&tc);
             let use_dir_input = flag(&tc);
 
             let before_entity = entity_artifact("sample.Task.entity", "Task", false);
-            let before_action = action_artifact("sample.advance.action", Some("sample.Task"));
+            let before_action =
+                action_artifact("sample.advance.action", "1.0.0", Some("sample.Task"));
             let after_entity = entity_artifact("sample.Task.entity", "Task", true);
+            let after_version = if remove_entity && !migrate_action && edit_broken_action {
+                "1.1.0"
+            } else {
+                "1.0.0"
+            };
             let after_action = action_artifact(
                 "sample.advance.action",
+                after_version,
                 if remove_entity && migrate_action {
                     None
                 } else {
@@ -376,7 +515,6 @@ mod tests {
                     &json!([before_entity, before_action]).to_string(),
                 )?
             };
-
             let after_path = if remove_entity {
                 ws.write("after_single.json", &after_action.to_string())?
             } else {
@@ -406,125 +544,8 @@ mod tests {
                 "stdout={} stderr={}",
                 out.stdout, out.stderr
             );
-
-            if as_json {
-                let report: Value = serde_json::from_str(&out.stdout)?;
-                assert_eq!(
-                    report.get("format").and_then(Value::as_str),
-                    Some("norn-checker/ripple@1")
-                );
-                assert_eq!(report.get("status").and_then(Value::as_str), Some("exact"));
-                let ripples = report
-                    .get("ripples")
-                    .and_then(Value::as_array)
-                    .ok_or("ripples array")?;
-                let action_impact = ripples
-                    .iter()
-                    .find(|item| {
-                        item.get("artifactId").and_then(Value::as_str)
-                            == Some("sample.advance.action")
-                    })
-                    .and_then(|item| item.get("impactKind"))
-                    .and_then(Value::as_str);
-                let want = if expect_broken {
-                    "removed_dependency_broken"
-                } else if remove_entity {
-                    "direct_change"
-                } else {
-                    "lifecycle_affected"
-                };
-                assert_eq!(action_impact, Some(want), "report={report}");
-            } else {
-                assert!(
-                    out.stdout.contains("Ripple status: exact"),
-                    "{}",
-                    out.stdout
-                );
-                assert!(out.stdout.contains("sample.Task.entity"), "{}", out.stdout);
-                if expect_broken {
-                    assert!(
-                        out.stdout
-                            .contains("[removed_dependency_broken] sample.advance.action"),
-                        "{}",
-                        out.stdout
-                    );
-                } else if !remove_entity {
-                    assert!(
-                        out.stdout
-                            .contains("[lifecycle_affected] sample.advance.action"),
-                        "{}",
-                        out.stdout
-                    );
-                }
-            }
-
-            let explicit = parse_and_run(&[
-                "norn",
-                "ripple",
-                "--before",
-                before_str,
-                "--after",
-                before_str,
-                "--changed",
-                "sample.Task.entity",
-                "--json",
-            ])?;
-            assert_eq!(explicit.exit_code, 0, "{}", explicit.stderr);
-            let explicit_report: Value = serde_json::from_str(&explicit.stdout)?;
-            assert_eq!(
-                explicit_report.get("roots"),
-                Some(&json!(["sample.Task.entity"]))
-            );
-
-            let unknown_root = parse_and_run(&[
-                "norn",
-                "ripple",
-                "--before",
-                before_str,
-                "--after",
-                before_str,
-                "--changed",
-                "sample.Missing.entity",
-                "--json",
-            ])?;
-            assert_eq!(unknown_root.exit_code, 1);
-            let unknown_report: Value = serde_json::from_str(&unknown_root.stdout)?;
-            assert_eq!(
-                unknown_report.get("status").and_then(Value::as_str),
-                Some("unknown")
-            );
-
-            let missing_path = ws.path().join("does-not-exist.json");
-            let missing_str = missing_path.to_str().ok_or("missing utf8")?;
-            let missing_err = parse_and_run(&[
-                "norn",
-                "ripple",
-                "--before",
-                missing_str,
-                "--after",
-                before_str,
-                "--json",
-            ])?;
-            assert_eq!(missing_err.exit_code, 2);
-            let err_doc: Value = serde_json::from_str(&missing_err.stdout)?;
-            assert_eq!(
-                err_doc.get("format").and_then(Value::as_str),
-                Some("norn.cli.error/1")
-            );
-
-            let invalid_json = ws.write("broken.json", "not json")?;
-            let invalid_str = invalid_json.to_str().ok_or("invalid utf8")?;
-            let parse_err = parse_and_run(&[
-                "norn",
-                "ripple",
-                "--before",
-                invalid_str,
-                "--after",
-                before_str,
-            ])?;
-            assert_eq!(parse_err.exit_code, 2);
-            assert_ne!(parse_err.stderr, "");
-
+            verify_ripple_output(&out, as_json, remove_entity, expect_broken)?;
+            verify_error_and_explicit_paths(&ws, before_str)?;
             Ok(())
         });
     }
