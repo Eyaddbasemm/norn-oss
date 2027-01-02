@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use norn_cell::CellError;
 use norn_cell::engine::{
     CallbackEngine, CallbackStorageEmulator, NativeEngine, SqlEngine, SqlValue, WriteRevision,
 };
 use norn_cell::fork::ForkEngine as _;
-use norn_cell::store::StoreOptions;
+use norn_cell::store::{JournalMode, StoreOptions};
 
 fn assert_write_refused<T: std::fmt::Debug>(outcome: &Result<T, CellError>, context: &str) {
     assert!(
@@ -306,6 +308,48 @@ fn mutating_pragmas_attach_and_maintenance_are_refused_while_reads_succeed() -> 
             after,
             vec![vec![SqlValue::Integer(1)], vec![SqlValue::Integer(2)]]
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn open_reader_enforces_authorizer_across_snapshots_and_refuse_toggle() -> Result<(), CellError> {
+    norn_testkit::finite::check_oracle([false, true], |toggle_refuse| -> Result<(), CellError> {
+        let dir = tempfile::tempdir().map_err(|e| CellError::Engine(e.to_string()))?;
+        let path = dir.path().join("cell.sqlite");
+        let options = StoreOptions {
+            journal_mode: JournalMode::Wal,
+            ..StoreOptions::default()
+        };
+        let writer = NativeEngine::open(&path, options)?;
+        writer.admitted()?;
+        writer.execute_batch(
+            "CREATE TABLE item (id INTEGER PRIMARY KEY); INSERT INTO item VALUES (1)",
+        )?;
+        let source = writer
+            .reader_source()
+            .ok_or_else(|| CellError::Engine("missing reader source".to_owned()))?;
+        let reader = NativeEngine::open_reader(&source)?;
+        if toggle_refuse {
+            reader.refuse_writes(false);
+        }
+        reader.begin_snapshot(Duration::from_secs(5))?;
+        let refused = [
+            "SELECT * FROM pragma_optimize(0x10002)",
+            "PRAGMA query_only = OFF",
+            "PRAGMA foreign_keys = OFF",
+            "PRAGMA writable_schema = ON",
+            "ATTACH DATABASE ':memory:' AS aux",
+        ];
+        for sql in refused {
+            assert_write_refused(&reader.query(sql, &[]), sql);
+            assert_write_refused(&reader.execute(sql, &[]), sql);
+        }
+        let rows = reader.query("SELECT id FROM item", &[])?;
+        assert_eq!(rows, vec![vec![SqlValue::Integer(1)]]);
+        let version = reader.query("PRAGMA data_version", &[])?;
+        assert_eq!(version.len(), 1);
+        assert!(reader.end_snapshot());
         Ok(())
     })
 }
