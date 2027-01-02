@@ -13,6 +13,8 @@ const INLINE_COLUMNS: usize = 8;
 
 const DENSE_RANGE_MAX_ATOMS: usize = 4096;
 
+const TABLE_FREE_PROBES: usize = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Dispatch {
     Table(Vec<u32>),
@@ -176,20 +178,23 @@ impl InternTable {
         }
     }
 
-    fn grow(&mut self) {
-        let new_cap = self.slots.len().saturating_mul(2).max(64);
+    fn grow(&mut self) -> Option<usize> {
+        let new_cap = self.slots.len().checked_mul(2)?.max(64);
         let new_mask = new_cap.saturating_sub(1);
         let mut new_slots = vec![(0, NO_TARGET); new_cap];
+        let mut excess = 0_usize;
         for &(hash, id) in &self.slots {
             if id == NO_TARGET {
                 continue;
             }
             let mut pos = slot_index(hash, new_mask);
-            for _ in 0..new_cap {
+            for step in 0..new_cap {
                 if let Some(slot) = new_slots.get_mut(pos)
                     && slot.1 == NO_TARGET
                 {
                     *slot = (hash, id);
+                    excess = excess
+                        .saturating_add(step.saturating_add(1).saturating_sub(TABLE_FREE_PROBES));
                     break;
                 }
                 pos = pos.wrapping_add(1) & new_mask;
@@ -197,38 +202,51 @@ impl InternTable {
         }
         self.slots = new_slots;
         self.mask = new_mask;
+        Some(excess)
     }
 
-    fn get(&self, hash: u64, node: &Node, nodes: &[Node]) -> Option<u32> {
+    fn get(&self, hash: u64, node: &Node, nodes: &[Node]) -> (Option<u32>, usize) {
         let mut pos = slot_index(hash, self.mask);
-        for _ in 0..self.slots.len() {
+        for step in 0..self.slots.len() {
             let (slot_hash, id) = self.slots.get(pos).copied().unwrap_or((0, NO_TARGET));
             if id == NO_TARGET {
-                return None;
+                return (
+                    None,
+                    step.saturating_add(1).saturating_sub(TABLE_FREE_PROBES),
+                );
             }
             if slot_hash == hash && nodes.get(node_at(id)) == Some(node) {
-                return Some(id);
+                return (
+                    Some(id),
+                    step.saturating_add(1).saturating_sub(TABLE_FREE_PROBES),
+                );
             }
             pos = pos.wrapping_add(1) & self.mask;
         }
-        None
+        (None, self.slots.len().saturating_sub(TABLE_FREE_PROBES))
     }
 
-    fn insert(&mut self, hash: u64, id: u32) {
+    fn insert(&mut self, hash: u64, id: u32) -> usize {
+        let mut excess = 0_usize;
         if self.count.saturating_mul(2) >= self.slots.len() {
-            self.grow();
+            let Some(grow_excess) = self.grow() else {
+                return 0;
+            };
+            excess = grow_excess;
         }
         let mut pos = slot_index(hash, self.mask);
-        for _ in 0..self.slots.len() {
+        for step in 0..self.slots.len() {
             if let Some(slot) = self.slots.get_mut(pos)
                 && slot.1 == NO_TARGET
             {
                 *slot = (hash, id);
                 self.count = self.count.saturating_add(1);
-                return;
+                return excess
+                    .saturating_add(step.saturating_add(1).saturating_sub(TABLE_FREE_PROBES));
             }
             pos = pos.wrapping_add(1) & self.mask;
         }
+        excess.saturating_add(self.slots.len().saturating_sub(TABLE_FREE_PROBES))
     }
 }
 
@@ -255,20 +273,23 @@ impl MemoTable {
         }
     }
 
-    fn grow(&mut self) {
-        let new_cap = self.slots.len().saturating_mul(2).max(64);
+    fn grow(&mut self) -> Option<usize> {
+        let new_cap = self.slots.len().checked_mul(2)?.max(64);
         let new_mask = new_cap.saturating_sub(1);
         let mut new_slots = vec![NO_TARGET; new_cap];
+        let mut excess = 0_usize;
         for (idx, entry) in self.entries.iter().enumerate() {
             let Ok(idx_u32) = u32::try_from(idx) else {
                 continue;
             };
             let mut pos = slot_index(entry.hash, new_mask);
-            for _ in 0..new_cap {
+            for step in 0..new_cap {
                 if let Some(slot) = new_slots.get_mut(pos)
                     && *slot == NO_TARGET
                 {
                     *slot = idx_u32;
+                    excess = excess
+                        .saturating_add(step.saturating_add(1).saturating_sub(TABLE_FREE_PROBES));
                     break;
                 }
                 pos = pos.wrapping_add(1) & new_mask;
@@ -276,36 +297,47 @@ impl MemoTable {
         }
         self.slots = new_slots;
         self.mask = new_mask;
+        Some(excess)
     }
 
-    fn get(&self, hash: u64, rows: &[usize], context: &[AtomSet]) -> Option<u32> {
+    fn get(&self, hash: u64, rows: &[usize], context: &[AtomSet]) -> (Option<u32>, usize) {
         let mut pos = slot_index(hash, self.mask);
-        for _ in 0..self.slots.len() {
+        for step in 0..self.slots.len() {
             let idx = self.slots.get(pos).copied().unwrap_or(NO_TARGET);
             if idx == NO_TARGET {
-                return None;
+                return (
+                    None,
+                    step.saturating_add(1).saturating_sub(TABLE_FREE_PROBES),
+                );
             }
             if let Some(entry) = self.entries.get(node_at(idx))
                 && entry.hash == hash
                 && entry.rows.as_slice() == rows
                 && entry.context.as_slice() == context
             {
-                return Some(entry.id);
+                return (
+                    Some(entry.id),
+                    step.saturating_add(1).saturating_sub(TABLE_FREE_PROBES),
+                );
             }
             pos = pos.wrapping_add(1) & self.mask;
         }
-        None
+        (None, self.slots.len().saturating_sub(TABLE_FREE_PROBES))
     }
 
-    fn insert(&mut self, hash: u64, rows: Vec<usize>, context: Vec<AtomSet>, id: u32) {
+    fn insert(&mut self, hash: u64, rows: Vec<usize>, context: Vec<AtomSet>, id: u32) -> usize {
+        let mut excess = 0_usize;
         if self.entries.len().saturating_mul(2) >= self.slots.len() {
-            self.grow();
+            let Some(grow_excess) = self.grow() else {
+                return 0;
+            };
+            excess = grow_excess;
         }
         let Some(idx_u32) = u32::try_from(self.entries.len())
             .ok()
             .filter(|&id| id != NO_TARGET)
         else {
-            return;
+            return excess;
         };
         self.entries.push(MemoEntry {
             hash,
@@ -314,15 +346,17 @@ impl MemoTable {
             id,
         });
         let mut pos = slot_index(hash, self.mask);
-        for _ in 0..self.slots.len() {
+        for step in 0..self.slots.len() {
             if let Some(slot) = self.slots.get_mut(pos)
                 && *slot == NO_TARGET
             {
                 *slot = idx_u32;
-                return;
+                return excess
+                    .saturating_add(step.saturating_add(1).saturating_sub(TABLE_FREE_PROBES));
             }
             pos = pos.wrapping_add(1) & self.mask;
         }
+        excess.saturating_add(self.slots.len().saturating_sub(TABLE_FREE_PROBES))
     }
 }
 
@@ -365,6 +399,16 @@ impl Builder<'_> {
         Ok(id)
     }
 
+    fn charge_excess_probes(&mut self, excess: usize) -> Result<(), MatchError> {
+        if excess > 0 {
+            let cost = u64::try_from(excess).unwrap_or(u64::MAX);
+            self.work
+                .charge_raw(cost)
+                .map_err(|Exhausted| self.too_large())?;
+        }
+        Ok(())
+    }
+
     fn intern(&mut self, node: Node) -> Result<u32, MatchError> {
         if matches!(node, Node::Leaf(None)) {
             if let Some(id) = self.leaf_none {
@@ -375,17 +419,22 @@ impl Builder<'_> {
             return Ok(id);
         }
         let hash = hash_node(&node);
-        if let Some(id) = self.interned.get(hash, &node, &self.nodes) {
+        let (found, probes) = self.interned.get(hash, &node, &self.nodes);
+        self.charge_excess_probes(probes)?;
+        if let Some(id) = found {
             return Ok(id);
         }
         let id = self.alloc_node(node)?;
-        self.interned.insert(hash, id);
+        let insert_probes = self.interned.insert(hash, id);
+        self.charge_excess_probes(insert_probes)?;
         Ok(id)
     }
 
     fn build(&mut self, rows: &[usize], context: &[AtomSet]) -> Result<u32, MatchError> {
         let hash = hash_memo(rows, context);
-        if let Some(id) = self.memo.get(hash, rows, context) {
+        let (found, probes) = self.memo.get(hash, rows, context);
+        self.charge_excess_probes(probes)?;
+        if let Some(id) = found {
             return Ok(id);
         }
         self.expansions = crate::soundness::reserve_expansion(self.expansions, self.max_nodes)
@@ -395,7 +444,8 @@ impl Builder<'_> {
         } else {
             self.expand(rows, context)?
         };
-        self.memo.insert(hash, rows.to_vec(), context.to_vec(), id);
+        let insert_probes = self.memo.insert(hash, rows.to_vec(), context.to_vec(), id);
+        self.charge_excess_probes(insert_probes)?;
         Ok(id)
     }
 
@@ -1246,11 +1296,12 @@ pub fn step_match(
             return Ok(step);
         }
         (CursorState::Awaiting(_), Some(false)) => {
-            cursor.state = CursorState::Running;
             let Some(FlatNode::Guard { otherwise, .. }) = nodes.get(node_at(node)).copied() else {
                 return Err(MatchError::GuardProtocol);
             };
+            cursor.state = CursorState::Running;
             node = otherwise;
+            cursor.node = otherwise;
         }
         (CursorState::Awaiting(_), None) | (CursorState::Running, Some(_)) => {
             return Err(MatchError::GuardProtocol);
@@ -1284,21 +1335,37 @@ pub fn step_match(
                 gt,
             }) => {
                 let col = usize::from(column);
-                node = dispatch_branch2(atoms, col, end, max, le, gt)?;
+                match dispatch_branch2(atoms, col, end, max, le, gt) {
+                    Ok(next) => node = next,
+                    Err(err) => {
+                        cursor.node = node;
+                        return Err(err);
+                    }
+                }
             }
             Some(FlatNode::Table { column, start, len }) => {
                 let col = usize::try_from(column).unwrap_or(usize::MAX);
-                node = atoms
+                if let Some(next) = atoms
                     .get(col)
                     .and_then(|&atom| dispatch_table(&compiled.table_pool, start, len, atom))
-                    .ok_or(MatchError::BadValue { column: col })?;
+                {
+                    node = next;
+                } else {
+                    cursor.node = node;
+                    return Err(MatchError::BadValue { column: col });
+                }
             }
             Some(FlatNode::Ranges { column, start, len }) => {
                 let col = usize::try_from(column).unwrap_or(usize::MAX);
-                node = atoms
+                if let Some(next) = atoms
                     .get(col)
                     .and_then(|&atom| dispatch_ranges(&compiled.range_pool, start, len, atom))
-                    .ok_or(MatchError::BadValue { column: col })?;
+                {
+                    node = next;
+                } else {
+                    cursor.node = node;
+                    return Err(MatchError::BadValue { column: col });
+                }
             }
         }
     }

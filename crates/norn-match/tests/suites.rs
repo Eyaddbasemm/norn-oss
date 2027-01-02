@@ -23,7 +23,8 @@ mod cases {
     use norn_match::lower_jdm::{CellReason, LowerError, lower_decision_table, lower_graph};
     use norn_match::{
         DEFAULT_BUDGET, DEFAULT_MAX_NODES, EvalStep, MatchCursor, MatchError, MatchScrutinee,
-        Value, analyze_match, compile_match, eval_match, eval_match_all, step_match,
+        Value, analyze_match, check_exhaustiveness, compile_match, eval_match, eval_match_all,
+        step_match,
     };
     use norn_testkit::hegel::{Hegel, generators as gs, tuples};
 
@@ -888,7 +889,7 @@ mod cases {
                     .map(|(at, _)| id(at))
                     .collect();
                 let expected_all: Vec<ArmId> = if policy == Collect {
-                    linear_all.clone()
+                    linear_all
                 } else {
                     linear_all.first().copied().into_iter().collect()
                 };
@@ -1149,6 +1150,482 @@ mod cases {
             |(m, from_s, to_s, want)| {
                 assert_eq!(rescale_exact(m, from_s, to_s), want);
             },
+        );
+    }
+
+    fn test_hash_bytes(bytes: &[u8]) -> usize {
+        let mut h: u64 = 0x9e37_79b9_7f4a_7c15 ^ u64::try_from(bytes.len()).unwrap_or(0);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &arr in chunks {
+            h = (h ^ u64::from_le_bytes(arr)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        if !rem.is_empty() {
+            let len = rem.len();
+            let tail = if len >= 4 {
+                let lo = rem
+                    .get(..4)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map_or(0, u32::from_le_bytes);
+                let hi = rem
+                    .get(len.saturating_sub(4)..)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map_or(0, u32::from_le_bytes);
+                (u64::from(hi).wrapping_shl(32)) | u64::from(lo)
+            } else {
+                let b0 = rem.first().copied().unwrap_or(0);
+                let b1 = rem.get(len.wrapping_shr(1)).copied().unwrap_or(0);
+                let b2 = rem.last().copied().unwrap_or(0);
+                u64::from(b0) | (u64::from(b1).wrapping_shl(8)) | (u64::from(b2).wrapping_shl(16))
+            };
+            h = (h ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        h ^= h.wrapping_shr(32);
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h.wrapping_shr(32);
+        usize::try_from(h & 0xffff_ffff).unwrap_or(0)
+    }
+
+    fn mine_ascii16_bucket(
+        mask: usize,
+        bucket: usize,
+        count: usize,
+        start_nonce: &mut u64,
+    ) -> Vec<String> {
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            let n = *start_nonce;
+            *start_nonce = n.wrapping_add(1);
+            let candidate = format!("k{n:015}");
+            assert_eq!(candidate.len(), 16);
+            if (test_hash_bytes(candidate.as_bytes()) & mask) == bucket {
+                out.push(candidate);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cursor_guard_false_then_bad_value_never_reenters_guard() {
+        use HitPolicyV3::First;
+
+        let branch2_tbl = tbl(
+            First,
+            vec![CoreType::Bool, CoreType::Bool],
+            vec![
+                arm(vec![Pat::Wild, Pat::Wild], true),
+                arm(vec![Pat::Wild, Pat::Bool { value: false }], false),
+                arm(vec![Pat::Wild, Pat::Bool { value: true }], false),
+            ],
+        );
+        let branch2_dag = compile_match(&branch2_tbl, DEFAULT_MAX_NODES).unwrap();
+
+        let table_tbl = tbl(
+            First,
+            vec![CoreType::Bool, CoreType::Int(irng(0, 3))],
+            vec![
+                arm(vec![Pat::Wild, Pat::Wild], true),
+                arm(vec![Pat::Wild, Pat::IntRange(irng(0, 0))], false),
+                arm(vec![Pat::Wild, Pat::IntRange(irng(1, 1))], false),
+                arm(vec![Pat::Wild, Pat::IntRange(irng(2, 3))], false),
+            ],
+        );
+        let table_dag = compile_match(&table_tbl, DEFAULT_MAX_NODES).unwrap();
+
+        let mut ranges_arms = vec![
+            arm(vec![Pat::Bool { value: false }, Pat::Wild], true),
+            arm(
+                vec![Pat::Bool { value: false }, Pat::IntRange(irng(0, 100))],
+                false,
+            ),
+            arm(
+                vec![Pat::Bool { value: false }, Pat::IntRange(irng(200, 300))],
+                false,
+            ),
+            arm(
+                vec![Pat::Bool { value: false }, Pat::IntRange(irng(400, 539))],
+                false,
+            ),
+        ];
+        for i in 0..270_i64 {
+            ranges_arms.push(arm(
+                vec![
+                    Pat::Bool { value: true },
+                    Pat::IntRange(irng(i * 2, i * 2 + 1)),
+                ],
+                false,
+            ));
+        }
+        let ranges_tbl = tbl(
+            First,
+            vec![CoreType::Bool, CoreType::Int(irng(0, 539))],
+            ranges_arms,
+        );
+        let ranges_dag = compile_match(&ranges_tbl, DEFAULT_MAX_NODES).unwrap();
+
+        let chained_tbl = tbl(
+            First,
+            vec![CoreType::Bool, CoreType::Int(irng(0, 3))],
+            vec![
+                arm(vec![Pat::Wild, Pat::Wild], true),
+                arm(vec![Pat::Wild, Pat::Wild], true),
+                arm(vec![Pat::Wild, Pat::IntRange(irng(0, 0))], false),
+                arm(vec![Pat::Wild, Pat::IntRange(irng(1, 1))], false),
+                arm(vec![Pat::Wild, Pat::IntRange(irng(2, 3))], false),
+            ],
+        );
+        let chained_dag = compile_match(&chained_tbl, DEFAULT_MAX_NODES).unwrap();
+
+        norn_testkit::finite::check_property(0..4_usize, |case| {
+            let (dag, bad_atom, second_guard) = match case {
+                0 => (&branch2_dag, 2_u32, false),
+                1 => (&table_dag, 99_u32, false),
+                2 => (&ranges_dag, 999_u32, false),
+                _ => (&chained_dag, 99_u32, true),
+            };
+            let mut cur =
+                MatchCursor::from_atoms(dag, |col, _| Some(if col == 0 { 0 } else { bad_atom }))
+                    .unwrap();
+            assert_eq!(step_match(&mut cur, None), Ok(EvalStep::Guard(id(0))));
+            if second_guard {
+                assert_eq!(
+                    step_match(&mut cur, Some(false)),
+                    Ok(EvalStep::Guard(id(1)))
+                );
+            }
+            assert_eq!(
+                step_match(&mut cur, Some(false)),
+                Err(MatchError::BadValue { column: 1 })
+            );
+            assert_eq!(
+                step_match(&mut cur, None),
+                Err(MatchError::BadValue { column: 1 })
+            );
+            assert_eq!(
+                step_match(&mut cur, None),
+                Err(MatchError::BadValue { column: 1 })
+            );
+            assert_eq!(
+                step_match(&mut cur, Some(true)),
+                Err(MatchError::GuardProtocol)
+            );
+
+            let mut ok_cur = MatchCursor::from_atoms(dag, |_, _| Some(0)).unwrap();
+            assert_eq!(step_match(&mut ok_cur, None), Ok(EvalStep::Guard(id(0))));
+            if second_guard {
+                assert_eq!(
+                    step_match(&mut ok_cur, Some(false)),
+                    Ok(EvalStep::Guard(id(1)))
+                );
+                assert_eq!(
+                    step_match(&mut ok_cur, Some(false)),
+                    Ok(EvalStep::Selected(id(2)))
+                );
+            } else {
+                assert_eq!(
+                    step_match(&mut ok_cur, Some(false)),
+                    Ok(EvalStep::Selected(id(1)))
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn classes_adversarial_bitplanes_and_parity_non_quadratic() {
+        use HitPolicyV3::First;
+        use std::collections::BTreeSet;
+
+        let bits = 11_u32;
+        let n = 1_usize << bits;
+        let names: Vec<String> = (0..n).map(|i| format!("v{i:04}")).collect();
+        let all_variants: BTreeSet<String> = names.iter().cloned().collect();
+
+        let make_set = |pred: &dyn Fn(usize) -> bool| -> BTreeSet<String> {
+            (0..n)
+                .filter(|&x| pred(x))
+                .map(|x| names[x].clone())
+                .collect()
+        };
+
+        let mut high_to_low_arms = Vec::new();
+        for bit in (1..bits).rev() {
+            let values = make_set(&|x| ((x >> bit) & 1) == 1);
+            high_to_low_arms.push(arm(vec![Pat::EnumIn { values }], false));
+        }
+        for shift in 0..8_usize {
+            let values = make_set(&|x| {
+                let pair = x >> 1;
+                pair > 0 && ((pair + shift) % 2 == 0) && pair != shift + 1
+            });
+            high_to_low_arms.push(arm(vec![Pat::EnumIn { values }], false));
+        }
+        let odd_values = make_set(&|x| (x & 1) == 1);
+        high_to_low_arms.push(arm(vec![Pat::EnumIn { values: odd_values }], false));
+
+        let mut low_to_high_arms = Vec::new();
+        for bit in 0..bits {
+            let values = make_set(&|x| ((x >> bit) & 1) == 1);
+            low_to_high_arms.push(arm(vec![Pat::EnumIn { values }], false));
+        }
+        for shift in 0..8_usize {
+            let values = make_set(&|x| {
+                let pair = x >> 1;
+                pair > 0 && ((pair + shift) % 2 == 1) && pair != shift + 2
+            });
+            low_to_high_arms.push(arm(vec![Pat::EnumIn { values }], false));
+        }
+
+        let high_tbl = tbl(
+            First,
+            vec![CoreType::Enum {
+                values: all_variants.clone(),
+            }],
+            high_to_low_arms,
+        );
+        let low_tbl = tbl(
+            First,
+            vec![CoreType::Enum {
+                values: all_variants,
+            }],
+            low_to_high_arms,
+        );
+
+        let want_missing = Exhaustiveness::Missing {
+            rows: vec![vec![Pat::EnumIn {
+                values: BTreeSet::from([names[0].clone()]),
+            }]],
+        };
+
+        assert_eq!(
+            check_exhaustiveness(&high_tbl, DEFAULT_BUDGET).unwrap(),
+            want_missing
+        );
+        let high_report = analyze_match(&high_tbl, DEFAULT_BUDGET).unwrap();
+        assert_eq!(high_report.exhaustiveness, want_missing);
+        assert_eq!(high_report.unreachable.len(), 8);
+
+        assert_eq!(
+            check_exhaustiveness(&low_tbl, DEFAULT_BUDGET).unwrap(),
+            want_missing
+        );
+        let low_report = analyze_match(&low_tbl, DEFAULT_BUDGET).unwrap();
+        assert_eq!(low_report.exhaustiveness, want_missing);
+        assert_eq!(low_report.unreachable.len(), 8);
+
+        let high_dag = compile_match(&high_tbl, DEFAULT_MAX_NODES).unwrap();
+        let low_dag = compile_match(&low_tbl, DEFAULT_MAX_NODES).unwrap();
+        norn_testkit::finite::check_property(0..n, |x| {
+            let v = [Value::Enum(names[x].clone())];
+            let want_high = high_tbl
+                .arms
+                .iter()
+                .enumerate()
+                .find_map(|(i, row)| arm_holds(row, &v).then_some(id(i)));
+            let want_low = low_tbl
+                .arms
+                .iter()
+                .enumerate()
+                .find_map(|(i, row)| arm_holds(row, &v).then_some(id(i)));
+            assert_eq!(eval_match(&high_dag, &v, |_| true).unwrap(), want_high);
+            assert_eq!(eval_match(&low_dag, &v, |_| true).unwrap(), want_low);
+        });
+    }
+
+    #[test]
+    fn string_table_adversarial_hash_collisions_fallback_to_binary_search() {
+        use HitPolicyV3::First;
+        use std::collections::BTreeSet;
+
+        let mut nonce = 0_u64;
+        let colliding_all = mine_ascii16_bucket(255, 0, 80, &mut nonce);
+        let members = colliding_all[..64].to_vec();
+        let colliding_misses = colliding_all[64..].to_vec();
+        let plain_misses: Vec<String> = (0..16_usize)
+            .map(|i| format!("miss_plain_{i:05}"))
+            .collect();
+
+        let sorted_members: Vec<String> = {
+            let set: BTreeSet<String> = members.iter().cloned().collect();
+            set.into_iter().collect()
+        };
+        assert_eq!(sorted_members.len(), 64);
+
+        let enum_arms: Vec<Arm> = sorted_members
+            .iter()
+            .map(|s| {
+                arm(
+                    vec![Pat::EnumIn {
+                        values: BTreeSet::from([s.clone()]),
+                    }],
+                    false,
+                )
+            })
+            .collect();
+        let enum_tbl = tbl(
+            First,
+            vec![CoreType::Enum {
+                values: sorted_members.iter().cloned().collect(),
+            }],
+            enum_arms,
+        );
+        let enum_report = analyze_match(&enum_tbl, DEFAULT_BUDGET).unwrap();
+        assert_eq!(enum_report.exhaustiveness, Exhaustiveness::Exhaustive);
+        assert_eq!(enum_report.unreachable, Vec::<ArmId>::new());
+        let enum_dag = compile_match(&enum_tbl, DEFAULT_MAX_NODES).unwrap();
+
+        let mut text_arms: Vec<Arm> = sorted_members
+            .iter()
+            .map(|s| {
+                arm(
+                    vec![Pat::TextIn {
+                        values: BTreeSet::from([s.clone()]),
+                    }],
+                    false,
+                )
+            })
+            .collect();
+        text_arms.push(arm(vec![Pat::Wild], false));
+        let text_tbl = tbl(First, vec![CoreType::Text { max_bytes: 16 }], text_arms);
+        let text_report = analyze_match(&text_tbl, DEFAULT_BUDGET).unwrap();
+        assert_eq!(text_report.exhaustiveness, Exhaustiveness::Exhaustive);
+        assert_eq!(text_report.unreachable, Vec::<ArmId>::new());
+        let text_dag = compile_match(&text_tbl, DEFAULT_MAX_NODES).unwrap();
+
+        let mut wide_variants: BTreeSet<String> = sorted_members[..40].iter().cloned().collect();
+        let long_variant = "z".repeat(65_536);
+        wide_variants.insert(long_variant);
+        let wide_sorted: Vec<String> = wide_variants.iter().cloned().collect();
+        let wide_arms: Vec<Arm> = wide_sorted
+            .iter()
+            .map(|s| {
+                arm(
+                    vec![Pat::EnumIn {
+                        values: BTreeSet::from([s.clone()]),
+                    }],
+                    false,
+                )
+            })
+            .collect();
+        let wide_tbl = tbl(
+            First,
+            vec![CoreType::Enum {
+                values: wide_variants,
+            }],
+            wide_arms,
+        );
+        let wide_dag = compile_match(&wide_tbl, DEFAULT_MAX_NODES).unwrap();
+
+        let wrap_hi = mine_ascii16_bucket(127, 110, 18, &mut nonce);
+        let wrap_lo = mine_ascii16_bucket(127, 0, 18, &mut nonce);
+        let wrap_variants: BTreeSet<String> = wrap_hi.iter().chain(&wrap_lo).cloned().collect();
+        let wrap_sorted: Vec<String> = wrap_variants.iter().cloned().collect();
+        let wrap_arms: Vec<Arm> = wrap_sorted
+            .iter()
+            .map(|s| {
+                arm(
+                    vec![Pat::EnumIn {
+                        values: BTreeSet::from([s.clone()]),
+                    }],
+                    false,
+                )
+            })
+            .collect();
+        let wrap_tbl = tbl(
+            First,
+            vec![CoreType::Enum {
+                values: wrap_variants,
+            }],
+            wrap_arms,
+        );
+        let wrap_dag = compile_match(&wrap_tbl, DEFAULT_MAX_NODES).unwrap();
+
+        norn_testkit::finite::check_property(0..sorted_members.len(), |idx| {
+            let key = &sorted_members[idx];
+            let expected = Some(id(idx));
+            assert_eq!(
+                eval_match(&enum_dag, &[Value::Enum(key.clone())], |_| true).unwrap(),
+                expected
+            );
+            let mut c_scrut =
+                MatchCursor::from_scrutinees(&enum_dag, &[MatchScrutinee::Enum(key.as_str())])
+                    .unwrap();
+            assert_eq!(drive_cursor(&mut c_scrut, |_| true).unwrap(), expected);
+            let mut c_atom =
+                MatchCursor::from_atoms(&enum_dag, |_, col| col.atom_of_enum(key.as_str()))
+                    .unwrap();
+            assert_eq!(drive_cursor(&mut c_atom, |_| true).unwrap(), expected);
+
+            assert_eq!(
+                eval_match(&text_dag, &[Value::Text(key.clone())], |_| true).unwrap(),
+                expected
+            );
+            let mut t_scrut =
+                MatchCursor::from_scrutinees(&text_dag, &[MatchScrutinee::Text(key.as_str())])
+                    .unwrap();
+            assert_eq!(drive_cursor(&mut t_scrut, |_| true).unwrap(), expected);
+            let mut t_atom =
+                MatchCursor::from_atoms(&text_dag, |_, col| col.atom_of_text(key.as_str()))
+                    .unwrap();
+            assert_eq!(drive_cursor(&mut t_atom, |_| true).unwrap(), expected);
+        });
+
+        norn_testkit::finite::check_property(0..colliding_misses.len(), |idx| {
+            for miss in [&colliding_misses[idx], &plain_misses[idx]] {
+                assert_eq!(
+                    eval_match(&enum_dag, &[Value::Enum(miss.clone())], |_| true),
+                    Err(MatchError::BadValue { column: 0 })
+                );
+                assert_eq!(
+                    MatchCursor::from_scrutinees(&enum_dag, &[MatchScrutinee::Enum(miss.as_str())])
+                        .err(),
+                    Some(MatchError::BadValue { column: 0 })
+                );
+                assert_eq!(
+                    MatchCursor::from_atoms(&enum_dag, |_, col| col.atom_of_enum(miss.as_str()))
+                        .err(),
+                    Some(MatchError::BadValue { column: 0 })
+                );
+
+                assert_eq!(
+                    eval_match(&text_dag, &[Value::Text(miss.clone())], |_| true).unwrap(),
+                    Some(id(64))
+                );
+                let mut t_scrut =
+                    MatchCursor::from_scrutinees(&text_dag, &[MatchScrutinee::Text(miss.as_str())])
+                        .unwrap();
+                assert_eq!(drive_cursor(&mut t_scrut, |_| true).unwrap(), Some(id(64)));
+            }
+        });
+
+        norn_testkit::finite::check_property(0..wide_sorted.len(), |idx| {
+            let key = &wide_sorted[idx];
+            assert_eq!(
+                eval_match(&wide_dag, &[Value::Enum(key.clone())], |_| true).unwrap(),
+                Some(id(idx))
+            );
+        });
+        assert_eq!(
+            eval_match(
+                &wide_dag,
+                &[Value::Enum(colliding_misses[0].clone())],
+                |_| true
+            ),
+            Err(MatchError::BadValue { column: 0 })
+        );
+
+        norn_testkit::finite::check_property(0..wrap_sorted.len(), |idx| {
+            let key = &wrap_sorted[idx];
+            assert_eq!(
+                eval_match(&wrap_dag, &[Value::Enum(key.clone())], |_| true).unwrap(),
+                Some(id(idx))
+            );
+        });
+        assert_eq!(
+            eval_match(
+                &wrap_dag,
+                &[Value::Enum(colliding_misses[0].clone())],
+                |_| true
+            ),
+            Err(MatchError::BadValue { column: 0 })
         );
     }
 }

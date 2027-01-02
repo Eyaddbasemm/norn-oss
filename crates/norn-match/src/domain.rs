@@ -10,6 +10,8 @@ use crate::{MatchError, MatchScrutinee, Value};
 
 const EMPTY_RANGE: (u32, u32) = (1, 0);
 const STRING_LINEAR_CUTOFF: usize = 4;
+const STRING_MAX_PROBE_LEN: usize = 32;
+const SPLIT_BINARY_SEARCH_CUTOFF: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AtomRanges {
@@ -355,9 +357,24 @@ impl AtomSet {
         }
         let mut inside = AtomSetBuilder::new();
         let mut outside = AtomSetBuilder::new();
-        let mut j = 0_usize;
+        let mut j = b.partition_point(|range| range.1 < a_first.0);
         for &(a_lo, a_hi) in a {
             let mut cur = a_lo;
+            if b.get(j).is_some_and(|range| range.1 < cur) {
+                j = j.saturating_add(1);
+                if b.get(j).is_some_and(|range| range.1 < cur) {
+                    if b.len().saturating_sub(j) > SPLIT_BINARY_SEARCH_CUTOFF {
+                        let skip = b
+                            .get(j..)
+                            .map_or(0, |tail| tail.partition_point(|range| range.1 < cur));
+                        j = j.saturating_add(skip);
+                    } else {
+                        while b.get(j).is_some_and(|range| range.1 < cur) {
+                            j = j.saturating_add(1);
+                        }
+                    }
+                }
+            }
             let mut done = false;
             while !done {
                 let Some(&(b_lo, b_hi)) = b.get(j) else {
@@ -487,6 +504,129 @@ enum SlotStore {
     Linear,
     Compact(Box<[CompactSlot]>),
     Wide(Box<[WideSlot]>),
+    BinarySearch,
+}
+
+fn exceeds_max_cluster<T>(slots: &[T], is_occupied: impl Fn(&T) -> bool) -> bool {
+    let mut run = 0_usize;
+    let mut lead = 0_usize;
+    let mut leading = true;
+    for slot in slots {
+        if is_occupied(slot) {
+            run = run.saturating_add(1);
+            if run > STRING_MAX_PROBE_LEN {
+                return true;
+            }
+            if leading {
+                lead = run;
+            }
+        } else {
+            leading = false;
+            run = 0;
+        }
+    }
+    !leading && run.saturating_add(lead) > STRING_MAX_PROBE_LEN
+}
+
+fn build_compact_store(
+    blob: &[u8],
+    spans: &[(usize, usize)],
+    cap: usize,
+    mask: usize,
+) -> SlotStore {
+    let mut table = vec![CompactSlot::EMPTY; cap];
+    for (idx, &(start, slen)) in spans.iter().enumerate() {
+        let end = start.saturating_add(slen);
+        let bytes = blob.get(start..end).unwrap_or(&[]);
+        let mut pos = hash_bytes(bytes) & mask;
+        let slot_val = CompactSlot {
+            start: u32::try_from(start).unwrap_or(0),
+            len: u16::try_from(slen).unwrap_or(0),
+            atom: u16::try_from(idx).unwrap_or(u16::MAX),
+        };
+        let mut placed = false;
+        for _ in 0..STRING_MAX_PROBE_LEN {
+            if let Some(slot) = table.get_mut(pos)
+                && slot.atom == u16::MAX
+            {
+                *slot = slot_val;
+                placed = true;
+                break;
+            }
+            pos = pos.wrapping_add(1) & mask;
+        }
+        if !placed {
+            return SlotStore::BinarySearch;
+        }
+    }
+    if exceeds_max_cluster(&table, |slot| slot.atom != u16::MAX) {
+        return SlotStore::BinarySearch;
+    }
+    SlotStore::Compact(table.into_boxed_slice())
+}
+
+fn build_wide_store(blob: &[u8], spans: &[(usize, usize)], cap: usize, mask: usize) -> SlotStore {
+    let mut table = vec![WideSlot::EMPTY; cap];
+    for (idx, &(start, slen)) in spans.iter().enumerate() {
+        let end = start.saturating_add(slen);
+        let bytes = blob.get(start..end).unwrap_or(&[]);
+        let mut pos = hash_bytes(bytes) & mask;
+        let mut placed = false;
+        for _ in 0..STRING_MAX_PROBE_LEN {
+            if let Some(slot) = table.get_mut(pos)
+                && slot.atom == u32::MAX
+            {
+                *slot = WideSlot {
+                    start,
+                    len: slen,
+                    atom: count(idx),
+                };
+                placed = true;
+                break;
+            }
+            pos = pos.wrapping_add(1) & mask;
+        }
+        if !placed {
+            return SlotStore::BinarySearch;
+        }
+    }
+    if exceeds_max_cluster(&table, |slot| slot.atom != u32::MAX) {
+        return SlotStore::BinarySearch;
+    }
+    SlotStore::Wide(table.into_boxed_slice())
+}
+
+fn build_slot_store(
+    blob: &[u8],
+    spans: &[(usize, usize)],
+    max_entry_len: usize,
+) -> (SlotStore, usize) {
+    let len = spans.len();
+    if len <= STRING_LINEAR_CUTOFF {
+        return (SlotStore::Linear, 0);
+    }
+    let Some(cap) = len
+        .checked_mul(3)
+        .and_then(usize::checked_next_power_of_two)
+    else {
+        return (SlotStore::BinarySearch, 0);
+    };
+    let cap = cap.max(16);
+    let mask = cap.saturating_sub(1);
+    let fits_compact = u32::try_from(blob.len()).is_ok()
+        && u16::try_from(max_entry_len).is_ok()
+        && len < usize::from(u16::MAX);
+    let store = if fits_compact {
+        build_compact_store(blob, spans, cap, mask)
+    } else {
+        build_wide_store(blob, spans, cap, mask)
+    };
+    let used_mask = if matches!(store, SlotStore::BinarySearch) {
+        0
+    } else {
+        mask
+    };
+    (store, used_mask)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,63 +650,7 @@ impl StringTable {
             max_entry_len = max_entry_len.max(entry.len());
             spans.push((start, entry.len()));
         }
-        let (slots, mask) = if len <= STRING_LINEAR_CUTOFF {
-            (SlotStore::Linear, 0)
-        } else {
-            let cap = len
-                .saturating_mul(3)
-                .checked_next_power_of_two()
-                .unwrap_or(16)
-                .max(16);
-            let mask = cap.saturating_sub(1);
-            let fits_compact = u32::try_from(blob.len()).is_ok()
-                && u16::try_from(max_entry_len).is_ok()
-                && len < usize::from(u16::MAX);
-            if fits_compact {
-                let mut table = vec![CompactSlot::EMPTY; cap];
-                for (idx, &(start, slen)) in spans.iter().enumerate() {
-                    let end = start.saturating_add(slen);
-                    let bytes = blob.get(start..end).unwrap_or(&[]);
-                    let mut pos = hash_bytes(bytes) & mask;
-                    let slot_val = CompactSlot {
-                        start: u32::try_from(start).unwrap_or(0),
-                        len: u16::try_from(slen).unwrap_or(0),
-                        atom: u16::try_from(idx).unwrap_or(u16::MAX),
-                    };
-                    for _ in 0..cap {
-                        if let Some(slot) = table.get_mut(pos)
-                            && slot.atom == u16::MAX
-                        {
-                            *slot = slot_val;
-                            break;
-                        }
-                        pos = pos.wrapping_add(1) & mask;
-                    }
-                }
-                (SlotStore::Compact(table.into_boxed_slice()), mask)
-            } else {
-                let mut table = vec![WideSlot::EMPTY; cap];
-                for (idx, &(start, slen)) in spans.iter().enumerate() {
-                    let end = start.saturating_add(slen);
-                    let bytes = blob.get(start..end).unwrap_or(&[]);
-                    let mut pos = hash_bytes(bytes) & mask;
-                    for _ in 0..cap {
-                        if let Some(slot) = table.get_mut(pos)
-                            && slot.atom == u32::MAX
-                        {
-                            *slot = WideSlot {
-                                start,
-                                len: slen,
-                                atom: count(idx),
-                            };
-                            break;
-                        }
-                        pos = pos.wrapping_add(1) & mask;
-                    }
-                }
-                (SlotStore::Wide(table.into_boxed_slice()), mask)
-            }
-        };
+        let (slots, mask) = build_slot_store(&blob, &spans, max_entry_len);
         Self {
             blob: blob.into_boxed_slice(),
             spans: spans.into_boxed_slice(),
@@ -636,6 +720,16 @@ impl StringTable {
                 }
                 None
             }
+            SlotStore::BinarySearch => self
+                .spans
+                .binary_search_by(|&(start, len)| {
+                    self.blob
+                        .get(start..start.wrapping_add(len))
+                        .unwrap_or(&[])
+                        .cmp(needle)
+                })
+                .ok()
+                .and_then(|idx| u32::try_from(idx).ok()),
         }
     }
 
