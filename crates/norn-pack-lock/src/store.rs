@@ -39,15 +39,20 @@ impl Source {
             }
             return Ok(Self::Git(from.to_owned()));
         }
-        let local = from.strip_prefix("file://").or_else(|| {
-            (from.starts_with('/') || from.starts_with("./") || from.starts_with("../"))
-                .then_some(from)
-        });
-        if let Some(path) = local {
-            if path.chars().any(char::is_control) {
+        let local = if let Some(path) = from.strip_prefix("file://") {
+            if !is_usable_local_path(path) {
+                return Err(format!("`{from}` is not a usable file:// URL"));
+            }
+            Some(PathBuf::from(path))
+        } else if from.starts_with('/') || from.starts_with("./") || from.starts_with("../") {
+            if from.chars().any(char::is_control) {
                 return Err(format!("`{from}` contains control characters"));
             }
-            let path = base.join(path);
+            Some(base.join(from))
+        } else {
+            None
+        };
+        if let Some(path) = local {
             let canonical = path
                 .canonicalize()
                 .map_err(|error| format!("{}: {error}", path.display()))?;

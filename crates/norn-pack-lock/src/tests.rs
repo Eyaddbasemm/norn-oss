@@ -392,9 +392,14 @@ fn lock_parsing_rejects_malformed_sources_refs_commits_and_hashes() {
         assert!(Source::parse(location, Path::new("/project")).is_err());
     });
 
+    let existing_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(existing_dir.join("src").is_dir());
     let abs_dir = abs_path("packs");
     let bad_paths = [
         String::new(),
+        "src".to_owned(),
+        "./src".to_owned(),
+        "../norn-pack-lock".to_owned(),
         "relative/packs".to_owned(),
         format!("{abs_dir}\n"),
         format!("{abs_dir}\r"),
@@ -407,8 +412,13 @@ fn lock_parsing_rejects_malformed_sources_refs_commits_and_hashes() {
         spec.kind = "path";
         spec.location = &location;
         assert!(store::parse_lock(&lock_bytes(&[spec])).is_err());
-        assert!(Source::parse(&format!("file://{location}"), Path::new("/project")).is_err());
+        refuses(
+            Source::parse(&format!("file://{location}"), existing_dir),
+            "not a usable file:// URL",
+        );
     });
+    assert!(Source::parse("./src", existing_dir).is_ok());
+    assert!(Source::parse(&format!("file://{}", existing_dir.display()), existing_dir).is_ok());
 
     let valid_spaced_path = abs_path("my packs/repo");
     let mut path_spec = base_raw(&commit, valid_files);
@@ -894,5 +904,56 @@ fn three_way_merge_handles_empty_vs_binary_and_stages_add_add_conflict() {
         root.write_file("packs/hr/added.ts", b"resolved\n").unwrap();
         resume_update(&root, |_| repo(), "hr", &[]).unwrap();
         assert_eq!(read_lock(&root).unwrap()["hr"].commit, v2);
+    });
+}
+
+#[test]
+fn pending_read_and_resume_reject_case_colliding_hash_maps() {
+    let colliding = digests(&Files::from([
+        ("a.ts".to_owned(), b"one\n".to_vec()),
+        ("A.ts".to_owned(), b"two\n".to_vec()),
+    ]));
+    check_property(0_u8..3, |field| {
+        let root = MemoryProject::default();
+        seed_hr(&root);
+        let lock_before = root.read(LOCK_FILE).unwrap().unwrap();
+        let entry = locked(&root, "hr").unwrap();
+        let clean = entry.files.clone();
+        let pending = Pending {
+            pack: "hr".to_owned(),
+            entry: store::entry_digest("hr", &entry),
+            lock_format: store::LOCK_FORMAT.to_owned(),
+            commit: commit_id(1),
+            path: "packs/hr".to_owned(),
+            reference: "main".to_owned(),
+            local: if field == 0 {
+                colliding.clone()
+            } else {
+                clean.clone()
+            },
+            theirs: if field == 1 {
+                colliding.clone()
+            } else {
+                clean.clone()
+            },
+            merged: if field == 2 {
+                colliding.clone()
+            } else {
+                clean.clone()
+            },
+            conflicts: Vec::new(),
+            installed: Some(store::tree_digest(if field == 2 {
+                &colliding
+            } else {
+                &clean
+            })),
+        };
+        pending.write(&root, PENDING).unwrap();
+        refuses(Pending::read(&root, "hr", &entry), "differ only by case");
+        refuses(
+            resume_update(&root, |_| Ok(Commits(&HISTORY[..2])), "hr", &[]),
+            "differ only by case",
+        );
+        assert_eq!(root.read(LOCK_FILE).unwrap().unwrap(), lock_before);
     });
 }

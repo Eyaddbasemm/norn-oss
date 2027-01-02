@@ -555,6 +555,9 @@ impl Pending {
         }
         checked_relative(&pending.path)?;
         checked_reference(&pending.reference)?;
+        check_collisions(pending.local.keys())?;
+        check_collisions(pending.theirs.keys())?;
+        check_collisions(pending.merged.keys())?;
         if pending.pack != pack
             || !is_commit_id(&pending.commit)
             || pending.entry != entry_digest(pack, entry)
