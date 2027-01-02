@@ -152,6 +152,7 @@ fn is_mutating_pragma_name(name: &str) -> bool {
 enum Clause {
     Other,
     WithStart,
+    WithExpectName,
     WithAfterName,
     WithAfterAs,
     WithAfterBody,
@@ -166,6 +167,7 @@ enum Clause {
 #[derive(Clone, Copy)]
 struct Frame {
     clause: Clause,
+    at_start: bool,
     cte_base: usize,
 }
 
@@ -176,7 +178,6 @@ fn is_from_terminator(token: &str) -> bool {
             "WHERE",
             "GROUP",
             "HAVING",
-            "WINDOW",
             "ORDER",
             "LIMIT",
             "UNION",
@@ -200,55 +201,48 @@ impl<'a> TableTracker<'a> {
         Self {
             frames: vec![Frame {
                 clause: Clause::Other,
+                at_start: true,
                 cte_base: 0,
             }],
             ctes: Vec::new(),
         }
     }
 
-    fn push_frame(&mut self, clause: Clause) {
+    fn push_frame(&mut self, clause: Clause, at_start: bool) {
         self.frames.push(Frame {
             clause,
+            at_start,
             cte_base: self.ctes.len(),
         });
     }
 
-    fn step_other(&mut self, token: &'a str) {
-        if token == "(" {
-            self.push_frame(Clause::Other);
-        } else if is(token, &["WITH"]) {
-            if let Some(frame) = self.frames.last_mut() {
-                frame.clause = Clause::WithStart;
-            }
-        } else if is(token, &["FROM"])
-            && let Some(frame) = self.frames.last_mut()
-        {
-            frame.clause = Clause::FromExpectTable;
+    fn set_clause(&mut self, clause: Clause) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.clause = clause;
+        }
+    }
+
+    fn record_cte_name(&mut self, token: &'a str) {
+        if !token.starts_with('\'') {
+            self.ctes.push(unquote(token));
+        }
+        self.set_clause(Clause::WithAfterName);
+    }
+
+    fn step_other(&mut self, token: &'a str, at_start: bool) {
+        if at_start && is(token, &["WITH"]) {
+            self.set_clause(Clause::WithStart);
+        } else if is(token, &["FROM"]) {
+            self.set_clause(Clause::FromExpectTable);
         }
     }
 
     fn step_from_table(&mut self, token: &'a str, peek: Option<&'a str>, qualified: bool) -> bool {
-        if token == "(" {
-            if let Some(frame) = self.frames.last_mut() {
-                frame.clause = Clause::FromAfterTable;
-            }
-            let inner = if peek.is_some_and(|next| is(next, &["SELECT", "WITH", "VALUES"])) {
-                Clause::Other
-            } else {
-                Clause::FromExpectTable
-            };
-            self.push_frame(inner);
-            return false;
-        }
         if !qualified && peek == Some(".") {
-            if let Some(frame) = self.frames.last_mut() {
-                frame.clause = Clause::FromAfterSchema;
-            }
+            self.set_clause(Clause::FromAfterSchema);
             return false;
         }
-        if let Some(frame) = self.frames.last_mut() {
-            frame.clause = Clause::FromAfterTable;
-        }
+        self.set_clause(Clause::FromAfterTable);
         let table = unquote(token);
         let has_args = peek == Some("(");
         let shadowed =
@@ -257,24 +251,61 @@ impl<'a> TableTracker<'a> {
     }
 
     fn step_from_after_table(&mut self, token: &'a str) {
-        if token == "(" {
-            self.push_frame(Clause::Other);
-        } else if token == "," || is(token, &["JOIN"]) {
-            if let Some(frame) = self.frames.last_mut() {
-                frame.clause = Clause::FromExpectTable;
-            }
+        if token == "," || is(token, &["JOIN"]) {
+            self.set_clause(Clause::FromExpectTable);
         } else if is(token, &["AS"]) {
-            if let Some(frame) = self.frames.last_mut() {
-                frame.clause = Clause::FromExpectAlias;
-            }
+            self.set_clause(Clause::FromExpectAlias);
         } else if is(token, &["ON", "USING"]) {
-            if let Some(frame) = self.frames.last_mut() {
-                frame.clause = Clause::FromCondition;
+            self.set_clause(Clause::FromCondition);
+        } else if is_from_terminator(token) {
+            self.set_clause(Clause::Other);
+        }
+    }
+
+    fn push_paren(&mut self, peek: Option<&'a str>) {
+        let clause = self.frames.last().map_or(Clause::Other, |f| f.clause);
+        match clause {
+            Clause::Other => {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.at_start = false;
+                }
+                self.push_frame(Clause::Other, true);
             }
-        } else if is_from_terminator(token)
-            && let Some(frame) = self.frames.last_mut()
-        {
-            frame.clause = Clause::Other;
+            Clause::WithStart | Clause::WithExpectName | Clause::WithAfterBody => {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.clause = Clause::Other;
+                    frame.at_start = false;
+                }
+                self.push_frame(Clause::Other, true);
+            }
+            Clause::WithAfterName => {
+                self.push_frame(Clause::Other, false);
+            }
+            Clause::WithAfterAs => {
+                self.set_clause(Clause::WithAfterBody);
+                self.push_frame(Clause::Other, true);
+            }
+            Clause::FromExpectTable => {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.clause = Clause::FromAfterTable;
+                    frame.at_start = false;
+                }
+                let inner = if peek.is_some_and(|next| is(next, &["SELECT", "WITH", "VALUES"])) {
+                    Clause::Other
+                } else {
+                    Clause::FromExpectTable
+                };
+                self.push_frame(inner, true);
+            }
+            Clause::FromAfterSchema
+            | Clause::FromExpectQualifiedTable
+            | Clause::FromExpectAlias => {
+                self.set_clause(Clause::FromAfterTable);
+                self.push_frame(Clause::Other, true);
+            }
+            Clause::FromAfterTable | Clause::FromCondition => {
+                self.push_frame(Clause::Other, true);
+            }
         }
     }
 
@@ -287,69 +318,67 @@ impl<'a> TableTracker<'a> {
             }
             return false;
         }
-        let clause = self.frames.last().map_or(Clause::Other, |f| f.clause);
+        if token == "(" {
+            self.push_paren(peek);
+            return false;
+        }
+        let (clause, at_start) = self
+            .frames
+            .last_mut()
+            .map_or((Clause::Other, false), |frame| {
+                let was_start = frame.at_start;
+                frame.at_start = false;
+                (frame.clause, was_start)
+            });
         match clause {
             Clause::Other => {
-                self.step_other(token);
+                self.step_other(token, at_start);
                 false
             }
             Clause::WithStart => {
-                if !is(token, &["RECURSIVE"]) {
-                    if !token.starts_with('\'') {
-                        self.ctes.push(unquote(token));
-                    }
-                    if let Some(frame) = self.frames.last_mut() {
-                        frame.clause = Clause::WithAfterName;
-                    }
+                if is(token, &["RECURSIVE"]) {
+                    self.set_clause(Clause::WithExpectName);
+                } else {
+                    self.record_cte_name(token);
                 }
                 false
             }
+            Clause::WithExpectName => {
+                self.record_cte_name(token);
+                false
+            }
             Clause::WithAfterName => {
-                if token == "(" {
-                    self.push_frame(Clause::Other);
-                } else if is(token, &["AS"]) {
-                    if let Some(frame) = self.frames.last_mut() {
-                        frame.clause = Clause::WithAfterAs;
-                    }
-                } else if let Some(frame) = self.frames.last_mut() {
-                    frame.clause = Clause::Other;
+                if is(token, &["AS"]) {
+                    self.set_clause(Clause::WithAfterAs);
+                } else {
+                    self.set_clause(Clause::Other);
+                    self.step_other(token, false);
                 }
                 false
             }
             Clause::WithAfterAs => {
-                if token == "(" {
-                    if let Some(frame) = self.frames.last_mut() {
-                        frame.clause = Clause::WithAfterBody;
-                    }
-                    self.push_frame(Clause::Other);
-                } else if !is(token, &["NOT", "MATERIALIZED"])
-                    && let Some(frame) = self.frames.last_mut()
-                {
-                    frame.clause = Clause::Other;
+                if !is(token, &["NOT", "MATERIALIZED"]) {
+                    self.set_clause(Clause::Other);
+                    self.step_other(token, false);
                 }
                 false
             }
             Clause::WithAfterBody => {
                 if token == "," {
-                    if let Some(frame) = self.frames.last_mut() {
-                        frame.clause = Clause::WithStart;
-                    }
+                    self.set_clause(Clause::WithExpectName);
                 } else {
-                    if let Some(frame) = self.frames.last_mut() {
-                        frame.clause = Clause::Other;
-                    }
-                    self.step_other(token);
+                    self.set_clause(Clause::Other);
+                    self.step_other(token, false);
                 }
                 false
             }
             Clause::FromExpectTable => self.step_from_table(token, peek, false),
             Clause::FromAfterSchema => {
-                if let Some(frame) = self.frames.last_mut() {
-                    frame.clause = if token == "." {
-                        Clause::FromExpectQualifiedTable
-                    } else {
-                        Clause::FromAfterTable
-                    };
+                if token == "." {
+                    self.set_clause(Clause::FromExpectQualifiedTable);
+                } else {
+                    self.set_clause(Clause::FromAfterTable);
+                    self.step_from_after_table(token);
                 }
                 false
             }
@@ -359,22 +388,14 @@ impl<'a> TableTracker<'a> {
                 false
             }
             Clause::FromExpectAlias => {
-                if let Some(frame) = self.frames.last_mut() {
-                    frame.clause = Clause::FromAfterTable;
-                }
+                self.set_clause(Clause::FromAfterTable);
                 false
             }
             Clause::FromCondition => {
-                if token == "(" {
-                    self.push_frame(Clause::Other);
-                } else if token == "," || is(token, &["JOIN"]) {
-                    if let Some(frame) = self.frames.last_mut() {
-                        frame.clause = Clause::FromExpectTable;
-                    }
-                } else if is_from_terminator(token)
-                    && let Some(frame) = self.frames.last_mut()
-                {
-                    frame.clause = Clause::Other;
+                if token == "," || is(token, &["JOIN"]) {
+                    self.set_clause(Clause::FromExpectTable);
+                } else if is_from_terminator(token) {
+                    self.set_clause(Clause::Other);
                 }
                 false
             }
@@ -470,6 +491,16 @@ mod tests {
             "SELECT * FROM (item, pragma_optimize(0x10002))",
             "SELECT * FROM ((pragma_optimize(0x10002)))",
             "VALUES ((SELECT count(*) FROM pragma_optimize(0x10002)))",
+            "SELECT 1 AS with FROM pragma_optimize(0x10002)",
+            "SELECT 1 with FROM pragma_optimize(0x10002)",
+            "SELECT with pragma_optimize FROM (SELECT 1 AS with) UNION SELECT 1 FROM pragma_optimize",
+            "VALUES ((SELECT 1 AS with FROM pragma_optimize(0x10002)))",
+            "SELECT * FROM item window, pragma_optimize(0x10002)",
+            "SELECT * FROM item window JOIN pragma_optimize(0x10002)",
+            "SELECT * FROM item a JOIN item b ON a.window = b.window JOIN pragma_optimize(0x10002)",
+            "SELECT * FROM item INDEXED BY window, pragma_optimize(0x10002)",
+            "SELECT * FROM (WITH RECURSIVE recursive(x) AS (SELECT 1) SELECT 1), pragma_optimize(0x10002)",
+            "SELECT * FROM (WITH RECURSIVE recursive(x) AS (SELECT 1) SELECT 1) JOIN pragma_optimize(0x10002)",
             "SELECT * FROM pragma_wal_checkpoint",
             "SELECT * FROM pragma_incremental_vacuum",
             "SELECT * FROM pragma_journal_mode",
@@ -492,6 +523,7 @@ mod tests {
             "SELECT id FROM item pragma_alias",
             "WITH pragma_rows AS (SELECT id FROM item) SELECT * FROM pragma_rows",
             "WITH RECURSIVE pragma_rows(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM pragma_rows WHERE n < 3) SELECT n FROM pragma_rows",
+            "SELECT sum(1) OVER w FROM item WINDOW w AS (ORDER BY id)",
             "SELECT 'it''pragma_optimize'",
             "SELECT 'load_extension'",
             "SELECT name FROM pragma_table_info('item', 'main')",

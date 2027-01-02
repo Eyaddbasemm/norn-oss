@@ -33,12 +33,23 @@ fn pragma_optimize_tvf_is_refused_across_engines_without_mutating_schema_or_revi
         "SELECT * FROM (item, pragma_optimize(0x10002))",
         "SELECT * FROM ((pragma_optimize(0x10002)))",
         "VALUES ((SELECT count(*) FROM pragma_optimize(0x10002)))",
+        "SELECT 1 AS with FROM pragma_optimize(0x10002)",
+        "SELECT 1 with FROM pragma_optimize(0x10002)",
+        "SELECT with pragma_optimize FROM (SELECT 1 AS with) UNION SELECT 1 FROM pragma_optimize",
+        "VALUES ((SELECT 1 AS with FROM pragma_optimize(0x10002)))",
+        "SELECT * FROM item window, pragma_optimize(0x10002)",
+        "SELECT * FROM item window JOIN pragma_optimize(0x10002)",
+        "SELECT * FROM item a JOIN item b ON a.window = b.window JOIN pragma_optimize(0x10002)",
+        "SELECT * FROM item INDEXED BY window, pragma_optimize(0x10002)",
+        "SELECT * FROM (WITH RECURSIVE recursive(x) AS (SELECT 1) SELECT 1), pragma_optimize(0x10002)",
+        "SELECT * FROM (WITH RECURSIVE recursive(x) AS (SELECT 1) SELECT 1) JOIN pragma_optimize(0x10002)",
         "SELECT * FROM pragma_journal_mode",
         "SELECT * FROM pragma_page_size",
         "SELECT * FROM sneaky_optimize_view",
     ];
-    let setup = "CREATE TABLE item (id INTEGER PRIMARY KEY, note TEXT); \
-                 INSERT INTO item VALUES (1, 'pragma_optimize'); \
+    let setup = "CREATE TABLE item (id INTEGER PRIMARY KEY, note TEXT, window INTEGER); \
+                 CREATE INDEX window ON item (window); \
+                 INSERT INTO item VALUES (1, 'pragma_optimize', 1); \
                  CREATE VIEW sneaky_optimize_view AS SELECT * FROM pragma_optimize(0x10002)";
     norn_testkit::finite::check_oracle(
         native_and_callback_blocked,
@@ -142,6 +153,7 @@ fn benign_pragma_literals_identifiers_ctes_and_pragma_list_succeed_under_read_re
         "SELECT id FROM item pragma_alias",
         "WITH pragma_rows AS (SELECT id FROM item) SELECT * FROM pragma_rows",
         "WITH RECURSIVE pragma_rows(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM pragma_rows WHERE n < 3) SELECT n FROM pragma_rows",
+        "SELECT sum(1) OVER w FROM item WINDOW w AS (ORDER BY id)",
         "SELECT 'it''pragma_optimize'",
         "SELECT 'load_extension'",
     ];
