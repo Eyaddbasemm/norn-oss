@@ -1675,11 +1675,10 @@ fn eval_balance_verdict(
     payload: &Json,
     action: &Json,
     extracted: &[ExtractedLeg],
-    core_legs: &[EffectLeg],
-    n_vars: usize,
     partition_names: &[PartitionKey],
+    verdict: BalanceVerdict,
 ) -> ActionEval {
-    match verify_action_balance(core_legs, n_vars) {
+    match verdict {
         BalanceVerdict::Balanced(verified) => ActionEval::Balanced(verified),
         BalanceVerdict::Unbalanced { partition } => {
             let idx = usize::try_from(partition).unwrap_or(usize::MAX);
@@ -1795,14 +1794,8 @@ fn evaluate_action(assembly: &Assembly<'_>, payload: &Json) -> ActionEval {
     let Some((core_legs, n_vars, partition_names)) = lower_to_core_legs(&extracted) else {
         return ActionEval::Unknown;
     };
-    eval_balance_verdict(
-        payload,
-        action,
-        &extracted,
-        &core_legs,
-        n_vars,
-        &partition_names,
-    )
+    let verdict = verify_action_balance(&core_legs, n_vars);
+    eval_balance_verdict(payload, action, &extracted, &partition_names, verdict)
 }
 
 fn format_currency(currency: &CurrencyKey) -> String {
