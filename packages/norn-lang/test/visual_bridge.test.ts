@@ -1988,6 +1988,9 @@ permissions desk
               const badInits: readonly Record<string, unknown>[] = [
                 { namespace: "vault\npermissions evil\n  role pwn" },
                 { namespace: "and" },
+                { namespace: "acme.and" },
+                { namespace: "acme..shop" },
+                { namespace: "acme.__proto__" },
                 { namespace: "123bad" },
                 { namespace: "" },
                 { namespace: "vault", version: "1.0.0\nobject Evil" },
@@ -2048,6 +2051,12 @@ permissions desk
               expect(perm.id).toBe("ops")
               expect(perm.roles[0]?.runAll).toBe(true)
               expect(snap.draftSource.norn).toContain("| can run all")
+
+              const dotted = VisualBuilderSession.empty({ namespace: "acme.shop" })
+              const dottedSnap = dotted.getSnapshot()
+              expect(dottedSnap.diagnostics).toEqual([])
+              expect(dottedSnap.draft.domain.namespace).toBe("acme.shop")
+              expect(dottedSnap.draft.domain.access).toBe("acme.shop.desk")
               return
             }
 
@@ -2448,12 +2457,20 @@ permissions desk
                 }),
               )
 
+            let rejectedScenarioRunCalls = 0
+            const origRunScenario = session.runScenario.bind(session)
+            session.runScenario = async (...args) => {
+              rejectedScenarioRunCalls += 1
+              return origRunScenario(...args)
+            }
+
             const tooManyTopSteps = await postScenario(defaultHandler, {
               name: "too-many",
               org: "org_demo",
               env: "dev",
               steps: Array.from({ length: 257 }, () => ({ op: "advance_clock", ms: 1 })),
             })
+            const tooManyTopStepsBody = (await tooManyTopSteps.json()) as { readonly code: string }
 
             const tooManyNestedSteps = await postScenario(defaultHandler, {
               name: "too-many-nested",
@@ -2465,6 +2482,7 @@ permissions desk
                 steps: Array.from({ length: 52 }, () => ({ op: "advance_clock", ms: 1 })),
               })),
             })
+            const tooManyNestedStepsBody = (await tooManyNestedSteps.json()) as { readonly code: string }
 
             const tooManyForks = await postScenario(defaultHandler, {
               name: "too-many-forks",
@@ -2472,18 +2490,28 @@ permissions desk
               env: "dev",
               steps: Array.from({ length: 17 }, (_, idx) => ({ op: "fork", world: `w${idx}`, steps: [] })),
             })
+            const tooManyForksBody = (await tooManyForks.json()) as { readonly code: string }
 
-            const retiredOps = ["observation", "assert_invariant", "assert_quarantine", "seed"] as const
+            const retiredStepFixtures: readonly Record<string, unknown>[] = [
+              { op: "observation", observed: {}, mapping: {} },
+              { op: "assert_invariant" },
+              { op: "assert_quarantine" },
+              { op: "seed" },
+            ]
             const retiredStatuses: number[] = []
-            for (const op of retiredOps) {
+            const retiredCodes: string[] = []
+            for (const step of retiredStepFixtures) {
               const res = await postScenario(defaultHandler, {
-                name: `retired-${op}`,
+                name: `retired-${String(step["op"])}`,
                 org: "org_demo",
                 env: "dev",
-                steps: [{ op }],
+                steps: [step],
               })
+              const body = (await res.json()) as { readonly code: string }
               retiredStatuses.push(res.status)
+              retiredCodes.push(body.code)
             }
+            session.runScenario = origRunScenario
 
             const crossSiteNoOriginPost = await defaultHandler(
               new Request("http://studio.local/api/studio/builder/sessions/s1/command", {
@@ -2633,10 +2661,15 @@ permissions desk
 
             return {
               badConfigThrew,
+              rejectedScenarioRunCalls,
               tooManyTopStepsStatus: tooManyTopSteps.status,
+              tooManyTopStepsCode: tooManyTopStepsBody.code,
               tooManyNestedStepsStatus: tooManyNestedSteps.status,
+              tooManyNestedStepsCode: tooManyNestedStepsBody.code,
               tooManyForksStatus: tooManyForks.status,
+              tooManyForksCode: tooManyForksBody.code,
               retiredStatuses,
+              retiredCodes,
               crossSiteNoOriginPostStatus: crossSiteNoOriginPost.status,
               crossSiteSameOriginHeaderPostStatus: crossSiteSameOriginHeaderPost.status,
               crossSiteGetStatus: crossSiteGet.status,
@@ -2656,10 +2689,20 @@ permissions desk
         (_tag, out) =>
           Effect.sync(() => {
             expect(out.badConfigThrew).toBe(true)
+            expect(out.rejectedScenarioRunCalls).toBe(0)
             expect(out.tooManyTopStepsStatus).toBe(400)
+            expect(out.tooManyTopStepsCode).toBe("NORN-STUDIO-INVALID-SCENARIO")
             expect(out.tooManyNestedStepsStatus).toBe(400)
+            expect(out.tooManyNestedStepsCode).toBe("NORN-STUDIO-INVALID-SCENARIO")
             expect(out.tooManyForksStatus).toBe(400)
+            expect(out.tooManyForksCode).toBe("NORN-STUDIO-INVALID-SCENARIO")
             expect(out.retiredStatuses).toEqual([400, 400, 400, 400])
+            expect(out.retiredCodes).toEqual([
+              "NORN-STUDIO-INVALID-SCENARIO",
+              "NORN-STUDIO-INVALID-SCENARIO",
+              "NORN-STUDIO-INVALID-SCENARIO",
+              "NORN-STUDIO-INVALID-SCENARIO",
+            ])
             expect(out.crossSiteNoOriginPostStatus).toBe(403)
             expect(out.crossSiteSameOriginHeaderPostStatus).toBe(403)
             expect(out.crossSiteGetStatus).toBe(403)

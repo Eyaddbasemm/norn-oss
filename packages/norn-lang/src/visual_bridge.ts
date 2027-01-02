@@ -3107,13 +3107,15 @@ export class VisualBuilderSession {
     if (!isPlainRecord(init)) {
       failInit("init must be an object")
     }
+    const namespaceParts = typeof init.namespace === "string" ? init.namespace.split(".") : []
     if (
       typeof init.namespace !== "string" ||
-      !INIT_IDENT_RE.test(init.namespace) ||
-      RESERVED_EXPR_WORDS.has(init.namespace) ||
-      INIT_FORBIDDEN_NAMES.has(init.namespace)
+      namespaceParts.length === 0 ||
+      namespaceParts.some(
+        (part) => !INIT_IDENT_RE.test(part) || RESERVED_EXPR_WORDS.has(part) || INIT_FORBIDDEN_NAMES.has(part),
+      )
     ) {
-      failInit("init.namespace must be a valid non-reserved identifier")
+      failInit("init.namespace must be a valid non-reserved identifier or dotted namespace")
     }
     const version = init.version ?? "1.0.0"
     if (
