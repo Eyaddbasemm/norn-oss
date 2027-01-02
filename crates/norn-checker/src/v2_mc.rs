@@ -13,7 +13,7 @@ use crate::{
     BoundedIncomplete, Diagnostic, DiagnosticCode, DiagnosticRemediation, DiagnosticWitness,
     RemediationHint, Span,
 };
-use lower::{act, covers, kind, law, read_fields};
+use lower::{KernelMeta, act, covers, kind, law, read_fields};
 
 mod ground;
 mod lower;
@@ -39,6 +39,8 @@ struct Kind {
     consumption: ConsumptionMode,
     lifecycle: Option<LifecycleModel>,
     fields: BTreeMap<PropertyId, FieldDomain>,
+    kernel_fields: BTreeSet<PropertyId>,
+    opaque_kernel: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,7 @@ struct Domain {
     acts: Vec<Act>,
     laws: Vec<Law>,
     skipped_laws: Vec<SkippedLaw>,
+    kernel_affects: BTreeMap<ObjectTypeName, BTreeSet<ObjectTypeName>>,
 }
 
 struct Grounded {
@@ -223,6 +226,7 @@ impl Domain {
 
 impl Domain {
     fn new(pool: &[(&ArtifactEnvelope, Value)]) -> Self {
+        let kernel = KernelMeta::from_pool(pool);
         let mut kinds = BTreeMap::new();
         let mut actions = BTreeMap::new();
         let mut rules = Vec::new();
@@ -232,11 +236,27 @@ impl Domain {
             if let Some(object) = ext.get("object")
                 && let Some(name) = at(object, "/name").as_str()
             {
-                kinds.insert(ObjectTypeName(name.to_owned()), kind(id, object, payload));
+                let ty = ObjectTypeName(name.to_owned());
+                let parsed = kind(
+                    id,
+                    object,
+                    payload,
+                    kernel.fields_of(&ty),
+                    kernel.is_opaque(&ty),
+                );
+                kinds.insert(ty, parsed);
             } else if let Some((name, object)) =
                 crate::v2_ext::law_flow::entity_object_shape(payload)
             {
-                kinds.insert(ObjectTypeName(name), kind(id, &object, payload));
+                let ty = ObjectTypeName(name);
+                let parsed = kind(
+                    id,
+                    &object,
+                    payload,
+                    kernel.fields_of(&ty),
+                    kernel.is_opaque(&ty),
+                );
+                kinds.insert(ty, parsed);
             }
             if let Some(action) = ext.get("action")
                 && let Some(name) = at(action, "/contract/actionId").as_str()
@@ -259,14 +279,25 @@ impl Domain {
         }
         let acts: Vec<Act> = actions
             .into_iter()
-            .map(|(name, (id, action))| act(&kinds, id, name, action))
+            .map(|(name, (id, action))| act(&kinds, &kernel, id, name, action))
             .collect();
         Self {
             kinds,
             acts,
             laws,
             skipped_laws,
+            kernel_affects: kernel.into_affects(),
         }
+    }
+
+    fn act_affects(&self, act: &Act, ty: &ObjectTypeName) -> bool {
+        act.bindings.iter().any(|binding| {
+            &binding.object_type == ty
+                || self
+                    .kernel_affects
+                    .get(&binding.object_type)
+                    .is_some_and(|targets| targets.contains(ty))
+        })
     }
 
     fn skipped_action_target<'a>(
@@ -281,25 +312,40 @@ impl Domain {
             .iter()
             .find(|law| {
                 candidates.contains(law.artifact.as_str())
-                    && act
-                        .bindings
-                        .iter()
-                        .any(|b| b.object_type == law.object_type)
+                    && self.act_affects(act, &law.object_type)
             })
             .map(|law| law.artifact.as_str())
             .or_else(|| {
+                self.skipped_laws
+                    .iter()
+                    .find(|law| {
+                        candidates.contains(law.artifact.as_str())
+                            && law
+                                .object_type
+                                .as_ref()
+                                .is_some_and(|ty| self.act_affects(act, ty))
+                    })
+                    .map(|law| law.artifact.as_str())
+            })
+            .or_else(|| {
                 act.bindings
                     .iter()
-                    .filter_map(|b| self.kind_of(&b.object_type))
+                    .flat_map(|b| {
+                        std::iter::once(&b.object_type).chain(
+                            self.kernel_affects
+                                .get(&b.object_type)
+                                .into_iter()
+                                .flatten(),
+                        )
+                    })
+                    .filter_map(|ty| self.kind_of(ty))
                     .find(|kind| candidates.contains(kind.artifact.as_str()))
                     .map(|kind| kind.artifact.as_str())
             })
     }
 
     fn has_dynamics(&self, ty: &ObjectTypeName) -> bool {
-        self.acts
-            .iter()
-            .any(|act| act.bindings.iter().any(|b| &b.object_type == ty))
+        self.acts.iter().any(|act| self.act_affects(act, ty))
             || self
                 .kind_of(ty)
                 .and_then(|kind| kind.lifecycle.as_ref())
@@ -366,10 +412,13 @@ impl Domain {
             let Some(skip) = act.skip else {
                 continue;
             };
-            let touches_governed = act
-                .bindings
-                .iter()
-                .any(|binding| governed_types.contains(&binding.object_type));
+            let touches_governed = act.bindings.iter().any(|binding| {
+                governed_types.contains(&binding.object_type)
+                    || self
+                        .kernel_affects
+                        .get(&binding.object_type)
+                        .is_some_and(|targets| targets.iter().any(|t| governed_types.contains(t)))
+            });
             if !touches_governed {
                 continue;
             }

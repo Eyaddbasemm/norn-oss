@@ -85,12 +85,15 @@ fn domain(fields: &[&str], acts: Vec<Act>) -> Domain {
             .iter()
             .map(|field| (path(field).property, FieldDomain::Bool))
             .collect(),
+        kernel_fields: BTreeSet::new(),
+        opaque_kernel: false,
     };
     Domain {
         kinds: BTreeMap::from([(name(), kind)]),
         acts,
         laws: vec![flag_law("safe")],
         skipped_laws: Vec::new(),
+        kernel_affects: BTreeMap::new(),
     }
 }
 
@@ -718,4 +721,476 @@ fn lowering_classifies_input_setting_and_linked_read_skips() {
             assert_eq!(super::lower::program(&rule, &|_| Ok(())), Err(expected));
         },
     );
+}
+
+fn mc_env(
+    kind: &norn_ir::ArtifactKind,
+    id: &str,
+    name: &str,
+    payload: &serde_json::Value,
+) -> (norn_ir::ArtifactEnvelope, serde_json::Value) {
+    let json_payload: norn_ir::JsonValue =
+        serde_json::from_value(payload.clone()).unwrap_or(norn_ir::JsonValue::Null);
+    let artifact_payload = norn_ir::ArtifactPayload::from_kind_json(kind, json_payload)
+        .unwrap_or_else(|_| norn_ir::ArtifactPayload::from_kind_object(kind, BTreeMap::new()));
+    let envelope = norn_ir::ArtifactEnvelope {
+        ir_version: norn_ir::SUPPORTED_IR_VERSION.to_owned(),
+        artifact_id: id.to_owned(),
+        namespace: "acme".to_owned(),
+        name: name.to_owned(),
+        version: "1.0.0".to_owned(),
+        lifecycle: norn_ir::ArtifactLifecycle::Draft,
+        scope: norn_ir::ScopeRef::default(),
+        dependencies: Vec::new(),
+        provenance: norn_ir::ArtifactProvenance {
+            source: norn_ir::ProvenanceSource::AuthoringSdk,
+            source_path: Some("mc_fixture.ts".to_owned()),
+            actor_id: None,
+            created_at: None,
+        },
+        payload: artifact_payload,
+    };
+    (envelope, payload.clone())
+}
+
+fn mc_int_cap_law(rule_id: &str, object_type: &str, prop: &str, max_val: i64) -> serde_json::Value {
+    serde_json::json!({
+        "ruleId": rule_id,
+        "ruleVersion": "3",
+        "params": {},
+        "output": { "kind": "bool" },
+        "slice": [{ "name": "row", "objectType": object_type, "key": "triggerObject" }],
+        "program": {
+            "params": [],
+            "body": {
+                "result": 2,
+                "lets": [
+                    {
+                        "id": 0,
+                        "ty": { "kind": "int", "lo": 0, "hi": 10 },
+                        "op": { "kind": "read", "path": { "alias": "row", "hops": [], "property": prop } }
+                    },
+                    {
+                        "id": 1,
+                        "ty": { "kind": "int", "lo": max_val, "hi": max_val },
+                        "op": { "kind": "const", "value": { "kind": "int", "value": max_val } }
+                    },
+                    {
+                        "id": 2,
+                        "ty": { "kind": "bool" },
+                        "op": { "kind": "bin", "fun": "le", "lhs": 0, "rhs": 1 }
+                    }
+                ]
+            }
+        }
+    })
+}
+
+fn mc_bool_false_law(rule_id: &str, object_type: &str, prop: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ruleId": rule_id,
+        "ruleVersion": "3",
+        "params": {},
+        "output": { "kind": "bool" },
+        "slice": [{ "name": "row", "objectType": object_type, "key": "triggerObject" }],
+        "program": {
+            "params": [],
+            "body": {
+                "result": 1,
+                "lets": [
+                    {
+                        "id": 0,
+                        "ty": { "kind": "bool" },
+                        "op": { "kind": "read", "path": { "alias": "row", "hops": [], "property": prop } }
+                    },
+                    {
+                        "id": 1,
+                        "ty": { "kind": "bool" },
+                        "op": { "kind": "un", "fun": "not", "arg": 0 }
+                    }
+                ]
+            }
+        }
+    })
+}
+
+fn mc_bool_const_rule(rule_id: &str, value: bool) -> serde_json::Value {
+    serde_json::json!({
+        "ruleId": rule_id,
+        "ruleVersion": "3",
+        "params": {},
+        "output": { "kind": "bool" },
+        "slice": [],
+        "program": {
+            "params": [],
+            "body": {
+                "result": 0,
+                "lets": [{
+                    "id": 0,
+                    "ty": { "kind": "bool" },
+                    "op": { "kind": "const", "value": { "kind": "bool", "value": value } }
+                }]
+            }
+        }
+    })
+}
+
+fn mc_bucket_entity(
+    from: &str,
+    laws: &[serde_json::Value],
+) -> (norn_ir::ArtifactEnvelope, serde_json::Value) {
+    let ext_key = crate::v2_ext::EXTENSION_KEY;
+    let payload = serde_json::json!({
+        "entityVersion": "2.0",
+        "objectType": { "name": "acme.Bucket", "properties": [] },
+        "extensions": {
+            (ext_key): {
+                "object": {
+                    "name": "acme.Bucket",
+                    "properties": {
+                        "active_count": { "type": { "kind": "int", "lo": 0, "hi": 10 } }
+                    }
+                },
+                "derivedAggregates": [{
+                    "parent": "acme.Bucket",
+                    "property": "active_count",
+                    "from": from,
+                    "via": "bucket",
+                    "op": { "kind": "count" }
+                }],
+                "laws": laws
+            }
+        }
+    });
+    mc_env(
+        &norn_ir::ArtifactKind::Entity,
+        "acme.Bucket.entity",
+        "Bucket",
+        &payload,
+    )
+}
+
+fn mc_bool_entity(
+    name: &str,
+    extends: Option<&str>,
+    prop: &str,
+    laws: &[serde_json::Value],
+) -> (norn_ir::ArtifactEnvelope, serde_json::Value) {
+    let ext_key = crate::v2_ext::EXTENSION_KEY;
+    let mut obj_type = serde_json::json!({ "name": name, "properties": [] });
+    let mut v2_obj = serde_json::json!({
+        "name": name,
+        "properties": { (prop): { "type": { "kind": "bool" } } }
+    });
+    if let Some(parent) = extends {
+        if let Some(map) = obj_type.as_object_mut() {
+            map.insert("extends".to_owned(), serde_json::json!(parent));
+        }
+        if let Some(map) = v2_obj.as_object_mut() {
+            map.insert("extends".to_owned(), serde_json::json!(parent));
+        }
+    }
+    let payload = serde_json::json!({
+        "entityVersion": "2.0",
+        "objectType": obj_type,
+        "extensions": {
+            (ext_key): {
+                "object": v2_obj,
+                "laws": laws
+            }
+        }
+    });
+    let short = name.rsplit('.').next().unwrap_or(name);
+    mc_env(
+        &norn_ir::ArtifactKind::Entity,
+        &format!("{name}.entity"),
+        short,
+        &payload,
+    )
+}
+
+fn mc_write_action(
+    action_id: &str,
+    bindings: &serde_json::Value,
+    target_binding: &str,
+    prop: &str,
+    value: bool,
+    extra: Option<(&str, serde_json::Value)>,
+) -> (norn_ir::ArtifactEnvelope, serde_json::Value) {
+    let ext_key = crate::v2_ext::EXTENSION_KEY;
+    let mut action = serde_json::json!({
+        "contract": {
+            "actionId": action_id,
+            "actionVersion": "2",
+            "bindings": bindings
+        },
+        "writes": [{
+            "binding": target_binding,
+            "property": prop,
+            "rule": mc_bool_const_rule("w_prop", value)
+        }]
+    });
+    if let Some((k, v)) = extra
+        && let Some(map) = action.as_object_mut()
+    {
+        map.insert(k.to_owned(), v);
+    }
+    let payload = serde_json::json!({
+        "actionId": action_id,
+        "extensions": { (ext_key): { "action": action } }
+    });
+    let short = action_id.rsplit('.').next().unwrap_or(action_id);
+    mc_env(
+        &norn_ir::ArtifactKind::Action,
+        &format!("{action_id}.action"),
+        short,
+        &payload,
+    )
+}
+
+fn mc_reversal_case() -> Vec<(norn_ir::ArtifactEnvelope, serde_json::Value)> {
+    let ext_key = crate::v2_ext::EXTENSION_KEY;
+    let acct_p = serde_json::json!({
+        "entityVersion": "2.0",
+        "objectType": { "name": "acme.Account", "properties": [] },
+        "extensions": {
+            (ext_key): {
+                "object": {
+                    "name": "acme.Account",
+                    "properties": {
+                        "rev_entry": { "type": { "kind": "int", "lo": 0, "hi": 10 } }
+                    }
+                },
+                "laws": [mc_int_cap_law("acme.account.rev_cap", "acme.Account", "rev_entry", 3)]
+            }
+        }
+    });
+    let entry_p = serde_json::json!({
+        "entityVersion": "2.0",
+        "objectType": { "name": "acme.Entry", "properties": [] },
+        "extensions": {
+            (ext_key): {
+                "object": {
+                    "name": "acme.Entry",
+                    "properties": {
+                        "reversed": { "type": { "kind": "bool" } },
+                        "is_reversal": { "type": { "kind": "bool" } },
+                        "flag": { "type": { "kind": "bool" } }
+                    }
+                },
+                "reversal": {
+                    "event": "acme.Entry",
+                    "link": "reverses",
+                    "reversedProperty": "reversed",
+                    "isReversalProperty": "is_reversal",
+                    "order": "latest_first",
+                    "chain": {
+                        "parent": "acme.Account",
+                        "parentLink": "account",
+                        "previousLink": "prev_entry",
+                        "latestLink": "latest_entry",
+                        "revisionProperty": "rev_entry"
+                    }
+                },
+                "laws": [mc_bool_false_law("acme.entry.not_reversed", "acme.Entry", "reversed")]
+            }
+        }
+    });
+    vec![
+        mc_env(
+            &norn_ir::ArtifactKind::Entity,
+            "acme.Account.entity",
+            "Account",
+            &acct_p,
+        ),
+        mc_env(
+            &norn_ir::ArtifactKind::Entity,
+            "acme.Entry.entity",
+            "Entry",
+            &entry_p,
+        ),
+        mc_write_action(
+            "acme.undo",
+            &serde_json::json!([
+                { "name": "acct", "mode": "pin", "objectType": "acme.Account" },
+                { "name": "orig", "mode": "pin", "objectType": "acme.Entry" },
+                { "name": "rev", "mode": "produce", "objectType": "acme.Entry" }
+            ]),
+            "rev",
+            "flag",
+            true,
+            Some((
+                "reverses",
+                serde_json::json!({ "target": "orig", "produced": "rev" }),
+            )),
+        ),
+    ]
+}
+
+fn mc_inheritance_case() -> Vec<(norn_ir::ArtifactEnvelope, serde_json::Value)> {
+    let ext_key = crate::v2_ext::EXTENSION_KEY;
+    let sub_bucket_p = serde_json::json!({
+        "entityVersion": "2.0",
+        "objectType": { "name": "acme.SubBucket", "extends": "acme.Bucket", "properties": [] },
+        "extensions": {
+            (ext_key): {
+                "object": {
+                    "name": "acme.SubBucket",
+                    "extends": "acme.Bucket",
+                    "properties": {
+                        "active_count": { "type": { "kind": "int", "lo": 0, "hi": 10 } }
+                    }
+                },
+                "laws": [mc_int_cap_law("acme.sub_bucket.cap", "acme.SubBucket", "active_count", 2)]
+            }
+        }
+    });
+    vec![
+        mc_bucket_entity("acme.TrackedLine", &[]),
+        mc_env(
+            &norn_ir::ArtifactKind::Entity,
+            "acme.SubBucket.entity",
+            "SubBucket",
+            &sub_bucket_p,
+        ),
+        mc_bool_entity("acme.BaseLine", None, "active", &[]),
+        mc_bool_entity("acme.TrackedLine", Some("acme.BaseLine"), "active", &[]),
+        mc_write_action(
+            "acme.edit_base_line",
+            &serde_json::json!([{ "name": "l", "mode": "pin", "objectType": "acme.BaseLine" }]),
+            "l",
+            "active",
+            false,
+            None,
+        ),
+    ]
+}
+
+#[test]
+fn v2_mc_reports_bounded_incomplete_for_derived_aggregates_and_reversals() {
+    norn_testkit::finite::check_property([0_u8, 1, 2, 3, 4], |case| {
+        let items = match case {
+            0 => vec![
+                mc_bucket_entity(
+                    "acme.Line",
+                    &[mc_int_cap_law(
+                        "acme.bucket.cap",
+                        "acme.Bucket",
+                        "active_count",
+                        2,
+                    )],
+                ),
+                mc_bool_entity("acme.Line", None, "active", &[]),
+                mc_write_action(
+                    "acme.post",
+                    &serde_json::json!([
+                        { "name": "b", "mode": "pin", "objectType": "acme.Bucket" },
+                        { "name": "l", "mode": "produce", "objectType": "acme.Line" }
+                    ]),
+                    "l",
+                    "active",
+                    true,
+                    None,
+                ),
+            ],
+            1 => vec![
+                mc_bucket_entity(
+                    "acme.Line",
+                    &[mc_int_cap_law(
+                        "acme.bucket.cap",
+                        "acme.Bucket",
+                        "active_count",
+                        2,
+                    )],
+                ),
+                mc_bool_entity("acme.Line", None, "active", &[]),
+                mc_write_action(
+                    "acme.touch_line",
+                    &serde_json::json!([{ "name": "l", "mode": "pin", "objectType": "acme.Line" }]),
+                    "l",
+                    "active",
+                    true,
+                    None,
+                ),
+            ],
+            2 => mc_reversal_case(),
+            3 => mc_inheritance_case(),
+            _ => vec![
+                mc_bucket_entity("acme.Line", &[]),
+                mc_bool_entity("acme.Line", None, "active", &[]),
+                mc_bool_entity(
+                    "acme.PlainRow",
+                    None,
+                    "safe",
+                    &[mc_bool_false_law(
+                        "acme.plain.not_safe",
+                        "acme.PlainRow",
+                        "safe",
+                    )],
+                ),
+                mc_write_action(
+                    "acme.break_plain",
+                    &serde_json::json!([{ "name": "r", "mode": "pin", "objectType": "acme.PlainRow" }]),
+                    "r",
+                    "safe",
+                    true,
+                    None,
+                ),
+            ],
+        };
+        let pool: Vec<(&norn_ir::ArtifactEnvelope, serde_json::Value)> =
+            items.iter().map(|(e, v)| (e, v.clone())).collect();
+        let candidates: BTreeSet<&str> =
+            items.iter().map(|(e, _)| e.artifact_id.as_str()).collect();
+        let findings = super::check(&pool, &candidates);
+        let bounded: Vec<(&str, Option<&str>)> = findings
+            .iter()
+            .filter_map(|d| {
+                let b = d.witness.as_ref()?.bounded.as_ref()?;
+                Some((b.reason, b.law_id.as_deref()))
+            })
+            .collect();
+        match case {
+            0 | 1 => {
+                assert!(
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.bucket.cap"))),
+                    "case {case} must report BoundedIncomplete for derived aggregate law: {findings:?}"
+                );
+                assert!(
+                    bounded.contains(&("unsupported_rule_shape", None)),
+                    "case {case} must report BoundedIncomplete for action touching aggregate: {findings:?}"
+                );
+            }
+            2 => {
+                assert!(
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.entry.not_reversed"))),
+                    "reversal event law must report BoundedIncomplete: {findings:?}"
+                );
+                assert!(
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.account.rev_cap"))),
+                    "reversal chain revision law must report BoundedIncomplete: {findings:?}"
+                );
+                assert!(
+                    bounded.contains(&("unsupported_rule_shape", None)),
+                    "reversal action must report BoundedIncomplete: {findings:?}"
+                );
+            }
+            3 => {
+                assert!(
+                    bounded.contains(&("unsupported_rule_shape", Some("acme.sub_bucket.cap"))),
+                    "subtype derived aggregate law must report BoundedIncomplete: {findings:?}"
+                );
+                assert!(
+                    bounded.contains(&("unsupported_rule_shape", None)),
+                    "ancestor binding action must report BoundedIncomplete: {findings:?}"
+                );
+            }
+            _ => {
+                assert!(
+                    findings.iter().any(|d| d.code == "v2.mc.law_violation"),
+                    "unrelated PlainRow law violation must still be detected: {findings:?}"
+                );
+            }
+        }
+    });
 }
