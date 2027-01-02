@@ -15,7 +15,8 @@ fn assert_write_refused<T: std::fmt::Debug>(outcome: Result<T, CellError>, conte
 #[test]
 fn pragma_optimize_tvf_is_refused_across_engines_without_mutating_schema_or_revision()
 -> Result<(), CellError> {
-    let blocked = [
+    let native_and_callback_blocked = [
+        "SELECT * FROM pragma_optimize",
         "SELECT * FROM pragma_optimize(0x10002)",
         "SELECT * FROM PRAGMA_OPTIMIZE(0x10002)",
         "SELECT * FROM main.pragma_optimize(0x10002)",
@@ -24,67 +25,157 @@ fn pragma_optimize_tvf_is_refused_across_engines_without_mutating_schema_or_revi
         "SELECT * FROM [pragma_optimize](0x10002)",
         "SELECT * FROM 'pragma_optimize'(0x10002)",
         "SELECT * FROM 'pragma_optimize'",
-        "WITH x AS (SELECT * FROM pragma_optimize(0x10002)) SELECT * FROM x",
+        "SELECT * FROM /*c*/pragma_optimize(0x10002)",
+        "WITH t AS (SELECT * FROM pragma_optimize) SELECT * FROM t",
+        "WITH pragma_optimize AS (SELECT 1) SELECT * FROM main.pragma_optimize(0x10002)",
+        "SELECT * FROM (WITH pragma_optimize AS (SELECT 1) SELECT * FROM pragma_optimize), pragma_optimize(0x10002)",
+        "SELECT * FROM item a JOIN item b ON a.id = b.id, pragma_optimize(0x10002)",
+        "SELECT * FROM (item, pragma_optimize(0x10002))",
+        "SELECT * FROM ((pragma_optimize(0x10002)))",
         "VALUES ((SELECT count(*) FROM pragma_optimize(0x10002)))",
-        "SELECT * FROM pragma_wal_checkpoint",
-        "SELECT * FROM pragma_incremental_vacuum",
         "SELECT * FROM pragma_journal_mode",
         "SELECT * FROM pragma_page_size",
         "SELECT * FROM sneaky_optimize_view",
     ];
-    norn_testkit::finite::check_oracle(blocked, |sql| -> Result<(), CellError> {
-        let setup = "CREATE TABLE item (id INTEGER PRIMARY KEY); \
-                     INSERT INTO item VALUES (1); \
-                     CREATE VIEW sneaky_optimize_view AS SELECT * FROM pragma_optimize(0x10002)";
-        let native = NativeEngine::open_in_memory()?;
-        native.execute_batch(setup)?;
-        native.refuse_writes(true);
-        assert_write_refused(native.query(sql, &[]), sql);
-        assert_write_refused(native.execute(sql, &[]), sql);
-        let native_stat = native.query(
-            "SELECT name FROM sqlite_schema WHERE name = 'sqlite_stat1'",
-            &[],
-        )?;
-        assert!(
-            native_stat.is_empty(),
-            "{sql}: native sqlite_stat1 must not be created"
-        );
-
-        if sql != "SELECT * FROM sneaky_optimize_view" {
-            let revision = WriteRevision::new();
-            revision.refuse(true);
-            let before_rev = revision.current(false);
-            assert_write_refused(revision.note(sql), sql);
-            assert_eq!(revision.current(false), before_rev, "{sql}");
-
-            let cb_native = NativeEngine::open_in_memory()?;
-            cb_native.execute_batch(setup)?;
-            let cb = CallbackEngine::new(CallbackStorageEmulator::new(cb_native));
-            let cb_before = cb.read_cache_revision()?;
-            cb.refuse_writes(true);
-            assert_write_refused(cb.query(sql, &[]), sql);
-            assert_write_refused(cb.execute(sql, &[]), sql);
-            assert_eq!(cb.read_cache_revision()?, cb_before, "{sql}");
-            let cb_stat = cb.query(
+    let setup = "CREATE TABLE item (id INTEGER PRIMARY KEY, note TEXT); \
+                 INSERT INTO item VALUES (1, 'pragma_optimize'); \
+                 CREATE VIEW sneaky_optimize_view AS SELECT * FROM pragma_optimize(0x10002)";
+    norn_testkit::finite::check_oracle(
+        native_and_callback_blocked,
+        |sql| -> Result<(), CellError> {
+            let native = NativeEngine::open_in_memory()?;
+            native.execute_batch(setup)?;
+            native.refuse_writes(true);
+            assert_write_refused(native.query(sql, &[]), sql);
+            assert_write_refused(native.execute(sql, &[]), sql);
+            let native_stat = native.query(
                 "SELECT name FROM sqlite_schema WHERE name = 'sqlite_stat1'",
                 &[],
             )?;
             assert!(
-                cb_stat.is_empty(),
-                "{sql}: callback sqlite_stat1 must not be created"
+                native_stat.is_empty(),
+                "{sql}: native sqlite_stat1 must not be created"
             );
-        }
+
+            if sql != "SELECT * FROM sneaky_optimize_view" {
+                let revision = WriteRevision::new();
+                revision.refuse(true);
+                let before_rev = revision.current(false);
+                assert_write_refused(revision.note(sql), sql);
+                assert_eq!(revision.current(false), before_rev, "{sql}");
+
+                let cb_native = NativeEngine::open_in_memory()?;
+                cb_native.execute_batch(setup)?;
+                let cb = CallbackEngine::new(CallbackStorageEmulator::new(cb_native));
+                let cb_before = cb.read_cache_revision()?;
+                cb.refuse_writes(true);
+                assert_write_refused(cb.query(sql, &[]), sql);
+                assert_write_refused(cb.execute(sql, &[]), sql);
+                assert_eq!(cb.read_cache_revision()?, cb_before, "{sql}");
+                let cb_stat = cb.query(
+                    "SELECT name FROM sqlite_schema WHERE name = 'sqlite_stat1'",
+                    &[],
+                )?;
+                assert!(
+                    cb_stat.is_empty(),
+                    "{sql}: callback sqlite_stat1 must not be created"
+                );
+            }
+            Ok(())
+        },
+    )?;
+
+    let lexical_only_blocked = [
+        "SELECT * FROM pragma_wal_checkpoint",
+        "SELECT * FROM pragma_incremental_vacuum",
+        "SELECT load_extension('x')",
+        "SELECT \"load_extension\"('x')",
+    ];
+    norn_testkit::finite::check_oracle(lexical_only_blocked, |sql| -> Result<(), CellError> {
+        let revision = WriteRevision::new();
+        revision.refuse(true);
+        let before_rev = revision.current(false);
+        assert_write_refused(revision.note(sql), sql);
+        assert_eq!(revision.current(false), before_rev, "{sql}");
+
+        let native = NativeEngine::open_in_memory()?;
+        native.execute_batch(setup)?;
+        native.refuse_writes(true);
+        assert!(native.query(sql, &[]).is_err(), "{sql}: must not succeed");
         Ok(())
     })?;
 
+    let prewarmed = NativeEngine::open_in_memory()?;
+    prewarmed.execute_batch(setup)?;
+    let _warmed = prewarmed.query("SELECT * FROM pragma_optimize(0x10002)", &[])?;
+    prewarmed.refuse_writes(true);
+    assert_write_refused(
+        prewarmed.query("SELECT * FROM pragma_optimize(0x10002)", &[]),
+        "prewarmed pragma_optimize",
+    );
+
     let cb_native = NativeEngine::open_in_memory()?;
-    cb_native
-        .execute_batch("CREATE TABLE item (id INTEGER PRIMARY KEY); INSERT INTO item VALUES (1)")?;
+    cb_native.execute_batch(setup)?;
     let cb = CallbackEngine::new(CallbackStorageEmulator::new(cb_native));
     let before = cb.read_cache_revision()?;
     let _rows = cb.query("SELECT * FROM pragma_optimize(0x10002)", &[])?;
     let after = cb.read_cache_revision()?;
     assert_ne!(before, after, "pragma_optimize must advance WriteRevision");
+    Ok(())
+}
+
+#[test]
+fn benign_pragma_literals_identifiers_ctes_and_pragma_list_succeed_under_read_refusal()
+-> Result<(), CellError> {
+    let setup = "CREATE TABLE item (id INTEGER PRIMARY KEY, note TEXT); \
+                 INSERT INTO item VALUES (1, 'pragma_optimize'); \
+                 CREATE TABLE config (\"pragma_mode\" TEXT); \
+                 INSERT INTO config VALUES ('strict')";
+    let benign_selects = [
+        "SELECT 'pragma_optimize'",
+        "SELECT id FROM item WHERE note = 'pragma_optimize'",
+        "SELECT 'pragma_wal_checkpoint'",
+        "SELECT 'pragma_custom_value'",
+        "SELECT \"pragma_mode\" FROM config",
+        "SELECT id AS pragma_flag FROM item",
+        "SELECT id FROM item AS pragma_alias",
+        "SELECT id FROM item pragma_alias",
+        "WITH pragma_rows AS (SELECT id FROM item) SELECT * FROM pragma_rows",
+        "WITH RECURSIVE pragma_rows(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM pragma_rows WHERE n < 3) SELECT n FROM pragma_rows",
+        "SELECT 'it''pragma_optimize'",
+        "SELECT 'load_extension'",
+    ];
+    norn_testkit::finite::check_oracle(benign_selects, |sql| -> Result<(), CellError> {
+        let native = NativeEngine::open_in_memory()?;
+        native.execute_batch(setup)?;
+        native.refuse_writes(true);
+        let native_rows = native.query(sql, &[])?;
+        assert!(!native_rows.is_empty(), "{sql}: expected native row");
+
+        let cb_native = NativeEngine::open_in_memory()?;
+        cb_native.execute_batch(setup)?;
+        let cb = CallbackEngine::new(CallbackStorageEmulator::new(cb_native));
+        let before = cb.read_cache_revision()?;
+        cb.refuse_writes(true);
+        let cb_rows = cb.query(sql, &[])?;
+        assert_eq!(cb_rows, native_rows, "{sql}");
+        assert_eq!(
+            cb.read_cache_revision()?,
+            before,
+            "{sql}: benign read must not advance WriteRevision"
+        );
+        Ok(())
+    })?;
+
+    let native = NativeEngine::open_in_memory()?;
+    native.execute_batch(setup)?;
+    native.refuse_writes(true);
+    let pragmas = native.query("PRAGMA pragma_list", &[])?;
+    assert!(!pragmas.is_empty(), "PRAGMA pragma_list must succeed");
+    assert_write_refused(
+        native.query("PRAGMA journal_mode", &[]),
+        "PRAGMA journal_mode",
+    );
     Ok(())
 }
 
@@ -150,6 +241,7 @@ fn mutating_pragmas_attach_and_maintenance_are_refused_while_reads_succeed() -> 
             "PRAGMA writable_schema = ON",
             "PRAGMA optimize(0x10002)",
             "PRAGMA optimize",
+            "PRAGMA journal_mode",
             "ATTACH DATABASE ':memory:' AS aux",
             "VACUUM",
             "ANALYZE",
@@ -181,6 +273,7 @@ fn mutating_pragmas_attach_and_maintenance_are_refused_while_reads_succeed() -> 
         let _pages = engine.query("PRAGMA page_count", &[])?;
         let _size = engine.query("PRAGMA page_size", &[])?;
         let _freelist = engine.query("PRAGMA freelist_count", &[])?;
+        let _pragmas = engine.query("PRAGMA pragma_list", &[])?;
         let _bytes = engine.fork_bytes()?;
         let _ext = engine.external_data_version()?;
         let cols = engine.query("SELECT name FROM pragma_table_info('item', 'main')", &[])?;
