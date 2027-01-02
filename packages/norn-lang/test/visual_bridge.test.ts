@@ -15,7 +15,7 @@ import { parseNorn } from "../src/parser.ts"
 import { compileNorn, runBoundedProcess } from "../src/runner.ts"
 import { NornLangError } from "../src/span.ts"
 import { createStudioBuilderHandler, type BuilderGrant, type StudioSessionGrant } from "../src/studio_rpc.ts"
-import { VisualBuilderSession, type VisualActionDecl, type VisualObjectDecl, type VisualPermissionsDecl, type VisualViewDecl } from "../src/visual_bridge.ts"
+import { VisualBuilderSession, type VisualActionDecl, type VisualGoalDecl, type VisualLabelsDecl, type VisualObjectDecl, type VisualPermissionsDecl, type VisualViewDecl } from "../src/visual_bridge.ts"
 import {
   FULL_COVERAGE_NORN,
   IFC_LEAK_VISUAL_NORN,
@@ -1993,18 +1993,34 @@ permissions desk
                 { namespace: "vault", version: "1.0.0\nobject Evil" },
                 { namespace: "vault", version: "1.0" },
                 { namespace: "vault", version: "1.0.0-rc1" },
+                { namespace: "vault", version: "01.0.0" },
+                { namespace: "vault", version: "1.01.0" },
+                { namespace: "vault", version: "1.0.00" },
+                { namespace: "__proto__" },
+                { namespace: "constructor" },
+                { namespace: "prototype" },
                 { namespace: "vault", scope: ["org", "env\npermissions evil\n  role pwn"] },
                 { namespace: "vault", scope: ["and"] },
+                { namespace: "vault", scope: ["org", "constructor"] },
+                { namespace: "vault", scope: ["prototype"] },
                 { namespace: "vault", access: "vault.desk\npermissions evil\n  role pwn" },
                 { namespace: "vault", access: "desk" },
                 { namespace: "vault", access: "vault.desk " },
                 { namespace: "vault", access: "vault.and" },
+                { namespace: "vault", access: "vault.__proto__" },
+                { namespace: "vault", access: "constructor.desk" },
+                { namespace: "vault", access: "vault.prototype" },
                 { namespace: "vault", timezone: "" },
                 { namespace: "vault", timezone: "UTC\nobject Evil" },
                 { namespace: "vault", timezone: "Not/A_Real_Zone" },
                 { namespace: "vault", timezone: "UTC " },
                 { namespace: "vault", file: "" },
+                { namespace: "vault", file: "   " },
                 { namespace: "vault", file: "bad\nfile.norn" },
+                { namespace: "vault", file: "bad\u0085file.norn" },
+                { namespace: "vault", file: "bad\u2028file.norn" },
+                { namespace: "vault", file: "bad\u2029file.norn" },
+                { namespace: "vault", file: "bad\u007ffile.norn" },
               ]
               for (const bad of badInits) {
                 let code = ""
@@ -2184,6 +2200,39 @@ permissions desk
               })
               expect(insertBadOrderLimits.ok).toBe(false)
               if (!insertBadOrderLimits.ok) expect(insertBadOrderLimits.code).toBe("NORN-BRIDGE-INSERT-INVALID")
+
+              for (const unsafeVal of [1e21, Number.MAX_SAFE_INTEGER + 1, 10.5, 0, -1, Number.NaN] as const) {
+                const expectedUpdCode = Number.isFinite(unsafeVal) ? "NORN-BRIDGE-UPDATE-INVALID" : "NORN-BRIDGE-INVALID-OP"
+                const expectedInsCode = Number.isFinite(unsafeVal) ? "NORN-BRIDGE-INSERT-INVALID" : "NORN-BRIDGE-INVALID-OP"
+                const badUpdateLimit = await session.applyCommand({
+                  expectedRevision: 6,
+                  commandId: `unsafe-view-limit-upd-${String(unsafeVal)}`,
+                  op: { kind: "updateNodeField", nodeId: view0.nodeId, fieldPath: "limitMax", value: unsafeVal },
+                })
+                expect(badUpdateLimit.ok).toBe(false)
+                if (!badUpdateLimit.ok) expect(badUpdateLimit.code).toBe(expectedUpdCode)
+
+                const badInsertLimit = await session.applyCommand({
+                  expectedRevision: 6,
+                  commandId: `unsafe-view-limit-ins-${String(unsafeVal)}`,
+                  op: {
+                    kind: "insertNode",
+                    parentNodeId: snap0.draft.rootNodeId,
+                    collection: "declarations",
+                    node: {
+                      kind: "view",
+                      name: "v_unsafe",
+                      from: "Wallet",
+                      groupBy: [],
+                      show: [{ alias: "currency", expr: { kind: "field", name: "currency" } }],
+                      sortBy: [],
+                      limitDefault: unsafeVal,
+                    },
+                  },
+                })
+                expect(badInsertLimit.ok).toBe(false)
+                if (!badInsertLimit.ok) expect(badInsertLimit.code).toBe(expectedInsCode)
+              }
               return
             }
 
@@ -2257,6 +2306,99 @@ permissions desk
             expect(replayC1.idempotentReplay).toBe(true)
             expect(replayC1.revision).toBe(3)
             expect(replayC1.appliedRevision).toBe(2)
+
+            const goalNode = snap.draft.declarations.find((d): d is VisualGoalDecl => d.kind === "goal")!
+            const labelsNode = snap.draft.declarations.find((d): d is VisualLabelsDecl => d.kind === "labels")!
+            const customerObj = snap.draft.declarations.find(
+              (d): d is VisualObjectDecl => d.kind === "object" && d.unique.length > 0,
+            )!
+            const orderObj = snap.draft.declarations.find(
+              (d): d is VisualObjectDecl => d.kind === "object" && d.lifecycle !== undefined,
+            )!
+            const slotObj = snap.draft.declarations.find(
+              (d): d is VisualObjectDecl => d.kind === "object" && d.noOverlaps.length > 0,
+            )!
+
+            const badSortInsert = await session.applyCommand({
+              expectedRevision: 3,
+              commandId: "ins-empty-sort-col",
+              op: {
+                kind: "insertNode",
+                parentNodeId: viewNode.nodeId,
+                collection: "sortBy",
+                node: { column: "", direction: "asc" },
+              },
+            })
+            expect(badSortInsert.ok).toBe(false)
+            if (!badSortInsert.ok) expect(badSortInsert.code).toBe("NORN-BRIDGE-INSERT-INVALID")
+
+            const badObjectivePayloads: readonly { readonly node: Record<string, unknown>; readonly code: string }[] = [
+              {
+                node: { name: "", view: "wallet_summary", column: "total", unit: "EGP", per: "100", direction: "min", weight: 1, minWeight: 0, maxWeight: 5 },
+                code: "NORN-BRIDGE-INSERT-INVALID",
+              },
+              {
+                node: { name: "obj1", view: "wallet_summary", column: "total", unit: "EGP", per: "", direction: "min", weight: 1, minWeight: 0, maxWeight: 5 },
+                code: "NORN-BRIDGE-INSERT-INVALID",
+              },
+              {
+                node: { name: "obj2", view: "wallet_summary", column: "total", unit: "EGP", per: "100", direction: "min", weight: Number.NaN, minWeight: 0, maxWeight: 5 },
+                code: "NORN-BRIDGE-INVALID-OP",
+              },
+              {
+                node: { name: "obj3", view: "wallet_summary", column: "total", unit: "EGP", per: "100", direction: "min", weight: 1, minWeight: 0, maxWeight: Number.POSITIVE_INFINITY },
+                code: "NORN-BRIDGE-INVALID-OP",
+              },
+            ]
+            for (let i = 0; i < badObjectivePayloads.length; i++) {
+              const badObjRes = await session.applyCommand({
+                expectedRevision: 3,
+                commandId: `ins-bad-obj-${i}`,
+                op: {
+                  kind: "insertNode",
+                  parentNodeId: goalNode.nodeId,
+                  collection: "objectives",
+                  node: badObjectivePayloads[i]!.node,
+                },
+              })
+              expect(badObjRes.ok).toBe(false)
+              if (!badObjRes.ok) expect(badObjRes.code).toBe(badObjectivePayloads[i]!.code)
+            }
+
+            const emptyArrayUpdates: readonly { readonly nodeId: string; readonly fieldPath: string }[] = [
+              { nodeId: customerObj.unique[0]!.nodeId, fieldPath: "fields" },
+              { nodeId: labelsNode.nodeId, fieldPath: "requiredLocales" },
+              { nodeId: walletObj.nodeId, fieldPath: "implements" },
+              { nodeId: walletObj.nodeId, fieldPath: "markings" },
+              { nodeId: orderObj.lifecycle!.nodeId, fieldPath: "states" },
+              { nodeId: actionNode.nodeId, fieldPath: "confidentialOutcome" },
+              { nodeId: viewNode.nodeId, fieldPath: "groupBy" },
+              { nodeId: goalNode.nodeId, fieldPath: "constraints" },
+              { nodeId: slotObj.noOverlaps[0]!.nodeId, fieldPath: "groupBy" },
+            ]
+            for (let i = 0; i < emptyArrayUpdates.length; i++) {
+              const target = emptyArrayUpdates[i]!
+              const badArrRes = await session.applyCommand({
+                expectedRevision: 3,
+                commandId: `upd-empty-arr-${i}`,
+                op: { kind: "updateNodeField", nodeId: target.nodeId, fieldPath: target.fieldPath, value: [""] },
+              })
+              expect(badArrRes.ok).toBe(false)
+              if (!badArrRes.ok) expect(badArrRes.code).toBe("NORN-BRIDGE-UPDATE-INVALID")
+            }
+
+            const badInsertEmptyArray = await session.applyCommand({
+              expectedRevision: 3,
+              commandId: "ins-empty-unique-fields",
+              op: {
+                kind: "insertNode",
+                parentNodeId: customerObj.nodeId,
+                collection: "unique",
+                node: { fields: [""] },
+              },
+            })
+            expect(badInsertEmptyArray.ok).toBe(false)
+            if (!badInsertEmptyArray.ok) expect(badInsertEmptyArray.code).toBe("NORN-BRIDGE-INSERT-INVALID")
           }),
       ),
     ))
@@ -2366,10 +2508,17 @@ permissions desk
                 headers: { "sec-fetch-site": "cross-site" },
               }),
             )
+            const multiCrossSitePost = await defaultHandler(
+              new Request("http://studio.local/api/studio/builder/sessions/s1/command", {
+                method: "POST",
+                headers: { "content-type": "application/json", "sec-fetch-site": "same-origin, cross-site" },
+                body: JSON.stringify({ expectedRevision: 1, commandId: "cs-multi", op: { kind: "updateDomain", patch: { timezone: "UTC" } } }),
+              }),
+            )
             const sameOriginSitePost = await defaultHandler(
               new Request("http://studio.local/api/studio/builder/sessions/s1/command", {
                 method: "POST",
-                headers: { "content-type": "application/json", "sec-fetch-site": "same-origin" },
+                headers: { "content-type": "application/json", "sec-fetch-site": "same-origin, same-site" },
                 body: JSON.stringify({ expectedRevision: 1, commandId: "cs-ok", op: { kind: "updateDomain", patch: { timezone: "UTC" } } }),
               }),
             )
@@ -2384,7 +2533,7 @@ permissions desk
                 method: "POST",
                 headers: {
                   "content-type": "application/json",
-                  "sec-fetch-site": "cross-site",
+                  "sec-fetch-site": "same-origin, cross-site",
                   origin: "https://studio.norn.cloud",
                 },
                 body: JSON.stringify({ expectedRevision: 2, commandId: "cs-allow", op: { kind: "updateDomain", patch: { timezone: "Europe/Paris" } } }),
@@ -2490,6 +2639,7 @@ permissions desk
               crossSiteNoOriginPostStatus: crossSiteNoOriginPost.status,
               crossSiteSameOriginHeaderPostStatus: crossSiteSameOriginHeaderPost.status,
               crossSiteGetStatus: crossSiteGet.status,
+              multiCrossSitePostStatus: multiCrossSitePost.status,
               sameOriginSitePostStatus: sameOriginSitePost.status,
               crossSiteAllowedOriginStatus: crossSiteAllowedOrigin.status,
               crossSiteDisallowedOriginStatus: crossSiteDisallowedOrigin.status,
@@ -2512,6 +2662,7 @@ permissions desk
             expect(out.crossSiteNoOriginPostStatus).toBe(403)
             expect(out.crossSiteSameOriginHeaderPostStatus).toBe(403)
             expect(out.crossSiteGetStatus).toBe(403)
+            expect(out.multiCrossSitePostStatus).toBe(403)
             expect(out.sameOriginSitePostStatus).toBe(200)
             expect(out.crossSiteAllowedOriginStatus).toBe(200)
             expect(out.crossSiteDisallowedOriginStatus).toBe(403)

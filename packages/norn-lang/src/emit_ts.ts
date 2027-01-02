@@ -1069,7 +1069,21 @@ function emitView(
       .join(", ")
     push(`  orderBy: [${orders}],`, decl.span)
   }
-  if (decl.limitDefault === undefined && decl.limitMax !== undefined) {
+  if (decl.limitDefault !== undefined && (!Number.isSafeInteger(decl.limitDefault) || decl.limitDefault < 1)) {
+    diagnostics.push({
+      code: "NORN-LANG-VIEW-LIMIT",
+      severity: "error",
+      message: `view '${decl.name}' limitDefault (${String(decl.limitDefault)}) must be a positive safe integer`,
+      span: decl.span,
+    })
+  } else if (decl.limitMax !== undefined && (!Number.isSafeInteger(decl.limitMax) || decl.limitMax < 1)) {
+    diagnostics.push({
+      code: "NORN-LANG-VIEW-LIMIT",
+      severity: "error",
+      message: `view '${decl.name}' limitMax (${String(decl.limitMax)}) must be a positive safe integer`,
+      span: decl.span,
+    })
+  } else if (decl.limitDefault === undefined && decl.limitMax !== undefined) {
     diagnostics.push({
       code: "NORN-LANG-VIEW-LIMIT",
       severity: "error",
@@ -1077,8 +1091,8 @@ function emitView(
       span: decl.span,
     })
   } else if (decl.limitDefault !== undefined) {
-    const defLim = assertSafeFiniteNumber(decl.limitDefault, "view.limitDefault", decl.span)
-    const maxLim = assertSafeFiniteNumber(decl.limitMax ?? decl.limitDefault, "view.limitMax", decl.span)
+    const defLim = decl.limitDefault
+    const maxLim = decl.limitMax ?? decl.limitDefault
     if (maxLim < defLim) {
       diagnostics.push({
         code: "NORN-LANG-VIEW-LIMIT",

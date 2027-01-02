@@ -1450,6 +1450,14 @@ permissions desk
                     : d,
                 ),
               }
+              let fmtSneakyCode = ""
+              try {
+                formatAst(falseRunAllWithTokenAst)
+              } catch (err) {
+                if (err instanceof NornLangError) fmtSneakyCode = err.diagnostics[0]?.code ?? ""
+              }
+              expect(fmtSneakyCode).toBe("NORN-LANG-PERM-WILDCARD")
+
               let emitSneakyCode = ""
               try {
                 emitTs(falseRunAllWithTokenAst)
@@ -1457,6 +1465,25 @@ permissions desk
                 if (err instanceof NornLangError) emitSneakyCode = err.diagnostics[0]?.code ?? ""
               }
               expect(emitSneakyCode).toBe("NORN-LANG-PERM-WILDCARD")
+
+              const falseRunAllWithMixedAllAst = {
+                ...ast,
+                declarations: ast.declarations.map((d) =>
+                  d.kind === "permissions"
+                    ? {
+                        ...d,
+                        roles: [{ role: "sneaky_mix", runAll: false, run: ["all", "touch"], reveal: [], declassify: [], span: d.span }],
+                      }
+                    : d,
+                ),
+              }
+              let fmtSneakyMixCode = ""
+              try {
+                formatAst(falseRunAllWithMixedAllAst)
+              } catch (err) {
+                if (err instanceof NornLangError) fmtSneakyMixCode = err.diagnostics[0]?.code ?? ""
+              }
+              expect(fmtSneakyMixCode).toBe("NORN-LANG-PERM-WILDCARD")
               return
             }
 
@@ -1507,6 +1534,53 @@ view ok_lim
               if (err instanceof NornLangError) emitMaxOnlyCode = err.diagnostics[0]?.code ?? ""
             }
             expect(emitMaxOnlyCode).toBe("NORN-LANG-VIEW-LIMIT")
+
+            const badLimitValues = [0, -1, 10.5, Number.NaN, Number.POSITIVE_INFINITY, 1e21] as const
+            for (const badVal of badLimitValues) {
+              const badDefAst = {
+                ...validViewAst,
+                declarations: validViewAst.declarations.map((d) =>
+                  d.kind === "view" ? { ...d, limitDefault: badVal, limitMax: 20 } : d,
+                ),
+              }
+              let fmtDefCode = ""
+              try {
+                formatAst(badDefAst)
+              } catch (err) {
+                if (err instanceof NornLangError) fmtDefCode = err.diagnostics[0]?.code ?? ""
+              }
+              expect(fmtDefCode).toBe("NORN-LANG-VIEW-LIMIT")
+
+              let emitDefCode = ""
+              try {
+                emitTs(badDefAst)
+              } catch (err) {
+                if (err instanceof NornLangError) emitDefCode = err.diagnostics[0]?.code ?? ""
+              }
+              expect(emitDefCode).toBe("NORN-LANG-VIEW-LIMIT")
+
+              const badMaxAst = {
+                ...validViewAst,
+                declarations: validViewAst.declarations.map((d) =>
+                  d.kind === "view" ? { ...d, limitDefault: 10, limitMax: badVal } : d,
+                ),
+              }
+              let fmtMaxCode = ""
+              try {
+                formatAst(badMaxAst)
+              } catch (err) {
+                if (err instanceof NornLangError) fmtMaxCode = err.diagnostics[0]?.code ?? ""
+              }
+              expect(fmtMaxCode).toBe("NORN-LANG-VIEW-LIMIT")
+
+              let emitMaxCode = ""
+              try {
+                emitTs(badMaxAst)
+              } catch (err) {
+                if (err instanceof NornLangError) emitMaxCode = err.diagnostics[0]?.code ?? ""
+              }
+              expect(emitMaxCode).toBe("NORN-LANG-VIEW-LIMIT")
+            }
           }),
       ),
     ))

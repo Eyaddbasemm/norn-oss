@@ -310,6 +310,26 @@ function formatView(node: ViewNode): string {
     const items = node.sortBy.map((o) => (o.direction === "asc" ? o.column : `${o.column} descending`))
     lines.push(`  |> sort by ${items.join(", ")}`)
   }
+  if (node.limitDefault !== undefined && (!Number.isSafeInteger(node.limitDefault) || node.limitDefault < 1)) {
+    throw new NornLangError([
+      {
+        code: "NORN-LANG-VIEW-LIMIT",
+        severity: "error",
+        message: `view '${node.name}' limitDefault (${String(node.limitDefault)}) must be a positive safe integer`,
+        span: node.span,
+      },
+    ])
+  }
+  if (node.limitMax !== undefined && (!Number.isSafeInteger(node.limitMax) || node.limitMax < 1)) {
+    throw new NornLangError([
+      {
+        code: "NORN-LANG-VIEW-LIMIT",
+        severity: "error",
+        message: `view '${node.name}' limitMax (${String(node.limitMax)}) must be a positive safe integer`,
+        span: node.span,
+      },
+    ])
+  }
   if (node.limitDefault === undefined && node.limitMax !== undefined) {
     throw new NornLangError([
       {
@@ -359,6 +379,16 @@ function formatGoal(node: GoalNode): string {
 function formatPermissions(node: PermissionsNode): string {
   const lines = [`permissions ${node.id}`]
   for (const r of node.roles) {
+    if (r.run.includes("all")) {
+      throw new NornLangError([
+        {
+          code: "NORN-LANG-PERM-WILDCARD",
+          severity: "error",
+          message: `role '${r.role}' cannot include wildcard 'all' in run list; set runAll: true or qualify an action named 'all'`,
+          span: r.span,
+        },
+      ])
+    }
     if (r.runAll === true && r.run.length > 0) {
       throw new NornLangError([
         {

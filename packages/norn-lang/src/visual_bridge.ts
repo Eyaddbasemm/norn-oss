@@ -52,16 +52,19 @@ const ZERO_SPAN: Span = { file: "<visual>", start: 0, end: 0, line: 1, col: 1, e
 const MAX_COMMAND_ID_LEN = 128
 const MAX_COMMAND_LOG = 256
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype", "nodeId", "kind", "span"])
+const INIT_FORBIDDEN_NAMES: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"])
 const INIT_IDENT_RE = /^[a-z_]\w*$/i
 const INIT_DOTTED_ACCESS_RE = /^[a-z_]\w*(?:\.[a-z_]\w*)+$/i
-const INIT_SEMVER_RE = /^\d+\.\d+\.\d+$/
+const INIT_SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/
 const INIT_TIMEZONE_RE = /^[a-z][\w+/-]{0,63}$/i
 const MAX_SAFE_SEMVER_PART = 9_007_199_254_740_991n
 
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i)
-    if (code < 0x20 || code === 0x7f) return true
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      return true
+    }
   }
   return false
 }
@@ -760,6 +763,21 @@ function hasForbiddenKeysDeep(value: unknown, depth = 0): boolean {
       return true
     }
     if (hasForbiddenKeysDeep((value as Record<string, unknown>)[key], depth + 1)) {
+      return true
+    }
+  }
+  return false
+}
+
+function hasNonFiniteNumberDeep(value: unknown, depth = 0): boolean {
+  if (depth > 32) return true
+  if (typeof value === "number") return !Number.isFinite(value)
+  if (value === null || typeof value !== "object") return false
+  if (Array.isArray(value)) {
+    return value.some((item) => hasNonFiniteNumberDeep(item, depth + 1))
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (hasNonFiniteNumberDeep((value as Record<string, unknown>)[key], depth + 1)) {
       return true
     }
   }
@@ -1601,10 +1619,6 @@ function moveInArray<T extends { readonly nodeId: VisualNodeId }>(
   return { next: spliceAt(without, insertIdx, item) }
 }
 
-function isStringArray(v: unknown): v is readonly string[] {
-  return Array.isArray(v) && v.every((x) => typeof x === "string")
-}
-
 function assertAllowedKeys(raw: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): string | null {
   for (const key of Object.keys(raw)) {
     if (!allowed.has(key)) {
@@ -1715,7 +1729,7 @@ function validateTypeNode(raw: unknown, depth = 0): string | null {
     case "enum": {
       const keyErr = assertAllowedKeys(raw, new Set(["kind", "values", "span"]), "enum type")
       if (keyErr !== null) return keyErr
-      return isStringArray(raw["values"]) && raw["values"].length > 0 && raw["values"].every((v) => v.length > 0)
+      return isNonEmptyStringArray(raw["values"]) && raw["values"].length > 0
         ? null
         : "enum type requires non-empty array of non-empty strings"
     }
@@ -1986,8 +2000,8 @@ function validateInsertNode(
       if (raw["extends"] !== undefined && !isNonEmptyString(raw["extends"])) {
         return { ok: false, error: "object.extends must be a non-empty string when present" }
       }
-      if (!isStringArray(raw["implements"]) || !isStringArray(raw["markings"])) {
-        return { ok: false, error: "object declaration requires string arrays 'implements' and 'markings'" }
+      if (!isNonEmptyStringArray(raw["implements"]) || !isNonEmptyStringArray(raw["markings"])) {
+        return { ok: false, error: "object declaration requires non-empty string arrays 'implements' and 'markings'" }
       }
       const nestedCollections = ["properties", "links", "ownedRows", "unique", "ledgers", "noOverlaps", "laws"] as const
       for (const k of nestedCollections) {
@@ -2006,7 +2020,7 @@ function validateInsertNode(
         const lcKeyErr = assertAllowedKeys(lc, INSERT_CHILD_KEYS.get("lifecycle")!, "object lifecycle")
         if (lcKeyErr !== null) return { ok: false, error: lcKeyErr }
         if (
-          !isStringArray(lc["states"]) ||
+          !isNonEmptyStringArray(lc["states"]) ||
           !isNonEmptyString(lc["initial"]) ||
           !Array.isArray(lc["transitions"])
         ) {
@@ -2033,8 +2047,8 @@ function validateInsertNode(
       if (raw["access"] !== undefined && !isNonEmptyString(raw["access"])) {
         return { ok: false, error: "action.access must be a non-empty string when present" }
       }
-      if (!isStringArray(raw["confidentialOutcome"])) {
-        return { ok: false, error: "action declaration requires string array 'confidentialOutcome'" }
+      if (!isNonEmptyStringArray(raw["confidentialOutcome"])) {
+        return { ok: false, error: "action declaration requires non-empty string array 'confidentialOutcome'" }
       }
       const nestedCollections = ["bindings", "ownedRows", "inputs", "requires", "sets", "transfers", "timers", "commands"] as const
       for (const k of nestedCollections) {
@@ -2077,11 +2091,11 @@ function validateInsertNode(
         const onlyErr = validateExprNode(raw["only"])
         if (onlyErr !== null) return { ok: false, error: onlyErr }
       }
-      if (raw["limitDefault"] !== undefined && (!isFiniteNumber(raw["limitDefault"]) || !Number.isInteger(raw["limitDefault"]) || raw["limitDefault"] < 1)) {
-        return { ok: false, error: "view.limitDefault must be a positive integer" }
+      if (raw["limitDefault"] !== undefined && (typeof raw["limitDefault"] !== "number" || !Number.isSafeInteger(raw["limitDefault"]) || raw["limitDefault"] < 1)) {
+        return { ok: false, error: "view.limitDefault must be a positive safe integer" }
       }
-      if (raw["limitMax"] !== undefined && (!isFiniteNumber(raw["limitMax"]) || !Number.isInteger(raw["limitMax"]) || raw["limitMax"] < 1)) {
-        return { ok: false, error: "view.limitMax must be a positive integer" }
+      if (raw["limitMax"] !== undefined && (typeof raw["limitMax"] !== "number" || !Number.isSafeInteger(raw["limitMax"]) || raw["limitMax"] < 1)) {
+        return { ok: false, error: "view.limitMax must be a positive safe integer" }
       }
       if (raw["limitDefault"] === undefined && raw["limitMax"] !== undefined) {
         return { ok: false, error: "view.limitMax cannot be set without view.limitDefault" }
@@ -2093,8 +2107,8 @@ function validateInsertNode(
       ) {
         return { ok: false, error: "view.limitMax cannot be less than view.limitDefault" }
       }
-      if (!isStringArray(raw["groupBy"]) || !Array.isArray(raw["show"]) || !Array.isArray(raw["sortBy"])) {
-        return { ok: false, error: "view declaration requires groupBy, show, and sortBy arrays" }
+      if (!isNonEmptyStringArray(raw["groupBy"]) || !Array.isArray(raw["show"]) || !Array.isArray(raw["sortBy"])) {
+        return { ok: false, error: "view declaration requires non-empty string groupBy, show, and sortBy arrays" }
       }
       for (const el of raw["show"]) {
         const sub = validateInsertNode("show", "view", el)
@@ -2107,7 +2121,7 @@ function validateInsertNode(
       return { ok: true }
     }
     if (kind === "goal") {
-      if (!isNonEmptyString(raw["id"]) || !isStringArray(raw["constraints"]) || !Array.isArray(raw["objectives"])) {
+      if (!isNonEmptyString(raw["id"]) || !isNonEmptyStringArray(raw["constraints"]) || !Array.isArray(raw["objectives"])) {
         return { ok: false, error: "goal declaration requires id, constraints, and objectives" }
       }
       for (const el of raw["objectives"]) {
@@ -2130,7 +2144,7 @@ function validateInsertNode(
       if (
         !isNonEmptyString(raw["id"]) ||
         (raw["layer"] !== "base" && raw["layer"] !== "industry" && raw["layer"] !== "tenant") ||
-        !isStringArray(raw["requiredLocales"]) ||
+        !isNonEmptyStringArray(raw["requiredLocales"]) ||
         !Array.isArray(raw["entries"])
       ) {
         return { ok: false, error: "labels declaration requires id, layer, requiredLocales, and entries" }
@@ -2152,7 +2166,7 @@ function validateInsertNode(
   }
 
   if (collection === "properties") {
-    if (!isNonEmptyString(raw["name"]) || !isStringArray(raw["markings"])) {
+    if (!isNonEmptyString(raw["name"]) || !isNonEmptyStringArray(raw["markings"])) {
       return { ok: false, error: "property requires non-empty string name and markings array" }
     }
     if (raw["protectedBy"] !== undefined && !isNonEmptyString(raw["protectedBy"])) {
@@ -2193,8 +2207,8 @@ function validateInsertNode(
     return { ok: true }
   }
   if (collection === "unique") {
-    if (!isStringArray(raw["fields"]) || raw["fields"].length === 0) {
-      return { ok: false, error: "unique key requires non-empty string fields array" }
+    if (!isNonEmptyStringArray(raw["fields"]) || raw["fields"].length === 0) {
+      return { ok: false, error: "unique key requires non-empty array of non-empty string fields" }
     }
     return { ok: true }
   }
@@ -2214,8 +2228,8 @@ function validateInsertNode(
     return { ok: true }
   }
   if (collection === "noOverlaps") {
-    if (!isNonEmptyString(raw["id"]) || !isNonEmptyString(raw["start"]) || !isNonEmptyString(raw["end"]) || !isStringArray(raw["groupBy"])) {
-      return { ok: false, error: "noOverlap requires id, start, end, and groupBy" }
+    if (!isNonEmptyString(raw["id"]) || !isNonEmptyString(raw["start"]) || !isNonEmptyString(raw["end"]) || !isNonEmptyStringArray(raw["groupBy"])) {
+      return { ok: false, error: "noOverlap requires id, start, end, and non-empty string groupBy" }
     }
     return { ok: true }
   }
@@ -2310,24 +2324,27 @@ function validateInsertNode(
     return { ok: true }
   }
   if (collection === "sortBy") {
-    if (typeof raw["column"] !== "string" || (raw["direction"] !== "asc" && raw["direction"] !== "desc")) {
-      return { ok: false, error: "view sortBy requires column and direction ('asc' | 'desc')" }
+    if (!isNonEmptyString(raw["column"]) || (raw["direction"] !== "asc" && raw["direction"] !== "desc")) {
+      return { ok: false, error: "view sortBy requires non-empty column and direction ('asc' | 'desc')" }
     }
     return { ok: true }
   }
   if (collection === "objectives") {
     if (
-      typeof raw["name"] !== "string" ||
-      typeof raw["view"] !== "string" ||
-      typeof raw["column"] !== "string" ||
-      typeof raw["unit"] !== "string" ||
-      typeof raw["per"] !== "string" ||
+      !isNonEmptyString(raw["name"]) ||
+      !isNonEmptyString(raw["view"]) ||
+      !isNonEmptyString(raw["column"]) ||
+      !isNonEmptyString(raw["unit"]) ||
+      !isNonEmptyString(raw["per"]) ||
       (raw["direction"] !== "min" && raw["direction"] !== "max") ||
-      typeof raw["weight"] !== "number" ||
-      typeof raw["minWeight"] !== "number" ||
-      typeof raw["maxWeight"] !== "number"
+      !isFiniteNumber(raw["weight"]) ||
+      !isFiniteNumber(raw["minWeight"]) ||
+      !isFiniteNumber(raw["maxWeight"])
     ) {
-      return { ok: false, error: "goal objective requires name, view, column, unit, per, direction, weight, minWeight, and maxWeight" }
+      return {
+        ok: false,
+        error: "goal objective requires non-empty name, view, column, unit, per, direction, and finite weight, minWeight, and maxWeight",
+      }
     }
     return { ok: true }
   }
@@ -2412,7 +2429,7 @@ function withFreshIds<T extends Record<string, unknown>>(raw: T, gen: OpaqueIdGe
     if (!Array.isArray(lc["endings"])) {
       lc["endings"] = []
     }
-    if (typeof lc["initial"] === "string" && isStringArray(lc["states"]) && Array.isArray(lc["transitions"])) {
+    if (typeof lc["initial"] === "string" && isNonEmptyStringArray(lc["states"]) && Array.isArray(lc["transitions"])) {
       lc["states"] = canonicalizeLifecycleStates({
         initial: lc["initial"],
         states: lc["states"],
@@ -2693,12 +2710,14 @@ function validateEditableFieldValue(nodeKind: string, fieldPath: string, value: 
 
     case "view.limitDefault":
     case "view.limitMax":
-      return value === undefined || value === null || (isFiniteNumber(value) && Number.isInteger(value) && value >= 1)
+      return value === undefined || value === null || (typeof value === "number" && Number.isSafeInteger(value) && value >= 1)
         ? null
-        : `${nodeKind}.${fieldPath} must be a positive integer or null`
+        : `${nodeKind}.${fieldPath} must be a positive safe integer or null`
 
     case "uniqueKey.fields":
-      return isStringArray(value) && value.length > 0 ? null : "uniqueKey.fields must be a non-empty string array"
+      return isNonEmptyStringArray(value) && value.length > 0
+        ? null
+        : "uniqueKey.fields must be a non-empty array of non-empty strings"
 
     case "domain.scope":
     case "object.implements":
@@ -2712,10 +2731,8 @@ function validateEditableFieldValue(nodeKind: string, fieldPath: string, value: 
     case "roleGrant.run":
     case "roleGrant.reveal":
     case "roleGrant.declassify":
-      return isNonEmptyStringArray(value) ? null : `${nodeKind}.${fieldPath} must be an array of non-empty strings`
-
     case "labels.requiredLocales":
-      return isStringArray(value) ? null : `${nodeKind}.${fieldPath} must be a string array`
+      return isNonEmptyStringArray(value) ? null : `${nodeKind}.${fieldPath} must be an array of non-empty strings`
 
     case "command.fields":
     case "receipt.resultBindings":
@@ -2871,6 +2888,9 @@ function validateOpRuntime(raw: unknown): { readonly ok: true; readonly op: Brid
   }
   if (hasForbiddenKeysDeep(raw)) {
     return { ok: false, error: "command op contains forbidden property name" }
+  }
+  if (hasNonFiniteNumberDeep(raw)) {
+    return { ok: false, error: "command op contains non-finite numeric value" }
   }
   const kind = raw["kind"]
   switch (kind) {
@@ -3072,7 +3092,12 @@ export class VisualBuilderSession {
     if (!isPlainRecord(init)) {
       failInit("init must be an object")
     }
-    if (typeof init.namespace !== "string" || !INIT_IDENT_RE.test(init.namespace) || RESERVED_EXPR_WORDS.has(init.namespace)) {
+    if (
+      typeof init.namespace !== "string" ||
+      !INIT_IDENT_RE.test(init.namespace) ||
+      RESERVED_EXPR_WORDS.has(init.namespace) ||
+      INIT_FORBIDDEN_NAMES.has(init.namespace)
+    ) {
       failInit("init.namespace must be a valid non-reserved identifier")
     }
     const version = init.version ?? "1.0.0"
@@ -3086,7 +3111,13 @@ export class VisualBuilderSession {
     const scope = init.scope ?? []
     if (
       !Array.isArray(scope) ||
-      !scope.every((entry) => typeof entry === "string" && INIT_IDENT_RE.test(entry) && !RESERVED_EXPR_WORDS.has(entry))
+      !scope.every(
+        (entry) =>
+          typeof entry === "string" &&
+          INIT_IDENT_RE.test(entry) &&
+          !RESERVED_EXPR_WORDS.has(entry) &&
+          !INIT_FORBIDDEN_NAMES.has(entry),
+      )
     ) {
       failInit("init.scope entries must be valid non-reserved identifiers")
     }
@@ -3095,7 +3126,7 @@ export class VisualBuilderSession {
     if (
       typeof access !== "string" ||
       !INIT_DOTTED_ACCESS_RE.test(access) ||
-      accessParts.some((part) => RESERVED_EXPR_WORDS.has(part))
+      accessParts.some((part) => RESERVED_EXPR_WORDS.has(part) || INIT_FORBIDDEN_NAMES.has(part))
     ) {
       failInit("init.access must be a valid dotted identifier (namespace.policy) without whitespace or control characters")
     }
@@ -3103,7 +3134,7 @@ export class VisualBuilderSession {
       failInit("init.timezone must be a valid IANA timezone without whitespace or control characters")
     }
     const file = init.file ?? `${init.namespace}.norn`
-    if (typeof file !== "string" || file.length === 0 || hasControlChar(file)) {
+    if (typeof file !== "string" || file.trim().length === 0 || hasControlChar(file)) {
       failInit("init.file must be a non-empty string without control characters")
     }
     const localPolicySuffix = access.startsWith(`${init.namespace}.`) ? access.slice(init.namespace.length + 1) : ""
@@ -3257,6 +3288,16 @@ export class VisualBuilderSession {
           ok: false,
           code: "NORN-BRIDGE-COMMAND-ID",
           message: `commandId must be a non-empty string up to ${MAX_COMMAND_ID_LEN} characters`,
+          currentRevision: this.revision,
+          diagnostics: cloneSafe(this.diagnostics),
+        }
+      }
+
+      if (typeof cmd.expectedRevision !== "number" || !Number.isSafeInteger(cmd.expectedRevision) || cmd.expectedRevision < 1) {
+        return {
+          ok: false,
+          code: "NORN-BRIDGE-STALE-REVISION",
+          message: `invalid expectedRevision ${String(cmd.expectedRevision)}; current revision is ${this.revision}`,
           currentRevision: this.revision,
           diagnostics: cloneSafe(this.diagnostics),
         }

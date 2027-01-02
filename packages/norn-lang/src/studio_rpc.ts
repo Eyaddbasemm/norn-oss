@@ -164,8 +164,12 @@ function isJsonContentType(request: Request): boolean {
 }
 
 function validateFetchSite(request: Request, allowedOrigins: ReadonlySet<string> | null): Response | null {
-  const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase() ?? null
-  if (fetchSite !== "cross-site") {
+  const rawFetchSite = request.headers.get("sec-fetch-site")
+  if (rawFetchSite === null) {
+    return null
+  }
+  const isCrossSite = rawFetchSite.split(",").some((part) => part.trim().toLowerCase() === "cross-site")
+  if (!isCrossSite) {
     return null
   }
   const origin = request.headers.get("origin")
