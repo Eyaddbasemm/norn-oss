@@ -27,7 +27,10 @@ const workflow = Schema.decodeUnknownSync(Workflow)(Bun.YAML.parse(text))
 const checkStep = workflow.jobs.check.steps[0]
 const step = checkStep?.run ?? ""
 const line = "I have read the Norn CLA v1 and agree to its applicable individual and corporate terms."
+const unlinkedError = "a commit has no GitHub account as its author or co-author"
 const signatures = btoa(JSON.stringify({ signedContributors: [{ name: "signed" }, { name: "signed-broken" }] }))
+const defaultBaseSha = "1".repeat(40)
+const defaultHeadSha = "2".repeat(40)
 
 const bash = existsSync("/bin/bash")
   ? "/bin/bash"
@@ -38,7 +41,66 @@ const bash = existsSync("/bin/bash")
 const baseEnv = currentEnv()
 const hostPath = baseEnv["PATH"] ?? baseEnv["Path"] ?? ""
 
-const api = `gh() {
+const api = `git() {
+  if [ "\${ALLOW_GIT:-0}" != 1 ]; then
+    echo "UNEXPECTED_GIT_CALL:$*" >&2
+    return 99
+  fi
+  case "$*" in
+    *"$GH_TOKEN"*)
+      echo "TOKEN_LEAKED_IN_GIT_ARGV" >&2
+      return 98
+      ;;
+  esac
+  if [ "$1" = -C ]; then
+    shift 2
+  else
+    return 1
+  fi
+  case "$1" in
+    init)
+      [ "$2" = --quiet ] || return 1
+      return 0
+      ;;
+    remote)
+      [ "$2" = add ] && [ "$3" = origin ] && [ "$4" = "https://github.com/owner/repository.git" ] || return 1
+      return 0
+      ;;
+    fetch)
+      expected_auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\\r\\n')"
+      [ "\${GIT_TERMINAL_PROMPT:-}" = 0 ] || return 1
+      [ "\${GIT_CONFIG_COUNT:-}" = 1 ] || return 1
+      [ "\${GIT_CONFIG_KEY_0:-}" = "http.https://github.com/.extraheader" ] || return 1
+      [ "\${GIT_CONFIG_VALUE_0:-}" = "$expected_auth" ] || return 1
+      [ "$2" = --quiet ] && [ "$3" = --filter=blob:none ] && [ "$4" = --no-tags ] && [ "$5" = origin ] || return 1
+      case "$6" in
+        "$BASE_SHA"|"refs/pull/7/head") return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    rev-parse)
+      [ "$2" = --verify ] || return 1
+      case "$3" in
+        "$BASE_SHA^{commit}")
+          printf '%s\\n' "$BASE_SHA"
+          return 0
+          ;;
+        FETCH_HEAD)
+          printf '%s\\n' "\${MOCK_FETCHED_HEAD:-$HEAD_SHA}"
+          return 0
+          ;;
+        *) return 1 ;;
+      esac
+      ;;
+    rev-list)
+      [ "$2" = "$BASE_SHA..$HEAD_SHA" ] && [ "$3" = -- ] || return 1
+      cat "$REV_LIST_FILE"
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+gh() {
   if [ "$1" = api ] && [ "\${2:-}" = "repos/owner/repository/contents/signatures/cla-v1.json?ref=cla-signatures" ]; then
     printf '%s\\n' "$SIGNED"
     return 0
@@ -72,24 +134,54 @@ const api = `gh() {
         *) return 1 ;;
       esac
     done
-    [ "$paginate" = 1 ] || return 1
-    [ "$slurp" = 1 ] || return 1
     [ "$owner_val" = "owner" ] || return 1
     [ "$name_val" = "repository" ] || return 1
-    [ "$number_val" = "7" ] || return 1
-    case "$query_val" in
-      *'$owner'*'$name'*'$number'*'$endCursor'*) ;;
-      *) return 1 ;;
-    esac
-    [ "\${PAGES_UNAVAILABLE:-0}" = 0 ] || return 1
-    cat "$PAGES_FILE"
-    return 0
+    if [ "$paginate" = 1 ] || [ "$slurp" = 1 ]; then
+      [ "$paginate" = 1 ] || return 1
+      [ "$slurp" = 1 ] || return 1
+      [ "$number_val" = "7" ] || return 1
+      case "$query_val" in
+        *'$owner'*'$name'*'$number'*'$endCursor'*) ;;
+        *) return 1 ;;
+      esac
+      [ "\${PAGES_UNAVAILABLE:-0}" = 0 ] || return 1
+      cat "$PAGES_FILE"
+      return 0
+    fi
+    [ -z "$number_val" ] || return 1
+    [ -n "\${BATCH_COMMITS_FILE:-}" ] || return 1
+    BATCH_QUERY="$query_val" node -e '
+      const fs = require("node:fs")
+      const query = process.env.BATCH_QUERY || ""
+      if (!query.includes("query($owner: String!, $name: String!)") || !query.includes("repository(owner: $owner, name: $name)")) {
+        process.exit(1)
+      }
+      const matches = Array.from(query.matchAll(/c(\\d+): object\\(oid: "([0-9a-f]{40})"\\)/g))
+      if (matches.length === 0 || matches.length > 50) process.exit(1)
+      const store = JSON.parse(fs.readFileSync(process.env.BATCH_COMMITS_FILE, "utf8"))
+      if (store.__errors) {
+        process.stdout.write(JSON.stringify({ errors: store.__errors }))
+        process.exit(0)
+      }
+      const repo = {}
+      for (let i = 0; i < matches.length; i++) {
+        if (Number(matches[i][1]) !== i) process.exit(1)
+        const oid = matches[i][2]
+        repo["c" + i] = Object.prototype.hasOwnProperty.call(store, oid) ? store[oid] : null
+      }
+      process.stdout.write(JSON.stringify({ data: { repository: repo } }))
+    '
+    return $?
   fi
   case "$*" in
     "api repos/owner/repository/collaborators/admin/permission --jq .permission") echo admin ;;
     "api repos/owner/repository/collaborators/maintainer/permission --jq .permission") echo maintain ;;
     "api repos/owner/repository/collaborators/writer/permission --jq .permission") echo write ;;
     "api repos/owner/repository/collaborators/broken/permission --jq .permission" | "api repos/owner/repository/collaborators/signed-broken/permission --jq .permission") echo write; return 1 ;;
+    "api repos/owner/repository/collaborators/"*"[bot]/permission --jq .permission" | "api repos/owner/repository/collaborators/"*".."*"/permission --jq .permission")
+      echo "UNEXPECTED_COLLAB_LOOKUP:$*" >&2
+      return 99
+      ;;
     "api repos/owner/repository/collaborators/"*"/permission --jq .permission") echo read ;;
     *) return 1 ;;
   esac
@@ -100,15 +192,17 @@ interface AuthorEntry {
   readonly user: { readonly login: string | null } | null
 }
 
-interface CommitNode {
-  readonly commit: {
-    readonly oid: string
-    readonly authors: {
-      readonly totalCount: number
-      readonly authorPageInfo?: { readonly hasNextPage: boolean }
-      readonly nodes: readonly AuthorEntry[]
-    }
+interface CommitObject {
+  readonly oid: string
+  readonly authors: {
+    readonly totalCount: number
+    readonly authorPageInfo?: { readonly hasNextPage: boolean }
+    readonly nodes: readonly AuthorEntry[]
   }
+}
+
+interface CommitNode {
+  readonly commit: CommitObject
 }
 
 interface GraphQLPage {
@@ -126,6 +220,10 @@ interface GraphQLPage {
   readonly errors?: readonly { readonly message: string }[]
 }
 
+function commitOid(index: number): string {
+  return (index + 1).toString(16).padStart(40, "0")
+}
+
 function makeCommit(
   index: number,
   authors: readonly (string | null)[],
@@ -138,7 +236,7 @@ function makeCommit(
 ): CommitNode {
   return {
     commit: {
-      oid: overrides?.oid ?? String(index + 1).padStart(40, "0"),
+      oid: overrides?.oid ?? commitOid(index),
       authors: {
         totalCount: overrides?.totalCount ?? authors.length,
         ...(overrides?.omitAuthorPageInfo ? {} : { authorPageInfo: { hasNextPage: overrides?.hasNextPage ?? false } }),
@@ -200,43 +298,83 @@ function makePages(
   return pages
 }
 
+function batchStoreFromCommits(commits: readonly CommitNode[]): Record<string, CommitObject | null> {
+  const store: Record<string, CommitObject | null> = {}
+  for (const node of commits) {
+    store[node.commit.oid] = node.commit
+  }
+  return store
+}
+
 function runCheck(options: {
   readonly opener: string
   readonly pages: unknown | "unavailable"
   readonly body?: string
+  readonly allowlist?: readonly string[]
   readonly commitCount?: string
   readonly event?: string
   readonly repository?: string
   readonly number?: string
+  readonly baseSha?: string
+  readonly headSha?: string
+  readonly ghToken?: string
+  readonly allowGit?: boolean
+  readonly fetchedHead?: string
+  readonly revListOids?: readonly string[]
+  readonly batchCommits?: Record<string, unknown>
   readonly ghScript?: string
 }) {
   return Effect.runSync(
     withTempDir("norn-cla-test.", dir =>
       Effect.gen(function* () {
         const pagesPath = join(dir, "pages.json")
+        const revListPath = join(dir, "rev-list.txt")
+        const batchCommitsPath = join(dir, "batch-commits.json")
         const scriptPath = join(dir, "run.sh")
         if (options.pages !== "unavailable") {
           yield* writeFileText(pagesPath, JSON.stringify(options.pages))
+        }
+        if (options.revListOids !== undefined) {
+          yield* writeFileText(revListPath, options.revListOids.join("\n") + "\n")
+        }
+        if (options.batchCommits !== undefined) {
+          yield* writeFileText(batchCommitsPath, JSON.stringify(options.batchCommits))
         }
         yield* writeFileText(scriptPath, (options.ghScript ?? api) + step)
         const env: Record<string, string> = {
           PATH: hostPath,
           ...(baseEnv["SystemRoot"] ? { SystemRoot: baseEnv["SystemRoot"] } : {}),
+          GH_TOKEN: options.ghToken ?? "test-token",
           EVENT: options.event ?? "pull_request",
           REPOSITORY: options.repository ?? "owner/repository",
           NUMBER: options.number ?? "7",
+          BASE_SHA: options.baseSha ?? defaultBaseSha,
+          HEAD_SHA: options.headSha ?? defaultHeadSha,
           OPENER: options.opener,
           BODY: options.body ?? "",
-          ALLOWLIST: '["allowed"]',
+          ALLOWLIST: JSON.stringify(options.allowlist ?? ["allowed"]),
           SIGNED: signatures,
           PAGES_FILE: pagesPath.replaceAll("\\", "/"),
           PAGES_UNAVAILABLE: options.pages === "unavailable" ? "1" : "0",
+          ALLOW_GIT: options.allowGit ? "1" : "0",
         }
         if (options.commitCount !== undefined) {
           env["COMMIT_COUNT"] = options.commitCount
         }
+        if (options.fetchedHead !== undefined) {
+          env["MOCK_FETCHED_HEAD"] = options.fetchedHead
+        }
+        if (options.revListOids !== undefined) {
+          env["REV_LIST_FILE"] = revListPath.replaceAll("\\", "/")
+        }
+        if (options.batchCommits !== undefined) {
+          env["BATCH_COMMITS_FILE"] = batchCommitsPath.replaceAll("\\", "/")
+        }
         const result = Bun.spawnSync([bash, scriptPath.replaceAll("\\", "/")], { env })
         const errors = result.stderr.toString()
+        assert.equal(errors.includes("UNEXPECTED_GIT_CALL:"), false, errors)
+        assert.equal(errors.includes("UNEXPECTED_COLLAB_LOOKUP:"), false, errors)
+        assert.equal(errors.includes("TOKEN_LEAKED_IN_GIT_ARGV"), false, errors)
         const refused = Array.from(errors.matchAll(/::error::(\S+) has not signed/g), match => match[1] ?? "")
         for (const login of refused) {
           const advice = login === options.opener ? "add the signing line" : "they sign by merging a pull request of their own"
@@ -262,7 +400,7 @@ function check(opener: string, authors: readonly (string | null)[] | "unavailabl
     ...(authors === "unavailable" ? {} : { commitCount: String(authors.length) }),
   })
   assert.equal(
-    result.errors.includes("a commit has no GitHub account as its author"),
+    result.errors.includes(unlinkedError),
     authors !== "unavailable" && authors.includes(null),
     result.errors,
   )
@@ -279,12 +417,15 @@ test("workflow contract preserves minimal permissions, env safety, merge_group, 
     "pull-requests": "read",
   })
   assert.equal(checkStep?.env["COMMIT_COUNT"], "${{ github.event.pull_request.commits }}")
+  assert.equal(checkStep?.env["BASE_SHA"], "${{ github.event.pull_request.base.sha }}")
+  assert.equal(checkStep?.env["HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
   assert.equal(checkStep?.env["REPOSITORY"], "${{ github.repository }}")
   assert.equal(checkStep?.env["NUMBER"], "${{ github.event.pull_request.number }}")
   assert.equal(step.includes("${{"), false)
   assert.equal(step.includes("/pulls/"), false)
   assert.equal(step.includes("authorPageInfo: pageInfo { hasNextPage }"), true)
-  assert.equal(step.match(/\bpageInfo\s*\{/g)?.length, 2)
+  assert.equal(step.includes("^[A-Za-z0-9]([A-Za-z0-9-]{0,38})$"), true)
+  assert.equal(step.match(/\bpageInfo\s*\{/g)?.length, 3)
 
   const mergeGroup = runCheck({
     opener: "",
@@ -296,7 +437,7 @@ test("workflow contract preserves minimal permissions, env safety, merge_group, 
   })
   assert.equal(mergeGroup.passes, true, mergeGroup.errors)
 
-  for (const badRepo of ["", "only-owner", "a/b/c", "/repo", "owner/"]) {
+  for (const badRepo of ["", "only-owner", "a/b/c", "/repo", "owner/", "owner/..", "owner/repo?x=1"]) {
     const res = runCheck({
       opener: "admin",
       pages: makePages([makeCommit(0, ["admin"])]),
@@ -321,7 +462,7 @@ test("workflow contract preserves minimal permissions, env safety, merge_group, 
   }
 }, 30_000)
 
-test("every commit author is a collaborator with write access or has signed", () => {
+test("every commit author is a collaborator with write access, allowlisted bot, or has signed", () => {
   const passes = { passes: true, refused: [] }
   for (const collaborator of ["admin", "maintainer", "writer"]) {
     assert.deepEqual(check(collaborator, [collaborator]), passes)
@@ -345,49 +486,210 @@ test("every commit author is a collaborator with write access or has signed", ()
     pages: makePages([makeCommit(0, ["admin"]), makeCommit(1, ["signed"])]),
   })
   assert.equal(withoutCommitCount.passes, true, withoutCommitCount.errors)
+
+  const zeroCommitsAllowed = runCheck({
+    opener: "admin",
+    pages: makePages([]),
+    commitCount: "0",
+  })
+  assert.equal(zeroCommitsAllowed.passes, true, zeroCommitsAllowed.errors)
+
+  const zeroCommitsUnsignedOpener = runCheck({
+    opener: "reader",
+    pages: makePages([]),
+    commitCount: "0",
+  })
+  assert.equal(zeroCommitsUnsignedOpener.passes, false)
+  assert.deepEqual(zeroCommitsUnsignedOpener.refused, ["reader"])
+
+  const allowlistedBot = runCheck({
+    opener: "dependabot[bot]",
+    pages: makePages([makeCommit(0, ["dependabot[bot]"])]),
+    commitCount: "1",
+    allowlist: ["allowed", "dependabot[bot]"],
+  })
+  assert.equal(allowlistedBot.passes, true, allowlistedBot.errors)
+
+  const unlistedBot = runCheck({
+    opener: "admin",
+    pages: makePages([makeCommit(0, ["dependabot[bot]"])]),
+    commitCount: "1",
+    allowlist: ["allowed"],
+  })
+  assert.equal(unlistedBot.passes, false)
+  assert.deepEqual(unlistedBot.refused, ["dependabot[bot]"])
 }, 30_000)
 
-test("paginates past 250 commits across multiple GraphQL pages and enforces CLA on the 251st commit", () => {
-  const signed251 = Array.from({ length: 251 }, (_, index) => makeCommit(index, [index === 250 ? "signed" : "admin"]))
-  const pages251 = makePages(signed251)
-  assert.equal(pages251.length, 3)
+test("paginates up to 250 commits across multiple GraphQL pages without invoking git", () => {
+  const signed250 = Array.from({ length: 250 }, (_, index) => makeCommit(index, [index === 249 ? "signed" : "admin"]))
+  const pages250 = makePages(signed250)
+  assert.equal(pages250.length, 3)
 
   const ok = runCheck({
     opener: "admin",
-    pages: pages251,
-    commitCount: "251",
+    pages: pages250,
+    commitCount: "250",
+    allowGit: false,
   })
   assert.equal(ok.passes, true, ok.errors)
   assert.deepEqual(ok.refused, [])
 
-  const unsignedOn251 = Array.from({ length: 251 }, (_, index) => makeCommit(index, [index === 250 ? "other" : "admin"]))
+  const unsignedOn250 = Array.from({ length: 250 }, (_, index) => makeCommit(index, [index === 249 ? "other" : "admin"]))
   const refused = runCheck({
     opener: "admin",
-    pages: makePages(unsignedOn251),
-    commitCount: "251",
+    pages: makePages(unsignedOn250),
+    commitCount: "250",
+    allowGit: false,
   })
   assert.equal(refused.passes, false)
   assert.deepEqual(refused.refused, ["other"])
 
-  const unlinkedOn251 = Array.from({ length: 251 }, (_, index) => makeCommit(index, [index === 250 ? null : "admin"]))
+  const unlinkedOn250 = Array.from({ length: 250 }, (_, index) => makeCommit(index, [index === 249 ? null : "admin"]))
   const unlinked = runCheck({
     opener: "admin",
-    pages: makePages(unlinkedOn251),
-    commitCount: "251",
+    pages: makePages(unlinkedOn250),
+    commitCount: "250",
+    allowGit: false,
   })
   assert.equal(unlinked.passes, false)
-  assert.ok(unlinked.errors.includes("a commit has no GitHub account as its author"), unlinked.errors)
+  assert.ok(unlinked.errors.includes(unlinkedError), unlinked.errors)
+}, 30_000)
 
-  const coauthorOn251 = Array.from({ length: 251 }, (_, index) =>
-    makeCommit(index, index === 250 ? ["admin", "other"] : ["admin"]),
-  )
+test("falls back to treeless git rev-list and batched GraphQL resolution when PullRequest.commits caps at 250", () => {
+  const all251Signed = Array.from({ length: 251 }, (_, index) => makeCommit(index, [index === 250 ? "signed" : "admin"]))
+  const cappedPages = makePages(all251Signed.slice(0, 250), { totalCount: 251, finalHasNextPage: false })
+  assert.equal(cappedPages.length, 3)
+  const oids251 = all251Signed.map(node => node.commit.oid)
+
+  const ok = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    allowGit: true,
+    revListOids: oids251,
+    batchCommits: batchStoreFromCommits(all251Signed),
+  })
+  assert.equal(ok.passes, true, ok.errors)
+  assert.deepEqual(ok.refused, [])
+
+  const unsigned251 = all251Signed.map((node, index) => (index === 250 ? makeCommit(index, ["other"]) : node))
+  const refusedUnsigned = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    allowGit: true,
+    revListOids: oids251,
+    batchCommits: batchStoreFromCommits(unsigned251),
+  })
+  assert.equal(refusedUnsigned.passes, false)
+  assert.deepEqual(refusedUnsigned.refused, ["other"])
+
+  const coauthor251 = all251Signed.map((node, index) => (index === 250 ? makeCommit(index, ["admin", "other"]) : node))
   const refusedCoauthor = runCheck({
     opener: "admin",
-    pages: makePages(coauthorOn251),
+    pages: cappedPages,
     commitCount: "251",
+    allowGit: true,
+    revListOids: oids251,
+    batchCommits: batchStoreFromCommits(coauthor251),
   })
   assert.equal(refusedCoauthor.passes, false)
   assert.deepEqual(refusedCoauthor.refused, ["other"])
+
+  const unlinked251 = all251Signed.map((node, index) => (index === 250 ? makeCommit(index, [null]) : node))
+  const refusedUnlinked = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    allowGit: true,
+    revListOids: oids251,
+    batchCommits: batchStoreFromCommits(unlinked251),
+  })
+  assert.equal(refusedUnlinked.passes, false)
+  assert.ok(refusedUnlinked.errors.includes(unlinkedError), refusedUnlinked.errors)
+
+  const driftedHead = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    allowGit: true,
+    fetchedHead: "f".repeat(40),
+    revListOids: oids251,
+    batchCommits: batchStoreFromCommits(all251Signed),
+  })
+  assert.equal(driftedHead.passes, false)
+  assert.ok(driftedHead.errors.includes("head drifted"), driftedHead.errors)
+
+  const revListMismatch = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    allowGit: true,
+    revListOids: oids251.slice(0, 250),
+    batchCommits: batchStoreFromCommits(all251Signed),
+  })
+  assert.equal(revListMismatch.passes, false)
+  assert.ok(revListMismatch.errors.includes("git rev-list commit count mismatch"), revListMismatch.errors)
+
+  const nullObjectStore = batchStoreFromCommits(all251Signed)
+  nullObjectStore[oids251[250]!] = null
+  const nullObject = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    allowGit: true,
+    revListOids: oids251,
+    batchCommits: nullObjectStore,
+  })
+  assert.equal(nullObject.passes, false)
+  assert.ok(nullObject.errors.includes("missing or mismatched commit"), nullObject.errors)
+
+  const mismatchedOidStore = batchStoreFromCommits(all251Signed)
+  mismatchedOidStore[oids251[250]!] = makeCommit(250, ["signed"], { oid: "e".repeat(40) }).commit
+  const mismatchedOid = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    allowGit: true,
+    revListOids: oids251,
+    batchCommits: mismatchedOidStore,
+  })
+  assert.equal(mismatchedOid.passes, false)
+  assert.ok(mismatchedOid.errors.includes("missing or mismatched commit"), mismatchedOid.errors)
+
+  const truncatedAuthorsStore = batchStoreFromCommits(all251Signed)
+  truncatedAuthorsStore[oids251[250]!] = makeCommit(250, ["signed"], { totalCount: 1, hasNextPage: true }).commit
+  const truncatedAuthors = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    allowGit: true,
+    revListOids: oids251,
+    batchCommits: truncatedAuthorsStore,
+  })
+  assert.equal(truncatedAuthors.passes, false)
+  assert.ok(truncatedAuthors.errors.includes("author pagination was truncated"), truncatedAuthors.errors)
+
+  const batchErrors = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    allowGit: true,
+    revListOids: oids251,
+    batchCommits: { __errors: [{ message: "batch error" }] },
+  })
+  assert.equal(batchErrors.passes, false)
+  assert.ok(batchErrors.errors.includes("GraphQL returned errors"), batchErrors.errors)
+
+  const badBaseSha = runCheck({
+    opener: "admin",
+    pages: cappedPages,
+    commitCount: "251",
+    baseSha: "not-a-sha",
+    allowGit: false,
+  })
+  assert.equal(badBaseSha.passes, false)
+  assert.ok(badBaseSha.errors.includes("BASE_SHA"), badBaseSha.errors)
 }, 30_000)
 
 test("enforces CLA on all commit co-authors including signed, unsigned, and unlinked entries", () => {
@@ -429,7 +731,7 @@ test("enforces CLA on all commit co-authors including signed, unsigned, and unli
     commitCount: "1",
   })
   assert.equal(unlinkedCoauthor.passes, false)
-  assert.ok(unlinkedCoauthor.errors.includes("a commit has no GitHub account as its author"), unlinkedCoauthor.errors)
+  assert.ok(unlinkedCoauthor.errors.includes(unlinkedError), unlinkedCoauthor.errors)
 
   const emptyLoginCoauthor = runCheck({
     opener: "admin",
@@ -437,7 +739,7 @@ test("enforces CLA on all commit co-authors including signed, unsigned, and unli
     commitCount: "1",
   })
   assert.equal(emptyLoginCoauthor.passes, false)
-  assert.ok(emptyLoginCoauthor.errors.includes("a commit has no GitHub account as its author"), emptyLoginCoauthor.errors)
+  assert.ok(emptyLoginCoauthor.errors.includes(unlinkedError), emptyLoginCoauthor.errors)
 
   const mixedFailures = runCheck({
     opener: "admin",
@@ -446,7 +748,7 @@ test("enforces CLA on all commit co-authors including signed, unsigned, and unli
   })
   assert.equal(mixedFailures.passes, false)
   assert.deepEqual(mixedFailures.refused, ["other"])
-  assert.ok(mixedFailures.errors.includes("a commit has no GitHub account as its author"), mixedFailures.errors)
+  assert.ok(mixedFailures.errors.includes(unlinkedError), mixedFailures.errors)
 
   const newlineLogin = runCheck({
     opener: "admin",
@@ -454,7 +756,7 @@ test("enforces CLA on all commit co-authors including signed, unsigned, and unli
     commitCount: "1",
   })
   assert.equal(newlineLogin.passes, false)
-  assert.ok(newlineLogin.errors.includes("a commit has no GitHub account as its author"), newlineLogin.errors)
+  assert.ok(newlineLogin.errors.includes(unlinkedError), newlineLogin.errors)
 
   const traversalLogin = runCheck({
     opener: "admin",
@@ -474,9 +776,22 @@ test("fails closed on truncated pagination, count mismatches, malformed pages, a
     opener: "admin",
     pages: truncatedPages,
     commitCount: "251",
+    allowGit: false,
   })
   assert.equal(truncated.passes, false)
   assert.ok(truncated.errors.includes("::error::"), truncated.errors)
+
+  const unexpectedShortOver250 = runCheck({
+    opener: "admin",
+    pages: makePages(
+      Array.from({ length: 100 }, (_, index) => makeCommit(index, ["admin"])),
+      { totalCount: 251, finalHasNextPage: false },
+    ),
+    commitCount: "251",
+    allowGit: false,
+  })
+  assert.equal(unexpectedShortOver250.passes, false)
+  assert.ok(unexpectedShortOver250.errors.includes("incomplete commit list"), unexpectedShortOver250.errors)
 
   const trailingHasNextPage = runCheck({
     opener: "admin",
@@ -490,6 +805,7 @@ test("fails closed on truncated pagination, count mismatches, malformed pages, a
     opener: "admin",
     pages: makePages(Array.from({ length: 250 }, (_, index) => makeCommit(index, ["admin"]))),
     commitCount: "251",
+    allowGit: false,
   })
   assert.equal(commitCountMismatch.passes, false)
   assert.ok(commitCountMismatch.errors.includes("commit count mismatch"), commitCountMismatch.errors)
@@ -508,6 +824,7 @@ test("fails closed on truncated pagination, count mismatches, malformed pages, a
     opener: "admin",
     pages: makePages([makeCommit(0, ["admin"]), makeCommit(1, ["admin"])], { totalCount: 3 }),
     commitCount: "3",
+    allowGit: false,
   })
   assert.equal(totalCountMismatch.passes, false)
   assert.ok(totalCountMismatch.errors.includes("incomplete commit list"), totalCountMismatch.errors)
