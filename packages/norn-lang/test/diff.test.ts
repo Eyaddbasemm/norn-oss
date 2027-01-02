@@ -20,7 +20,7 @@ import {
 } from "../src/diff.ts"
 import { formatNorn } from "../src/fmt.ts"
 import { parseNorn } from "../src/parser.ts"
-import { MAX_SOURCE_BYTES } from "../src/span.ts"
+import { MAX_SOURCE_BYTES, NornLangError } from "../src/span.ts"
 import { KEYED_VIEW_NORN, LINKED_NORN, MARKED_NORN, VAULT_NORN } from "./fixtures.ts"
 
 const CLI_PATH = resolve(import.meta.dir, "../src/cli.ts")
@@ -104,12 +104,19 @@ const BASE_BLOCKS: readonly string[] = [
 
 const BASE_PACK = `${BASE_DOMAIN_HEADER}\n\n${BASE_BLOCKS.join("\n\n")}\n`
 
-function runCli(args: readonly string[]): {
+function runCli(
+  args: readonly string[],
+  cwd?: string,
+): {
   readonly exitCode: number
   readonly stdout: string
   readonly stderr: string
 } {
-  const proc = Bun.spawnSync(["bun", CLI_PATH, ...args], { stdout: "pipe", stderr: "pipe" })
+  const proc = Bun.spawnSync(["bun", CLI_PATH, ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(cwd !== undefined ? { cwd } : {}),
+  })
   return {
     exitCode: proc.exitCode ?? 1,
     stdout: Buffer.from(proc.stdout).toString("utf8"),
@@ -474,6 +481,111 @@ describe("norn-lang semantic AST diff and security-impact gate", () => {
             category: "GUARD_MODIFIED" as DiffCategory,
             severity: "high" as DiffSeverity,
           },
+          {
+            name: "action_consumes_weakened_to_pins",
+            before: BASE_PACK,
+            after: BASE_PACK.replace("  consumes vessel as Vessel", "  pins vessel as Vessel"),
+            category: "CONSUMPTION_WEAKENED" as DiffCategory,
+            severity: "critical" as DiffSeverity,
+          },
+          {
+            name: "action_consumes_renamed_and_weakened_to_pins",
+            before: BASE_PACK,
+            after: BASE_PACK.replace(
+              "  consumes vessel as Vessel\n  takes\n    | reason as Text up to 32 bytes\n  requires\n    | vessel.status is open else closed_gate\n    | vessel.amount > 0.00 else bad_amount\n  accept receipt ref proof_ref manifest \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" into receipt_digest\n  set\n    | vessel.status = sealed\n    | vessel.note = input.reason",
+              "  pins v as Vessel\n  takes\n    | reason as Text up to 32 bytes\n  requires\n    | v.status is open else closed_gate\n    | v.amount > 0.00 else bad_amount\n  accept receipt ref proof_ref manifest \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" into receipt_digest\n  set\n    | v.status = sealed\n    | v.note = input.reason",
+            ),
+            category: "CONSUMPTION_WEAKENED" as DiffCategory,
+            severity: "critical" as DiffSeverity,
+          },
+          {
+            name: "lifecycle_initial_state_bypass",
+            before: BASE_PACK,
+            after: BASE_PACK.replace("  states starts at open", "  states starts at sealed"),
+            category: "LIFECYCLE_WEAKENED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
+          {
+            name: "ledger_repointed_to_other_property",
+            before: BASE_PACK.replace(
+              "  amount as 0 to 1000.00",
+              "  amount as 0 to 1000.00\n  decoy as 0 to 1000.00",
+            ),
+            after: BASE_PACK.replace(
+              "  amount as 0 to 1000.00",
+              "  amount as 0 to 1000.00\n  decoy as 0 to 1000.00",
+            ).replace(
+              "  ledger reserve on amount, unit minor_unit",
+              "  ledger reserve on decoy, unit minor_unit",
+            ),
+            category: "LAW_MODIFIED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
+          {
+            name: "domain_scope_dimension_removed",
+            before: BASE_PACK,
+            after: BASE_PACK.replace("  scoped_by org, environment", "  scoped_by org"),
+            category: "ACCESS_RULE_WIDENED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
+          {
+            name: "object_extends_removed",
+            before: BASE_PACK.replace(
+              "object Marker [core.Process]",
+              "object Marker extends Vessel [core.Process]",
+            ),
+            after: BASE_PACK,
+            category: "LAW_MODIFIED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
+          {
+            name: "declassify_expression_weakened_same_marking",
+            before: VAULT_NORN,
+            after: VAULT_NORN.replace(
+              "declassify(crate.weight > 500, vault.secret, triage)",
+              "declassify(crate.weight > 0, vault.secret, bypass)",
+            ),
+            category: "ACCESS_RULE_WIDENED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
+          {
+            name: "declassify_second_call_same_marking",
+            before: VAULT_NORN,
+            after: VAULT_NORN.replace(
+              "    | tag.weight = crate.weight",
+              "    | tag.weight = declassify(crate.weight, vault.secret, leak)",
+            ),
+            category: "ACCESS_RULE_WIDENED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
+          {
+            name: "new_action_with_declassify",
+            before: BASE_PACK,
+            after: `${BASE_PACK}\naction peek\n  pins vessel as Vessel\n  creates marker as Marker\n  set\n    | marker.vessel = vessel\n    | marker.code = vessel.label\n    | marker.flag = declassify(vessel.amount > 0.00, citadel.secret, peek)\n`,
+            category: "ACCESS_RULE_WIDENED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
+          {
+            name: "new_view_with_declassify",
+            before: BASE_PACK,
+            after: `${BASE_PACK}\nview leaked_vessels\n  from Vessel\n  |> only declassify(amount > 0.00, citadel.secret, leak)\n  |> show label\n  |> limit 10\n`,
+            category: "ACCESS_RULE_WIDENED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
+          {
+            name: "new_object_law_with_declassify",
+            before: BASE_PACK,
+            after: `${BASE_PACK}\nobject Probe [core.Process]\n  val as 0 to 10\n  law leak_law for p\n    require declassify(p.val > 0, citadel.secret, leak)\n`,
+            category: "ACCESS_RULE_WIDENED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
+          {
+            name: "new_action_under_existing_wildcard_role",
+            before: VAULT_NORN,
+            after: `${VAULT_NORN}\naction purge\n  pins seal as Seal\n  set\n    | seal.weight = 0\n`,
+            category: "ROLE_GRANT_WIDENED" as DiffCategory,
+            severity: "high" as DiffSeverity,
+          },
         ] as const,
         {
           oracle: (tc) =>
@@ -525,11 +637,15 @@ describe("norn-lang semantic AST diff and security-impact gate", () => {
               }),
             })
             const restricted = makeWithRunAll(false, [])
+            const explicitAllAction = makeWithRunAll(false, ["all"])
+            const explicitAllPlusOthers = makeWithRunAll(false, ["all", "seal", "mark"])
             const widened = makeWithRunAll(true, [])
             return {
               sameAsMain: diffAst(baseAst, restricted),
               widenedReport: diffAst(restricted, widened),
               narrowedReport: diffAst(widened, restricted),
+              explicitAllToWildcard: diffAst(explicitAllAction, widened),
+              explicitAllToMoreActions: diffAst(explicitAllAction, explicitAllPlusOthers),
             }
           }),
         (_tag, out) =>
@@ -541,6 +657,138 @@ describe("norn-lang semantic AST diff and security-impact gate", () => {
             expect(out.widenedReport.findings.some((f) => f.category === "WILDCARD_ROLE_ADDED")).toBe(true)
             expect(out.narrowedReport.hasWidening).toBe(false)
             expect(out.narrowedReport.findings.some((f) => f.category === "ROLE_GRANT_NARROWED")).toBe(true)
+            expect(out.explicitAllToWildcard.unchanged).toBe(false)
+            expect(out.explicitAllToWildcard.beforeHash).not.toBe(out.explicitAllToWildcard.afterHash)
+            expect(out.explicitAllToWildcard.hasWidening).toBe(true)
+            expect(
+              out.explicitAllToWildcard.findings.some((f) => f.category === "WILDCARD_ROLE_ADDED"),
+            ).toBe(true)
+            expect(out.explicitAllToMoreActions.unchanged).toBe(false)
+            expect(out.explicitAllToMoreActions.hasWidening).toBe(true)
+            expect(
+              out.explicitAllToMoreActions.findings.some((f) => f.category === "ROLE_GRANT_WIDENED"),
+            ).toBe(true)
+          }),
+      ),
+    ))
+
+  test("command/transfer multiplicity, duplicate rejection, synthetic unit kind distinction, and explicit non-wildcard new actions behave soundly", () =>
+    Effect.runPromise(
+      checkContract(
+        "diff preserves command/transfer multiplicity, rejects duplicate declarations/members fail-closed, distinguishes unit.kind, and allows non-wildcard new actions",
+        ["soundness_regressions"] as const,
+        () =>
+          Effect.sync(() => {
+            const cmdBase = `${BASE_PACK.replace(
+              "  set\n    | vessel.status = open",
+              "  perform ext ping Gate(v = ids.vessel)\n  set\n    | vessel.status = open",
+            )}`
+            const cmdDup = cmdBase.replace(
+              "  perform ext ping Gate(v = ids.vessel)",
+              "  perform ext ping Gate(v = ids.vessel)\n  perform ext ping Gate(v = ids.vessel)",
+            )
+            const cmdReport = diffNorn(cmdBase, cmdDup)
+
+            const trBase = `${BASE_PACK.replace(
+              "action reopen\n  pins vessel as Vessel\n  set\n    | vessel.status = open",
+              "action reopen\n  pins src as Vessel, dst as Vessel\n  set\n    | src.status = open\n  transfer 1.00 on reserve from src to dst",
+            )}`
+            const trDup = trBase.replace(
+              "  transfer 1.00 on reserve from src to dst",
+              "  transfer 1.00 on reserve from src to dst\n  transfer 1.00 on reserve from src to dst",
+            )
+            const trReport = diffNorn(trBase, trDup)
+
+            const nonWildcardNewAction = diffNorn(
+              `${VAULT_NORN}\npermissions restricted\n  role auditor\n    | can reveal vault.secret\n`,
+              `${VAULT_NORN}\npermissions restricted\n  role auditor\n    | can reveal vault.secret\n\naction purge\n  access restricted\n  pins seal as Seal\n  set\n    | seal.weight = 0\n`,
+            )
+
+            const duplicateInputs: readonly string[] = [
+              `${BASE_PACK}\nobject Vessel [core.Process]\n  x as Bool\n`,
+              `${BASE_PACK}\naction reopen\n  pins vessel as Vessel\n  set\n    | vessel.status = open\n`,
+              `${BASE_PACK}\nview open_vessels\n  from Vessel\n  |> show label\n`,
+              `${BASE_PACK}\npermissions desk\n  role other\n    | can run seal\n`,
+              `${BASE_PACK}\nrefusals\n  | closed_gate as conflict\n`,
+              BASE_PACK.replace("  flag as Bool", "  flag as Bool\n  flag as Bool"),
+              BASE_PACK.replace(
+                "    | vessel.note = input.reason",
+                "    | vessel.note = input.reason\n    | vessel.note = \"dup\"",
+              ),
+              BASE_PACK.replace(
+                "  role reviewer",
+                "  role operator\n    | can run reopen\n  role reviewer",
+              ),
+              BASE_PACK.replace(
+                "    | open -> sealed by seal",
+                "    | open -> sealed by seal\n    | open -> sealed by seal",
+              ),
+            ]
+            const duplicateCodes = duplicateInputs.map((dupSrc) => {
+              try {
+                diffNorn(BASE_PACK, dupSrc)
+                return "NO_ERROR"
+              } catch (err) {
+                return err instanceof NornLangError ? (err.diagnostics[0]?.code ?? "EMPTY") : "OTHER"
+              }
+            })
+
+            const baseAst = parseNorn(BASE_PACK, "u.norn")
+            const makeUnitAst = (unit: { readonly kind: "simple"; readonly name: string } | { readonly kind: "qualified"; readonly system: string; readonly code: string }) => ({
+              ...baseAst,
+              declarations: baseAst.declarations.map((d) =>
+                d.kind === "object" && d.name === "Vessel"
+                  ? {
+                      ...d,
+                      properties: d.properties.map((p) =>
+                        p.name === "amount"
+                          ? {
+                              ...p,
+                              ty: {
+                                kind: "decimal" as const,
+                                scale: 2,
+                                lo: "0.00",
+                                hi: "1000.00",
+                                unit,
+                                span: p.span,
+                              },
+                            }
+                          : p,
+                      ),
+                    }
+                  : d,
+              ),
+            })
+            const simpleUnitAst = makeUnitAst({ kind: "simple", name: "and.foo" })
+            const qualifiedUnitAst = makeUnitAst({ kind: "qualified", system: "and", code: "foo" })
+            const unitDiff = diffAst(simpleUnitAst, qualifiedUnitAst)
+
+            return {
+              cmdReport,
+              trReport,
+              nonWildcardNewAction,
+              duplicateCodes,
+              unitDiff,
+            }
+          }),
+        (_tag, out) =>
+          Effect.sync(() => {
+            expect(out.cmdReport.unchanged).toBe(false)
+            expect(out.cmdReport.beforeHash).not.toBe(out.cmdReport.afterHash)
+            expect(out.cmdReport.findings.some((f) => f.category === "ACTION_CHANGED")).toBe(true)
+
+            expect(out.trReport.unchanged).toBe(false)
+            expect(out.trReport.beforeHash).not.toBe(out.trReport.afterHash)
+            expect(out.trReport.findings.some((f) => f.category === "ACTION_CHANGED")).toBe(true)
+
+            expect(out.nonWildcardNewAction.hasWidening).toBe(false)
+
+            expect(out.duplicateCodes.every((c) => c === "NORN-LANG-DIFF-DUPLICATE")).toBe(true)
+
+            expect(out.unitDiff.unchanged).toBe(false)
+            expect(out.unitDiff.beforeHash).not.toBe(out.unitDiff.afterHash)
+            expect(out.unitDiff.hasBreaking).toBe(true)
+            expect(out.unitDiff.findings.some((f) => f.category === "SCHEMA_BREAKING")).toBe(true)
           }),
       ),
     ))
@@ -776,8 +1024,14 @@ describe("norn-lang semantic AST diff and security-impact gate", () => {
               const badSyntaxPath = join(dir, "bad.norn")
               const oversizePath = join(dir, "oversize.norn")
               const missingPath = join(dir, "does_not_exist.norn")
+              const dashBeforePath = join(dir, "-before.norn")
+              const dashAfterPath = join(dir, "-after.norn")
+              const dupPath = join(dir, "dup.norn")
 
               writeFileSync(basePath, BASE_PACK, "utf8")
+              writeFileSync(dashBeforePath, BASE_PACK, "utf8")
+              writeFileSync(dashAfterPath, BASE_PACK, "utf8")
+              writeFileSync(dupPath, `${BASE_PACK}\nobject Vessel [core.Process]\n  x as Bool\n`, "utf8")
               writeFileSync(
                 additivePath,
                 `${BASE_PACK}\nobject Beacon [core.Process]\n  code as Text up to 16 bytes\n`,
@@ -828,6 +1082,10 @@ describe("norn-lang semantic AST diff and security-impact gate", () => {
                 missingArg: runCli(["diff", basePath]),
                 noArgs: runCli(["diff"]),
                 dirPath: runCli(["diff", dir, basePath]),
+                doubleDash: runCli(["diff", "--json", "--", "-before.norn", "-after.norn"], dir),
+                dashWithoutDoubleDash: runCli(["diff", "-before.norn", "-after.norn"], dir),
+                diffHelp: runCli(["diff", "--help"]),
+                duplicateCli: runCli(["diff", basePath, dupPath]),
               }
             } finally {
               rmSync(dir, { recursive: true, force: true })
@@ -870,7 +1128,15 @@ describe("norn-lang semantic AST diff and security-impact gate", () => {
             expect(out.noArgs.exitCode).toBe(1)
             expect(out.dirPath.exitCode).toBe(1)
             expect(out.dirPath.stderr.toLowerCase()).toContain("regular file")
+            expect(out.doubleDash.exitCode).toBe(0)
+            const ddJson = JSON.parse(out.doubleDash.stdout) as SemanticDiffReport
+            expect(ddJson.unchanged).toBe(true)
+            expect(out.dashWithoutDoubleDash.exitCode).toBe(1)
+            expect(out.diffHelp.exitCode).toBe(0)
+            expect(out.diffHelp.stderr).toContain("usage: norn-lang diff")
+            expect(out.duplicateCli.exitCode).toBe(1)
+            expect(out.duplicateCli.stderr).toContain("NORN-LANG-DIFF-DUPLICATE")
           }),
       ),
-    ))
+    ), 30_000)
 })

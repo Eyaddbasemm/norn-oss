@@ -57,8 +57,17 @@ function parseFlags(
   const values = new Map<string, string>()
   const bools = new Set<string>()
   const positionals: string[] = []
+  let afterDoubleDash = false
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
+    if (afterDoubleDash) {
+      positionals.push(arg)
+      continue
+    }
+    if (arg === "--") {
+      afterDoubleDash = true
+      continue
+    }
     if (valueFlags.has(arg)) {
       const next = args[i + 1]
       if (next === undefined || next.length === 0 || next.startsWith("-")) {
@@ -97,11 +106,17 @@ async function main(argv: readonly string[]): Promise<number> {
       const flagRes = parseFlags(
         argv.slice(1),
         new Set(),
-        new Set(["--json", "--fail-on-widening", "--fail-on-breaking"]),
+        new Set(["--json", "--fail-on-widening", "--fail-on-breaking", "--help", "-h"]),
       )
       if (!flagRes.ok) {
         process.stderr.write(`${flagRes.error}\n`)
         return 1
+      }
+      if (flagRes.parsed.bools.has("--help") || flagRes.parsed.bools.has("-h")) {
+        process.stderr.write(
+          "usage: norn-lang diff <before.norn> <after.norn> [--json] [--fail-on-widening] [--fail-on-breaking]\n",
+        )
+        return 0
       }
       const beforePath = flagRes.parsed.positionals[0]
       const afterPath = flagRes.parsed.positionals[1]

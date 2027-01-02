@@ -17,8 +17,8 @@ import type {
   ViewSelectExpr,
 } from "./ast.ts"
 import { canonicalJson, sha256Hex } from "./hash.ts"
-import { RESERVED_EXPR_WORDS } from "./lexer.ts"
 import { parseNorn } from "./parser.ts"
+import { NornLangError, type Span } from "./span.ts"
 
 export type DiffSeverity = "critical" | "high" | "medium" | "info"
 
@@ -139,13 +139,9 @@ function canonicalType(ty: TypeNode, ns: string): string {
       let out = `${ty.lo} to ${ty.hi} (scale ${ty.scale})`
       if (ty.unit !== undefined) {
         if (ty.unit.kind === "qualified") {
-          out += ` unit ${ty.unit.system}.${ty.unit.code}`
+          out += ` unit[qualified:${ty.unit.system}.${ty.unit.code}]`
         } else {
-          const firstSeg = ty.unit.name.split(".")[0] ?? ""
-          out +=
-            firstSeg === "unit" || RESERVED_EXPR_WORDS.has(firstSeg)
-              ? ` unit ${ty.unit.name}`
-              : ` ${ty.unit.name}`
+          out += ` unit[simple:${ty.unit.name}]`
         }
       }
       if (ty.currencySource !== undefined) {
@@ -249,29 +245,29 @@ function canonicalExpr(expr: ExprNode, lawAlias?: string): string {
   }
 }
 
-function collectDeclassifyMarkings(expr: ExprNode, out: Set<string>): void {
+function collectDeclassifyCalls(expr: ExprNode, out: string[], lawAlias?: string): void {
   switch (expr.kind) {
     case "field":
-      collectDeclassifyMarkings(expr.object, out)
+      collectDeclassifyCalls(expr.object, out, lawAlias)
       return
     case "unary":
-      collectDeclassifyMarkings(expr.arg, out)
+      collectDeclassifyCalls(expr.arg, out, lawAlias)
       return
     case "binary":
-      collectDeclassifyMarkings(expr.left, out)
-      collectDeclassifyMarkings(expr.right, out)
+      collectDeclassifyCalls(expr.left, out, lawAlias)
+      collectDeclassifyCalls(expr.right, out, lawAlias)
       return
     case "isVariant":
     case "isPresent":
-      collectDeclassifyMarkings(expr.target, out)
+      collectDeclassifyCalls(expr.target, out, lawAlias)
       return
     case "declassify":
-      out.add(expr.marking)
-      collectDeclassifyMarkings(expr.value, out)
+      out.push(`declassify(${canonicalExpr(expr.value, lawAlias)}, ${expr.marking}, ${expr.reason})`)
+      collectDeclassifyCalls(expr.value, out, lawAlias)
       return
     case "call":
       for (const a of expr.args) {
-        collectDeclassifyMarkings(a, out)
+        collectDeclassifyCalls(a, out, lawAlias)
       }
       return
     default:
@@ -283,13 +279,50 @@ function isWildcardRunGrant(grant: RoleGrantNode): boolean {
   if ("runAll" in grant) {
     const maybeRunAll = (grant as { readonly runAll?: unknown }).runAll
     if (typeof maybeRunAll === "boolean") {
-      return maybeRunAll || grant.run.includes("all")
+      return maybeRunAll
     }
   }
   if (grant.run.includes("all")) {
     return true
   }
   return grant.run.length === 0 && grant.reveal.length === 0 && grant.declassify.length === 0
+}
+
+function setUnique<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  kindLabel: string,
+  span: Span,
+): void {
+  if (map.has(key)) {
+    throw new NornLangError([
+      {
+        code: "NORN-LANG-DIFF-DUPLICATE",
+        severity: "error",
+        message: `duplicate ${kindLabel} '${key}'`,
+        span,
+      },
+    ])
+  }
+  map.set(key, value)
+}
+
+function countByKey<T>(
+  items: readonly T[],
+  getKey: (item: T) => string,
+): ReadonlyMap<string, { readonly item: T; readonly count: number }> {
+  const counts = new Map<string, { readonly item: T; count: number }>()
+  for (const item of items) {
+    const key = getKey(item)
+    const existing = counts.get(key)
+    if (existing !== undefined) {
+      existing.count += 1
+    } else {
+      counts.set(key, { item, count: 1 })
+    }
+  }
+  return counts
 }
 
 function canonicalViewSelectExpr(expr: ViewSelectExpr): string {
@@ -384,6 +417,7 @@ interface NormLaw {
   readonly name: string
   readonly condition: string | null
   readonly body: string
+  readonly declassifyCalls: readonly string[]
 }
 
 interface NormObject {
@@ -471,7 +505,7 @@ interface NormAction {
   readonly inputs: readonly NormActionInput[]
   readonly requires: readonly NormGuard[]
   readonly sets: readonly NormWrite[]
-  readonly declassifyMarkings: readonly string[]
+  readonly declassifyCalls: readonly string[]
   readonly transfers: readonly NormTransfer[]
   readonly timers: readonly NormTimer[]
   readonly commands: readonly NormCommand[]
@@ -493,6 +527,7 @@ interface NormView {
   readonly from: string
   readonly effectiveAccess: string
   readonly only: string | null
+  readonly declassifyCalls: readonly string[]
   readonly groupBy: readonly string[]
   readonly show: readonly NormViewSelect[]
   readonly sortBy: readonly NormViewOrder[]
@@ -563,22 +598,32 @@ interface NormalizedBundle {
   readonly permissionsById: ReadonlyMap<string, NormPermissions>
 }
 
-function normalizeLifecycle(lc: LifecycleNode): NormLifecycle {
+function normalizeLifecycle(lc: LifecycleNode, objName: string): NormLifecycle {
   const transitionMap = new Map<string, NormTransition>()
   for (const tr of lc.transitions) {
     const key = `${tr.from} -> ${tr.to} by ${tr.by}`
-    transitionMap.set(key, { from: tr.from, to: tr.to, by: tr.by, key })
+    setUnique(
+      transitionMap,
+      key,
+      { from: tr.from, to: tr.to, by: tr.by, key },
+      `lifecycle transition on object '${objName}'`,
+      tr.span,
+    )
   }
   const transitions = [...transitionMap.values()].sort((a, b) => cmpAscii(a.key, b.key))
-  const endingMap = new Map<string, Set<string>>()
+  const endingMap = new Map<string, readonly string[]>()
   for (const e of lc.endings) {
-    const existing = endingMap.get(e.state) ?? new Set<string>()
-    for (const t of e.tags) existing.add(t)
-    endingMap.set(e.state, existing)
+    setUnique(
+      endingMap,
+      e.state,
+      sortedUnique(e.tags),
+      `lifecycle state ending on object '${objName}'`,
+      e.span,
+    )
   }
   const endings: NormStateEnding[] = [...endingMap.entries()]
     .sort(([a], [b]) => cmpAscii(a, b))
-    .map(([state, tags]) => ({ state, tags: sortedUnique([...tags]) }))
+    .map(([state, tags]) => ({ state, tags }))
   const stateSet = new Set<string>(lc.states)
   stateSet.add(lc.initial)
   for (const tr of transitions) {
@@ -595,7 +640,9 @@ function normalizeLifecycle(lc: LifecycleNode): NormLifecycle {
 
 function normalizeObject(obj: ObjectNode, ns: string): NormObject {
   const propMap = new Map<string, PropertyNode>()
-  for (const p of obj.properties) propMap.set(p.name, p)
+  for (const p of obj.properties) {
+    setUnique(propMap, p.name, p, `property on object '${obj.name}'`, p.span)
+  }
   const properties: NormProperty[] = [...propMap.values()]
     .sort((a, b) => cmpAscii(a.name, b.name))
     .map((p) => ({
@@ -607,56 +654,98 @@ function normalizeObject(obj: ObjectNode, ns: string): NormObject {
 
   const linkMap = new Map<string, NormLink>()
   for (const l of obj.links) {
-    linkMap.set(l.name, {
-      name: l.name,
-      target: normalizeLocalRef(ns, l.target),
-      cardinality: l.cardinality,
-    })
+    setUnique(
+      linkMap,
+      l.name,
+      {
+        name: l.name,
+        target: normalizeLocalRef(ns, l.target),
+        cardinality: l.cardinality,
+      },
+      `link on object '${obj.name}'`,
+      l.span,
+    )
   }
   const links = [...linkMap.values()].sort((a, b) => cmpAscii(a.name, b.name))
 
   const ownedMap = new Map<string, NormOwnedRows>()
   for (const o of obj.ownedRows) {
-    ownedMap.set(o.name, {
-      name: o.name,
-      of: normalizeLocalRef(ns, o.of),
-      max: o.max,
-      cascade: o.cascade,
-    })
+    setUnique(
+      ownedMap,
+      o.name,
+      {
+        name: o.name,
+        of: normalizeLocalRef(ns, o.of),
+        max: o.max,
+        cascade: o.cascade,
+      },
+      `owned rows on object '${obj.name}'`,
+      o.span,
+    )
   }
   const ownedRows = [...ownedMap.values()].sort((a, b) => cmpAscii(a.name, b.name))
 
-  const uniqueKeys = sortedUnique(obj.unique.map((u) => sortedUnique(u).join(", ")))
+  const uniqueMap = new Map<string, true>()
+  for (const u of obj.unique) {
+    const uKey = sortedUnique(u).join(", ")
+    setUnique(uniqueMap, uKey, true, `unique constraint on object '${obj.name}'`, obj.span)
+  }
+  const uniqueKeys = [...uniqueMap.keys()].sort(cmpAscii)
 
   const ledgerMap = new Map<string, NormLedger>()
   for (const l of obj.ledgers) {
-    ledgerMap.set(l.id, {
-      id: l.id,
-      property: l.property,
-      unit: l.unit ?? null,
-      negative: l.negative,
-    })
+    setUnique(
+      ledgerMap,
+      l.id,
+      {
+        id: l.id,
+        property: l.property,
+        unit: l.unit ?? null,
+        negative: l.negative,
+      },
+      `ledger on object '${obj.name}'`,
+      l.span,
+    )
   }
   const ledgers = [...ledgerMap.values()].sort((a, b) => cmpAscii(a.id, b.id))
 
   const noOverlapMap = new Map<string, NormNoOverlap>()
   for (const no of obj.noOverlaps) {
-    noOverlapMap.set(no.id, {
-      id: no.id,
-      start: no.start,
-      end: no.end,
-      groupBy: sortedUnique(no.groupBy),
-    })
+    setUnique(
+      noOverlapMap,
+      no.id,
+      {
+        id: no.id,
+        start: no.start,
+        end: no.end,
+        groupBy: sortedUnique(no.groupBy),
+      },
+      `no-overlap constraint on object '${obj.name}'`,
+      no.span,
+    )
   }
   const noOverlaps = [...noOverlapMap.values()].sort((a, b) => cmpAscii(a.id, b.id))
 
   const lawMap = new Map<string, NormLaw>()
   for (const law of obj.laws) {
-    lawMap.set(law.name, {
-      name: law.name,
-      condition: law.condition !== undefined ? canonicalExpr(law.condition, law.alias) : null,
-      body: canonicalExpr(law.body, law.alias),
-    })
+    const declassifyCalls: string[] = []
+    if (law.condition !== undefined) {
+      collectDeclassifyCalls(law.condition, declassifyCalls, law.alias)
+    }
+    collectDeclassifyCalls(law.body, declassifyCalls, law.alias)
+    declassifyCalls.sort(cmpAscii)
+    setUnique(
+      lawMap,
+      law.name,
+      {
+        name: law.name,
+        condition: law.condition !== undefined ? canonicalExpr(law.condition, law.alias) : null,
+        body: canonicalExpr(law.body, law.alias),
+        declassifyCalls,
+      },
+      `law on object '${obj.name}'`,
+      law.span,
+    )
   }
   const laws = [...lawMap.values()].sort((a, b) => cmpAscii(a.name, b.name))
 
@@ -670,17 +759,19 @@ function normalizeObject(obj: ObjectNode, ns: string): NormObject {
     links,
     ownedRows,
     unique: uniqueKeys,
-    lifecycle: obj.lifecycle !== undefined ? normalizeLifecycle(obj.lifecycle) : null,
+    lifecycle: obj.lifecycle !== undefined ? normalizeLifecycle(obj.lifecycle, obj.name) : null,
     ledgers,
     noOverlaps,
     laws,
   }
 }
 
-function normalizeReceipt(r: ReceiptNode): NormReceipt {
-  const rb = [...r.resultBindings]
-    .map((b): readonly [string, string] => [b.key, b.value])
-    .sort((a, b) => cmpAscii(a[0], b[0]) || cmpAscii(a[1], b[1]))
+function normalizeReceipt(r: ReceiptNode, actionName: string): NormReceipt {
+  const rbMap = new Map<string, string>()
+  for (const b of r.resultBindings) {
+    setUnique(rbMap, b.key, b.value, `receipt resultBinding on action '${actionName}'`, b.span)
+  }
+  const rb = [...rbMap.entries()].sort((a, b) => cmpAscii(a[0], b[0]) || cmpAscii(a[1], b[1]))
   return {
     referenceField: r.referenceField,
     manifestDigest: r.manifestDigest,
@@ -695,73 +786,112 @@ function normalizeAction(act: ActionNode, ns: string, domainAccess: string): Nor
 
   const bindingMap = new Map<string, NormBinding>()
   for (const b of act.bindings) {
-    bindingMap.set(b.name, {
-      name: b.name,
-      mode: b.mode,
-      objectType: normalizeLocalRef(ns, b.objectType),
-    })
+    setUnique(
+      bindingMap,
+      b.name,
+      {
+        name: b.name,
+        mode: b.mode,
+        objectType: normalizeLocalRef(ns, b.objectType),
+      },
+      `binding on action '${act.name}'`,
+      b.span,
+    )
   }
   const bindings = [...bindingMap.values()].sort((a, b) => cmpAscii(a.name, b.name))
 
   const ownedMap = new Map<string, NormActionOwnedRow>()
   for (const o of act.ownedRows) {
-    const key = `${o.binding}.${o.collection}=${o.inputKey}`
-    ownedMap.set(key, { binding: o.binding, collection: o.collection, inputKey: o.inputKey, key })
+    const targetKey = `${o.binding}.${o.collection}`
+    const key = `${targetKey}=${o.inputKey}`
+    setUnique(
+      ownedMap,
+      targetKey,
+      { binding: o.binding, collection: o.collection, inputKey: o.inputKey, key },
+      `owned rows binding on action '${act.name}'`,
+      o.span,
+    )
   }
   const ownedRows = [...ownedMap.values()].sort((a, b) => cmpAscii(a.key, b.key))
 
   const inputMap = new Map<string, NormActionInput>()
   for (const i of act.inputs) {
-    inputMap.set(i.name, { name: i.name, ty: normalizeTypeSummary(i.ty, ns) })
+    setUnique(
+      inputMap,
+      i.name,
+      { name: i.name, ty: normalizeTypeSummary(i.ty, ns) },
+      `input on action '${act.name}'`,
+      i.span,
+    )
   }
   const inputs = [...inputMap.values()].sort((a, b) => cmpAscii(a.name, b.name))
 
-  const declassifySet = new Set<string>()
-  const guardMap = new Map<string, NormGuard>()
+  const declassifyCalls: string[] = []
+  const requires: NormGuard[] = []
   for (const g of act.requires) {
-    collectDeclassifyMarkings(g.condition, declassifySet)
+    collectDeclassifyCalls(g.condition, declassifyCalls)
     const cond = canonicalExpr(g.condition)
     const key = `${g.refusal}::${cond}`
-    guardMap.set(key, { refusal: g.refusal, condition: cond, key })
+    requires.push({ refusal: g.refusal, condition: cond, key })
   }
-  const requires = [...guardMap.values()].sort((a, b) => cmpAscii(a.key, b.key))
+  requires.sort((a, b) => cmpAscii(a.key, b.key))
 
   const writeMap = new Map<string, NormWrite>()
   for (const w of act.sets) {
-    collectDeclassifyMarkings(w.value, declassifySet)
+    collectDeclassifyCalls(w.value, declassifyCalls)
     const key = `${w.binding}.${w.property}`
-    writeMap.set(key, {
+    setUnique(
+      writeMap,
       key,
-      binding: w.binding,
-      property: w.property,
-      value: canonicalExpr(w.value),
-    })
+      {
+        key,
+        binding: w.binding,
+        property: w.property,
+        value: canonicalExpr(w.value),
+      },
+      `write target on action '${act.name}'`,
+      w.span,
+    )
   }
   const sets = [...writeMap.values()].sort((a, b) => cmpAscii(a.key, b.key))
 
-  const transferMap = new Map<string, NormTransfer>()
+  const transfers: NormTransfer[] = []
   for (const tr of act.transfers) {
-    collectDeclassifyMarkings(tr.amount, declassifySet)
+    collectDeclassifyCalls(tr.amount, declassifyCalls)
     const amount = canonicalExpr(tr.amount)
     const key = `${tr.ledger}:${tr.from}->${tr.to}:${amount}`
-    transferMap.set(key, { key, ledger: tr.ledger, from: tr.from, to: tr.to, amount })
+    transfers.push({ key, ledger: tr.ledger, from: tr.from, to: tr.to, amount })
   }
-  const transfers = [...transferMap.values()].sort((a, b) => cmpAscii(a.key, b.key))
+  transfers.sort((a, b) => cmpAscii(a.key, b.key))
 
   const timerMap = new Map<string, NormTimer>()
   for (const tm of act.timers) {
-    timerMap.set(tm.id, { id: tm.id, after: tm.after, action: tm.action })
+    setUnique(
+      timerMap,
+      tm.id,
+      { id: tm.id, after: tm.after, action: tm.action },
+      `timer on action '${act.name}'`,
+      tm.span,
+    )
   }
   const timers = [...timerMap.values()].sort((a, b) => cmpAscii(a.id, b.id))
 
-  const commandMap = new Map<string, NormCommand>()
+  const commands: NormCommand[] = []
   for (const cmd of act.commands) {
-    const fields = [...cmd.fields]
-      .map((f): readonly [string, string] => [f.key, f.value])
-      .sort((a, b) => cmpAscii(a[0], b[0]) || cmpAscii(a[1], b[1]))
+    const fieldMap = new Map<string, string>()
+    for (const f of cmd.fields) {
+      setUnique(
+        fieldMap,
+        f.key,
+        f.value,
+        `command field on '${cmd.connector}.${cmd.operation}' in action '${act.name}'`,
+        f.span,
+      )
+    }
+    const fields = [...fieldMap.entries()].sort((a, b) => cmpAscii(a[0], b[0]) || cmpAscii(a[1], b[1]))
     const fieldStr = fields.map(([k, v]) => `${k}=${v}`).join(",")
     const key = `${cmd.connector}.${cmd.operation}.${cmd.doctype}(${fieldStr})`
-    commandMap.set(key, {
+    commands.push({
       key,
       connector: cmd.connector,
       operation: cmd.operation,
@@ -769,7 +899,8 @@ function normalizeAction(act: ActionNode, ns: string, domainAccess: string): Nor
       fields,
     })
   }
-  const commands = [...commandMap.values()].sort((a, b) => cmpAscii(a.key, b.key))
+  commands.sort((a, b) => cmpAscii(a.key, b.key))
+  declassifyCalls.sort(cmpAscii)
 
   return {
     name: act.name,
@@ -780,30 +911,43 @@ function normalizeAction(act: ActionNode, ns: string, domainAccess: string): Nor
     inputs,
     requires,
     sets,
-    declassifyMarkings: sortedUnique([...declassifySet]),
+    declassifyCalls,
     transfers,
     timers,
     commands,
-    acceptReceipt: act.acceptReceipt !== undefined ? normalizeReceipt(act.acceptReceipt) : null,
+    acceptReceipt:
+      act.acceptReceipt !== undefined ? normalizeReceipt(act.acceptReceipt, act.name) : null,
   }
 }
 
 function normalizeView(view: ViewNode, ns: string, domainAccess: string): NormView {
   const showMap = new Map<string, NormViewSelect>()
   for (const s of view.show) {
-    showMap.set(s.alias, { alias: s.alias, expr: canonicalViewSelectExpr(s.expr) })
+    setUnique(
+      showMap,
+      s.alias,
+      { alias: s.alias, expr: canonicalViewSelectExpr(s.expr) },
+      `column alias on view '${view.name}'`,
+      s.span,
+    )
   }
   const show = [...showMap.values()].sort((a, b) => cmpAscii(a.alias, b.alias))
   const sortBy: NormViewOrder[] = view.sortBy.map((o) => ({
     column: o.column,
     direction: o.direction,
   }))
+  const declassifyCalls: string[] = []
+  if (view.only !== undefined) {
+    collectDeclassifyCalls(view.only, declassifyCalls)
+    declassifyCalls.sort(cmpAscii)
+  }
   return {
     name: view.name,
     from: normalizeLocalRef(ns, view.from),
     effectiveAccess:
       view.access !== undefined ? normalizeLocalRef(ns, view.access) : domainAccess,
     only: view.only !== undefined ? canonicalExpr(view.only) : null,
+    declassifyCalls,
     groupBy: [...view.groupBy],
     show,
     sortBy,
@@ -813,23 +957,33 @@ function normalizeView(view: ViewNode, ns: string, domainAccess: string): NormVi
 }
 
 function normalizeGoal(goal: GoalNode): NormGoal {
+  const constraintMap = new Map<string, true>()
+  for (const c of goal.constraints) {
+    setUnique(constraintMap, c, true, `constraint on goal '${goal.id}'`, goal.span)
+  }
   const objMap = new Map<string, NormGoalObjective>()
   for (const o of goal.objectives) {
-    objMap.set(o.name, {
-      name: o.name,
-      view: o.view,
-      column: o.column,
-      unit: o.unit,
-      per: o.per,
-      direction: o.direction,
-      weight: o.weight,
-      minWeight: o.minWeight,
-      maxWeight: o.maxWeight,
-    })
+    setUnique(
+      objMap,
+      o.name,
+      {
+        name: o.name,
+        view: o.view,
+        column: o.column,
+        unit: o.unit,
+        per: o.per,
+        direction: o.direction,
+        weight: o.weight,
+        minWeight: o.minWeight,
+        maxWeight: o.maxWeight,
+      },
+      `objective on goal '${goal.id}'`,
+      o.span,
+    )
   }
   return {
     id: goal.id,
-    constraints: sortedUnique(goal.constraints),
+    constraints: [...constraintMap.keys()].sort(cmpAscii),
     objectives: [...objMap.values()].sort((a, b) => cmpAscii(a.name, b.name)),
   }
 }
@@ -843,19 +997,13 @@ function normalizePermissions(perm: PermissionsNode, ns: string): NormPermission
       : sortedUnique(r.run.map((a) => (a === `${ns}.all` ? a : normalizeLocalRef(ns, a))))
     const reveal = sortedUnique(r.reveal)
     const declassify = sortedUnique(r.declassify)
-    const existing = roleMap.get(r.role)
-    if (existing !== undefined) {
-      const mergedRunAll = existing.runAll || runAll
-      roleMap.set(r.role, {
-        role: r.role,
-        runAll: mergedRunAll,
-        run: mergedRunAll ? [] : sortedUnique([...existing.run, ...run]),
-        reveal: sortedUnique([...existing.reveal, ...reveal]),
-        declassify: sortedUnique([...existing.declassify, ...declassify]),
-      })
-    } else {
-      roleMap.set(r.role, { role: r.role, runAll, run, reveal, declassify })
-    }
+    setUnique(
+      roleMap,
+      r.role,
+      { role: r.role, runAll, run, reveal, declassify },
+      `role in permissions '${perm.id}'`,
+      r.span,
+    )
   }
   return {
     id: perm.id,
@@ -869,15 +1017,27 @@ function normalizeLabels(labels: LabelsNode): NormLabels {
     const key = `${e.targetKind}:${e.target}`
     const trMap = new Map<string, string>()
     for (const t of e.translations) {
-      trMap.set(t.locale, t.text)
+      setUnique(
+        trMap,
+        t.locale,
+        t.text,
+        `translation locale on label '${key}' in '${labels.id}'`,
+        t.span,
+      )
     }
     const translations = [...trMap.entries()].sort((a, b) => cmpAscii(a[0], b[0]))
-    entryMap.set(key, {
+    setUnique(
+      entryMap,
       key,
-      targetKind: e.targetKind,
-      target: e.target,
-      translations,
-    })
+      {
+        key,
+        targetKind: e.targetKind,
+        target: e.target,
+        translations,
+      },
+      `entry in labels '${labels.id}'`,
+      e.span,
+    )
   }
   return {
     id: labels.id,
@@ -912,31 +1072,55 @@ function normalizeModule(ast: NornFile): NormalizedBundle {
     switch (decl.kind) {
       case "refusals":
         for (const entry of decl.entries) {
-          refusalMap.set(entry.code, {
-            code: entry.code,
-            category: entry.category ?? null,
-          })
+          setUnique(
+            refusalMap,
+            entry.code,
+            {
+              code: entry.code,
+              category: entry.category ?? null,
+            },
+            "refusal code",
+            entry.span,
+          )
         }
         break
       case "object":
-        objectMap.set(decl.name, normalizeObject(decl, ns))
+        setUnique(objectMap, decl.name, normalizeObject(decl, ns), "object declaration", decl.span)
         break
       case "action":
+        setUnique(
+          actionMap,
+          decl.name,
+          normalizeAction(decl, ns, domainAccess),
+          "action declaration",
+          decl.span,
+        )
         if (decl.access !== undefined) explicitActionAccess.add(decl.name)
-        actionMap.set(decl.name, normalizeAction(decl, ns, domainAccess))
         break
       case "view":
+        setUnique(
+          viewMap,
+          decl.name,
+          normalizeView(decl, ns, domainAccess),
+          "view declaration",
+          decl.span,
+        )
         if (decl.access !== undefined) explicitViewAccess.add(decl.name)
-        viewMap.set(decl.name, normalizeView(decl, ns, domainAccess))
         break
       case "goal":
-        goalMap.set(decl.id, normalizeGoal(decl))
+        setUnique(goalMap, decl.id, normalizeGoal(decl), "goal declaration", decl.span)
         break
       case "permissions":
-        permMap.set(decl.id, normalizePermissions(decl, ns))
+        setUnique(
+          permMap,
+          decl.id,
+          normalizePermissions(decl, ns),
+          "permissions declaration",
+          decl.span,
+        )
         break
       case "labels":
-        labelsMap.set(decl.id, normalizeLabels(decl))
+        setUnique(labelsMap, decl.id, normalizeLabels(decl), "labels declaration", decl.span)
         break
     }
   }
@@ -1089,6 +1273,22 @@ function diffDomain(
   const bScope = b.scope.join(", ")
   const aScope = a.scope.join(", ")
   if (bScope !== aScope) {
+    const aScopeSet = new Set(a.scope)
+    for (const dim of b.scope) {
+      if (!aScopeSet.has(dim)) {
+        findings.push(
+          makeFinding(
+            "high",
+            "widening",
+            "ACCESS_RULE_WIDENED",
+            "domain.scope",
+            `domain scope dimension '${dim}' removed (weakens tenant/environment isolation)`,
+            bScope,
+            aScope,
+          ),
+        )
+      }
+    }
     findings.push(
       makeFinding(
         "medium",
@@ -1178,6 +1378,50 @@ function diffRefusals(
           `refusal code '${code}' category changed from '${br.category ?? "unspecified"}' to '${ar.category ?? "unspecified"}'`,
           br.category ?? "unspecified",
           ar.category ?? "unspecified",
+        ),
+      )
+    }
+  }
+}
+
+function diffDeclassifyCalls(
+  targetBase: string,
+  ownerLabel: string,
+  beforeCalls: readonly string[],
+  afterCalls: readonly string[],
+  findings: SemanticDiffFinding[],
+): void {
+  const bCounts = countByKey(beforeCalls, (c) => c)
+  const aCounts = countByKey(afterCalls, (c) => c)
+  for (const call of sortedUnique([...bCounts.keys(), ...aCounts.keys()])) {
+    const bc = bCounts.get(call)?.count ?? 0
+    const ac = aCounts.get(call)?.count ?? 0
+    if (ac > bc) {
+      findings.push(
+        makeFinding(
+          "high",
+          "widening",
+          "ACCESS_RULE_WIDENED",
+          `${targetBase}.declassify`,
+          bc === 0
+            ? `${ownerLabel} introduced ${ac > 1 ? `${ac}x ` : ""}${call}`
+            : `${ownerLabel} increased ${call} call count from ${bc} to ${ac}`,
+          bc > 0 ? `${bc}x ${call}` : undefined,
+          ac > 1 ? `${ac}x ${call}` : call,
+        ),
+      )
+    } else if (bc > ac) {
+      findings.push(
+        makeFinding(
+          "info",
+          "narrowing",
+          "ACCESS_RULE_NARROWED",
+          `${targetBase}.declassify`,
+          ac === 0
+            ? `${ownerLabel} removed ${bc > 1 ? `${bc}x ` : ""}${call}`
+            : `${ownerLabel} reduced ${call} call count from ${bc} to ${ac}`,
+          bc > 1 ? `${bc}x ${call}` : call,
+          ac > 0 ? `${ac}x ${call}` : undefined,
         ),
       )
     }
@@ -1337,11 +1581,11 @@ function diffLifecycle(
   if (before.initial !== after.initial) {
     findings.push(
       makeFinding(
-        "medium",
-        "breaking",
-        "SCHEMA_BREAKING",
+        "high",
+        "widening",
+        "LIFECYCLE_WEAKENED",
         `${target}.initial`,
-        `lifecycle initial state on '${objName}' changed from '${before.initial}' to '${after.initial}'`,
+        `lifecycle initial state on '${objName}' changed from '${before.initial}' to '${after.initial}' (may bypass prior transitions)`,
         before.initial,
         after.initial,
       ),
@@ -1491,17 +1735,48 @@ function diffObjects(
       findings.push(
         makeFinding("info", "additive", "SCHEMA_ADDITIVE", objTarget, `object '${name}' added`),
       )
+      for (const law of ao.laws) {
+        diffDeclassifyCalls(
+          `${objTarget}.law.${law.name}`,
+          `law '${name}.${law.name}'`,
+          [],
+          law.declassifyCalls,
+          findings,
+        )
+      }
       continue
     }
     if (bo !== undefined && ao === undefined) {
       findings.push(
         makeFinding("medium", "breaking", "SCHEMA_BREAKING", objTarget, `object '${name}' removed`),
       )
+      for (const law of bo.laws) {
+        diffDeclassifyCalls(
+          `${objTarget}.law.${law.name}`,
+          `law '${name}.${law.name}'`,
+          law.declassifyCalls,
+          [],
+          findings,
+        )
+      }
       continue
     }
     if (bo === undefined || ao === undefined) continue
 
     if (bo.extends !== ao.extends) {
+      if (bo.extends !== null) {
+        findings.push(
+          makeFinding(
+            "high",
+            "widening",
+            "LAW_MODIFIED",
+            `${objTarget}.extends`,
+            `object '${name}' detached from parent '${bo.extends}' (may drop inherited laws, markings, or constraints)`,
+            bo.extends,
+            ao.extends ?? "<none>",
+          ),
+        )
+      }
       findings.push(
         makeFinding(
           "medium",
@@ -1793,6 +2068,32 @@ function diffObjects(
           ),
         )
       } else if (bl !== undefined && al !== undefined) {
+        if (bl.property !== al.property) {
+          findings.push(
+            makeFinding(
+              "high",
+              "widening",
+              "LAW_MODIFIED",
+              lTarget,
+              `ledger '${lId}' on '${name}' repointed from property '${bl.property}' to '${al.property}'`,
+              bl.property,
+              al.property,
+            ),
+          )
+        }
+        if (bl.unit !== al.unit) {
+          findings.push(
+            makeFinding(
+              "high",
+              "widening",
+              "LAW_MODIFIED",
+              `${lTarget}.unit`,
+              `ledger '${lId}' on '${name}' unit changed from '${bl.unit ?? "<none>"}' to '${al.unit ?? "<none>"}'`,
+              bl.unit ?? "<none>",
+              al.unit ?? "<none>",
+            ),
+          )
+        }
         if (bl.property !== al.property || bl.unit !== al.unit) {
           findings.push(
             makeFinding(
@@ -1897,6 +2198,7 @@ function diffObjects(
             renderLaw(al),
           ),
         )
+        diffDeclassifyCalls(lTarget, `law '${name}.${lName}'`, [], al.declassifyCalls, findings)
       } else if (bl !== undefined && al === undefined) {
         findings.push(
           makeFinding(
@@ -1909,6 +2211,7 @@ function diffObjects(
             undefined,
           ),
         )
+        diffDeclassifyCalls(lTarget, `law '${name}.${lName}'`, bl.declassifyCalls, [], findings)
       } else if (bl !== undefined && al !== undefined) {
         const bText = renderLaw(bl)
         const aText = renderLaw(al)
@@ -1925,6 +2228,13 @@ function diffObjects(
             ),
           )
         }
+        diffDeclassifyCalls(
+          lTarget,
+          `law '${name}.${lName}'`,
+          bl.declassifyCalls,
+          al.declassifyCalls,
+          findings,
+        )
       }
     }
   }
@@ -1936,10 +2246,32 @@ function diffActionGuards(
   after: readonly NormGuard[],
   findings: SemanticDiffFinding[],
 ): void {
-  const bKeys = new Set(before.map((g) => g.key))
-  const aKeys = new Set(after.map((g) => g.key))
-  const bUnmatched = before.filter((g) => !aKeys.has(g.key))
-  const aUnmatched = after.filter((g) => !bKeys.has(g.key))
+  const remainingAfter = new Map<string, number>()
+  for (const g of after) {
+    remainingAfter.set(g.key, (remainingAfter.get(g.key) ?? 0) + 1)
+  }
+  const bUnmatched: NormGuard[] = []
+  for (const g of before) {
+    const n = remainingAfter.get(g.key) ?? 0
+    if (n > 0) {
+      remainingAfter.set(g.key, n - 1)
+    } else {
+      bUnmatched.push(g)
+    }
+  }
+  const remainingBefore = new Map<string, number>()
+  for (const g of before) {
+    remainingBefore.set(g.key, (remainingBefore.get(g.key) ?? 0) + 1)
+  }
+  const aUnmatched: NormGuard[] = []
+  for (const g of after) {
+    const n = remainingBefore.get(g.key) ?? 0
+    if (n > 0) {
+      remainingBefore.set(g.key, n - 1)
+    } else {
+      aUnmatched.push(g)
+    }
+  }
 
   const bUsed = new Set<number>()
   const aUsed = new Set<number>()
@@ -2039,12 +2371,36 @@ function diffActions(
       findings.push(
         makeFinding("medium", "behavioral", "ACTION_CHANGED", actTarget, `action '${name}' added`),
       )
+      diffDeclassifyCalls(actTarget, `action '${name}'`, [], aa.declassifyCalls, findings)
+      const afterPol = afterBundle.permissionsById.get(aa.effectiveAccess)
+      const beforePol = beforeBundle.permissionsById.get(aa.effectiveAccess)
+      if (afterPol !== undefined && beforePol !== undefined) {
+        const beforeWildcardRoles = new Set(
+          beforePol.roles.filter((r) => r.runAll).map((r) => r.role),
+        )
+        for (const role of afterPol.roles) {
+          if (role.runAll && beforeWildcardRoles.has(role.role)) {
+            findings.push(
+              makeFinding(
+                "high",
+                "widening",
+                "ROLE_GRANT_WIDENED",
+                `${actTarget}.access`,
+                `existing wildcard role '${role.role}' in policy '${aa.effectiveAccess}' automatically gains execution on new action '${name}'`,
+                undefined,
+                `can run ${name}`,
+              ),
+            )
+          }
+        }
+      }
       continue
     }
     if (ba !== undefined && aa === undefined) {
       findings.push(
         makeFinding("medium", "breaking", "ACTION_CHANGED", actTarget, `action '${name}' removed`),
       )
+      diffDeclassifyCalls(actTarget, `action '${name}'`, ba.declassifyCalls, [], findings)
       continue
     }
     if (ba === undefined || aa === undefined) continue
@@ -2126,6 +2482,7 @@ function diffActions(
 
     const bBinds = new Map(ba.bindings.map((b) => [b.name, b]))
     const aBinds = new Map(aa.bindings.map((b) => [b.name, b]))
+    const sameNameConsumesWeakenedTypes = new Map<string, number>()
     for (const bName of sortedUnique([...bBinds.keys(), ...aBinds.keys()])) {
       const bb = bBinds.get(bName)
       const ab = aBinds.get(bName)
@@ -2159,6 +2516,23 @@ function diffActions(
         ab !== undefined &&
         (bb.mode !== ab.mode || bb.objectType !== ab.objectType)
       ) {
+        if (bb.mode === "consumes" && ab.mode !== "consumes") {
+          sameNameConsumesWeakenedTypes.set(
+            bb.objectType,
+            (sameNameConsumesWeakenedTypes.get(bb.objectType) ?? 0) + 1,
+          )
+          findings.push(
+            makeFinding(
+              "critical",
+              "widening",
+              "CONSUMPTION_WEAKENED",
+              bTarget,
+              `binding '${bName}' on action '${name}' weakened from 'consumes' to '${ab.mode}'`,
+              `${bb.mode} ${bb.objectType}`,
+              `${ab.mode} ${ab.objectType}`,
+            ),
+          )
+        }
         findings.push(
           makeFinding(
             "medium",
@@ -2168,6 +2542,33 @@ function diffActions(
             `binding '${bName}' on action '${name}' changed from '${bb.mode} ${bb.objectType}' to '${ab.mode} ${ab.objectType}'`,
             `${bb.mode} ${bb.objectType}`,
             `${ab.mode} ${ab.objectType}`,
+          ),
+        )
+      }
+    }
+
+    const bConsumesCounts = countByKey(
+      ba.bindings.filter((b) => b.mode === "consumes"),
+      (b) => b.objectType,
+    )
+    const aConsumesCounts = countByKey(
+      aa.bindings.filter((b) => b.mode === "consumes"),
+      (b) => b.objectType,
+    )
+    for (const objType of sortedUnique([...bConsumesCounts.keys()])) {
+      const bc = bConsumesCounts.get(objType)?.count ?? 0
+      const ac = aConsumesCounts.get(objType)?.count ?? 0
+      const reported = sameNameConsumesWeakenedTypes.get(objType) ?? 0
+      if (bc - ac > reported) {
+        findings.push(
+          makeFinding(
+            "critical",
+            "widening",
+            "CONSUMPTION_WEAKENED",
+            `${actTarget}.consumes.${objType}`,
+            `action '${name}' reduced 'consumes ${objType}' bindings from ${bc} to ${ac}`,
+            `${bc}x consumes ${objType}`,
+            `${ac}x consumes ${objType}`,
           ),
         )
       }
@@ -2305,67 +2706,56 @@ function diffActions(
       }
     }
 
-    const bDecl = new Set(ba.declassifyMarkings)
-    const aDecl = new Set(aa.declassifyMarkings)
-    for (const m of aa.declassifyMarkings) {
-      if (!bDecl.has(m)) {
-        findings.push(
-          makeFinding(
-            "high",
-            "widening",
-            "ACCESS_RULE_WIDENED",
-            `${actTarget}.declassify.${m}`,
-            `action '${name}' introduced declassify() on marking '${m}'`,
-            undefined,
-            m,
-          ),
-        )
-      }
-    }
-    for (const m of ba.declassifyMarkings) {
-      if (!aDecl.has(m)) {
-        findings.push(
-          makeFinding(
-            "info",
-            "narrowing",
-            "ACCESS_RULE_NARROWED",
-            `${actTarget}.declassify.${m}`,
-            `action '${name}' removed declassify() on marking '${m}'`,
-            m,
-            undefined,
-          ),
-        )
-      }
-    }
+    diffDeclassifyCalls(
+      actTarget,
+      `action '${name}'`,
+      ba.declassifyCalls,
+      aa.declassifyCalls,
+      findings,
+    )
 
-    const bTrans = new Set(ba.transfers.map((t) => t.key))
-    const aTrans = new Set(aa.transfers.map((t) => t.key))
-    for (const tr of ba.transfers) {
-      if (!aTrans.has(tr.key)) {
+    const bTransCounts = countByKey(ba.transfers, (t) => t.key)
+    const aTransCounts = countByKey(aa.transfers, (t) => t.key)
+    for (const key of sortedUnique([...bTransCounts.keys(), ...aTransCounts.keys()])) {
+      const bEntry = bTransCounts.get(key)
+      const aEntry = aTransCounts.get(key)
+      const bc = bEntry?.count ?? 0
+      const ac = aEntry?.count ?? 0
+      const ledger = bEntry?.item.ledger ?? aEntry!.item.ledger
+      if (bc > 0 && ac === 0) {
         findings.push(
           makeFinding(
             "medium",
             "behavioral",
             "ACTION_CHANGED",
-            `${actTarget}.transfer.${tr.ledger}`,
-            `transfer '${tr.key}' removed from action '${name}'`,
-            tr.key,
+            `${actTarget}.transfer.${ledger}`,
+            `transfer '${key}' removed from action '${name}'`,
+            bc > 1 ? `${bc}x ${key}` : key,
             undefined,
           ),
         )
-      }
-    }
-    for (const tr of aa.transfers) {
-      if (!bTrans.has(tr.key)) {
+      } else if (bc === 0 && ac > 0) {
         findings.push(
           makeFinding(
             "medium",
             "behavioral",
             "ACTION_CHANGED",
-            `${actTarget}.transfer.${tr.ledger}`,
-            `transfer '${tr.key}' added to action '${name}'`,
+            `${actTarget}.transfer.${ledger}`,
+            `transfer '${key}' added to action '${name}'`,
             undefined,
-            tr.key,
+            ac > 1 ? `${ac}x ${key}` : key,
+          ),
+        )
+      } else if (bc !== ac) {
+        findings.push(
+          makeFinding(
+            "medium",
+            "behavioral",
+            "ACTION_CHANGED",
+            `${actTarget}.transfer.${ledger}`,
+            `transfer '${key}' multiplicity changed from ${bc} to ${ac} on action '${name}'`,
+            `${bc}x ${key}`,
+            `${ac}x ${key}`,
           ),
         )
       }
@@ -2416,34 +2806,49 @@ function diffActions(
       }
     }
 
-    const bCmds = new Set(ba.commands.map((c) => c.key))
-    const aCmds = new Set(aa.commands.map((c) => c.key))
-    for (const cmd of ba.commands) {
-      if (!aCmds.has(cmd.key)) {
+    const bCmdCounts = countByKey(ba.commands, (c) => c.key)
+    const aCmdCounts = countByKey(aa.commands, (c) => c.key)
+    for (const key of sortedUnique([...bCmdCounts.keys(), ...aCmdCounts.keys()])) {
+      const bEntry = bCmdCounts.get(key)
+      const aEntry = aCmdCounts.get(key)
+      const bc = bEntry?.count ?? 0
+      const ac = aEntry?.count ?? 0
+      const sample = bEntry?.item ?? aEntry!.item
+      const cmdTarget = `${actTarget}.command.${sample.connector}.${sample.operation}`
+      if (bc > 0 && ac === 0) {
         findings.push(
           makeFinding(
             "medium",
             "behavioral",
             "ACTION_CHANGED",
-            `${actTarget}.command.${cmd.connector}.${cmd.operation}`,
-            `command '${cmd.key}' removed from action '${name}'`,
-            cmd.key,
+            cmdTarget,
+            `command '${key}' removed from action '${name}'`,
+            bc > 1 ? `${bc}x ${key}` : key,
             undefined,
           ),
         )
-      }
-    }
-    for (const cmd of aa.commands) {
-      if (!bCmds.has(cmd.key)) {
+      } else if (bc === 0 && ac > 0) {
         findings.push(
           makeFinding(
             "medium",
             "behavioral",
             "ACTION_CHANGED",
-            `${actTarget}.command.${cmd.connector}.${cmd.operation}`,
-            `command '${cmd.key}' added to action '${name}'`,
+            cmdTarget,
+            `command '${key}' added to action '${name}'`,
             undefined,
-            cmd.key,
+            ac > 1 ? `${ac}x ${key}` : key,
+          ),
+        )
+      } else if (bc !== ac) {
+        findings.push(
+          makeFinding(
+            "medium",
+            "behavioral",
+            "ACTION_CHANGED",
+            cmdTarget,
+            `command '${key}' multiplicity changed from ${bc} to ${ac} on action '${name}'`,
+            `${bc}x ${key}`,
+            `${ac}x ${key}`,
           ),
         )
       }
@@ -2470,12 +2875,14 @@ function diffViews(
       findings.push(
         makeFinding("info", "additive", "SCHEMA_ADDITIVE", vTarget, `view '${name}' added`),
       )
+      diffDeclassifyCalls(vTarget, `view '${name}'`, [], av.declassifyCalls, findings)
       continue
     }
     if (bv !== undefined && av === undefined) {
       findings.push(
         makeFinding("medium", "breaking", "SCHEMA_BREAKING", vTarget, `view '${name}' removed`),
       )
+      diffDeclassifyCalls(vTarget, `view '${name}'`, bv.declassifyCalls, [], findings)
       continue
     }
     if (bv === undefined || av === undefined) continue
@@ -2555,6 +2962,7 @@ function diffViews(
         )
       }
     }
+    diffDeclassifyCalls(vTarget, `view '${name}'`, bv.declassifyCalls, av.declassifyCalls, findings)
 
     const bGroup = bv.groupBy.join(", ")
     const aGroup = av.groupBy.join(", ")

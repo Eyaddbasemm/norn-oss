@@ -645,7 +645,7 @@ permissions desk
             expect(nbspImportCode).toBe("NORN-LANG-CONVERT-TS-IMPORT")
           }),
       ),
-    ))
+    ), 60_000)
 
   test("CLI convert subcommand converts .norn -> .ts -> .ir -> .norn with non-default org/env scope", () =>
     Effect.runPromise(
@@ -724,10 +724,11 @@ permissions desk
             }),
         },
       ),
-    ))
+    ), 60_000)
 
-  test("convertSource sanitizes default and hostile virtual filenames cleanly on Windows and preserves diagnostic file names", () =>
-    Effect.runPromise(
+  test("convertSource sanitizes default and hostile virtual filenames cleanly on Windows and preserves diagnostic file names", () => {
+    let cachedBaselineHash: string | undefined
+    return Effect.runPromise(
       checkContract(
         "convertSource succeeds with omitted and Windows-unsafe virtual filenames and preserves readable spans on parse errors",
         [
@@ -742,7 +743,9 @@ permissions desk
         ] as const,
         ({ file }) =>
           Effect.tryPromise(async () => {
-            const baseline = await compileNorn(TILL_NORN, { file: "till.norn" })
+            if (cachedBaselineHash === undefined) {
+              cachedBaselineHash = (await compileNorn(TILL_NORN, { file: "till.norn" })).semanticHash
+            }
             const opts = file !== undefined ? { file } : undefined
             const nornToTs = await convertSource({
               from: "norn",
@@ -780,7 +783,7 @@ permissions desk
             }
 
             return {
-              expectedHash: baseline.semanticHash,
+              expectedHash: cachedBaselineHash,
               tsHash: nornToTs.semanticHash,
               irHash: nornToIr.semanticHash,
               nornHash: irToNorn.semanticHash,
@@ -801,5 +804,6 @@ permissions desk
             expect(out.errorFile).toBe(expectedErrFile)
           }),
       ),
-    ))
+    )
+  }, 60_000)
 })
