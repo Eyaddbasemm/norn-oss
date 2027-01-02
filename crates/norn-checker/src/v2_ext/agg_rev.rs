@@ -528,32 +528,43 @@ fn validate_local_bool_program(
     Ok(prop_names)
 }
 
-fn has_cycle(edges: &BTreeMap<ObjectTypeName, BTreeSet<ObjectTypeName>>) -> Option<ObjectTypeName> {
+fn find_cycle(
+    edges: &BTreeMap<ObjectTypeName, BTreeSet<ObjectTypeName>>,
+) -> Option<BTreeSet<ObjectTypeName>> {
     fn visit(
         node: &ObjectTypeName,
         edges: &BTreeMap<ObjectTypeName, BTreeSet<ObjectTypeName>>,
+        stack: &mut Vec<ObjectTypeName>,
         visiting: &mut BTreeSet<ObjectTypeName>,
         visited: &mut BTreeSet<ObjectTypeName>,
-    ) -> bool {
+    ) -> Option<BTreeSet<ObjectTypeName>> {
         if !visiting.insert(node.clone()) {
-            return true;
+            let pos = stack.iter().position(|n| n == node).unwrap_or(0);
+            return Some(stack.iter().skip(pos).cloned().collect());
         }
+        stack.push(node.clone());
         if let Some(nexts) = edges.get(node) {
             for next in nexts {
-                if !visited.contains(next) && visit(next, edges, visiting, visited) {
-                    return true;
+                if !visited.contains(next)
+                    && let Some(cycle) = visit(next, edges, stack, visiting, visited)
+                {
+                    return Some(cycle);
                 }
             }
         }
+        stack.pop();
         visiting.remove(node);
         visited.insert(node.clone());
-        false
+        None
     }
+    let mut stack = Vec::new();
     let mut visiting = BTreeSet::new();
     let mut visited = BTreeSet::new();
     for node in edges.keys() {
-        if !visited.contains(node) && visit(node, edges, &mut visiting, &mut visited) {
-            return Some(node.clone());
+        if !visited.contains(node)
+            && let Some(cycle) = visit(node, edges, &mut stack, &mut visiting, &mut visited)
+        {
+            return Some(cycle);
         }
     }
     None
@@ -856,30 +867,47 @@ impl<'a> CheckIndex<'a> {
             }
         }
         self.index_supertypes_and_reach();
-        if let Some(cyclic) = has_cycle(&dep_edges)
-            && let Some((artifact, _, pos, _)) = self
+        self.check_dep_cycles(&dep_edges, out);
+    }
+
+    fn agg_in_cycle(&self, agg: &DerivedAggregate, cycle: &BTreeSet<ObjectTypeName>) -> bool {
+        let from_hit = cycle.contains(&agg.from)
+            || descendants(&agg.from, &self.objects)
+                .iter()
+                .any(|d| cycle.contains(d));
+        let parent_hit = cycle.contains(&agg.parent)
+            || descendants(&agg.parent, &self.objects)
+                .iter()
+                .any(|d| cycle.contains(d));
+        from_hit && parent_hit
+    }
+
+    fn check_dep_cycles(
+        &self,
+        dep_edges: &BTreeMap<ObjectTypeName, BTreeSet<ObjectTypeName>>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(cycle) = find_cycle(dep_edges)
+            && let Some((artifact, _, pos, agg)) = self
                 .all_aggs
                 .iter()
-                .find(|(_, is_cand, _, a)| {
-                    *is_cand
-                        && (is_a(&cyclic, &a.parent, &self.objects)
-                            || is_a(&cyclic, &a.from, &self.objects))
-                })
+                .find(|(_, is_cand, _, a)| *is_cand && self.agg_in_cycle(a, &cycle))
                 .or_else(|| {
-                    self.all_aggs.iter().find(|(_, _, _, a)| {
-                        is_a(&cyclic, &a.parent, &self.objects)
-                            || is_a(&cyclic, &a.from, &self.objects)
-                    })
+                    self.all_aggs
+                        .iter()
+                        .find(|(_, _, _, a)| self.agg_in_cycle(a, &cycle))
                 })
         {
+            let named = cycle
+                .iter()
+                .find(|c| is_a(c, &agg.parent, &self.objects) || is_a(c, &agg.from, &self.objects))
+                .or_else(|| cycle.iter().next())
+                .map_or(agg.parent.as_str(), ObjectTypeName::as_str);
             out.push(diag(
                 artifact,
                 format!("{SLOT}/derivedAggregates/{pos}"),
                 codes::CORE_ADMIT,
-                format!(
-                    "derived aggregate dependency graph contains a cycle involving {}",
-                    cyclic.as_str()
-                ),
+                format!("derived aggregate dependency graph contains a cycle involving {named}"),
             ));
         }
     }
@@ -896,15 +924,21 @@ impl<'a> CheckIndex<'a> {
         let sealed_fields: Vec<(ObjectTypeName, String)> =
             self.sealed_fields.iter().cloned().collect();
         for (owner, prop) in sealed_fields {
-            for sup in self.supertypes_of(&owner) {
-                self.sealed_field_supertypes.insert((sup, prop.clone()));
+            let descs = descendants(&owner, &self.objects);
+            for ty in std::iter::once(&owner).chain(&descs) {
+                for sup in self.supertypes_of(ty) {
+                    self.sealed_field_supertypes.insert((sup, prop.clone()));
+                }
             }
         }
         let sealed_links: Vec<(ObjectTypeName, String)> =
             self.sealed_links.iter().cloned().collect();
         for (owner, link) in sealed_links {
-            for sup in self.supertypes_of(&owner) {
-                self.sealed_link_supertypes.insert((sup, link.clone()));
+            let descs = descendants(&owner, &self.objects);
+            for ty in std::iter::once(&owner).chain(&descs) {
+                for sup in self.supertypes_of(ty) {
+                    self.sealed_link_supertypes.insert((sup, link.clone()));
+                }
             }
         }
         let mut seeds: BTreeSet<ObjectTypeName> = self
@@ -957,6 +991,34 @@ impl<'a> CheckIndex<'a> {
                     && (is_a(active, ty, &self.objects) || self.supertypes_of(active).contains(ty))
             })
             .and_then(|active| self.object_artifacts.get(active).copied())
+            .or_else(|| {
+                self.all_aggs
+                    .iter()
+                    .find_map(|(artifact, is_cand, _, agg)| {
+                        (*is_cand
+                            && (is_a(ty, &agg.parent, &self.objects)
+                                || is_a(&agg.parent, ty, &self.objects)
+                                || is_a(ty, &agg.from, &self.objects)
+                                || is_a(&agg.from, ty, &self.objects)
+                                || self.supertypes_of(&agg.parent).contains(ty)
+                                || self.supertypes_of(&agg.from).contains(ty)))
+                        .then_some(*artifact)
+                    })
+            })
+            .or_else(|| {
+                self.all_revs.iter().find_map(|(artifact, is_cand, spec)| {
+                    (*is_cand
+                        && (is_a(ty, &spec.event, &self.objects)
+                            || is_a(&spec.event, ty, &self.objects)
+                            || self.supertypes_of(&spec.event).contains(ty)
+                            || spec.chain.as_ref().is_some_and(|c| {
+                                is_a(ty, &c.parent, &self.objects)
+                                    || is_a(&c.parent, ty, &self.objects)
+                                    || self.supertypes_of(&c.parent).contains(ty)
+                            })))
+                    .then_some(*artifact)
+                })
+            })
     }
 
     fn is_sealed_field_on_object(&self, ty: &ObjectTypeName, prop: &str) -> bool {
@@ -1833,7 +1895,7 @@ impl<'a> CheckIndex<'a> {
             }
             let is_cand = idx >= candidate_start;
             let ext = at(payload, EXT);
-            let mut seen_colls = BTreeSet::new();
+            let mut seen_colls: BTreeSet<(&str, &str)> = BTreeSet::new();
             if let Some(rows_map) = at(ext, "/object/ownedRows").as_object() {
                 for (coll, row_spec) in rows_map {
                     let Some(child_name) = row_spec
@@ -1843,7 +1905,7 @@ impl<'a> CheckIndex<'a> {
                     else {
                         continue;
                     };
-                    seen_colls.insert(coll.as_str());
+                    seen_colls.insert((coll.as_str(), child_name));
                     let child_ty = ObjectTypeName(child_name.to_owned());
                     if self.may_match_kernel_active(&child_ty)
                         && (is_cand || self.candidate_kernel_reach.contains(&child_ty))
@@ -1871,12 +1933,12 @@ impl<'a> CheckIndex<'a> {
                 .enumerate()
             {
                 let coll_id = coll_val.get("id").and_then(Value::as_str).unwrap_or("");
-                if !coll_id.is_empty() && seen_colls.contains(coll_id) {
-                    continue;
-                }
                 let Some(child_name) = coll_val.get("childType").and_then(Value::as_str) else {
                     continue;
                 };
+                if !coll_id.is_empty() && seen_colls.contains(&(coll_id, child_name)) {
+                    continue;
+                }
                 let child_ty = ObjectTypeName(child_name.to_owned());
                 if self.may_match_kernel_active(&child_ty)
                     && (is_cand || self.candidate_kernel_reach.contains(&child_ty))
@@ -1926,6 +1988,12 @@ impl<'a> CheckIndex<'a> {
             let Some(catalog_map) = at(ext, "/object/catalog").as_object() else {
                 continue;
             };
+            let report_artifact = if is_cand {
+                *artifact
+            } else {
+                self.candidate_artifact_for_type(&obj_name)
+                    .unwrap_or(*artifact)
+            };
             for (row_key, row_val) in catalog_map {
                 let Some(fields) = row_val.get("fields").and_then(Value::as_object) else {
                     continue;
@@ -1935,7 +2003,7 @@ impl<'a> CheckIndex<'a> {
                         || self.is_sealed_link_on_object(&obj_name, prop)
                     {
                         out.push(diag(
-                            artifact,
+                            report_artifact,
                             format!(
                                 "{SLOT}/object/catalog/{}/fields/{}",
                                 escape_pointer_segment(row_key),
@@ -2113,16 +2181,9 @@ impl<'a> CheckIndex<'a> {
                 .and_then(Value::as_str)
                 .and_then(|name| bindings.get(name).map(|(ty, _)| *ty))
                 .or_else(|| {
-                    contract
-                        .bindings
-                        .iter()
-                        .find(|b| b.mode == BindingMode::Consume)
-                        .or_else(|| {
-                            contract
-                                .bindings
-                                .iter()
-                                .find(|b| b.mode == BindingMode::Pin)
-                        })
+                    BindingMode::PRIMARY_ORDER
+                        .into_iter()
+                        .find_map(|mode| contract.bindings.iter().find(|b| b.mode == mode))
                         .map(|b| &b.object_type)
                 });
             if let Some(ty) = target_ty {
@@ -2140,13 +2201,14 @@ impl<'a> CheckIndex<'a> {
                     ));
                 }
                 if let Some(res_map) = receipt.get("resultBindings").and_then(Value::as_object) {
-                    for prop_val in res_map.values() {
-                        if let Some(prop) = prop_val.as_str()
-                            && self.is_sealed_field(ty, prop)
-                        {
+                    for prop in res_map.keys() {
+                        if self.is_sealed_field(ty, prop) {
                             out.push(diag(
                                 artifact,
-                                format!("{SLOT}/action/acceptReceipt/resultBindings"),
+                                format!(
+                                    "{SLOT}/action/acceptReceipt/resultBindings/{}",
+                                    escape_pointer_segment(prop)
+                                ),
                                 codes::CORE_ADMIT,
                                 format!(
                                     "acceptReceipt cannot write kernel-managed property `{prop}` on {}",

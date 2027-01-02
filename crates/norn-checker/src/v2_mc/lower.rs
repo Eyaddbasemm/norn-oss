@@ -118,6 +118,7 @@ pub(super) struct KernelMeta {
     kernel_active: BTreeSet<ObjectTypeName>,
     kernel_supertypes: BTreeSet<ObjectTypeName>,
     affects: BTreeMap<ObjectTypeName, BTreeSet<ObjectTypeName>>,
+    malformed_artifacts: Vec<String>,
 }
 
 impl KernelMeta {
@@ -131,16 +132,35 @@ impl KernelMeta {
         }
         let hierarchy = TypeHierarchy::from_pool(pool);
         let mut meta = Self::default();
-        for (_, payload) in pool {
+        for (artifact, payload) in pool {
             let ext = at(payload, EXT);
             let obj_name = at(payload, "/objectType/name")
                 .as_str()
                 .or_else(|| at(ext, "/object/name").as_str());
-            meta.index_aggregates(ext, obj_name, &hierarchy);
-            meta.index_reversal(ext, obj_name, &hierarchy);
+            let id = artifact.artifact_id.as_str();
+            meta.index_aggregates(id, ext, obj_name, &hierarchy);
+            meta.index_reversal(id, ext, obj_name, &hierarchy);
         }
+        meta.close_affects();
         meta.finalize_supertypes(&hierarchy);
         meta
+    }
+
+    fn record_malformed(
+        &mut self,
+        artifact_id: &str,
+        obj_name: Option<&str>,
+        hierarchy: &TypeHierarchy,
+    ) {
+        if !self.malformed_artifacts.iter().any(|id| id == artifact_id) {
+            self.malformed_artifacts.push(artifact_id.to_owned());
+        }
+        if let Some(name) = obj_name {
+            for desc in hierarchy.descendants(&ObjectTypeName(name.to_owned())) {
+                self.kernel_active.insert(desc.clone());
+                self.opaque_kernel.insert(desc);
+            }
+        }
     }
 
     fn record_kernel_field(
@@ -161,18 +181,19 @@ impl KernelMeta {
         }
     }
 
-    fn index_aggregates(&mut self, ext: &Value, obj_name: Option<&str>, hierarchy: &TypeHierarchy) {
+    fn index_aggregates(
+        &mut self,
+        artifact_id: &str,
+        ext: &Value,
+        obj_name: Option<&str>,
+        hierarchy: &TypeHierarchy,
+    ) {
         let aggs_val = at(ext, "/derivedAggregates");
         if aggs_val.is_null() {
             return;
         }
         let Ok(aggs) = serde_json::from_value::<Vec<DerivedAggregate>>(aggs_val.clone()) else {
-            if let Some(name) = obj_name {
-                for desc in hierarchy.descendants(&ObjectTypeName(name.to_owned())) {
-                    self.kernel_active.insert(desc.clone());
-                    self.opaque_kernel.insert(desc);
-                }
-            }
+            self.record_malformed(artifact_id, obj_name, hierarchy);
             return;
         };
         for agg in aggs {
@@ -187,24 +208,25 @@ impl KernelMeta {
                 let entry = self.affects.entry(c.clone()).or_default();
                 for p in &parent_descs {
                     entry.insert(p.clone());
-                    entry.extend(hierarchy.ancestors(p));
+                    entry.extend(hierarchy.supertypes(p));
                 }
             }
         }
     }
 
-    fn index_reversal(&mut self, ext: &Value, obj_name: Option<&str>, hierarchy: &TypeHierarchy) {
+    fn index_reversal(
+        &mut self,
+        artifact_id: &str,
+        ext: &Value,
+        obj_name: Option<&str>,
+        hierarchy: &TypeHierarchy,
+    ) {
         let rev_val = at(ext, "/reversal");
         if rev_val.is_null() {
             return;
         }
         let Ok(spec) = serde_json::from_value::<ReversalSpec>(rev_val.clone()) else {
-            if let Some(name) = obj_name {
-                for desc in hierarchy.descendants(&ObjectTypeName(name.to_owned())) {
-                    self.kernel_active.insert(desc.clone());
-                    self.opaque_kernel.insert(desc);
-                }
-            }
+            self.record_malformed(artifact_id, obj_name, hierarchy);
             return;
         };
         let event_descs = hierarchy.descendants(&spec.event);
@@ -223,8 +245,38 @@ impl KernelMeta {
                 let entry = self.affects.entry(e.clone()).or_default();
                 for p in &parent_descs {
                     entry.insert(p.clone());
-                    entry.extend(hierarchy.ancestors(p));
+                    entry.extend(hierarchy.supertypes(p));
                 }
+            }
+        }
+    }
+
+    fn close_affects(&mut self) {
+        loop {
+            let mut changed = false;
+            let snapshot = self.affects.clone();
+            for (src, targets) in &snapshot {
+                let mut additions = Vec::new();
+                for mid in targets {
+                    if let Some(nexts) = snapshot.get(mid) {
+                        for next in nexts {
+                            if !targets.contains(next) {
+                                additions.push(next.clone());
+                            }
+                        }
+                    }
+                }
+                if !additions.is_empty() {
+                    let entry = self.affects.entry(src.clone()).or_default();
+                    for next in additions {
+                        if entry.insert(next) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
             }
         }
     }
@@ -233,23 +285,21 @@ impl KernelMeta {
         let active: Vec<ObjectTypeName> = self.kernel_active.iter().cloned().collect();
         for ty in &active {
             let downstream = self.affects.get(ty).cloned().unwrap_or_default();
-            let ancs = hierarchy.ancestors(ty);
-            for anc in &ancs {
-                if anc != ty {
-                    self.affects
-                        .entry(ty.clone())
-                        .or_default()
-                        .insert(anc.clone());
-                }
+            let sups = hierarchy.supertypes(ty);
+            if !sups.is_empty() {
+                self.affects
+                    .entry(ty.clone())
+                    .or_default()
+                    .extend(sups.iter().cloned());
             }
-            for sup in hierarchy.supertypes(ty) {
-                if !self.kernel_active.contains(&sup) {
+            for sup in &sups {
+                if !self.kernel_active.contains(sup) {
                     self.kernel_supertypes.insert(sup.clone());
                 }
-                let entry = self.affects.entry(sup).or_default();
+                let entry = self.affects.entry(sup.clone()).or_default();
                 entry.insert(ty.clone());
                 entry.extend(downstream.iter().cloned());
-                entry.extend(ancs.iter().cloned());
+                entry.extend(sups.iter().cloned());
             }
         }
     }
@@ -262,12 +312,21 @@ impl KernelMeta {
         self.opaque_kernel.contains(ty)
     }
 
+    pub(super) fn has_malformed_kernel(&self) -> bool {
+        !self.malformed_artifacts.is_empty()
+    }
+
     pub(super) fn may_match_active(&self, ty: &ObjectTypeName) -> bool {
         self.kernel_active.contains(ty) || self.kernel_supertypes.contains(ty)
     }
 
-    pub(super) fn into_affects(self) -> BTreeMap<ObjectTypeName, BTreeSet<ObjectTypeName>> {
-        self.affects
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        BTreeMap<ObjectTypeName, BTreeSet<ObjectTypeName>>,
+        Vec<String>,
+    ) {
+        (self.affects, self.malformed_artifacts)
     }
 }
 
@@ -417,6 +476,7 @@ fn keep(exact: &mut Option<Exact>, skip: &mut Option<SkipReason>, part: Result<(
 
 pub(super) fn law(
     kinds: &BTreeMap<ObjectTypeName, Kind>,
+    opaque_all: bool,
     artifact: &str,
     pointer: &str,
     rule: &Value,
@@ -435,6 +495,9 @@ pub(super) fn law(
     };
     let object_type = Some(entry.object_type.clone());
     if at(rule, "/slice/0/key").as_str() != Some("triggerObject") {
+        return Err(skipped(object_type, SkipReason::UnsupportedRuleShape));
+    }
+    if opaque_all {
         return Err(skipped(object_type, SkipReason::UnsupportedRuleShape));
     }
     let Some(kind) = kinds.get(&entry.object_type) else {
@@ -574,13 +637,21 @@ pub(super) fn act(
     let mut moves = BTreeMap::new();
     let mut exact = Some(Exact::default());
     let mut skip = None;
-    let touches_kernel_owned = array(at(action, "/ownedRows")).iter().any(|owned| {
-        owned
-            .get("childType")
-            .and_then(Value::as_str)
-            .is_some_and(|c| kernel.may_match_active(&ObjectTypeName(c.to_owned())))
-    });
-    if !at(action, "/reverses").is_null()
+    let owned_children: Vec<ObjectTypeName> = array(at(action, "/ownedRows"))
+        .iter()
+        .filter_map(|owned| {
+            owned
+                .get("childType")
+                .or_else(|| owned.get("child"))
+                .and_then(Value::as_str)
+        })
+        .map(|c| ObjectTypeName(c.to_owned()))
+        .collect();
+    let touches_kernel_owned = owned_children
+        .iter()
+        .any(|child| kernel.may_match_active(child));
+    if kernel.has_malformed_kernel()
+        || !at(action, "/reverses").is_null()
         || touches_kernel_owned
         || bindings
             .iter()
@@ -610,6 +681,7 @@ pub(super) fn act(
         artifact: artifact.to_owned(),
         id,
         bindings,
+        owned_children,
         moves,
         exact,
         skip,

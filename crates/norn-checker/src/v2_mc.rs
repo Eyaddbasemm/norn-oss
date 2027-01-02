@@ -68,9 +68,19 @@ struct Act {
     artifact: String,
     id: String,
     bindings: Vec<ResourceBinding>,
+    owned_children: Vec<ObjectTypeName>,
     moves: BTreeMap<String, Option<String>>,
     exact: Option<Exact>,
     skip: Option<SkipReason>,
+}
+
+impl Act {
+    fn touched_types(&self) -> impl Iterator<Item = &ObjectTypeName> {
+        self.bindings
+            .iter()
+            .map(|binding| &binding.object_type)
+            .chain(&self.owned_children)
+    }
 }
 
 #[derive(Default)]
@@ -103,6 +113,7 @@ struct Domain {
     laws: Vec<Law>,
     skipped_laws: Vec<SkippedLaw>,
     kernel_affects: BTreeMap<ObjectTypeName, BTreeSet<ObjectTypeName>>,
+    malformed_kernel_artifacts: Vec<String>,
 }
 
 struct Grounded {
@@ -227,6 +238,7 @@ impl Domain {
 impl Domain {
     fn new(pool: &[(&ArtifactEnvelope, Value)]) -> Self {
         let kernel = KernelMeta::from_pool(pool);
+        let has_malformed_kernel = kernel.has_malformed_kernel();
         let mut kinds = BTreeMap::new();
         let mut actions = BTreeMap::new();
         let mut rules = Vec::new();
@@ -242,7 +254,7 @@ impl Domain {
                     object,
                     payload,
                     kernel.fields_of(&ty),
-                    kernel.is_opaque(&ty),
+                    kernel.is_opaque(&ty) || has_malformed_kernel,
                 );
                 kinds.insert(ty, parsed);
             } else if let Some((name, object)) =
@@ -254,7 +266,7 @@ impl Domain {
                     &object,
                     payload,
                     kernel.fields_of(&ty),
-                    kernel.is_opaque(&ty),
+                    kernel.is_opaque(&ty) || has_malformed_kernel,
                 );
                 kinds.insert(ty, parsed);
             }
@@ -272,7 +284,7 @@ impl Domain {
         let mut laws = Vec::new();
         let mut skipped_laws = Vec::new();
         for (id, pointer, rule) in &rules {
-            match law(&kinds, id, pointer, rule) {
+            match law(&kinds, has_malformed_kernel, id, pointer, rule) {
                 Ok(admitted) => laws.push(admitted),
                 Err(skipped) => skipped_laws.push(skipped),
             }
@@ -281,23 +293,30 @@ impl Domain {
             .into_iter()
             .map(|(name, (id, action))| act(&kinds, &kernel, id, name, action))
             .collect();
+        let (kernel_affects, malformed_kernel_artifacts) = kernel.into_parts();
         Self {
             kinds,
             acts,
             laws,
             skipped_laws,
-            kernel_affects: kernel.into_affects(),
+            kernel_affects,
+            malformed_kernel_artifacts,
         }
     }
 
+    fn has_malformed_kernel(&self) -> bool {
+        !self.malformed_kernel_artifacts.is_empty()
+    }
+
     fn act_affects(&self, act: &Act, ty: &ObjectTypeName) -> bool {
-        act.bindings.iter().any(|binding| {
-            &binding.object_type == ty
-                || self
-                    .kernel_affects
-                    .get(&binding.object_type)
-                    .is_some_and(|targets| targets.contains(ty))
-        })
+        self.has_malformed_kernel()
+            || act.touched_types().any(|touched| {
+                touched == ty
+                    || self
+                        .kernel_affects
+                        .get(touched)
+                        .is_some_and(|targets| targets.contains(ty))
+            })
     }
 
     fn skipped_action_target<'a>(
@@ -328,19 +347,20 @@ impl Domain {
                     .map(|law| law.artifact.as_str())
             })
             .or_else(|| {
-                act.bindings
-                    .iter()
-                    .flat_map(|b| {
-                        std::iter::once(&b.object_type).chain(
-                            self.kernel_affects
-                                .get(&b.object_type)
-                                .into_iter()
-                                .flatten(),
-                        )
+                act.touched_types()
+                    .flat_map(|touched| {
+                        std::iter::once(touched)
+                            .chain(self.kernel_affects.get(touched).into_iter().flatten())
                     })
                     .filter_map(|ty| self.kind_of(ty))
                     .find(|kind| candidates.contains(kind.artifact.as_str()))
                     .map(|kind| kind.artifact.as_str())
+            })
+            .or_else(|| {
+                self.malformed_kernel_artifacts
+                    .iter()
+                    .find(|id| candidates.contains(id.as_str()))
+                    .map(String::as_str)
             })
     }
 
@@ -412,13 +432,14 @@ impl Domain {
             let Some(skip) = act.skip else {
                 continue;
             };
-            let touches_governed = act.bindings.iter().any(|binding| {
-                governed_types.contains(&binding.object_type)
-                    || self
-                        .kernel_affects
-                        .get(&binding.object_type)
-                        .is_some_and(|targets| targets.iter().any(|t| governed_types.contains(t)))
-            });
+            let touches_governed = (self.has_malformed_kernel()
+                && (!governed_types.is_empty() || !self.skipped_laws.is_empty()))
+                || act.touched_types().any(|touched| {
+                    governed_types.contains(touched)
+                        || self.kernel_affects.get(touched).is_some_and(|targets| {
+                            targets.iter().any(|t| governed_types.contains(t))
+                        })
+                });
             if !touches_governed {
                 continue;
             }

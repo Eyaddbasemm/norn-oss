@@ -2154,3 +2154,519 @@ fn check_artifact_set_v2_mc_marks_aggregate_and_reversal_laws_bounded_incomplete
         );
     });
 }
+
+fn receipt_bucket_world() -> Vec<ArtifactEnvelope> {
+    let bucket = env(
+        &ArtifactKind::Entity,
+        "acme.Bucket.entity",
+        "Bucket",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.Bucket",
+                "implements": ["core.Entity"],
+                "properties": [
+                    { "id": "item_count", "type": { "kind": "integer" } },
+                    { "id": "note", "type": { "kind": "text" } },
+                    { "id": "receipt_digest", "type": { "kind": "text" } }
+                ]
+            },
+            "extensions": {
+                (EXTENSION_KEY): {
+                    "object": {
+                        "name": "acme.Bucket",
+                        "properties": {
+                            "item_count": { "type": { "kind": "int", "lo": 0, "hi": 100 } },
+                            "note": { "type": { "kind": "text", "maxBytes": 128 } },
+                            "receipt_digest": { "type": { "kind": "text", "maxBytes": 128 } }
+                        }
+                    },
+                    "derivedAggregates": [{
+                        "parent": "acme.Bucket",
+                        "property": "item_count",
+                        "from": "acme.Line",
+                        "via": "bucket",
+                        "op": { "kind": "count" }
+                    }]
+                }
+            }
+        }),
+    );
+    let line = env(
+        &ArtifactKind::Entity,
+        "acme.Line.entity",
+        "Line",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.Line",
+                "implements": ["core.Entity"],
+                "properties": [],
+                "links": [{
+                    "id": "bucket",
+                    "target": "acme.Bucket",
+                    "cardinality": { "from": "many", "to": "one", "required": true }
+                }]
+            }
+        }),
+    );
+    vec![
+        core_entity_interface(),
+        ops_policy(&["acme.Bucket", "acme.Line"]),
+        bucket,
+        line,
+    ]
+}
+
+fn check_accept_receipt_case(case: u8) {
+    let base = receipt_bucket_world();
+    let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let (action_id, bindings, receipt) = match case {
+        0 => (
+            "acme.receipt_sealed_key",
+            json!([{ "name": "b", "mode": "pin", "objectType": "acme.Bucket" }]),
+            json!({
+                "binding": "b",
+                "referenceField": "receipt",
+                "manifestDigest": digest,
+                "digestProperty": "receipt_digest",
+                "resultBindings": { "item_count": "ext_total" }
+            }),
+        ),
+        1 => (
+            "acme.receipt_benign_key",
+            json!([{ "name": "b", "mode": "pin", "objectType": "acme.Bucket" }]),
+            json!({
+                "binding": "b",
+                "referenceField": "receipt",
+                "manifestDigest": digest,
+                "digestProperty": "receipt_digest",
+                "resultBindings": { "note": "item_count" }
+            }),
+        ),
+        2 => (
+            "acme.receipt_produce_result",
+            json!([{ "name": "b", "mode": "produce", "objectType": "acme.Bucket" }]),
+            json!({
+                "referenceField": "receipt",
+                "manifestDigest": digest,
+                "digestProperty": "receipt_digest",
+                "resultBindings": { "item_count": "ext_total" }
+            }),
+        ),
+        _ => (
+            "acme.receipt_produce_digest",
+            json!([{ "name": "b", "mode": "produce", "objectType": "acme.Bucket" }]),
+            json!({
+                "referenceField": "receipt",
+                "manifestDigest": digest,
+                "digestProperty": "item_count",
+                "resultBindings": {}
+            }),
+        ),
+    };
+    let short = action_id.rsplit('.').next().unwrap_or(action_id);
+    let action = v2_action(
+        action_id,
+        short,
+        &bindings,
+        &json!({
+            "inputSchema": { "receipt": { "kind": "text", "maxBytes": 128 } },
+            "acceptReceipt": receipt
+        }),
+    );
+    let errors = check_set(&[action], &base);
+    if case == 1 {
+        assert!(
+            !errors
+                .iter()
+                .any(|d| d.message.contains("kernel-managed property")),
+            "benign resultBindings key mapping from member named like sealed field must not be rejected: {errors:?}"
+        );
+    } else {
+        assert!(
+            errors.iter().any(|d| {
+                d.code.as_str() == "v2.core.admit"
+                    && d.message
+                        .contains("acceptReceipt cannot write kernel-managed property `item_count`")
+            }),
+            "case {case} must refuse sealed acceptReceipt write: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn accept_receipt_result_bindings_keys_and_produce_fallback_enforced() {
+    check_property([0_u8, 1, 2, 3], check_accept_receipt_case);
+}
+
+fn descendant_iface_bucket_world() -> Vec<ArtifactEnvelope> {
+    let parent_iface = env(
+        &ArtifactKind::Entity,
+        "acme.IParentSub.entity",
+        "IParentSub",
+        json!({
+            "entityVersion": "2.0",
+            "interface": { "name": "acme.IParentSub", "extends": ["core.Entity"] }
+        }),
+    );
+    let sub_iface = env(
+        &ArtifactKind::Entity,
+        "acme.ISubBucket.entity",
+        "ISubBucket",
+        json!({
+            "entityVersion": "2.0",
+            "interface": { "name": "acme.ISubBucket", "extends": ["acme.IParentSub"] }
+        }),
+    );
+    let sub_bucket = env(
+        &ArtifactKind::Entity,
+        "acme.SubBucket.entity",
+        "SubBucket",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.SubBucket",
+                "extends": "acme.Bucket",
+                "implements": ["acme.ISubBucket"],
+                "properties": []
+            }
+        }),
+    );
+    let mut world = receipt_bucket_world();
+    world.push(parent_iface);
+    world.push(sub_iface);
+    world.push(sub_bucket);
+    world.push(extra_read_policy("acme.sub_iface_b", &["acme.SubBucket"]));
+    world
+}
+
+fn check_descendant_iface_sealed_field(bound_iface: &str) {
+    let base = descendant_iface_bucket_world();
+    let tamper = v2_action(
+        "acme.tamper_sub_iface",
+        "tamper_sub_iface",
+        &json!([{ "name": "b", "mode": "pin", "objectType": bound_iface }]),
+        &json!({
+            "writes": [{ "binding": "b", "property": "item_count", "rule": int_const_rule("w_cnt", 9) }]
+        }),
+    );
+    let errors = check_set(&[tamper], &base);
+    assert!(
+        errors.iter().any(|d| {
+            d.code.as_str() == "v2.core.admit"
+                && d.message
+                    .contains("action cannot directly write kernel-managed property `item_count`")
+        }),
+        "writing inherited sealed field through descendant interface {bound_iface} must be refused: {errors:?}"
+    );
+}
+
+fn check_descendant_iface_sealed_link() {
+    let sub_iface = env(
+        &ArtifactKind::Entity,
+        "acme.ISubEvent.entity",
+        "ISubEvent",
+        json!({
+            "entityVersion": "2.0",
+            "interface": { "name": "acme.ISubEvent", "extends": ["core.Entity"] }
+        }),
+    );
+    let base_ev = event_with_any_reversal("acme.BaseEvent", None, true);
+    let sub_ev = env(
+        &ArtifactKind::Entity,
+        "acme.SubEvent.entity",
+        "SubEvent",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.SubEvent",
+                "extends": "acme.BaseEvent",
+                "implements": ["acme.ISubEvent"],
+                "properties": []
+            }
+        }),
+    );
+    let tamper_link = v2_action(
+        "acme.tamper_sub_ev_link",
+        "tamper_sub_ev_link",
+        &json!([
+            { "name": "a", "mode": "pin", "objectType": "acme.ISubEvent" },
+            { "name": "b", "mode": "pin", "objectType": "acme.ISubEvent" }
+        ]),
+        &json!({
+            "linkWrites": [{ "alias": "a", "link": "reverses", "target": "b" }]
+        }),
+    );
+    let errors = check_set(
+        &[
+            core_entity_interface(),
+            sub_iface,
+            ops_policy(&["acme.BaseEvent", "acme.SubEvent"]),
+            base_ev,
+            sub_ev,
+            tamper_link,
+        ],
+        &[],
+    );
+    assert!(
+        errors.iter().any(|d| {
+            d.code.as_str() == "v2.core.admit"
+                && d.message
+                    .contains("action cannot directly write kernel-managed link `reverses`")
+        }),
+        "writing inherited sealed link through descendant interface must be refused: {errors:?}"
+    );
+}
+
+#[test]
+fn descendant_interfaces_cannot_bypass_inherited_sealed_fields_or_links() {
+    check_property([0_u8, 1, 2], |case| match case {
+        0 => check_descendant_iface_sealed_field("acme.ISubBucket"),
+        1 => check_descendant_iface_sealed_field("acme.IParentSub"),
+        _ => check_descendant_iface_sealed_link(),
+    });
+}
+
+fn cycle_attribution_base() -> Vec<ArtifactEnvelope> {
+    let alpha = env(
+        &ArtifactKind::Entity,
+        "acme.Alpha.entity",
+        "Alpha",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.Alpha",
+                "implements": ["core.Entity"],
+                "properties": [],
+                "links": [{
+                    "id": "sub_a",
+                    "target": "acme.SubA",
+                    "cardinality": { "from": "many", "to": "one", "required": true }
+                }]
+            }
+        }),
+    );
+    let sub_a = env(
+        &ArtifactKind::Entity,
+        "acme.SubA.entity",
+        "SubA",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.SubA",
+                "implements": ["core.Entity"],
+                "properties": [{ "id": "alpha_cnt", "type": { "kind": "integer" } }]
+            },
+            "extensions": {
+                (EXTENSION_KEY): {
+                    "derivedAggregates": [{
+                        "parent": "acme.SubA",
+                        "property": "alpha_cnt",
+                        "from": "acme.Alpha",
+                        "via": "sub_a",
+                        "op": { "kind": "count" }
+                    }]
+                }
+            }
+        }),
+    );
+    vec![
+        core_entity_interface(),
+        ops_policy(&["acme.Alpha", "acme.SubA"]),
+        alpha,
+        sub_a,
+    ]
+}
+
+fn check_cycle_attribution_blames_candidate_participant() {
+    let base = cycle_attribution_base();
+    let sub_sub_a = env(
+        &ArtifactKind::Entity,
+        "acme.SubSubA.entity",
+        "SubSubA",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.SubSubA",
+                "extends": "acme.SubA",
+                "properties": [{ "id": "b_cnt", "type": { "kind": "integer" } }],
+                "links": [{
+                    "id": "to_b",
+                    "target": "acme.SubB",
+                    "cardinality": { "from": "many", "to": "one", "required": true }
+                }]
+            },
+            "extensions": {
+                (EXTENSION_KEY): {
+                    "derivedAggregates": [{
+                        "parent": "acme.SubSubA",
+                        "property": "b_cnt",
+                        "from": "acme.SubB",
+                        "via": "to_a",
+                        "op": { "kind": "count" }
+                    }]
+                }
+            }
+        }),
+    );
+    let sub_b = env(
+        &ArtifactKind::Entity,
+        "acme.SubB.entity",
+        "SubB",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.SubB",
+                "implements": ["core.Entity"],
+                "properties": [{ "id": "a_cnt", "type": { "kind": "integer" } }],
+                "links": [{
+                    "id": "to_a",
+                    "target": "acme.SubSubA",
+                    "cardinality": { "from": "many", "to": "one", "required": true }
+                }]
+            },
+            "extensions": {
+                (EXTENSION_KEY): {
+                    "derivedAggregates": [{
+                        "parent": "acme.SubB",
+                        "property": "a_cnt",
+                        "from": "acme.SubSubA",
+                        "via": "to_b",
+                        "op": { "kind": "count" }
+                    }]
+                }
+            }
+        }),
+    );
+    let pol = extra_read_policy("acme.cyc", &["acme.SubSubA", "acme.SubB"]);
+    let errors = check_set(&[sub_sub_a, sub_b, pol], &base);
+    let cycle_diag = errors.iter().find(|d| {
+        d.code.as_str() == "v2.core.admit"
+            && d.message
+                .contains("derived aggregate dependency graph contains a cycle")
+    });
+    assert!(
+        cycle_diag.is_some_and(|d| {
+            matches!(
+                d.artifact_id.as_deref(),
+                Some("acme.SubSubA.entity" | "acme.SubB.entity")
+            ) && !d.message.contains("acme.Alpha")
+        }),
+        "cycle must blame candidate cycle participant rather than Alpha DFS root: {errors:?}"
+    );
+}
+
+fn check_owned_collections_mismatched_child_not_skipped() {
+    let base = polymorphic_line_world();
+    let holder = env(
+        &ArtifactKind::Entity,
+        "acme.CraftedHolder.entity",
+        "CraftedHolder",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.CraftedHolder",
+                "implements": ["core.Entity"],
+                "properties": [],
+                "ownedCollections": [{
+                    "id": "lines",
+                    "childType": "acme.TrackedLine",
+                    "parentLink": "holder"
+                }]
+            },
+            "extensions": {
+                (EXTENSION_KEY): {
+                    "object": {
+                        "name": "acme.CraftedHolder",
+                        "ownedRows": {
+                            "lines": { "childType": "acme.PlainLine" }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    let pol = extra_read_policy("acme.crafted_holder", &["acme.CraftedHolder"]);
+    let errors = check_set(&[holder, pol], &base);
+    assert!(
+        errors.iter().any(|d| {
+            d.code.as_str() == "v2.core.admit"
+                && d.artifact_id.as_deref() == Some("acme.CraftedHolder.entity")
+                && d.span
+                    .as_ref()
+                    .is_some_and(|s| s.pointer == "/payload/objectType/ownedCollections/0")
+                && d.message.contains("ownedRows child acme.TrackedLine")
+        }),
+        "ownedCollections entry with different childType than ownedRows must not be skipped: {errors:?}"
+    );
+}
+
+fn check_base_catalog_attributed_to_candidate_chain() {
+    let base_ev = event_with_any_reversal("acme.BaseEvent", None, false);
+    let acct = env(
+        &ArtifactKind::Entity,
+        "acme.Account.entity",
+        "Account",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.Account",
+                "implements": ["core.Entity"],
+                "properties": [{ "id": "rev_sub", "type": { "kind": "integer" } }],
+                "links": [{
+                    "id": "latest_sub",
+                    "target": "acme.BaseEvent",
+                    "cardinality": { "from": "many", "to": "one" }
+                }]
+            },
+            "extensions": {
+                (EXTENSION_KEY): {
+                    "object": {
+                        "name": "acme.Account",
+                        "catalog": {
+                            "seed_acct": {
+                                "tier": "config",
+                                "action": "acme.seed_acct",
+                                "fields": { "rev_sub": 1 }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    let base = vec![
+        core_entity_interface(),
+        ops_policy(&["acme.Account", "acme.BaseEvent"]),
+        base_ev,
+        acct,
+    ];
+    let sub_ev = event_sub_with_latest_first(
+        "acme.SubEvent",
+        "acme.BaseEvent",
+        "acme.Account",
+        "latest_sub",
+        "rev_sub",
+    );
+    let pol = extra_read_policy("acme.sub_ev_cat", &["acme.SubEvent"]);
+    let errors = check_set(&[sub_ev, pol], &base);
+    assert!(
+        errors.iter().any(|d| {
+            d.code.as_str() == "v2.core.admit"
+                && d.artifact_id.as_deref() == Some("acme.SubEvent.entity")
+                && d.message.contains("catalog row `seed_acct`")
+                && d.message.contains("rev_sub")
+        }),
+        "base catalog conflict introduced by candidate reversal chain must attribute to candidate: {errors:?}"
+    );
+}
+
+#[test]
+fn cycle_attribution_owned_collections_dedup_and_catalog_candidate_attribution() {
+    check_property([0_u8, 1, 2], |case| match case {
+        0 => check_cycle_attribution_blames_candidate_participant(),
+        1 => check_owned_collections_mismatched_child_not_skipped(),
+        _ => check_base_catalog_attributed_to_candidate_chain(),
+    });
+}
