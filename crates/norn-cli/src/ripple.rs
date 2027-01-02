@@ -45,7 +45,7 @@ struct PackArtifactBundle {
     artifacts: Vec<Box<RawValue>>,
 }
 
-pub(crate) fn execute(args: &RippleArgs) -> CommandOutput {
+pub(crate) fn execute_ripple(args: &RippleArgs) -> CommandOutput {
     let before_json = match load_artifact_array(&args.before) {
         Ok(json) => json,
         Err(err) => return CommandOutput::usage_or_io_error(&err),
@@ -57,10 +57,8 @@ pub(crate) fn execute(args: &RippleArgs) -> CommandOutput {
     let report_json = if args.changed.is_empty() {
         norn_checker_wasm::pack_ripple_json(&before_json, &after_json)
     } else {
-        let changed_json = match serde_json::to_string(&args.changed) {
-            Ok(text) => text,
-            Err(err) => return CommandOutput::usage_or_io_error(&err.to_string()),
-        };
+        let changed_json =
+            Value::Array(args.changed.iter().cloned().map(Value::String).collect()).to_string();
         norn_checker_wasm::ripple_effects_json(&before_json, &after_json, &changed_json)
     };
     let report_json = match report_json {

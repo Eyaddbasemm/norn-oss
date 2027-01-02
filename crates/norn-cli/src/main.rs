@@ -356,7 +356,7 @@ pub(crate) fn run(command: Command) -> authoring::CommandOutput {
                 .map_err(|error| error.to_string()),
         ),
         Command::Osi(args) => osi_cmd::execute(&args),
-        Command::Ripple(args) => ripple::execute(&args),
+        Command::Ripple(args) => ripple::execute_ripple(&args),
         Command::SourceDigest { dir } => {
             legacy_to_output(source_digest(&dir).map(|document| (document, true)))
         }
