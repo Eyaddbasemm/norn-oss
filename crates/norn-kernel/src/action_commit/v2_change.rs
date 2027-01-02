@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use norn_checker::ifc::v2::lattice::LabelCatalog;
+use norn_checker::{ComputedInputs, EffectiveObjectType};
 use norn_ir::v2::core::ReadPath;
 use norn_ir::v2::idx::{Idx, ValueId};
 use norn_ir::v2::label::{ImplicitRead, LabelExpr, LabelSet};
@@ -156,13 +157,61 @@ fn narrower_types<'c, X>(
     Ok(narrower)
 }
 
+fn identity_fields(object: &EffectiveObjectType) -> BTreeSet<&str> {
+    let mut needed = BTreeSet::new();
+    for key in &object.keys {
+        for component in &key.components {
+            needed.insert(component.as_str());
+        }
+        if let Some(series) = &key.naming_series {
+            for field in &series.scope_fields {
+                needed.insert(field.as_str());
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for property in &object.properties {
+            if !needed.contains(property.id.as_str()) {
+                continue;
+            }
+            if let Some(ComputedInputs::Named(inputs)) = property.computed_inputs() {
+                for input in inputs {
+                    changed |= needed.insert(input.as_str());
+                }
+            }
+        }
+    }
+    needed
+}
+
+fn identity_label(
+    (catalog, policy, labels): (&TypeCatalog<'_>, &V2Policy, &LabelCatalog),
+    object_type: &ObjectTypeName,
+) -> LabelSet {
+    let mut label = LabelSet::default();
+    let Some(object) = catalog.effective_type(object_type) else {
+        return label;
+    };
+    for field in identity_fields(object) {
+        label = labels.join(&label, &policy.label(labels, object_type, field));
+    }
+    label
+}
+
 fn narrower_label<X>(
     (catalog, policy, labels): (&TypeCatalog<'_>, &V2Policy, &LabelCatalog),
+    object_type: &ObjectTypeName,
     narrower: &[&ObjectTypeName],
 ) -> Result<LabelSet, Refused<X>> {
-    let mut label = LabelSet::default();
+    if narrower.is_empty() {
+        return Ok(LabelSet::default());
+    }
+    let mut label = identity_label((catalog, policy, labels), object_type);
     for held in narrower {
         label = labels.join(&label, &policy.object_label(labels, held));
+        label = labels.join(&label, &identity_label((catalog, policy, labels), held));
         for lifecycle in rules_of(catalog, held)?.freezing() {
             let field = policy.label(labels, held, lifecycle.property.as_str());
             label = labels.join(&label, &field);
@@ -177,7 +226,7 @@ pub(super) fn relink_label<X>(
 ) -> Result<LabelSet, Refused<X>> {
     let rules = rules_of(catalog, object_type)?;
     let narrower = narrower_types(catalog, rules, object_type)?;
-    narrower_label((catalog, policy, labels), &narrower)
+    narrower_label((catalog, policy, labels), object_type, &narrower)
 }
 
 pub(super) fn relink_implicit<X>(
@@ -207,8 +256,16 @@ pub(super) fn read_by_links<X>(
             property: lifecycle.property.clone(),
         })
         .collect();
-    if !narrower_types(catalog, rules, &row.key.object_type)?.is_empty() {
-        paths.push(whole_row(&row.name));
+    if !narrower_types(catalog, rules, &row.key.object_type)?.is_empty()
+        && let Some(object) = catalog.effective_type(&row.key.object_type)
+    {
+        for field in identity_fields(object) {
+            paths.push(ReadPath {
+                alias: row.name.clone(),
+                hops: Vec::new(),
+                property: PropertyId(field.to_owned()),
+            });
+        }
     }
     Ok(paths)
 }

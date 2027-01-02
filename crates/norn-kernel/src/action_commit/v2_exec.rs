@@ -747,7 +747,7 @@ where
             (catalog, policy),
             labels,
             l_out,
-            (has_series, &view.types, &[]),
+            (has_series, &view.types),
         )?;
         confidential::check_alias_write_conflicts(decl, &written)?;
     }
