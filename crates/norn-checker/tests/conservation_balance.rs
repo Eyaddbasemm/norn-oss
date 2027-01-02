@@ -2018,3 +2018,836 @@ fn unmodeled_effects_inverse_linker_prevents_certification() {
         assert_eq!(cert.is_some(), !writes_unmodeled);
     });
 }
+
+fn read_text_prop_rule(id: &str, alias: &str, object_type: &str, prop: &str) -> RulePayloadV3 {
+    RulePayloadV3 {
+        rule_id: id.to_owned(),
+        rule_version: RuleVersionV3::V3,
+        params: BTreeMap::new(),
+        output: text_ty(),
+        slice: vec![SliceDeclaration {
+            name: alias.to_owned(),
+            object_type: ObjectTypeName(object_type.to_owned()),
+            key: SliceKey::TriggerObject,
+            optional: false,
+        }],
+        program: CoreProgram {
+            params: IdxVec::new(),
+            tables: IdxVec::new(),
+            body: Block {
+                lets: vec![Let {
+                    id: ValueId::from_raw(0),
+                    ty: text_ty(),
+                    op: Op::Read {
+                        path: ReadPath {
+                            alias: alias.to_owned(),
+                            hops: Vec::new(),
+                            property: PropertyId(prop.to_owned()),
+                        },
+                    },
+                }],
+                result: ValueId::from_raw(0),
+            },
+        },
+        bound: None,
+        on_unknown: LawPolicy::default(),
+    }
+}
+
+fn shift_amount_by_param_rule(
+    id: &str,
+    alias: &str,
+    object_type: &str,
+    param_name: &str,
+    fun: BinOp,
+) -> RulePayloadV3 {
+    let p_ty = int_ty(-1_000, 1_000);
+    let row_ty = int_ty(-10_000, 10_000);
+    RulePayloadV3 {
+        rule_id: id.to_owned(),
+        rule_version: RuleVersionV3::V3,
+        params: params_map(&[(param_name, p_ty.clone())]),
+        output: row_ty.clone(),
+        slice: vec![SliceDeclaration {
+            name: alias.to_owned(),
+            object_type: ObjectTypeName(object_type.to_owned()),
+            key: SliceKey::TriggerObject,
+            optional: false,
+        }],
+        program: CoreProgram {
+            params: params_vec(&[(param_name, p_ty.clone())]),
+            tables: IdxVec::new(),
+            body: Block {
+                lets: vec![
+                    Let {
+                        id: ValueId::from_raw(0),
+                        ty: row_ty.clone(),
+                        op: Op::Read {
+                            path: ReadPath {
+                                alias: alias.to_owned(),
+                                hops: Vec::new(),
+                                property: PropertyId("amount".to_owned()),
+                            },
+                        },
+                    },
+                    Let {
+                        id: ValueId::from_raw(1),
+                        ty: p_ty,
+                        op: Op::Param {
+                            param: ParamId::from_raw(0),
+                        },
+                    },
+                    Let {
+                        id: ValueId::from_raw(2),
+                        ty: row_ty,
+                        op: Op::Bin {
+                            fun,
+                            lhs: ValueId::from_raw(0),
+                            rhs: ValueId::from_raw(1),
+                        },
+                    },
+                ],
+                result: ValueId::from_raw(2),
+            },
+        },
+        bound: None,
+        on_unknown: LawPolicy::default(),
+    }
+}
+
+fn add_const_amount_rule(id: &str, alias: &str, object_type: &str, delta: i64) -> RulePayloadV3 {
+    let row_ty = int_ty(-10_000, 10_000);
+    RulePayloadV3 {
+        rule_id: id.to_owned(),
+        rule_version: RuleVersionV3::V3,
+        params: BTreeMap::new(),
+        output: row_ty.clone(),
+        slice: vec![SliceDeclaration {
+            name: alias.to_owned(),
+            object_type: ObjectTypeName(object_type.to_owned()),
+            key: SliceKey::TriggerObject,
+            optional: false,
+        }],
+        program: CoreProgram {
+            params: IdxVec::new(),
+            tables: IdxVec::new(),
+            body: Block {
+                lets: vec![
+                    Let {
+                        id: ValueId::from_raw(0),
+                        ty: row_ty.clone(),
+                        op: Op::Read {
+                            path: ReadPath {
+                                alias: alias.to_owned(),
+                                hops: Vec::new(),
+                                property: PropertyId("amount".to_owned()),
+                            },
+                        },
+                    },
+                    Let {
+                        id: ValueId::from_raw(1),
+                        ty: int_ty(delta, delta),
+                        op: Op::Const {
+                            value: Literal::Int(delta),
+                        },
+                    },
+                    Let {
+                        id: ValueId::from_raw(2),
+                        ty: row_ty,
+                        op: Op::Bin {
+                            fun: BinOp::Add,
+                            lhs: ValueId::from_raw(0),
+                            rhs: ValueId::from_raw(1),
+                        },
+                    },
+                ],
+                result: ValueId::from_raw(2),
+            },
+        },
+        bound: None,
+        on_unknown: LawPolicy::default(),
+    }
+}
+
+fn base_row_entity() -> ArtifactEnvelope {
+    env(
+        &ArtifactKind::Entity,
+        "acme.BaseRow.entity",
+        "BaseRow",
+        json!({
+            "entityVersion": "2.0",
+            "objectType": {
+                "name": "acme.BaseRow",
+                "properties": [
+                    {"id": "amount", "type": {"kind": "integer"}, "constraints": {"min": "-10000", "max": "10000"}},
+                    {"id": "currency", "type": {"kind": "text"}, "constraints": {"maxLength": 16}}
+                ]
+            },
+            "extensions": {
+                "norn.v2/1.0.0": {
+                    "object": {
+                        "name": "acme.BaseRow",
+                        "version": "1.0.0",
+                        "scope": ["org", "environment"],
+                        "timezone": "UTC",
+                        "properties": {
+                            "amount": {"type": {"kind": "int", "lo": -10000, "hi": 10000}},
+                            "currency": {"type": {"kind": "text", "maxBytes": 16}}
+                        }
+                    }
+                }
+            }
+        }),
+    )
+}
+
+fn tamper_target_action(name: &str, target_type: &str) -> ArtifactEnvelope {
+    let action_id = format!("acme.{name}");
+    let rule = add_const_amount_rule(&format!("{action_id}.amt"), "row", target_type, 500);
+    env(
+        &ArtifactKind::Action,
+        &format!("{action_id}.action"),
+        name,
+        json!({
+            "access": {"artifactId": "acme.read.policy", "version": "1.0.0"},
+            "actionId": action_id,
+            "idempotent": false,
+            "ledgered": true,
+            "scopeRequired": ["orgId", "environmentId"],
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ids", "input"],
+                "properties": {
+                    "ids": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["row"],
+                        "properties": {"row": {"type": "string"}}
+                    },
+                    "input": {"type": "object", "additionalProperties": false, "properties": {}}
+                }
+            },
+            "outputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
+            "writes": [{"change": "modified", "entityKind": target_type}],
+            "extensions": {
+                "norn.v2/1.0.0": {
+                    "action": {
+                        "access": "acme.read",
+                        "contract": {
+                            "actionId": action_id,
+                            "actionVersion": "2",
+                            "bindings": [
+                                {"name": "row", "objectType": target_type, "mode": "pin"}
+                            ]
+                        },
+                        "slice": [
+                            {"name": "row", "objectType": target_type, "key": "triggerObject"}
+                        ],
+                        "inputSchema": {},
+                        "scope": ["org", "environment"],
+                        "timezone": "UTC",
+                        "writes": [
+                            {"binding": "row", "objectType": target_type, "property": "amount", "rule": rule}
+                        ]
+                    }
+                }
+            }
+        }),
+    )
+}
+
+#[test]
+fn partition_namespace_collision_never_certifies_across_bound_and_pinned_events() {
+    norn_testkit::finite::check_property([0_u8, 1, 2], |mode| {
+        let mut artifacts = valued_interfaces_and_law();
+        artifacts.extend(journal_entities());
+
+        if mode == 2 {
+            let d = param_rule("acme.collide.d", "amt", int_ty(-1_000, 1_000), Vec::new());
+            let c = neg_param_rule("acme.collide.c", "amt", int_ty(-1_000, 1_000), Vec::new());
+            let mut act = post_pair_action("collide", &d, &c, "USD", "USD");
+            mutate_payload(&mut act, |p| {
+                p["inputSchema"]["properties"]["ids"] = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["e.event", "debit", "credit"],
+                    "properties": {
+                        "e.event": {"type": "string"},
+                        "debit": {"type": "string"},
+                        "credit": {"type": "string"}
+                    }
+                });
+                if let Some(action) = p.pointer_mut("/extensions/norn.v2~11.0.0/action") {
+                    action["contract"]["bindings"][0]["name"] = json!("e.event");
+                    action["linkWrites"][0]["targetBinding"] = json!("e.event");
+                    action["linkWrites"][1]["targetBinding"] = json!("e.event");
+                    action["writes"][0]["binding"] = json!("e.event");
+                }
+            });
+            artifacts.push(act);
+            artifacts.push(access_policy(&["acme.collide"]));
+
+            let report = prove_admitted_artifact_set(&artifacts, &[], &BTreeSet::new(), None);
+            assert!(
+                report
+                    .balance_certificate(BALANCE_LAW_ARTIFACT_ID, EFFECTS_BALANCE_LAW_ID)
+                    .is_some(),
+                "mode 2 balanced action with dotted event alias must still certify"
+            );
+            return;
+        }
+
+        let sub_e = shift_amount_by_param_rule(
+            "acme.collide.e_amt",
+            "e",
+            "acme.LedgerLine",
+            "amt",
+            BinOp::Sub,
+        );
+        let p_amt = param_rule(
+            "acme.collide.p_amt",
+            "amt",
+            int_ty(-1_000, 1_000),
+            Vec::new(),
+        );
+        let p_ccy = read_text_prop_rule("acme.collide.p_ccy", "e", "acme.LedgerLine", "currency");
+        let ev_ccy = const_text_rule("acme.collide.ev_ccy", "USD");
+        let ev_mode = if mode == 0 { "pin" } else { "produce" };
+        let mut slice = json!([
+            {"name": "e", "objectType": "acme.LedgerLine", "key": "triggerObject"}
+        ]);
+        if mode == 0
+            && let Some(arr) = slice.as_array_mut()
+        {
+            arr.push(
+                json!({"name": "e.event", "objectType": "acme.Journal", "key": "triggerObject"}),
+            );
+        }
+        let mut writes = json!([
+            {"binding": "e", "objectType": "acme.LedgerLine", "property": "amount", "rule": sub_e},
+            {"binding": "p", "objectType": "acme.LedgerLine", "property": "amount", "rule": p_amt},
+            {"binding": "p", "objectType": "acme.LedgerLine", "property": "currency", "rule": p_ccy}
+        ]);
+        if mode == 1
+            && let Some(arr) = writes.as_array_mut()
+        {
+            arr.push(json!({"binding": "e.event", "objectType": "acme.Journal", "property": "valuation_currency", "rule": ev_ccy}));
+        }
+        let act = env(
+            &ArtifactKind::Action,
+            "acme.collide.action",
+            "collide",
+            json!({
+                "access": {"artifactId": "acme.read.policy", "version": "1.0.0"},
+                "actionId": "acme.collide",
+                "idempotent": false,
+                "ledgered": true,
+                "scopeRequired": ["orgId", "environmentId"],
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["ids", "input"],
+                    "properties": {
+                        "ids": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["e", "e.event", "p"],
+                            "properties": {
+                                "e": {"type": "string"},
+                                "e.event": {"type": "string"},
+                                "p": {"type": "string"}
+                            }
+                        },
+                        "input": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["amt"],
+                            "properties": {"amt": {"type": "integer"}}
+                        }
+                    }
+                },
+                "outputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
+                "writes": [
+                    {"change": "modified", "entityKind": "acme.LedgerLine"},
+                    {"change": "created", "entityKind": "acme.LedgerLine"}
+                ],
+                "extensions": {
+                    "norn.v2/1.0.0": {
+                        "action": {
+                            "access": "acme.read",
+                            "contract": {
+                                "actionId": "acme.collide",
+                                "actionVersion": "2",
+                                "bindings": [
+                                    {"name": "e", "objectType": "acme.LedgerLine", "mode": "pin"},
+                                    {"name": "e.event", "objectType": "acme.Journal", "mode": ev_mode},
+                                    {"name": "p", "objectType": "acme.LedgerLine", "mode": "produce"}
+                                ]
+                            },
+                            "slice": slice,
+                            "inputSchema": {"amt": {"kind": "int", "lo": -1000, "hi": 1000}},
+                            "linkWrites": [
+                                {"alias": "p", "link": "event", "targetBinding": "e.event"}
+                            ],
+                            "scope": ["org", "environment"],
+                            "timezone": "UTC",
+                            "writes": writes
+                        }
+                    }
+                }
+            }),
+        );
+        artifacts.push(act);
+        artifacts.push(access_policy(&["acme.collide"]));
+
+        let report = prove_admitted_artifact_set(&artifacts, &[], &BTreeSet::new(), None);
+        assert!(
+            report
+                .balance_certificate(BALANCE_LAW_ARTIFACT_ID, EFFECTS_BALANCE_LAW_ID)
+                .is_none(),
+            "mode {mode}: partition collision must never certify"
+        );
+        let mut solver = LinearSolver;
+        let grading = grade_rules_with_solver(
+            &artifacts,
+            &[],
+            &BTreeSet::new(),
+            &[],
+            true,
+            Some(&mut solver),
+        );
+        for entry in grading
+            .grades
+            .iter()
+            .filter(|g| g.member == EFFECTS_BALANCE_LAW_ID)
+        {
+            assert_ne!(
+                entry.evidence_kind,
+                LawProofStatus::CheckedProof,
+                "mode {mode}: must not grade CheckedProof"
+            );
+        }
+        if mode == 1 {
+            assert!(
+                report
+                    .counterexample(BALANCE_LAW_ARTIFACT_ID, EFFECTS_BALANCE_LAW_ID)
+                    .is_some(),
+                "mode 1: produced event partition cannot alias pinned link"
+            );
+        } else {
+            assert!(
+                report
+                    .counterexample(BALANCE_LAW_ARTIFACT_ID, EFFECTS_BALANCE_LAW_ID)
+                    .is_none(),
+                "mode 0: pinned event might alias pinned link so verdict is unknown"
+            );
+        }
+    });
+}
+
+#[test]
+fn polymorphic_ancestor_and_v2_extends_writers_do_not_certify() {
+    norn_testkit::finite::check_property([0_u8, 1, 2, 3, 4, 5], |mode| {
+        let mut artifacts = valued_interfaces_and_law();
+        let mut entities = journal_entities();
+        if matches!(mode, 0 | 1 | 4) {
+            artifacts.push(base_row_entity());
+            if let Some(line) = entities
+                .iter_mut()
+                .find(|a| a.artifact_id == "acme.LedgerLine.entity")
+            {
+                mutate_payload(line, |p| {
+                    if mode == 4 {
+                        if let Some(v2_obj) = p.pointer_mut("/extensions/norn.v2~11.0.0/object") {
+                            v2_obj["extends"] = json!("acme.BaseRow");
+                        }
+                    } else {
+                        p["objectType"]["extends"] = json!("acme.BaseRow");
+                    }
+                });
+            }
+        }
+        if mode == 5
+            && let Some(line) = entities
+                .iter_mut()
+                .find(|a| a.artifact_id == "acme.LedgerLine.entity")
+        {
+            mutate_payload(line, |p| {
+                if let Some(prop) = p.pointer_mut("/objectType/properties/0") {
+                    prop["computed"] = json!({"ruleId": "acme.computed_amount"});
+                }
+            });
+        }
+        artifacts.extend(entities);
+
+        let d = param_rule("acme.post.d", "amt", int_ty(-1_000, 1_000), Vec::new());
+        let c = neg_param_rule("acme.post.c", "amt", int_ty(-1_000, 1_000), Vec::new());
+        artifacts.push(post_pair_action("post", &d, &c, "USD", "USD"));
+
+        match mode {
+            0 | 4 => {
+                artifacts.push(tamper_target_action("tamper_base", "acme.BaseRow"));
+                artifacts.push(access_policy(&["acme.post", "acme.tamper_base"]));
+            }
+            1 | 5 => {
+                artifacts.push(access_policy(&["acme.post"]));
+            }
+            2 => {
+                artifacts.push(tamper_target_action(
+                    "tamper_iface",
+                    "core.ValuedLedgerEffect",
+                ));
+                artifacts.push(access_policy(&["acme.post", "acme.tamper_iface"]));
+            }
+            _ => {
+                let v2_only_sub = env(
+                    &ArtifactKind::Entity,
+                    "acme.V2SubLine.entity",
+                    "V2SubLine",
+                    json!({
+                        "entityVersion": "2.0",
+                        "objectType": {
+                            "name": "acme.V2SubLine",
+                            "properties": []
+                        },
+                        "extensions": {
+                            "norn.v2/1.0.0": {
+                                "object": {
+                                    "name": "acme.V2SubLine",
+                                    "extends": "acme.LedgerLine",
+                                    "version": "1.0.0",
+                                    "scope": ["org", "environment"],
+                                    "timezone": "UTC",
+                                    "properties": {}
+                                }
+                            }
+                        }
+                    }),
+                );
+                artifacts.push(v2_only_sub);
+                let bad_d = affine_param_rule("acme.v2sub.d", "amt", 1, 5, Vec::new());
+                let bad_c =
+                    neg_param_rule("acme.v2sub.c", "amt", int_ty(-1_000, 1_000), Vec::new());
+                let mut act = post_pair_action("v2sub", &bad_d, &bad_c, "USD", "USD");
+                mutate_payload(&mut act, |p| {
+                    p["writes"] = json!([
+                        {"change": "created", "entityKind": "acme.Journal"},
+                        {"change": "created", "entityKind": "acme.V2SubLine"}
+                    ]);
+                    if let Some(action) = p.pointer_mut("/extensions/norn.v2~11.0.0/action") {
+                        action["contract"]["bindings"][1]["objectType"] = json!("acme.V2SubLine");
+                        action["contract"]["bindings"][2]["objectType"] = json!("acme.V2SubLine");
+                        action["writes"][1]["objectType"] = json!("acme.V2SubLine");
+                        action["writes"][2]["objectType"] = json!("acme.V2SubLine");
+                        action["writes"][3]["objectType"] = json!("acme.V2SubLine");
+                        action["writes"][4]["objectType"] = json!("acme.V2SubLine");
+                    }
+                });
+                artifacts.push(act);
+                artifacts.push(access_policy(&["acme.post", "acme.v2sub"]));
+            }
+        }
+
+        let report = prove_admitted_artifact_set(&artifacts, &[], &BTreeSet::new(), None);
+        let certified = report
+            .balance_certificate(BALANCE_LAW_ARTIFACT_ID, EFFECTS_BALANCE_LAW_ID)
+            .is_some();
+        assert_eq!(certified, mode == 1, "mode {mode}");
+    });
+}
+
+#[test]
+fn unsafe_link_writes_and_event_implicit_links_fail_closed() {
+    norn_testkit::finite::check_property([0_u8, 1, 2, 3, 4, 5, 6], |mode| {
+        let mut artifacts = valued_interfaces_and_law();
+        let mut entities = journal_entities();
+        if mode == 2 {
+            artifacts.push(base_row_entity());
+            if let Some(line) = entities
+                .iter_mut()
+                .find(|a| a.artifact_id == "acme.LedgerLine.entity")
+            {
+                mutate_payload(line, |p| {
+                    p["objectType"]["extends"] = json!("acme.BaseRow");
+                });
+            }
+        }
+        if mode == 4
+            && let Some(journal) = entities
+                .iter_mut()
+                .find(|a| a.artifact_id == "acme.Journal.entity")
+        {
+            mutate_payload(journal, |p| {
+                p["objectType"]["links"] = json!([
+                    {"id": "effects", "target": "acme.LedgerLine", "cardinality": {"to": "one", "from": "many", "required": false}}
+                ]);
+            });
+        }
+        artifacts.extend(entities);
+        if mode == 6 {
+            let mut override_sub = sub_ledger_line_entity();
+            mutate_payload(&mut override_sub, |p| {
+                p["objectType"]["links"] = json!([
+                    {"id": "event", "target": "acme.Journal", "inverse": "entries", "cardinality": {"to": "one", "from": "many", "required": true}}
+                ]);
+            });
+            artifacts.push(override_sub);
+            let d = param_rule("acme.sub.d", "amt", int_ty(-1_000, 1_000), Vec::new());
+            let c = neg_param_rule("acme.sub.c", "amt", int_ty(-1_000, 1_000), Vec::new());
+            let mut act = post_pair_action("sub_post", &d, &c, "USD", "USD");
+            mutate_payload(&mut act, |p| {
+                p["writes"] = json!([
+                    {"change": "created", "entityKind": "acme.Journal"},
+                    {"change": "created", "entityKind": "acme.SubLedgerLine"}
+                ]);
+                if let Some(action) = p.pointer_mut("/extensions/norn.v2~11.0.0/action") {
+                    action["contract"]["bindings"][1]["objectType"] = json!("acme.SubLedgerLine");
+                    action["contract"]["bindings"][2]["objectType"] = json!("acme.SubLedgerLine");
+                    action["writes"][1]["objectType"] = json!("acme.SubLedgerLine");
+                    action["writes"][2]["objectType"] = json!("acme.SubLedgerLine");
+                    action["writes"][3]["objectType"] = json!("acme.SubLedgerLine");
+                    action["writes"][4]["objectType"] = json!("acme.SubLedgerLine");
+                }
+            });
+            artifacts.push(act);
+            artifacts.push(access_policy(&["acme.sub_post"]));
+            let report = prove_admitted_artifact_set(&artifacts, &[], &BTreeSet::new(), None);
+            assert!(
+                report
+                    .balance_certificate(BALANCE_LAW_ARTIFACT_ID, EFFECTS_BALANCE_LAW_ID)
+                    .is_none(),
+                "mode 6: subtype overriding event inverse to entries must not certify"
+            );
+            return;
+        }
+
+        let holder = env(
+            &ArtifactKind::Entity,
+            "acme.Holder.entity",
+            "Holder",
+            json!({
+                "entityVersion": "2.0",
+                "objectType": {"name": "acme.Holder", "properties": []},
+                "extensions": {
+                    "norn.v2/1.0.0": {
+                        "object": {
+                            "name": "acme.Holder",
+                            "version": "1.0.0",
+                            "scope": ["org", "environment"],
+                            "timezone": "UTC",
+                            "properties": {}
+                        }
+                    }
+                }
+            }),
+        );
+        let wrapper_target = match mode {
+            1 => "acme.LedgerLine",
+            2 => "acme.BaseRow",
+            _ => "acme.Holder",
+        };
+        let wrapper = env(
+            &ArtifactKind::Entity,
+            "acme.Wrapper.entity",
+            "Wrapper",
+            json!({
+                "entityVersion": "2.0",
+                "objectType": {
+                    "name": "acme.Wrapper",
+                    "properties": [],
+                    "links": [
+                        {"id": "ref_target", "target": wrapper_target, "cardinality": {"to": "one", "from": "many", "required": false}}
+                    ]
+                },
+                "extensions": {
+                    "norn.v2/1.0.0": {
+                        "object": {
+                            "name": "acme.Wrapper",
+                            "version": "1.0.0",
+                            "scope": ["org", "environment"],
+                            "timezone": "UTC",
+                            "properties": {}
+                        }
+                    }
+                }
+            }),
+        );
+        artifacts.push(holder);
+        artifacts.push(wrapper);
+
+        let d = param_rule("acme.post.d", "amt", int_ty(-1_000, 1_000), Vec::new());
+        let c = neg_param_rule("acme.post.c", "amt", int_ty(-1_000, 1_000), Vec::new());
+        artifacts.push(post_pair_action("post", &d, &c, "USD", "USD"));
+
+        let dyn_rule = const_text_rule("acme.link_test.target", "row-1");
+        let (bindings, slice, link_writes) = match mode {
+            0 => (
+                json!([{"name": "ev", "objectType": "acme.Journal", "mode": "pin"}]),
+                json!([{"name": "ev", "objectType": "acme.Journal", "key": "triggerObject"}]),
+                json!([{"alias": "ev", "link": "primary_line", "rule": dyn_rule}]),
+            ),
+            1 | 2 => (
+                json!([{"name": "w", "objectType": "acme.Wrapper", "mode": "pin"}]),
+                json!([{"name": "w", "objectType": "acme.Wrapper", "key": "triggerObject"}]),
+                json!([{"alias": "w", "link": "ref_target", "rule": dyn_rule}]),
+            ),
+            3 => (
+                json!([
+                    {"name": "e", "objectType": "acme.LedgerLine", "mode": "pin"},
+                    {"name": "w", "objectType": "acme.Wrapper", "mode": "pin"}
+                ]),
+                json!([
+                    {"name": "e", "objectType": "acme.LedgerLine", "key": "triggerObject"},
+                    {"name": "w", "objectType": "acme.Wrapper", "key": "triggerObject"}
+                ]),
+                json!([{"alias": "e", "link": "audit_ref", "targetBinding": "w"}]),
+            ),
+            4 => (
+                json!([
+                    {"name": "ev", "objectType": "acme.Journal", "mode": "produce"},
+                    {"name": "e", "objectType": "acme.LedgerLine", "mode": "pin"}
+                ]),
+                json!([{"name": "e", "objectType": "acme.LedgerLine", "key": "triggerObject"}]),
+                json!([]),
+            ),
+            _ => (
+                json!([
+                    {"name": "w", "objectType": "acme.Wrapper", "mode": "pin"},
+                    {"name": "h", "objectType": "acme.Holder", "mode": "pin"}
+                ]),
+                json!([
+                    {"name": "w", "objectType": "acme.Wrapper", "key": "triggerObject"},
+                    {"name": "h", "objectType": "acme.Holder", "key": "triggerObject"}
+                ]),
+                json!([{"alias": "w", "link": "ref_target", "targetBinding": "h"}]),
+            ),
+        };
+        let side = env(
+            &ArtifactKind::Action,
+            "acme.link_test.action",
+            "link_test",
+            json!({
+                "access": {"artifactId": "acme.read.policy", "version": "1.0.0"},
+                "actionId": "acme.link_test",
+                "idempotent": false,
+                "ledgered": true,
+                "scopeRequired": ["orgId", "environmentId"],
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["ids", "input"],
+                    "properties": {
+                        "ids": {"type": "object"},
+                        "input": {"type": "object", "additionalProperties": false, "properties": {}}
+                    }
+                },
+                "outputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
+                "writes": [],
+                "extensions": {
+                    "norn.v2/1.0.0": {
+                        "action": {
+                            "access": "acme.read",
+                            "contract": {
+                                "actionId": "acme.link_test",
+                                "actionVersion": "2",
+                                "bindings": bindings
+                            },
+                            "slice": slice,
+                            "inputSchema": {},
+                            "linkWrites": link_writes,
+                            "scope": ["org", "environment"],
+                            "timezone": "UTC",
+                            "writes": []
+                        }
+                    }
+                }
+            }),
+        );
+        artifacts.push(side);
+        artifacts.push(access_policy(&["acme.post", "acme.link_test"]));
+
+        let report = prove_admitted_artifact_set(&artifacts, &[], &BTreeSet::new(), None);
+        let certified = report
+            .balance_certificate(BALANCE_LAW_ARTIFACT_ID, EFFECTS_BALANCE_LAW_ID)
+            .is_some();
+        assert_eq!(certified, mode == 5, "mode {mode}");
+    });
+}
+
+#[test]
+fn hybrid_and_duplicate_balance_laws_never_promote_receipts() {
+    norn_testkit::finite::check_property([0_u8, 1, 2], |mode| {
+        let mut base = Vec::new();
+        let mut artifacts = valued_interfaces_and_law();
+        artifacts.extend(journal_entities());
+        let d = param_rule("acme.post.d", "amt", int_ty(-1_000, 1_000), Vec::new());
+        let c = neg_param_rule("acme.post.c", "amt", int_ty(-1_000, 1_000), Vec::new());
+        artifacts.push(post_pair_action("post", &d, &c, "USD", "USD"));
+        artifacts.push(access_policy(&["acme.post"]));
+
+        match mode {
+            0 => {
+                let embedded = RulePayloadV3 {
+                    rule_id: EFFECTS_BALANCE_LAW_ID.to_owned(),
+                    rule_version: RuleVersionV3::V3,
+                    params: BTreeMap::new(),
+                    output: CoreType::Bool,
+                    slice: Vec::new(),
+                    program: CoreProgram {
+                        params: IdxVec::new(),
+                        tables: IdxVec::new(),
+                        body: Block {
+                            lets: vec![Let {
+                                id: ValueId::from_raw(0),
+                                ty: CoreType::Bool,
+                                op: Op::Const {
+                                    value: Literal::Bool(false),
+                                },
+                            }],
+                            result: ValueId::from_raw(0),
+                        },
+                    },
+                    bound: None,
+                    on_unknown: LawPolicy::default(),
+                };
+                if let Some(law) = artifacts
+                    .iter_mut()
+                    .find(|a| a.artifact_id == BALANCE_LAW_ARTIFACT_ID)
+                {
+                    mutate_payload(law, |p| {
+                        p["extensions"] = json!({
+                            "norn.v2/1.0.0": {
+                                "laws": [embedded]
+                            }
+                        });
+                    });
+                }
+            }
+            1 => {
+                if let Some(law) = artifacts
+                    .iter()
+                    .find(|a| a.artifact_id == BALANCE_LAW_ARTIFACT_ID)
+                    .cloned()
+                {
+                    base.push(law.clone());
+                    artifacts.push(law);
+                }
+            }
+            _ => {}
+        }
+
+        let report = prove_admitted_artifact_set(&artifacts, &base, &BTreeSet::new(), None);
+        let certified = report
+            .balance_certificate(BALANCE_LAW_ARTIFACT_ID, EFFECTS_BALANCE_LAW_ID)
+            .is_some();
+        assert_eq!(certified, mode == 2, "mode {mode}");
+        let receipts = report.law_receipts(&artifacts);
+        let promoted = receipts.iter().any(|entry| {
+            entry.artifact_id == BALANCE_LAW_ARTIFACT_ID
+                && entry.law_id == EFFECTS_BALANCE_LAW_ID
+                && entry.proof == LawProofStatus::CheckedProof
+        });
+        assert_eq!(promoted, mode == 2, "mode {mode} receipt promotion");
+    });
+}
