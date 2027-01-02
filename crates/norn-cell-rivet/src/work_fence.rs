@@ -266,8 +266,9 @@ mod laws {
 
     async fn check_work_state(state: WorkState) -> Result<()> {
         let db = open_memory_db().await?;
-        let probe = || {
+        let probe = || async {
             has_work_with(&|sql, values| async { Ok(db.query(sql.to_owned(), values).await?.rows) })
+                .await
         };
         match state {
             WorkState::NoTables => {

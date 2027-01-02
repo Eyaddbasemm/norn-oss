@@ -582,8 +582,8 @@ mod tests {
                 .to_owned();
 
             if expired {
-                let now = runtime.clock_ms();
-                let _ = runtime.advance_clock_to(now.saturating_add(100));
+                let target = runtime.clock_ms().saturating_add(100);
+                assert_eq!(runtime.advance_clock_to(target), target);
             }
 
             let report_body = json!({
@@ -700,10 +700,9 @@ mod tests {
         Ok(())
     }
 
-    fn claim_fifo(
-        runtime: &CellRuntime<NativeEngine>,
-    ) -> Result<ClaimOutcome<BTreeMap<String, RuntimeValue>, BTreeMap<String, RuntimeValue>>, String>
-    {
+    type FifoClaim = ClaimOutcome<BTreeMap<String, RuntimeValue>, BTreeMap<String, RuntimeValue>>;
+
+    fn claim_fifo(runtime: &CellRuntime<NativeEngine>) -> Result<FifoClaim, String> {
         let now = runtime.clock_ms();
         runtime
             .with_definitions(|host, _| {
@@ -764,7 +763,7 @@ mod tests {
             Some(&json!("claimed"))
         );
         let mid_time = runtime.clock_ms().saturating_add(15);
-        let _ = runtime.advance_clock_to(mid_time);
+        assert_eq!(runtime.advance_clock_to(mid_time), mid_time);
         let (status, listed_still_live) = send(runtime, &keeper, &list_path, "")?;
         assert_eq!(status, 200, "{listed_still_live}");
         assert_eq!(
@@ -772,7 +771,7 @@ mod tests {
             Some(&json!(rev_claimed))
         );
         let expired_time = mid_time.saturating_add(50);
-        let _ = runtime.advance_clock_to(expired_time);
+        assert_eq!(runtime.advance_clock_to(expired_time), expired_time);
         if via_claim {
             let (status, probe) = send(
                 runtime,

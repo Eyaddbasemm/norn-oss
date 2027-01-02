@@ -11,7 +11,7 @@ use norn_cell::external_work::{
 use norn_cell::test_door::{TestCommit as _, with_earlier_queues};
 use norn_cell::{CellError, CommitBatch, EffectRow, HostStore, Model, OutboxCommand, StoreOptions};
 use norn_ir::RuntimeValue;
-use norn_kernel::world::outbox_ledger::ReconciliationDecision;
+use norn_kernel::world::outbox_ledger::{OutboxLedgerRefusal, ReconciliationDecision};
 use serde_json::json;
 
 use super::common::{export_all, restore_with_source_identity};
@@ -960,6 +960,10 @@ fn fence_external_fences_external_and_fifo_idempotently_and_enables_confirm() ->
             desk.enqueue("ledger", false)?;
             expected_fenced = expected_fenced.saturating_add(1);
         }
+        if matches!(mix, FenceMix::MixedWithFifoAndCompensating) {
+            enqueue_plain_fifo(&mut desk, "plain-fifo")?;
+            expected_fenced = expected_fenced.saturating_add(1);
+        }
         if matches!(
             mix,
             FenceMix::EarlierOnly | FenceMix::MixedWithFifoAndCompensating
@@ -968,8 +972,6 @@ fn fence_external_fences_external_and_fifo_idempotently_and_enables_confirm() ->
             expected_fenced = expected_fenced.saturating_add(1);
         }
         if matches!(mix, FenceMix::MixedWithFifoAndCompensating) {
-            enqueue_plain_fifo(&mut desk, "plain-fifo")?;
-            expected_fenced = expected_fenced.saturating_add(1);
             desk.enqueue("mail", false)?;
             desk.claim("mail", PEOPLE[0], 0, 20)?;
             desk.now = desk.now.saturating_add(30);
@@ -1034,7 +1036,10 @@ fn fence_external_fences_external_and_fifo_idempotently_and_enables_confirm() ->
             assert_eq!(fifo_ledger.fence(), Some(0));
             assert!(matches!(
                 claim_fifo_perform(&mut desk, "plain-fifo"),
-                Err(CellError::OutboxLedgerRefused { .. })
+                Err(CellError::OutboxLedgerRefused {
+                    refusal: OutboxLedgerRefusal::Fenced { fenced_at: 0 },
+                    ..
+                })
             ));
         }
         let after_list = desk.store.read().external_list("ledger", desk.now, 10)?;
