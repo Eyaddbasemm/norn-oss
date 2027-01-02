@@ -155,7 +155,10 @@ type BaseLinks<B> = Bound<B> extends ObjectDef<string, PropertySpecs, infer Link
 type BaseState<B> = Bound<B> extends ObjectDef<string, PropertySpecs, LinkSpecs, infer State> ? State : never
 type Merged<Base, Own> = Omit<Base, keyof Own> & Own
 type StoredPropKeys<Props> = {
-  [K in keyof Props]: Props[K] extends LinkSpec<unknown> ? never : K
+  [K in keyof Props]: RawSpec<Props[K]> extends LinkSpec<unknown> ? never : K
+}[keyof Props] & string
+type CreateOnlyKeys<Props> = {
+  [K in keyof Props]: RawSpec<Props[K]> extends LinkSpec<unknown> | DerivedSpec<unknown> ? never : K
 }[keyof Props] & string
 type DisplayKeys<Props, State> = StoredPropKeys<Props> | ([State] extends [never] ? never : "status")
 
@@ -624,7 +627,7 @@ export const Define = {
       readonly implements?: readonly [InterfaceName, ...InterfaceName[]]
       readonly consumption?: Consumption
       readonly immutable?: boolean
-      readonly createOnly?: ReadonlyArray<StoredPropKeys<Merged<BaseProps<Base>, Props>>>
+      readonly createOnly?: ReadonlyArray<CreateOnlyKeys<Merged<BaseProps<Base>, Props>>>
       readonly properties: Props
       readonly links?: Links
       readonly lifecycle?: Lifecycle<State>
@@ -644,6 +647,11 @@ export const Define = {
     },
   ): ObjectDef<`${NS}.${Name}`, Merged<BaseProps<Base>, Props>, Merged<BaseLinks<Base>, Links>, State, Merged<BaseRows<Base>, Rows>, [Rev] extends [undefined] ? BaseRev<Base> : IsReversible<Rev>> => {
     const { ref, base } = inheritance(spec)
+    const immutable = spec.immutable ?? base?.immutable
+    const createOnly =
+      base?.createOnly === undefined && spec.createOnly === undefined
+        ? undefined
+        : [...new Set([...(base?.createOnly ?? []), ...(spec.createOnly ?? [])])]
     return {
       kind: "object",
       ...presentation(spec),
@@ -651,8 +659,8 @@ export const Define = {
       ...(spec.conceptId === undefined ? {} : { conceptId: spec.conceptId }),
       implements: spec.implements ?? base?.implements ?? mint<readonly [InterfaceName]>([]),
       consumption: spec.consumption ?? base?.consumption ?? "unrestricted",
-      ...(spec.immutable === undefined ? {} : { immutable: spec.immutable }),
-      ...(spec.createOnly === undefined ? {} : { createOnly: spec.createOnly }),
+      ...(immutable === undefined ? {} : { immutable }),
+      ...(createOnly === undefined ? {} : { createOnly }),
       properties: mint<Merged<BaseProps<Base>, Props>>({ ...base?.properties, ...spec.properties }),
       links: mint<Merged<BaseLinks<Base>, Links>>({ ...base?.links, ...spec.links }),
       lifecycle: spec.lifecycle ?? mint<Lifecycle<State> | null>(base?.lifecycle ?? null),

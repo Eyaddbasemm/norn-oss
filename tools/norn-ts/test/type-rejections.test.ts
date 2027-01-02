@@ -1,7 +1,8 @@
 import { test } from "bun:test"
 import assert from "node:assert/strict"
 import { join } from "node:path"
-import { Effect, checkContract } from "./property.ts"
+import { Effect, checkContract, checkProperty } from "./property.ts"
+import { Norn, T } from "../src/v2/index.ts"
 import { control, typeErrors } from "./type-rejections.ts"
 
 const tsconfig = join(import.meta.dir, "../tsconfig.json")
@@ -262,6 +263,23 @@ export const Listed = Norn.membership(desk,{...rest,on:Plain,status:"role"})`,
       { name: "A resolved value may be absent.", source: 'export const paid: Operand<Decimal> = settled.value' },
     ],
   },
+  {
+    prelude: [
+      `import { Norn, T } from ${at("src/v2/index.ts")}`,
+      'const vault = Norn.domain({ namespace: "vault", version: "1.0.0", scope: ["org", "environment"], access: "vault.ops" })',
+      'const Holder = Norn.object(vault, { name: "Holder", properties: { code: T.text({ maxBytes: 16 }) } })',
+      'const Bucket = Norn.object(vault, { name: "Bucket", createOnly: ["code", "secret"], summaryColumns: ["code", "count", "total", "hidden_count"], lifecycle: { states: ["open", "closed"], initial: "open" }, properties: { code: T.text({ maxBytes: 16 }), secret: T.protected("vault.pii", T.text({ maxBytes: 16 })), ref: T.link(Holder, "one"), count: T.derivedCount({ from: "vault.Posting", via: "bucket" }), hidden_count: T.protected("vault.pii", T.derivedCount({ from: "vault.Posting", via: "bucket" })), total: T.derivedSum({ from: "vault.Posting", via: "bucket", field: "qty", type: T.int({ lo: 0, hi: 1000 }) }) } })',
+      'export const SubBucket = Norn.object(vault, { name: "SubBucket", extends: Bucket, createOnly: ["tag"], properties: { tag: T.text({ maxBytes: 16 }) } })',
+    ].join("\n"),
+    cases: [
+      control,
+      { name: "createOnly rejects derivedCount properties.", source: 'void Norn.object(vault, { name: "Bad1", createOnly: ["count"], properties: { count: T.derivedCount({ from: "vault.Posting", via: "bucket" }) } })' },
+      { name: "createOnly rejects derivedSum properties.", source: 'void Norn.object(vault, { name: "Bad2", createOnly: ["total"], properties: { total: T.derivedSum({ from: "vault.Posting", via: "bucket", field: "qty", type: T.int({ lo: 0, hi: 1000 }) }) } })' },
+      { name: "createOnly rejects marked derived properties.", source: 'void Norn.object(vault, { name: "Bad3", createOnly: ["hidden_count"], properties: { hidden_count: T.protected("vault.pii", T.derivedCount({ from: "vault.Posting", via: "bucket" })) } })' },
+      { name: "createOnly rejects link properties.", source: 'void Norn.object(vault, { name: "Bad4", createOnly: ["ref"], properties: { ref: T.link(Holder, "one") } })' },
+      { name: "createOnly rejects lifecycle status.", source: 'void Norn.object(vault, { name: "Bad5", createOnly: ["status"], lifecycle: { states: ["open", "closed"], initial: "open" }, properties: { code: T.text({ maxBytes: 16 }) } })' },
+    ],
+  },
 ]
 
 test("every rejected wire shape and template call is a compile error located in its own line", () => Effect.runPromise(checkContract(
@@ -276,3 +294,55 @@ test("every rejected wire shape and template call is a compile error located in 
     assert.equal(results.length, suite.cases.length)
   }),
 )), 60_000)
+
+test("Norn.object inherits immutable and deduplicates merged createOnly across extends", () => {
+  const domain = Norn.domain({ namespace: "inh", version: "1.0.0", scope: ["org", "environment"], access: "inh.ops" })
+  const immChoices: ReadonlyArray<boolean | undefined> = [undefined, false, true]
+  const coChoices: ReadonlyArray<ReadonlyArray<"a" | "b" | "c"> | undefined> = [undefined, ["a"], ["a", "b"], ["b", "c"], ["a", "a"]]
+  const cases: Array<{
+    readonly baseImm: boolean | undefined
+    readonly ownImm: boolean | undefined
+    readonly baseCo: ReadonlyArray<"a" | "b" | "c"> | undefined
+    readonly ownCo: ReadonlyArray<"a" | "b" | "c"> | undefined
+  }> = []
+  for (const baseImm of immChoices) {
+    for (const ownImm of immChoices) {
+      for (const baseCo of coChoices) {
+        for (const ownCo of coChoices) {
+          cases.push({ baseImm, ownImm, baseCo, ownCo })
+        }
+      }
+    }
+  }
+  return Effect.runPromise(checkProperty(
+    "runtime ObjectDef preserves immutable fallback and deduplicated createOnly union",
+    cases,
+    ({ baseImm, ownImm, baseCo, ownCo }) => Effect.sync(() => {
+      const parent = Norn.object(domain, {
+        name: "Parent",
+        ...(baseImm === undefined ? {} : { immutable: baseImm }),
+        ...(baseCo === undefined ? {} : { createOnly: baseCo }),
+        properties: {
+          a: T.text({ maxBytes: 16 }),
+          b: T.text({ maxBytes: 16 }),
+          c: T.text({ maxBytes: 16 }),
+        },
+      })
+      const child = Norn.object(domain, {
+        name: "Child",
+        extends: parent,
+        ...(ownImm === undefined ? {} : { immutable: ownImm }),
+        ...(ownCo === undefined ? {} : { createOnly: ownCo }),
+        properties: {},
+      })
+      const expectedImm = ownImm ?? baseImm
+      assert.equal(Object.hasOwn(child, "immutable"), expectedImm !== undefined)
+      assert.equal(child.immutable, expectedImm)
+      const expectedCo = baseCo === undefined && ownCo === undefined
+        ? undefined
+        : [...new Set([...(baseCo ?? []), ...(ownCo ?? [])])]
+      assert.equal(Object.hasOwn(child, "createOnly"), expectedCo !== undefined)
+      assert.deepEqual(child.createOnly, expectedCo)
+    }),
+  ))
+})
