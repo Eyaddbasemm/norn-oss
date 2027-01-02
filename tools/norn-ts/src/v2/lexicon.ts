@@ -97,6 +97,14 @@ type CatalogId<Id extends string> = Id extends `${infer Name}.labels` ? Name : I
 type QualifiedId<NS extends string, Id extends string> =
   Id extends `${NS}.${string}` ? Id : Id extends `${string}.${string}` ? never : `${NS}.${Id}`
 
+const SEGMENT = /^[a-z][a-z0-9_]*$/u
+
+function isValidSegments(value: string, minSegments: number): boolean {
+  if (value.length === 0) return false
+  const parts = value.split(".")
+  return parts.length >= minSegments && parts.every((part) => SEGMENT.test(part))
+}
+
 function catalogId(id: string): string {
   return id.endsWith(".labels") ? id.slice(0, -7) : id
 }
@@ -109,15 +117,21 @@ export function lexicon<const NS extends string, const Id extends string>(
 export function lexicon(first: unknown, second?: unknown): LexiconDef {
   return Result.getOrThrowWith(Result.gen(function* () {
     const input = mint<LexiconSpec>(second === undefined ? first : second)
+    if (typeof input.id !== "string") {
+      return yield* Result.fail(new ValidationError("Lexicon ID must be a string"))
+    }
     for (const {target} of input.entries ?? []) {
       if (target.kind === "refusal" && (typeof target.code !== "string" ||
           !/^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/.test(target.code))) {
         return yield* Result.fail(new ValidationError("A refusal label requires a qualified code such as domain.reason"))
       }
     }
+    const id = catalogId(input.id)
     if (second === undefined) {
       const spec = input
-      const id = catalogId(spec.id)
+      if (!isValidSegments(id, 2)) {
+        return yield* Result.fail(new ValidationError("Lexicon ID must use non-empty dotted identifier segments"))
+      }
       return {
         kind: "lexicon",
         id,
@@ -134,7 +148,12 @@ export function lexicon(first: unknown, second?: unknown): LexiconDef {
     }
     const domain = mint<DomainDef>(first)
     const spec = input
-    const id = catalogId(spec.id)
+    if (!isValidSegments(domain.namespace, 1) || !isValidSegments(id, 1)) {
+      return yield* Result.fail(new ValidationError("Lexicon ID must use non-empty identifier segments"))
+    }
+    if (spec.id.endsWith(".labels") && id === domain.namespace) {
+      return yield* Result.fail(new ValidationError("Lexicon ID must include a non-empty identifier after its domain namespace"))
+    }
     if (id.includes(".") && !id.startsWith(`${domain.namespace}.`)) {
       return yield* Result.fail(new ValidationError("Lexicon ID must belong to its domain namespace"))
     }

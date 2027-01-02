@@ -42,7 +42,7 @@ const Text = Schema.String
 const Count = Schema.Natural
 const Category = Schema.Literals(["visibility", "permission", "precondition", "conflict", "invalid", "limit", "internal"])
 const Severity = Schema.Literals(["error", "warning", "info"])
-const Mode = Schema.Literals(["pseudonym", "redacted", "null", "last-n", "refuse"])
+const MODES = new Set<MaskMode>(["pseudonym", "redacted", "null", "last-n", "refuse"])
 
 const ReceiptBody = Schema.Struct({
   outcome: Schema.Literals(["committed", "replayed"]),
@@ -57,19 +57,19 @@ const PendingBody = Schema.Struct({
 })
 const DiagnosticBody = Schema.Struct({ severity: Severity, code: Text })
 
+const ownEnum = Object.prototype.propertyIsEnumerable
 export const isRecord = (value: unknown): value is JsonRecord => typeof value === "object" && value !== null && !Array.isArray(value)
 
-export const field = (value: unknown, name: string): unknown => (isRecord(value) ? new Map(Object.entries(value)).get(name) : undefined)
+export const field = (value: unknown, name: string): unknown => (isRecord(value) && ownEnum.call(value, name) ? value[name] : undefined)
 
 const decoded = <A, I>(schema: Schema.Codec<A, I>) => {
   const decode = Schema.decodeUnknownOption(schema)
   return (value: unknown): A | null => Option.getOrNull(decode(value))
 }
-const string = decoded(Text)
-const text = (value: unknown, fallback: string): string => string(value) ?? fallback
-const count = decoded(Count)
+const text = (value: unknown, fallback: string): string => (typeof value === "string" ? value : fallback)
+const count = (value: unknown): number | null => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null)
 const category = decoded(Category)
-const mode = decoded(Mode)
+const mode = (value: unknown): MaskMode | null => (typeof value === "string" && MODES.has(value as MaskMode) ? (value as MaskMode) : null)
 const diagnosticHead = decoded(DiagnosticBody)
 const receiptBody = decoded(ReceiptBody)
 const pendingBody = decoded(PendingBody)
@@ -199,36 +199,36 @@ export interface ObjectEnvelope {
   readonly maskedFields: ReadonlyArray<MaskedField>
 }
 
-const texts = (raw: unknown): ReadonlyArray<string> => (Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [])
-
-function decodeMasked(raw: unknown): ReadonlyArray<MaskedField> {
-  if (!isRecord(raw)) return []
-  return Object.entries(raw).flatMap(([property, entry]) => {
-    const marked = mode(field(entry, "mode"))
-    const revealable = field(entry, "revealable") === true
-    const names = texts(field(entry, "markings"))
-    return (names.length > 0 ? names : [""]).map((marking): MaskedField =>
-      marked === null ? { pointer: `/${property}`, marking, revealable } : { pointer: `/${property}`, marking, revealable, mode: marked })
-  })
+function decodeMasked(raw: unknown): ReadonlyArray<MaskedField> | null {
+  if (raw === undefined) return []
+  if (!isRecord(raw)) return null
+  const out: Array<MaskedField> = []
+  for (const [property, entry] of Object.entries(raw)) {
+    if (!isRecord(entry)) return null
+    const decoded = decodeMaskedEntry(property, entry)
+    if (decoded === null) return null
+    out.push(...decoded)
+  }
+  return out
 }
 
 export function decodeEnvelope(raw: unknown, objectType: string, id: string): ObjectEnvelope | null {
   if (!isRecord(raw)) return null
   const withheld = field(raw, "withheld")
-  const values = field(raw, "values")
+  const rawWithheldProperties = field(raw, "withheldProperties")
+  const rawMasked = field(raw, "masked")
+  if (withheld !== undefined && typeof withheld !== "boolean") return null
+  if (rawWithheldProperties !== undefined && !isStringArray(rawWithheldProperties)) return null
+  const maskedFields = decodeMasked(rawMasked)
+  if (maskedFields === null) return null
   if (typeof withheld !== "boolean") {
-    return { objectType, id, version: null, values: raw, withheld: false, withheldProperties: [], maskedFields: [] }
+    return rawWithheldProperties !== undefined || rawMasked !== undefined
+      ? null
+      : { objectType, id, version: null, values: raw, withheld: false, withheldProperties: [], maskedFields: [] }
   }
+  const values = field(raw, "values")
   if (!withheld && !isRecord(values)) return null
-  return {
-    objectType: text(field(raw, "objectType"), objectType),
-    id: text(field(raw, "id"), id),
-    version: count(field(raw, "version")),
-    values: !withheld && isRecord(values) ? values : null,
-    withheld,
-    withheldProperties: texts(field(raw, "withheldProperties")),
-    maskedFields: decodeMasked(field(raw, "masked")),
-  }
+  return { objectType: text(field(raw, "objectType"), objectType), id: text(field(raw, "id"), id), version: count(field(raw, "version")), values: !withheld && isRecord(values) ? values : null, withheld, withheldProperties: rawWithheldProperties ?? [], maskedFields }
 }
 
 /** Required fields: `count`, `approximate`. */
@@ -263,4 +263,22 @@ export function decodePage(raw: unknown, objectType: string): EnvelopePage | nul
     total: matched === null ? null : { count: matched, approximate: field(total, "approximate") === true },
     quarantineCount: count(field(raw, "quarantineCount")) ?? 0,
   }
+}
+
+function isStringArray(raw: unknown): raw is ReadonlyArray<string> {
+  return Array.isArray(raw) && raw.every((item): item is string => typeof item === "string")
+}
+
+function decodeMaskedEntry(property: string, entry: JsonRecord): ReadonlyArray<MaskedField> | null {
+  const rawMode = field(entry, "mode")
+  const marked = rawMode === undefined ? null : mode(rawMode)
+  if (rawMode !== undefined && marked === null) return null
+  const rawRevealable = field(entry, "revealable")
+  if (rawRevealable !== undefined && typeof rawRevealable !== "boolean") return null
+  const rawMarkings = field(entry, "markings")
+  if (rawMarkings !== undefined && !isStringArray(rawMarkings)) return null
+  const revealable = rawRevealable === true
+  const names = rawMarkings !== undefined && rawMarkings.length > 0 ? rawMarkings : [""]
+  return names.map((marking): MaskedField =>
+    marked === null ? { pointer: `/${property}`, marking, revealable } : { pointer: `/${property}`, marking, revealable, mode: marked })
 }

@@ -1,6 +1,8 @@
 import { test } from "bun:test"
 import assert from "node:assert/strict"
 import { Agg, Norn, T } from "../src/v2/index.ts"
+import { ValidationError } from "../src/validation.ts"
+import { Effect, checkProperty } from "./property.ts"
 
 const desk = Norn.domain({namespace:"desk", version:"1.0.0", scope:["org","environment"], access:"desk.read"})
 const Ticket = Norn.object(desk,{
@@ -40,3 +42,40 @@ test("presentation keys refer to object properties or selected output columns", 
   ]}), /qualified code/)
   assert.equal(Object.hasOwn(Norn.refusal(desk,{code:"original"}), "message"), false)
 })
+
+test("lexicon validates non-empty identifier segments after stripping .labels", () => Effect.runPromise(checkProperty(
+  "lexicon accepts valid segment ids and rejects empty, trailing-dot, or bare-namespace .labels ids",
+  [
+    { scoped: true, id: "reasons", expected: "desk.reasons" },
+    { scoped: true, id: "reasons.labels", expected: "desk.reasons" },
+    { scoped: true, id: "desk.reasons", expected: "desk.reasons" },
+    { scoped: true, id: "desk.reasons.labels", expected: "desk.reasons" },
+    { scoped: false, id: "desk.reasons", expected: "desk.reasons" },
+    { scoped: false, id: "desk.reasons.labels", expected: "desk.reasons" },
+    { scoped: true, id: "", expected: null },
+    { scoped: true, id: ".labels", expected: null },
+    { scoped: true, id: "desk.", expected: null },
+    { scoped: true, id: "desk..labels", expected: null },
+    { scoped: true, id: "desk.labels", expected: null },
+    { scoped: true, id: ".reasons", expected: null },
+    { scoped: true, id: "desk..reasons", expected: null },
+    { scoped: true, id: "other.reasons", expected: null },
+    { scoped: false, id: "", expected: null },
+    { scoped: false, id: ".labels", expected: null },
+    { scoped: false, id: "desk.", expected: null },
+    { scoped: false, id: "desk", expected: null },
+    { scoped: false, id: "desk.labels", expected: null },
+    { scoped: false, id: "desk..reasons", expected: null },
+  ],
+  entry => Effect.sync(() => {
+    if (entry.expected === null) {
+      assert.throws(
+        () => (entry.scoped ? Norn.lexicon(desk, { id: entry.id as never }) : Norn.lexicon({ id: entry.id })),
+        ValidationError,
+      )
+      return
+    }
+    const def = entry.scoped ? Norn.lexicon(desk, { id: entry.id as never }) : Norn.lexicon({ id: entry.id })
+    assert.equal(def.id, entry.expected)
+  }),
+)))

@@ -111,7 +111,9 @@ export function planCapacity<Row>(transport: NornTransport, view: ViewRead<strin
         step.predictions !== goal.historyBlocks - 3 || step.insideP10P90 > step.predictions ||
         (f.blocker === null && (step.absoluteError > goal.maxMae * step.predictions || step.absoluteError > step.seasonalNaiveError))) ||
       f.paths.length !== goal.historyBlocks || [f.p10, f.p50, f.p90, ...f.paths].some(row => row.length !== goal.horizon) ||
+      f.p50.some((p50, i) => f.p10[i]! > p50 || p50 > f.p90[i]!) ||
       (f.blocker === null) !== (f.frontier.length > 0) || f.feasible < f.frontier.length || f.feasible > goal.alternatives.length ||
+      new Set(f.frontier.map(a => a.index)).size !== f.frontier.length ||
       f.frontier.some(a => a.index >= goal.alternatives.length || a.cost > goal.maxCost || a.coveredPaths > f.paths.length ||
         a.coveredPaths * 10000 < goal.minCoverageBps * f.paths.length))) return refused("decision.malformed")
     return { ok: true as const, certificate: decoded }

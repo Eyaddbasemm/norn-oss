@@ -128,7 +128,7 @@ function canonicalScope(scope: ForecastHistoryScope): string {
 }
 
 function canonicalEvent(event: ForecastHistoryEvent): string {
-  return JSON.stringify(event)
+  return formatCanonicalEvent(event)
 }
 
 function validateEvent(event: ForecastHistoryEvent): void {
@@ -137,20 +137,20 @@ function validateEvent(event: ForecastHistoryEvent): void {
     const forecast = event.forecast
     invariant(forecast.id.length > 0 && forecast.model.length > 0 && forecast.modelVersion.length > 0,
       "forecast identity is required")
-    invariant(/^[0-9a-f]{64}$/u.test(forecast.evidenceDigest), "forecast evidence digest must be SHA-256")
+    invariant(SHA256_RE.test(forecast.evidenceDigest), "forecast evidence digest must be SHA-256")
     finite(forecast.issuedAt, "forecast issue time must be a safe integer")
-    invariant(forecast.steps.length > 0, "forecast needs at least one future step")
-    const keys = new Set<string>()
-    for (const step of forecast.steps) {
+    const steps = forecast.steps
+    invariant(steps.length > 0, "forecast needs at least one future step")
+    const keys = steps.length > 2 ? new Set<string>() : null
+    for (const step of steps) {
       finite(step.targetAt, "forecast target time must be a safe integer")
       finite(step.horizon, "forecast horizon must be a safe integer")
       invariant(step.horizon > 0 && step.targetAt > forecast.issuedAt, "forecast target must follow issue time")
-      invariant([step.p10, step.p50, step.p90].every(Number.isFinite) && step.p10 <= step.p50 && step.p50 <= step.p90,
+      invariant(Number.isFinite(step.p10) && Number.isFinite(step.p50) && Number.isFinite(step.p90) && step.p10 <= step.p50 && step.p50 <= step.p90,
         "forecast quantiles must be finite and ordered")
-      const key = `${step.horizon}:${step.targetAt}`
-      invariant(!keys.has(key), "forecast target and horizon must be unique")
-      keys.add(key)
+      if (keys !== null) { const key = `${step.horizon}:${step.targetAt}`; invariant(!keys.has(key), "forecast target and horizon must be unique"); keys.add(key) }
     }
+    if (steps.length === 2) invariant(steps[0]!.horizon !== steps[1]!.horizon || steps[0]!.targetAt !== steps[1]!.targetAt, "forecast target and horizon must be unique")
     return
   }
   const outcome = event.outcome
@@ -186,9 +186,9 @@ export function appendForecastHistory(
     invariant(!events.some(event => event.kind === "outcome" && event.outcome.supersedes === outcome.supersedes),
       "outcome corrections cannot fork")
   } else {
-    invariant(!events.some(event => event.kind === "outcome" && event.outcome.forecastId === outcome.forecastId &&
-      event.outcome.targetAt === outcome.targetAt && !events.some(next => next.kind === "outcome" && next.outcome.supersedes === event.outcome.id)),
-    "a revised outcome must identify the outcome it supersedes")
+    const active = hasActiveOutcome(events, outcome.forecastId, outcome.targetAt)
+    invariant(!active,
+      "a revised outcome must identify the outcome it supersedes")
   }
   return [...events, incoming]
 }
@@ -200,45 +200,45 @@ export function evaluateForecastHistory(
 ): ForecastHistoryReport {
   finite(asOfPeriod, "evaluation period must be a safe integer")
   finite(knowledgeCutoff, "knowledge cutoff must be a safe integer")
-  let ordered: ReadonlyArray<ForecastHistoryEvent> = []
+  const ordered = collectReplayEvents(events, asOfPeriod, knowledgeCutoff)
+  const index = createHistoryIndex()
   let duplicateEvents = 0
-  const eligibleForecasts = new Set(events.filter((event): event is Extract<ForecastHistoryEvent, { kind: "forecast" }> =>
-    event.kind === "forecast" && event.recordedAt <= knowledgeCutoff && event.forecast.issuedAt <= asOfPeriod)
-    .map(event => event.forecast.id))
-  const replay = events.map((event, index) => ({ event, index }))
-    .filter(({ event }) => event.recordedAt <= knowledgeCutoff &&
-      (event.kind === "forecast" ? event.forecast.issuedAt <= asOfPeriod : event.outcome.targetAt <= asOfPeriod && eligibleForecasts.has(event.outcome.forecastId)))
-    .sort((a, b) => a.event.recordedAt - b.event.recordedAt ||
-      Number(b.event.kind === "forecast") - Number(a.event.kind === "forecast") || a.index - b.index)
-  for (const { event } of replay) {
-    const next = appendForecastHistory(ordered, event)
-    if (next === ordered) duplicateEvents++
-    else ordered = next
-  }
-  const forecasts = ordered.filter((event): event is Extract<ForecastHistoryEvent, { kind: "forecast" }> => event.kind === "forecast")
-  const outcomes = ordered.filter((event): event is Extract<ForecastHistoryEvent, { kind: "outcome" }> => event.kind === "outcome")
-  const active = new Map<string, RealizedOutcome>()
-  for (const event of outcomes) {
-    const value = event.outcome
-    const key = `${value.forecastId}\u0000${value.targetAt}`
-    const previous = active.get(key)
-    if (value.supersedes === undefined) active.set(key, value)
-    else if (previous?.id === value.supersedes) active.set(key, value)
+  for (let i = 0; i < ordered.length;) {
+    const event = ordered[i]!
+    if (event.kind !== "outcome") {
+      if (!appendToIndex(index, event)) duplicateEvents++
+      i++
+      continue
+    }
+    const ts = event.recordedAt
+    let end = i + 1
+    while (end < ordered.length && ordered[end]!.kind === "outcome" && ordered[end]!.recordedAt === ts) end++
+    if (end - i === 1) {
+      if (!appendToIndex(index, event)) duplicateEvents++
+    } else {
+      for (const orderedEvent of orderSameTimestampOutcomes(ordered, i, end)) {
+        if (!appendToIndex(index, orderedEvent)) duplicateEvents++
+      }
+    }
+    i = end
   }
   const scores = new Map<number, { count: number; missing: number; pending: number; error: number; covered: number }>()
   let stale = 0
-  for (const event of forecasts) {
+  for (const event of index.forecasts) {
+    const forecastId = event.forecast.id
     for (const step of event.forecast.steps) {
       const score = scores.get(step.horizon) ?? { count: 0, missing: 0, pending: 0, error: 0, covered: 0 }
-      const realized = active.get(`${event.forecast.id}\u0000${step.targetAt}`)
-      if (realized === undefined && step.targetAt <= asOfPeriod) score.missing++
-      else if (realized === undefined) score.pending++
-      else {
+      const realized = index.activeTargets.get(`${forecastId}\u0000${step.targetAt}`)
+      if (realized === undefined && step.targetAt <= asOfPeriod) {
+        score.missing++
+        stale++
+      } else if (realized === undefined) {
+        score.pending++
+      } else {
         score.count++
         score.error += Math.abs(realized.value - step.p50)
         if (realized.value >= step.p10 && realized.value <= step.p90) score.covered++
       }
-      if (step.targetAt <= asOfPeriod && realized === undefined) stale++
       scores.set(step.horizon, score)
     }
   }
@@ -251,9 +251,9 @@ export function evaluateForecastHistory(
     intervalCoverage: score.count === 0 ? null : score.covered / score.count,
   }))
   return {
-    forecasts: forecasts.length,
-    outcomes: outcomes.length,
-    corrections: outcomes.filter(event => event.outcome.supersedes !== undefined).length,
+    forecasts: index.forecasts.length,
+    outcomes: index.outcomesCount,
+    corrections: index.correctionsCount,
     duplicateEvents,
     stale,
     horizons,
@@ -318,6 +318,7 @@ export class EncryptedIndexedDbForecastHistory implements ForecastHistoryBackend
 
 export class ForecastHistory {
   readonly scope: ForecastHistoryScope
+  private readonly scopeJson: string
   private readonly encryptionKey: CryptoKey
   private readonly namespace: Promise<string>
   private readonly backend: ForecastHistoryBackend
@@ -334,31 +335,35 @@ export class ForecastHistory {
       purpose: identity.purpose,
       clearanceDigest: identity.clearanceDigest,
     })
+    this.scopeJson = canonicalScope(this.scope)
     this.encryptionKey = identity.encryptionKey
-    this.namespace = crypto.subtle.digest("SHA-256", textEncoder.encode(canonicalScope(this.scope))).then(bytesToHex)
+    this.namespace = crypto.subtle.digest("SHA-256", textEncoder.encode(this.scopeJson)).then(bytesToHex)
+    historyMeta.set(this, {
+      scopeJson: this.scopeJson,
+      encryptionKey: this.encryptionKey,
+      namespace: this.namespace,
+      backend: this.backend,
+    })
   }
 
   async read(): Promise<ReadonlyArray<ForecastHistoryEvent>> {
     const namespace = await this.namespace
     const stored = await this.backend.read(namespace)
-    const events: ForecastHistoryEvent[] = []
-    const decoded: ForecastHistoryEvent[] = []
+    const index = createHistoryIndex()
+    let seen = 0
     for (const record of [...stored].sort((a, b) => a.sequence - b.sequence)) {
-      invariant(record.namespace === namespace && record.sequence === decoded.length + 1, "forecast history scope or sequence mismatch")
+      invariant(record.namespace === namespace && record.sequence === seen + 1, "forecast history scope or sequence mismatch")
       const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv: record.iv,
-        additionalData: textEncoder.encode(`${canonicalScope(this.scope)}\u0000${record.id}\u0000${record.sequence}`) }, this.encryptionKey, record.ciphertext)
-      const event: ForecastHistoryEvent = JSON.parse(new TextDecoder().decode(plaintext)) as ForecastHistoryEvent
+        additionalData: textEncoder.encode(`${this.scopeJson}\u0000${record.id}\u0000${record.sequence}`) }, this.encryptionKey, record.ciphertext)
+      const event: ForecastHistoryEvent = JSON.parse(textDecoder.decode(plaintext)) as ForecastHistoryEvent
       validateEvent(event)
       const eventId = event.kind === "forecast" ? event.forecast.id : event.outcome.id
       invariant(await crypto.subtle.digest("SHA-256", textEncoder.encode(eventId)).then(bytesToHex) === record.id,
         "forecast history record id mismatch")
-      decoded.push(event)
+      seen++
+      appendToIndex(index, event)
     }
-    for (const event of decoded) {
-      const next = appendForecastHistory(events, event)
-      if (next !== events) events.push(event)
-    }
-    return events
+    return index.events
   }
 
   async append(event: ForecastHistoryEvent, signal?: AbortSignal): Promise<ReadonlyArray<ForecastHistoryEvent>> {
@@ -371,12 +376,13 @@ export class ForecastHistory {
     const eventId = event.kind === "forecast" ? event.forecast.id : event.outcome.id
     const id = await crypto.subtle.digest("SHA-256", textEncoder.encode(eventId)).then(bytesToHex)
     const namespace = await this.namespace
+    const plaintext = textEncoder.encode(canonicalEvent(event))
     for (let attempt = 0; attempt < 8; attempt++) {
       const expectedSequence = existing.length
       const iv = crypto.getRandomValues(new Uint8Array(12))
       const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv,
-        additionalData: textEncoder.encode(`${canonicalScope(this.scope)}\u0000${id}\u0000${expectedSequence + 1}`) },
-      this.encryptionKey, textEncoder.encode(canonicalEvent(event)))
+        additionalData: textEncoder.encode(`${this.scopeJson}\u0000${id}\u0000${expectedSequence + 1}`) },
+      this.encryptionKey, plaintext)
       signal?.throwIfAborted()
       const sequence = await this.backend.append({ namespace, id, iv: iv.buffer, ciphertext }, expectedSequence)
       if (sequence !== null) return next
@@ -394,4 +400,256 @@ export class ForecastHistory {
 
 function bytesToHex(buffer: ArrayBuffer): string {
   return [...new Uint8Array(buffer)].map(value => value.toString(16).padStart(2, "0")).join("")
+}
+
+const SHA256_RE = /^[0-9a-f]{64}$/u
+const textDecoder = new TextDecoder()
+
+export type HistoryMeta = {
+  readonly scopeJson: string
+  readonly encryptionKey: CryptoKey
+  readonly namespace: Promise<string>
+  readonly backend: ForecastHistoryBackend
+}
+
+const historyMeta = new WeakMap<ForecastHistory, HistoryMeta>()
+
+export function historyInternals(history: ForecastHistory): HistoryMeta | undefined {
+  return history.append === ForecastHistory.prototype.append ? historyMeta.get(history) : undefined
+}
+
+export function serializeForecastEvent(event: ForecastHistoryEvent): string {
+  return formatCanonicalEvent(event)
+}
+
+export type HistoryIndex = {
+  readonly events: ForecastHistoryEvent[]
+  readonly forecasts: Array<Extract<ForecastHistoryEvent, { readonly kind: "forecast" }>>
+  readonly byId: Map<string, { readonly event: ForecastHistoryEvent; canonical?: string }>
+  readonly forecastsById: Map<string, { readonly event: Extract<ForecastHistoryEvent, { readonly kind: "forecast" }>; readonly targets: Set<number> | null }>
+  readonly outcomesById: Map<string, RealizedOutcome>
+  readonly supersededIds: Set<string>
+  readonly activeTargets: Map<string, RealizedOutcome>
+  outcomesCount: number
+  correctionsCount: number
+}
+
+export function createHistoryIndex(events: ReadonlyArray<ForecastHistoryEvent> = []): HistoryIndex {
+  const index: HistoryIndex = {
+    events: [],
+    forecasts: [],
+    byId: new Map(),
+    forecastsById: new Map(),
+    outcomesById: new Map(),
+    supersededIds: new Set(),
+    activeTargets: new Map(),
+    outcomesCount: 0,
+    correctionsCount: 0,
+  }
+  for (const event of events) appendToIndex(index, event)
+  return index
+}
+
+function hasTarget(entry: { readonly event: Extract<ForecastHistoryEvent, { readonly kind: "forecast" }>; readonly targets: Set<number> | null }, targetAt: number): boolean {
+  if (entry.targets !== null) return entry.targets.has(targetAt)
+  for (const step of entry.event.forecast.steps) {
+    if (step.targetAt === targetAt) return true
+  }
+  return false
+}
+
+export function checkAppendToIndex(index: HistoryIndex, incoming: ForecastHistoryEvent): "append" | "duplicate" {
+  validateEvent(incoming)
+  const id = incoming.kind === "forecast" ? incoming.forecast.id : incoming.outcome.id
+  const prior = index.byId.get(id)
+  if (prior !== undefined) {
+    prior.canonical ??= canonicalEvent(prior.event)
+    invariant(prior.canonical === canonicalEvent(incoming), "history event id is already bound to different content")
+    return "duplicate"
+  }
+  if (incoming.kind === "forecast") return "append"
+  const { outcome } = incoming
+  const forecast = index.forecastsById.get(outcome.forecastId)
+  invariant(forecast !== undefined, "outcome has no recorded forecast")
+  invariant(incoming.recordedAt >= forecast.event.recordedAt, "outcome predates forecast")
+  invariant(hasTarget(forecast, outcome.targetAt), "outcome target is outside forecast")
+  if (outcome.supersedes !== undefined) {
+    const replaced = index.outcomesById.get(outcome.supersedes)
+    invariant(replaced !== undefined && replaced.forecastId === outcome.forecastId &&
+      replaced.targetAt === outcome.targetAt, "correction must supersede an outcome for the same forecast target")
+    invariant(outcome.recordedAt >= replaced.recordedAt, "corrections must follow the outcome they supersede")
+    invariant(!index.supersededIds.has(outcome.supersedes), "outcome corrections cannot fork")
+  } else {
+    invariant(!index.activeTargets.has(`${outcome.forecastId}\u0000${outcome.targetAt}`),
+      "a revised outcome must identify the outcome it supersedes")
+  }
+  return "append"
+}
+
+export function commitAppendToIndex(index: HistoryIndex, incoming: ForecastHistoryEvent): void {
+  index.events.push(incoming)
+  if (incoming.kind === "forecast") {
+    const steps = incoming.forecast.steps
+    let targets: Set<number> | null = null
+    if (steps.length > 4) {
+      targets = new Set<number>()
+      for (const step of steps) targets.add(step.targetAt)
+    }
+    index.byId.set(incoming.forecast.id, { event: incoming })
+    index.forecastsById.set(incoming.forecast.id, { event: incoming, targets })
+    index.forecasts.push(incoming)
+    return
+  }
+  const { outcome } = incoming
+  const key = `${outcome.forecastId}\u0000${outcome.targetAt}`
+  index.byId.set(outcome.id, { event: incoming })
+  index.outcomesById.set(outcome.id, outcome)
+  if (outcome.supersedes !== undefined) {
+    index.supersededIds.add(outcome.supersedes)
+    if (index.activeTargets.get(key)?.id === outcome.supersedes) index.activeTargets.set(key, outcome)
+    index.correctionsCount++
+  } else {
+    index.activeTargets.set(key, outcome)
+  }
+  index.outcomesCount++
+}
+
+function hasActiveOutcome(events: ReadonlyArray<ForecastHistoryEvent>, forecastId: string, targetAt: number): boolean {
+  const superseded = new Set<string>()
+  for (const event of events) {
+    if (event.kind === "outcome" && event.outcome.supersedes !== undefined) superseded.add(event.outcome.supersedes)
+  }
+  for (const event of events) {
+    if (event.kind === "outcome" && event.outcome.forecastId === forecastId && event.outcome.targetAt === targetAt && !superseded.has(event.outcome.id)) {
+      return true
+    }
+  }
+  return false
+}
+
+function collectReplayEvents(
+  events: ReadonlyArray<ForecastHistoryEvent>,
+  asOfPeriod: number,
+  knowledgeCutoff: number,
+): ReadonlyArray<ForecastHistoryEvent> {
+  const eligibleForecasts = new Set<string>()
+  for (const event of events) {
+    if (event.kind === "forecast" && event.recordedAt <= knowledgeCutoff && event.forecast.issuedAt <= asOfPeriod) {
+      eligibleForecasts.add(event.forecast.id)
+    }
+  }
+  const replay: ForecastHistoryEvent[] = []
+  let sorted = true
+  let prevAt = -Infinity
+  let prevForecast = 1
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!
+    if (event.recordedAt <= knowledgeCutoff && (event.kind === "forecast"
+      ? event.forecast.issuedAt <= asOfPeriod
+      : event.outcome.targetAt <= asOfPeriod && eligibleForecasts.has(event.outcome.forecastId))) {
+      const isForecast = event.kind === "forecast" ? 1 : 0
+      if (event.recordedAt < prevAt || (event.recordedAt === prevAt && isForecast > prevForecast)) sorted = false
+      prevAt = event.recordedAt
+      prevForecast = isForecast
+      replay.push(event)
+    }
+  }
+  return sorted
+    ? replay
+    : replay.map((event, index) => ({ event, index }))
+      .sort((a, b) => a.event.recordedAt - b.event.recordedAt ||
+        Number(b.event.kind === "forecast") - Number(a.event.kind === "forecast") || a.index - b.index)
+      .map(entry => entry.event)
+}
+
+function appendToIndex(index: HistoryIndex, incoming: ForecastHistoryEvent): boolean {
+  if (checkAppendToIndex(index, incoming) === "duplicate") return false
+  commitAppendToIndex(index, incoming)
+  return true
+}
+
+function formatCanonicalEvent(event: ForecastHistoryEvent): string {
+  if (event.kind === "forecast") {
+    const { forecast } = event
+    return JSON.stringify({
+      kind: "forecast",
+      recordedAt: event.recordedAt,
+      forecast: {
+        id: forecast.id,
+        model: forecast.model,
+        modelVersion: forecast.modelVersion,
+        evidenceDigest: forecast.evidenceDigest,
+        issuedAt: forecast.issuedAt,
+        steps: forecast.steps.map(step => ({
+          targetAt: step.targetAt,
+          horizon: step.horizon,
+          p10: step.p10,
+          p50: step.p50,
+          p90: step.p90,
+        })),
+      },
+    })
+  }
+  const { outcome } = event
+  return JSON.stringify({
+    kind: "outcome",
+    recordedAt: event.recordedAt,
+    outcome: {
+      id: outcome.id,
+      forecastId: outcome.forecastId,
+      targetAt: outcome.targetAt,
+      recordedAt: outcome.recordedAt,
+      value: outcome.value,
+      ...(outcome.supersedes === undefined ? {} : { supersedes: outcome.supersedes }),
+    },
+  })
+}
+
+function orderSameTimestampOutcomes(
+  ordered: ReadonlyArray<ForecastHistoryEvent>,
+  start: number,
+  end: number,
+): ReadonlyArray<ForecastHistoryEvent> {
+  const count = end - start
+  const groupIds = new Set<string>()
+  for (let k = start; k < end; k++) {
+    const ev = ordered[k]!
+    if (ev.kind === "outcome") groupIds.add(ev.outcome.id)
+  }
+  const dependents = new Map<string, number[]>()
+  const ready: number[] = []
+  for (let k = 0; k < count; k++) {
+    const ev = ordered[start + k]!
+    const dep = ev.kind === "outcome" ? ev.outcome.supersedes : undefined
+    if (dep === undefined || !groupIds.has(dep)) {
+      ready.push(k)
+    } else {
+      const list = dependents.get(dep)
+      if (list === undefined) dependents.set(dep, [k])
+      else list.push(k)
+    }
+  }
+  const emitted = new Uint8Array(count)
+  const released = new Set<string>()
+  const out: ForecastHistoryEvent[] = []
+  for (let head = 0; head < ready.length; head++) {
+    const k = ready[head]!
+    if (emitted[k]) continue
+    emitted[k] = 1
+    const ev = ordered[start + k]!
+    out.push(ev)
+    if (ev.kind === "outcome" && !released.has(ev.outcome.id)) {
+      released.add(ev.outcome.id)
+      const next = dependents.get(ev.outcome.id)
+      if (next !== undefined) {
+        for (const depIdx of next) ready.push(depIdx)
+      }
+    }
+  }
+  if (out.length < count) {
+    for (let k = 0; k < count; k++) {
+      if (!emitted[k]) out.push(ordered[start + k]!)
+    }
+  }
+  return out
 }

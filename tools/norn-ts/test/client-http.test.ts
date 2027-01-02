@@ -1,11 +1,13 @@
 import { test } from "bun:test"
 import assert from "node:assert/strict"
-import { wasmLocalCell, capacitySchedules, type CapacityGoal, type RowCount, viewQuery, type FetchLike, type Masked, NornRequestError, acceptReview, actionCaller, confirmedFacts, historyFor, createHttpTransport, createNornClient, decodeField, decodeRefusal, isMasked, objectDecoder, objectIdOf, parseDecimal, reviewEvidence } from "../src/client/index.ts"
+import { wasmLocalCell, capacitySchedules, type CapacityGoal, type RowCount, viewQuery, type FetchLike, type Masked, NornRequestError, acceptReview, actionCaller, confirmedFacts, historyFor, createHttpTransport, createNornClient, decodeEnvelope, decodeField, decodePage, decodeRecord, decodeRefusal, hostedTransport, isMasked, objectDecoder, objectIdOf, parseDecimal, reviewEvidence } from "../src/client/index.ts"
+import { field } from "../src/client/wire.ts"
+import type { CapabilityToken, LocalCell } from "../src/client/local-cell.ts"
 import type { Decimal, ObjectId } from "../src/v2/brand.ts"
 import { currencies } from "../src/client/currencies.ts"
 import { submitAction } from "../src/client/effect.ts"
 import { registryCurrencies } from "./registry-currencies.ts"
-import { Arbitrary, Effect, between, checkProperty, literals, matching, constantFrom, oneOf } from "./property.ts"
+import { Arbitrary, Effect, between, checkOracle, checkProperty, literals, matching, constantFrom, oneOf } from "./property.ts"
 interface CountRow { readonly band: "exact" | "major"; readonly variance: Masked<Decimal> }
 interface ReconcileCall { readonly ids: { readonly count: ObjectId<"treasury.CashCount"> }; readonly input: { readonly counted: Decimal } }
 const blind = ["treasury.blind_count"]
@@ -936,4 +938,291 @@ test("a save is sent again only to answer the engine's question about its result
     if (direct && key !== "none") assert.equal(before!.idempotencyKey, "mine")
     if (again) assert.deepEqual(after, { ...before, outcome: { open: reason } })
   }),
+)))
+
+const validToken = (actionId: string, expiresMs: number, nonce: string): CapabilityToken => ({
+  claims: {
+    actor: "u1", kind: "user", roles: ["op"], actionId, object: null, scope: {},
+    decision: "allow", issuedMs: 1, expiresMs, nonce, policyHash: "a".repeat(64),
+  },
+  signature: `sig-${nonce}`,
+})
+
+test("hostedTransport normalizes base slashes and rejects non-2xx or malformed capability tokens", () => Effect.runPromise(checkProperty(
+  "authorize normalizes trailing slashes and refuses non-2xx or structurally invalid capability tokens",
+  Arbitrary.all({
+    base: constantFrom(["https://host.test", "https://host.test/", "https://host.test///", "https://host.test/api/"]),
+    badCase: constantFrom<readonly [number, string]>([
+      [403, JSON.stringify({ ok: false, refusal: { code: "authz.denied", category: "permission" } })],
+      [500, JSON.stringify({ ok: true, ...validToken("demo.run", 99_999, "bad-status") })],
+      [502, "<html>bad gateway</html>"],
+      [200, "null"],
+      [200, JSON.stringify({})],
+      [200, JSON.stringify({ claims: null, signature: "s" })],
+      [200, JSON.stringify({ claims: { expiresMs: "10000" }, signature: "s" })],
+      [200, JSON.stringify({ claims: { expiresMs: 10000 }, signature: 42 })],
+      [200, "not-json"],
+    ]),
+  }),
+  ({ base, badCase: [status, rawBody] }) => Effect.gen(function* () {
+    const urls: string[] = []
+    let callCount = 0
+    const token = validToken("demo.run", 60_000, "ok")
+    const transport = hostedTransport(base, (url) => {
+      urls.push(url)
+      callCount++
+      return Promise.resolve(callCount === 1
+        ? new Response(JSON.stringify(token), { status: 200, headers: { "content-type": "application/json" } })
+        : new Response(rawBody, { status, headers: { "content-type": "application/json" } }))
+    })
+    const got = yield* Effect.promise(() => transport.authorize!("demo.run", {}))
+    assert.deepEqual(got, token)
+    const expectedPrefix = base.replace(/\/+$/u, "")
+    assert.equal(urls[0], `${expectedPrefix}/v2/actions/demo.run/capability`)
+    assert(!urls[0]!.replace(/^https:\/\//u, "").includes("//"))
+    const failed = yield* Effect.result(Effect.tryPromise(() => transport.authorize!("demo.run", {})))
+    assert.equal(failed._tag, "Failure")
+
+    const seenTokens: Array<CapabilityToken | null> = []
+    const local: LocalCell = {
+      preflight: (_msg, tok) => {
+        seenTokens.push(tok)
+        return { canRun: tok !== null, refusal: tok === null ? decodeRefusal({ code: "authz.missing", category: "permission" }) : null, maskedFields: [], revealPrompt: null, optimisticPreview: null }
+      },
+      explain: () => ({ code: "x", category: "internal", summary: "", fix: "", law: null, subject: null, retryable: false }),
+      apply: () => {},
+    }
+    const action = actionCaller<{ ids: Record<string, never>; input: Record<string, never> }, unknown>("demo.run", {}, {})
+    const client = createNornClient(hostedTransport(base, () => Promise.resolve(new Response(rawBody, { status }))), { local, now: () => 10_000 })
+    const first = yield* Effect.promise(() => client.check(action, { ids: {}, input: {} }))
+    const second = yield* Effect.promise(() => client.check(action, { ids: {}, input: {} }))
+    assert.equal(first.canRun, false)
+    assert.equal(second.canRun, false)
+    assert.deepEqual(seenTokens, [null, null])
+  }),
+  { runs: 36 },
+)))
+
+test("decodeEnvelope fails closed on malformed masking metadata and useNornObject verifies envelope identity", () => Effect.runPromise(checkProperty(
+  "malformed withheld, withheldProperties, masked, or mismatched id/objectType envelopes never decode as ready",
+  constantFrom<Readonly<Record<string, unknown>>>([
+    { objectType: "demo.Entry", id: "e1", withheld: "true", values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: 1, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: null, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, withheldProperties: "secret", values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, withheldProperties: [123], values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, withheldProperties: null, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, masked: "bad", values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, masked: [], values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, masked: null, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, masked: { secret: "redacted" }, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, masked: { secret: null }, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, masked: { secret: { mode: "unknown", markings: ["pii"], revealable: false } }, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, masked: { secret: { mode: "redacted", markings: [7], revealable: false } }, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheld: false, masked: { secret: { mode: "redacted", markings: ["pii"], revealable: "no" } }, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", masked: { secret: { mode: "redacted", markings: ["pii"], revealable: false } }, values: { secret: "***" } },
+    { objectType: "demo.Entry", id: "e1", withheldProperties: ["secret"], values: { secret: "***" } },
+  ]),
+  badEnvelope => Effect.gen(function* () {
+    assert.equal(decodeEnvelope(badEnvelope, "demo.Entry", "e1"), null)
+    const decoder = objectDecoder<{ readonly secret: Masked<string> }, "demo.Entry">(
+      "demo.Entry",
+      { secret: { kind: "text", maxBytes: 16 } },
+      { secret: ["pii.secret"] },
+    )
+    const id = objectIdOf("demo.Entry").parse("e1")!
+    const { transport } = host([])
+    for (const loaded of [
+      badEnvelope,
+      { objectType: "demo.Entry", id: "other-id", version: 1, withheld: false, withheldProperties: [], masked: {}, values: { secret: "plain" } },
+      { objectType: "demo.Other", id: "e1", version: 1, withheld: false, withheldProperties: [], masked: {}, values: { secret: "plain" } },
+    ]) {
+      const done = Promise.withResolvers<void>()
+      const client = createNornClient({ ...transport, load: () => Promise.resolve(loaded) })
+      const unsub = client.subscribe(() => {
+        if (client.useNornObject(decoder, id).status !== "loading") done.resolve()
+      })
+      assert.equal(client.useNornObject(decoder, id).status, "loading")
+      yield* Effect.promise(() => done.promise)
+      unsub()
+      assert.equal(client.useNornObject(decoder, id).status, "error")
+    }
+  }),
+  { runs: 20 },
+)))
+
+test("invalidate by actionId evicts cached capability tokens and prevents stale in-flight caching", () => Effect.runPromise(checkProperty(
+  "action-scoped invalidation evicts only that action's tokens and guards in-flight authorize races",
+  between(1, 5),
+  round => Effect.gen(function* () {
+    const actionA = actionCaller<{ ids: Record<string, never>; input: Record<string, never> }, unknown>("demo.alpha", {}, {})
+    const actionB = actionCaller<{ ids: Record<string, never>; input: Record<string, never> }, unknown>("demo.beta", {}, {})
+    const authCalls: string[] = []
+    const nonces: string[] = []
+    let seq = 0
+    const local: LocalCell = {
+      preflight: (_msg, tok) => {
+        nonces.push(tok?.claims.nonce ?? "none")
+        return { canRun: tok !== null, refusal: null, maskedFields: [], revealPrompt: null, optimisticPreview: null }
+      },
+      explain: () => ({ code: "x", category: "internal", summary: "", fix: "", law: null, subject: null, retryable: false }),
+      apply: () => {},
+    }
+    const { transport } = host([])
+    const client = createNornClient({
+      ...transport,
+      authorize: (actionId) => {
+        authCalls.push(actionId)
+        return Promise.resolve(validToken(actionId, 100_000, `${actionId}-${round}-${++seq}`))
+      },
+    }, { local, now: () => 10_000 })
+    assert.equal((yield* Effect.promise(() => client.check(actionA, { ids: {}, input: {} }))).canRun, true)
+    assert.equal((yield* Effect.promise(() => client.check(actionB, { ids: {}, input: {} }))).canRun, true)
+    assert.equal((yield* Effect.promise(() => client.check(actionA, { ids: {}, input: {} }))).canRun, true)
+    assert.deepEqual(authCalls, ["demo.alpha", "demo.beta"])
+    client.invalidate({ actionId: "demo.alpha" })
+    assert.equal((yield* Effect.promise(() => client.check(actionA, { ids: {}, input: {} }))).canRun, true)
+    assert.equal((yield* Effect.promise(() => client.check(actionB, { ids: {}, input: {} }))).canRun, true)
+    assert.deepEqual(authCalls, ["demo.alpha", "demo.beta", "demo.alpha"])
+    assert.notEqual(nonces[0], nonces[3])
+    assert.equal(nonces[1], nonces[4])
+
+    const gate = Promise.withResolvers<CapabilityToken>()
+    const started = Promise.withResolvers<void>()
+    let raceCalls = 0
+    const raced = createNornClient({
+      ...transport,
+      authorize: (actionId) => {
+        raceCalls++
+        if (raceCalls === 1) {
+          started.resolve()
+          return gate.promise
+        }
+        return Promise.resolve(validToken(actionId, 100_000, `fresh-${round}`))
+      },
+    }, { local, now: () => 10_000 })
+    const inFlight = raced.check(actionA, { ids: {}, input: {} })
+    yield* Effect.promise(() => started.promise)
+    raced.invalidate({ actionId: "demo.alpha" })
+    gate.resolve(validToken("demo.alpha", 100_000, `revoked-${round}`))
+    assert.equal((yield* Effect.promise(() => inFlight)).canRun, false)
+    assert.equal((yield* Effect.promise(() => raced.check(actionA, { ids: {}, input: {} }))).canRun, true)
+    assert.equal(raceCalls, 2)
+  }),
+  { runs: 10 },
+)))
+
+test("planCapacity rejects unordered forecast quantiles and duplicate frontier indices", () => Effect.runPromise(checkProperty(
+  "planCapacity enforces p10 <= p50 <= p90 at every horizon and unique frontier indices",
+  Arbitrary.all({
+    p10: between(0, 20),
+    p50: between(0, 20),
+    p90: between(0, 20),
+    dupFrontier: literals([false, true]),
+  }),
+  ({ p10, p50, p90, dupFrontier }) => Effect.gen(function* () {
+    type Row = { period: number; visitors: RowCount<"demo.Slot"> }
+    const view = viewQuery<Row>("demo.slots", {
+      visitors: { kind: "int", rowType: "demo.Slot", lo: 0, hi: 100 },
+      period: { kind: "int", lo: 0, hi: 9999 },
+    }, 20, 20)()
+    const goal: CapacityGoal<Row> = {
+      count: "visitors", population: "demo.Slot", period: "period", through: 5, historyBlocks: 5, horizon: 2,
+      maxMae: 1, minCoverageBps: 9000, capacityPerUnit: 10, unitCost: 1, changeCost: 0, maxCost: 3,
+      current: [0, 0], committed: [null, null], alternatives: [[0, 0], [1, 1]],
+    }
+    const validation = { predictions: 2, absoluteError: 0, seasonalNaiveError: 0, insideP10P90: 2 }
+    const frontier = dupFrontier
+      ? [
+          { index: 1, changes: 1, cost: 1, uncovered: 0, worstShortfall: 0, coveredPaths: 5 },
+          { index: 1, changes: 1, cost: 2, uncovered: 0, worstShortfall: 0, coveredPaths: 5 },
+        ]
+      : [{ index: 1, changes: 1, cost: 1, uncovered: 0, worstShortfall: 0, coveredPaths: 5 }]
+    const certificate = {
+      format: "norn.capacity/1", scope: "o/e", seriesId: "e".repeat(64), actor: "tester", certificateId: "b".repeat(64),
+      model: "seasonal-block-v1", viewId: view.viewId, population: goal.population, snapshotVersion: "11",
+      fieldMarkings: {}, revealPurposes: {}, blocker: null,
+      forecast: {
+        through: 5, evidenceDigest: "a".repeat(64), paths: [[1, 1], [1, 1], [1, 1], [1, 1], [1, 1]],
+        p10: [1, p10], p50: [2, p50], p90: [3, p90],
+        byStep: [validation, validation], validation, frontier, feasible: frontier.length, blocker: null,
+      },
+    }
+    const { client } = host([[200, certificate]])
+    const result = yield* Effect.promise(() => client.planCapacity(view, goal))
+    const valid = p10 <= p50 && p50 <= p90 && !dupFrontier
+    assert.equal(result.ok, valid)
+    if (!result.ok) assert.equal(result.refusal.code, "decision.malformed")
+  }),
+  { runs: 60 },
+)))
+
+test("zero-allocation wire field lookup matches Object.entries semantics across own, inherited, and null-proto objects", () => Effect.runPromise(checkOracle(
+  "field(value, name) agrees with Object.entries Map lookup on every key kind",
+  Arbitrary.all({
+    shape: literals(["plain", "nullProto", "withHidden", "array", "primitive"]),
+    key: constantFrom(["a", "b", "toString", "constructor", "__proto__", "hidden", "0", "missing"]),
+  }),
+  {
+    oracle: ({ shape, key }) => Effect.sync(() => {
+      const value = makeWireSample(shape)
+      return typeof value === "object" && value !== null && !Array.isArray(value)
+        ? new Map(Object.entries(value)).get(key)
+        : undefined
+    }),
+    subject: ({ shape, key }) => Effect.sync(() => {
+      const value = makeWireSample(shape)
+      return field(value, key)
+    }),
+  },
+  { runs: 50 },
+)))
+
+function makeWireSample(shape: "plain" | "nullProto" | "withHidden" | "array" | "primitive"): unknown {
+  if (shape === "array") return ["x", "y"]
+  if (shape === "primitive") return "text"
+  if (shape === "nullProto") {
+    const obj: Record<string, unknown> = Object.create(null)
+    obj["a"] = 1
+    obj["b"] = "two"
+    return obj
+  }
+  const obj: Record<string, unknown> = { a: 1, b: "two" }
+  if (shape === "withHidden") {
+    Object.defineProperty(obj, "hidden", { value: "secret", enumerable: false })
+  }
+  return obj
+}
+
+test("hoisted objectDecoder and decodeRecord decode multi-field pages accurately", () => Effect.runPromise(checkProperty(
+  "decodePage and objectDecoder produce identical decoded rows with hoisted markings",
+  Arbitrary.all({ count: between(0, 100), amount: between(0, 9999), active: literals([true, false]) }),
+  ({ count, amount, active }) => Effect.sync(() => {
+    const decimal = `${Math.floor(amount / 100)}.${String(amount % 100).padStart(2, "0")}`
+    const decoder = objectDecoder<{ readonly count: number; readonly amount: Masked<Decimal>; readonly label: string; readonly active: boolean }>(
+      "demo.Item",
+      {
+        count: { kind: "int", lo: 0, hi: 100 },
+        amount: { kind: "decimal", scale: 2, lo: "0.00", hi: "100.00" },
+        label: { kind: "text", maxBytes: 16 },
+        active: { kind: "bool" },
+      },
+      { amount: ["demo.restricted"] },
+    )
+    const rawValues = { count, amount: decimal, label: `item-${count}`, active }
+    const decoded = decoder.decode(rawValues)
+    assert(decoded.ok)
+    assert.equal(decoded.value.count, count)
+    assert.equal(decoded.value.active, active)
+    assert(!isMasked(decoded.value.amount))
+    const rec = decodeRecord({ count: { kind: "int", lo: 0, hi: 100 }, active: { kind: "bool" } }, rawValues)
+    assert(rec.ok)
+    const page = decodePage({
+      records: [{ objectType: "demo.Item", id: `i-${count}`, version: 1, withheld: false, withheldProperties: [], masked: {}, values: rawValues }],
+      next: null,
+      quarantineCount: 0,
+    }, "demo.Item")
+    assert(page !== null && page.records.length === 1)
+  }),
+  { runs: 30 },
 )))

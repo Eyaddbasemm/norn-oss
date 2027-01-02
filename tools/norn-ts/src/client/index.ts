@@ -56,7 +56,7 @@ export const objectIdOf = <const T extends string>(objectType: T): ObjectIdCodec
 })
 
 const isObjectId = (raw: string): boolean =>
-  raw.length > 0 && encoder.encode(raw).length <= MAX_ID_BYTES && Array.from(raw).every((ch) => ch >= " " && ch !== "\u007f")
+  validObjectId(raw)
 
 export const parseDecimal = (raw: string): Decimal | null => (DECIMAL.test(raw) ? mint<Decimal>(raw) : null)
 
@@ -74,16 +74,16 @@ const scaled = (value: unknown, scale: number): bigint | null => {
   if (!match || match[0] !== value) return null
   const digits = match[1]?.length ?? 0
   if (digits > scale) return null
-  const mantissa = BigInt(value.replace(".", "")) * 10n ** BigInt(scale - digits)
-  const max = (1n << 96n) - 1n
-  return mantissa < -max || mantissa > max ? null : mantissa
+  const mantissa = BigInt(value.replace(".", "")) * pow10(scale - digits)
+  return mantissa < -MAX_DECIMAL || mantissa > MAX_DECIMAL ? null : mantissa
 }
 
 const decimalFits = (value: unknown, bounds: { readonly scale: number; readonly lo: string; readonly hi: string }): boolean => {
   const amount = scaled(value, bounds.scale)
-  const lo = scaled(bounds.lo, bounds.scale)
-  const hi = scaled(bounds.hi, bounds.scale)
-  return amount !== null && lo !== null && hi !== null && lo <= amount && amount <= hi
+  if (amount === null) return false
+  const cached = decimalBounds(bounds)
+  if (cached === null) return false
+  return cached.lo <= amount && amount <= cached.hi
 }
 
 export function decodeField(schema: FieldSchema, value: unknown, pointer = ""): Decoded<unknown> {
@@ -95,8 +95,8 @@ export function decodeField(schema: FieldSchema, value: unknown, pointer = ""): 
     case "bool":
       return typeof value === "boolean" ? pass(value) : fail(pointer, "a boolean")
     case "int":
-      return typeof value === "number" && Number.isSafeInteger(value) &&
-        BigInt(value) >= BigInt(schema.lo) && BigInt(value) <= BigInt(schema.hi)
+      return typeof value === "number" && Number.isSafeInteger(value) && (typeof schema.lo === "number" && typeof schema.hi === "number"
+        ? value >= schema.lo && value <= schema.hi : BigInt(value) >= BigInt(schema.lo) && BigInt(value) <= BigInt(schema.hi))
         ? pass(value) : fail(pointer, `an integer in [${schema.lo}, ${schema.hi}]`)
     case "decimal":
       return decimalFits(value, schema) ? pass(value) : fail(pointer, `a decimal in [${schema.lo}, ${schema.hi}] with at most ${schema.scale} fraction digits`)
@@ -110,7 +110,7 @@ export function decodeField(schema: FieldSchema, value: unknown, pointer = ""): 
     case "duration":
       return typeof value === "string" ? pass(value) : fail(pointer, `a ${schema.kind}`)
     case "text":
-      return typeof value === "string" && encoder.encode(value).length <= schema.maxBytes ? pass(value) : fail(pointer, "text")
+      return typeof value === "string" && (value.length * 3 <= schema.maxBytes || (value.length <= schema.maxBytes && encoder.encode(value).length <= schema.maxBytes)) ? pass(value) : fail(pointer, "text")
     case "enum":
       return typeof value === "string" && schema.values.includes(value) ? pass(value) : fail(pointer, schema.values.join(" | "))
     case "option":
@@ -145,11 +145,11 @@ function decodeEach(schema: FieldSchema, values: ReadonlyArray<unknown>, pointer
 }
 
 export function decodeRecord(fields: Readonly<Record<string, FieldSchema>>, value: unknown, pointer = ""): Decoded<unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return fail(pointer, "an object")
-  const row = new Map(Object.entries(value))
+  if (!isRecord(value)) return fail(pointer, "an object")
   const out: Record<string, unknown> = {}
   for (const [name, schema] of Object.entries(fields)) {
-    const decoded = decodeField(schema, readMember(schema, value, name, row.get(name)), `${pointer}/${name}`)
+    const raw = field(value, name)
+    const decoded = decodeField(schema, readMember(schema, value, name, raw), `${pointer}/${name}`)
     if (!decoded.ok) return decoded
     out[name] = decoded.value
   }
@@ -179,20 +179,20 @@ function maskOf(marks: ReadonlyArray<string>, hidden: Hidden | undefined, value:
   return maskedValue(rawMarkings.length > 0 ? rawMarkings : marks, revealable, mode ?? undefined, field(value, "projected"))
 }
 
+const EMPTY_HIDDEN: ReadonlyMap<string, Hidden> = new Map(), EMPTY_MARKS: ReadonlyArray<string> = []
+const decoderCache = new WeakMap<object, { readonly marked: ReadonlyMap<string, ReadonlyArray<string>>; readonly entries: ReadonlyArray<readonly [string, FieldSchema]> }>()
+
 function decodeValues(
-  fields: Readonly<Record<string, FieldSchema>>,
-  markings: Markings,
-  raw: unknown,
-  hidden: ReadonlyMap<string, Hidden> = new Map(),
-  allowWrapped = false,
+  fields: Readonly<Record<string, FieldSchema>>, markings: Markings, raw: unknown,
+  hidden: ReadonlyMap<string, Hidden> = EMPTY_HIDDEN, allowWrapped = false,
+  marked: ReadonlyMap<string, ReadonlyArray<string>> = new Map(Object.entries(markings)),
+  entries: ReadonlyArray<readonly [string, FieldSchema]> = Object.entries(fields),
 ): Decoded<unknown> {
   if (!isRecord(raw)) return fail("", "an object")
-  const values = new Map(Object.entries(raw))
-  const marked = new Map(Object.entries(markings))
   const row: Record<string, unknown> = {}
-  for (const [name, schema] of Object.entries(fields)) {
-    const value = values.get(name)
-    const marks = marked.get(name) ?? []
+  for (const [name, schema] of entries) {
+    const value = field(raw, name)
+    const marks = marked.get(name) ?? EMPTY_MARKS
     const shown = hidden.get(name)
     const mask = marks.length > 0 ? maskOf(marks, shown, value, allowWrapped) : null
     if (shown !== undefined && mask === null) return fail(`/${name}`, "a declared masked field")
@@ -219,12 +219,12 @@ export const objectDecoder = <Row, const T extends string = string>(
   objectType: T,
   fields: Readonly<Record<string, FieldSchema>>,
   markings: Markings = {},
-): ObjectDecoder<T, Row> => ({
-  objectType,
-  fields,
-  markings,
-  decode: (raw) => mint<Decoded<Row>>(decodeValues(fields, markings, raw, new Map(), true)),
-})
+): ObjectDecoder<T, Row> => {
+  const marked = new Map(Object.entries(markings)), entries = Object.entries(fields)
+  const decoder: ObjectDecoder<T, Row> = { objectType, fields, markings, decode: (raw) => mint<Decoded<Row>>(decodeValues(fields, markings, raw, EMPTY_HIDDEN, true, marked, entries)) }
+  decoderCache.set(decoder, { marked, entries })
+  return decoder
+}
 
 /** Required fields: `viewId`, `rowCounts`, `limit`, `decode`. */
 export interface ViewRead<Id extends string, Row> {
@@ -384,23 +384,23 @@ export type Send = (url: string, init?: RequestInit) => Promise<Response>
 class HostResponseError extends Data.TaggedError("HostResponseError")<{ message: string }> {}
 
 export function hostedTransport(base: string, send: Send = (url, init) => fetch(url, init)): NornTransport {
-  const route = (actionId: string, verb = ""): string => `${base}/v2/actions/${encodeURIComponent(actionId)}${verb}`
-  const post = <A>(url: string, body: unknown) => Effect.runPromise(Effect.gen(function* () {
-    const response = yield* Effect.promise(() => send(url, { method: "POST", redirect: "error", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }))
-    const answer: unknown = yield* Effect.promise(() => response.json())
-    if (!response.ok && !(typeof answer === "object" && answer !== null && "ok" in answer)) {
-      return yield* new HostResponseError({ message: `${url}: ${response.status}` })
-    }
-    return mint<A>(answer)
-  }))
   const hosted = transportFor({ baseUrl: base, fetch: (url, init) => send(url, init) }, {})
+  const root = new URL(base).href.replace(/\/+$/u, "")
+  const authorize = (actionId: string, body: unknown) => Effect.runPromise(Effect.gen(function* () {
+    const url = `${root}/v2/actions/${encodeURIComponent(actionId)}/capability`
+    const response = yield* Effect.promise(() => send(url, { method: "POST", redirect: "error", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }))
+    if (!response.ok) return yield* new HostResponseError({ message: `${url}: ${response.status}` })
+    const answer: unknown = yield* Effect.catch(Effect.tryPromise(() => response.json()), () => Effect.succeed(null))
+    if (!isCapabilityToken(answer)) return yield* new HostResponseError({ message: `${url}: invalid capability token` })
+    return answer
+  }))
   return {
     ...hosted,
     submit: async (actionId, body, options) => {
       const result = await hosted.submit(actionId, body, options)
       return result.ok ? { ...result, status: "committed" as const } : result
     },
-    authorize: (actionId, body) => post<CapabilityToken>(route(actionId, "/capability"), body),
+    authorize,
   }
 }
 
@@ -556,19 +556,19 @@ const unopened = (raw: unknown, viewId: string): Refusal | null => {
 const reason = (error: unknown): string => (error instanceof NornRequestError ? `${error.refusal.code}: ${error.message}` : String(error))
 
 function decodeRow<Row>(decoder: ObjectDecoder<string, Row>, envelope: ObjectEnvelope): LoadedState<Row> {
-  if (envelope.withheld || envelope.values === null) return { status: "withheld", row: null, error: null }
-  const hidden = new Map<string, Hidden>()
-  for (const masked of envelope.maskedFields) {
-    const name = masked.pointer.slice(1)
-    const held = hidden.get(name)
-    const markings = [...(held?.markings ?? []), ...(masked.marking === "" ? [] : [masked.marking])]
-    const revealable = (held?.revealable ?? true) && masked.revealable
-    const mode = masked.mode ?? held?.mode
-    hidden.set(name, mode === undefined ? { markings, revealable } : { markings, revealable, mode })
+  if (envelope.withheld || envelope.values === null) {
+    return { status: "withheld", row: null, error: null }
   }
-  for (const name of envelope.withheldProperties) if (!hidden.has(name)) hidden.set(name, { markings: [], revealable: false, mode: "refuse" })
-  const decoded = decodeValues(decoder.fields, decoder.markings, envelope.values, hidden, false)
-  if (!decoded.ok) return { status: "error", row: null, error: `${decoded.pointer} must be ${decoded.expected}` }
+  const hidden = envelope.maskedFields.length === 0 && envelope.withheldProperties.length === 0
+    ? EMPTY_HIDDEN
+    : collectHidden(envelope)
+  const cached = decoderCache.get(decoder)
+  const decoded = cached !== undefined
+    ? decodeValues(decoder.fields, decoder.markings, envelope.values, hidden, false, cached.marked, cached.entries)
+    : decodeValues(decoder.fields, decoder.markings, envelope.values, hidden, false)
+  if (!decoded.ok) {
+    return { status: "error", row: null, error: `${decoded.pointer} must be ${decoded.expected}` }
+  }
   return {
     status: "ready",
     row: mint<Row>(decoded.value),
@@ -588,19 +588,28 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
   const checks = new Map<string, symbol>()
   const reviewRequired = () => clientRefusal("review.required", "Use a pinned evidence reference for this action.", "precondition", false)
   const stale = () => clientRefusal("norn.preflight.stale", "Check the current action and input again.", "precondition", true)
-  const tokens = new Map<string, CapabilityToken>()
+  const tokens = new Map<string, { readonly actionId: string; readonly token: CapabilityToken }>()
+  let tokenEpoch = 0
   const fetchToken = (key: string, actionId: string, body: unknown) => {
     const authorize = transport.authorize
     if (!authorize) return Effect.succeed(null)
+    const epoch = tokenEpoch
     return Effect.match(Effect.tryPromise(() => authorize(actionId, body)), {
-      onSuccess: token => { tokens.set(key, token); return token },
+      onSuccess: token => {
+        if (!isCapabilityToken(token)) {
+          tokens.delete(key)
+          return null
+        }
+        if (tokenEpoch === epoch) tokens.set(key, { actionId, token })
+        return token
+      },
       onFailure: () => { tokens.delete(key); return null },
     })
   }
   const localPreflight = Effect.fnUntraced(function* (cell: LocalCell, actionId: string, body: unknown, idempotencyKey: string) {
     const msg = { ...mint<Omit<LocalActionMsg, "idempotencyKey">>(body), idempotencyKey }
     const key = canonical({ actionId, ids: msg.ids })
-    const held = tokens.get(key)
+    const held = tokens.get(key)?.token
     const cached = held !== undefined && held.claims.expiresMs - now() > TOKEN_MARGIN_MS ? held : undefined
     if (cached === undefined) tokens.delete(key)
     const first = cell.preflight(msg, cached ?? (yield* fetchToken(key, actionId, body)), now())
@@ -631,6 +640,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
     calls.clear()
     latest.clear()
     tokens.clear()
+    tokenEpoch++
   }
   const invalidate = (scope: InvalidateScope = {}): void => {
     if (scope.actionId === undefined || scope.objectType !== undefined) clearChecks()
@@ -639,6 +649,8 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
       latest.delete(scope.actionId)
       for (const key of checks.keys()) if (key.startsWith(`${scope.actionId}\u0000`)) checks.delete(key)
       for (const [key, entry] of calls) if (entry.actionId === scope.actionId) calls.delete(key)
+      for (const [key, entry] of tokens) if (entry.actionId === scope.actionId) tokens.delete(key)
+      tokenEpoch++
     }
     const objectScoped = scope.actionId === undefined || scope.objectType !== undefined
     for (const [key, entry] of objects) {
@@ -862,8 +874,12 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
     Effect.runFork(Effect.match(Effect.tryPromise(() => transport.load(decoder.objectType, id)), {
       onSuccess: raw => {
         const envelope = decodeEnvelope(raw, decoder.objectType, id)
+        const rawId = field(raw, "id")
+        const rawType = field(raw, "objectType")
+        const mismatched = envelope === null || envelope.id !== id || envelope.objectType !== decoder.objectType ||
+          (typeof field(raw, "withheld") === "boolean" && ((rawId !== undefined && rawId !== id) || (rawType !== undefined && rawType !== decoder.objectType)))
         const state: ObjectState<Row> =
-          envelope === null ? { status: "error", row: null, error: "the object envelope did not decode" } : decodeRow<Row>(decoder, envelope)
+          mismatched ? { status: "error", row: null, error: "the object envelope did not decode" } : decodeRow<Row>(decoder, envelope)
         if (objects.get(key)?.state === loading) settle(key, decoder.objectType, state)
         notify()
       },
@@ -1071,3 +1087,55 @@ export { wasmLocalCell } from "./local-cell.ts"
 export type { CapabilityToken, CellWasm, Explanation, LocalActionMsg, LocalCell, LocalPreflight } from "./local-cell.ts"
 export type { Settlement } from "../v2/hooks.ts"
 export * from "./impact.ts"
+
+function isCapabilityToken(value: unknown): value is CapabilityToken {
+  if (!isRecord(value)) return false
+  const claims = field(value, "claims")
+  if (!isRecord(claims)) return false
+  const expiresMs = field(claims, "expiresMs")
+  const signature = field(value, "signature")
+  return typeof expiresMs === "number" && Number.isFinite(expiresMs) && typeof signature === "string"
+}
+
+const MAX_DECIMAL = (1n << 96n) - 1n
+const POW10: ReadonlyArray<bigint> = Array.from({ length: 29 }, (_, i) => 10n ** BigInt(i))
+const decimalBoundsCache = new WeakMap<object, { readonly lo: bigint; readonly hi: bigint } | null>()
+
+function pow10(exp: number): bigint {
+  return POW10[exp]!
+}
+
+function decimalBounds(bounds: { readonly scale: number; readonly lo: string; readonly hi: string }): { readonly lo: bigint; readonly hi: bigint } | null {
+  const cached = decimalBoundsCache.get(bounds)
+  if (cached !== undefined) return cached
+  const lo = scaled(bounds.lo, bounds.scale)
+  const hi = scaled(bounds.hi, bounds.scale)
+  const entry = lo !== null && hi !== null ? { lo, hi } : null
+  decimalBoundsCache.set(bounds, entry)
+  return entry
+}
+
+function validObjectId(raw: string): boolean {
+  if (raw.length === 0 || raw.length > MAX_ID_BYTES) return false
+  if (raw.length * 3 > MAX_ID_BYTES && encoder.encode(raw).length > MAX_ID_BYTES) return false
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return false
+  }
+  return true
+}
+
+function collectHidden(envelope: ObjectEnvelope): ReadonlyMap<string, Hidden> {
+  if (envelope.maskedFields.length === 0 && envelope.withheldProperties.length === 0) return EMPTY_HIDDEN
+  const map = new Map<string, Hidden>()
+  for (const masked of envelope.maskedFields) {
+    const name = masked.pointer.slice(1)
+    const held = map.get(name)
+    const markings = [...(held?.markings ?? []), ...(masked.marking === "" ? [] : [masked.marking])]
+    const revealable = (held?.revealable ?? true) && masked.revealable
+    const mode = masked.mode ?? held?.mode
+    map.set(name, mode === undefined ? { markings, revealable } : { markings, revealable, mode })
+  }
+  for (const name of envelope.withheldProperties) if (!map.has(name)) map.set(name, { markings: [], revealable: false, mode: "refuse" })
+  return map
+}

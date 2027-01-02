@@ -133,3 +133,173 @@ test("norn-ts codegen --ts writes and drift-checks generated .d.ts files", () =>
     assert(result.text.includes("export interface NornDefinitions"))
   }),
 )))
+
+test("v2 codegen emits and validates pack extensions targeting --base object types", () => Effect.runPromise(checkContract(
+  "non-base objectTypeExtension on a base object emits the extended object into ObjectMap and catches shadowing",
+  [{
+    baseObject: {
+      artifactId: "core.Account",
+      irVersion: "2.0",
+      kind: "entity",
+      version: "1.0.0",
+      payload: {
+        entityVersion: "2.0",
+        objectType: {
+          name: "core.Account",
+          properties: [{ id: "id", type: { kind: "text" } }],
+        },
+      },
+    },
+    ext: {
+      artifactId: "pack.AccountExt",
+      irVersion: "2.0",
+      kind: "entity",
+      version: "1.0.0",
+      payload: {
+        entityVersion: "2.0",
+        objectTypeExtension: {
+          target: "core.Account",
+          properties: [{ id: "limit", type: { kind: "ref", name: "base.Money" } }],
+        },
+      },
+    },
+    shadowExt: {
+      artifactId: "pack.AccountShadow",
+      irVersion: "2.0",
+      kind: "entity",
+      version: "1.0.0",
+      payload: {
+        entityVersion: "2.0",
+        objectTypeExtension: {
+          target: "core.Account",
+          properties: [{ id: "id", type: { kind: "text" } }],
+        },
+      },
+    },
+  }],
+  entry => Effect.sync(() => ({
+    generated: generateTypes([entry.ext], { base: [catalog, entry.baseObject] }),
+    shadowed: Result.try(() => generateTypes([entry.shadowExt], { base: [catalog, entry.baseObject] })),
+  })),
+  (_entry, result) => Effect.sync(() => {
+    assert(result.generated.includes('readonly "core.Account":'))
+    assert(result.generated.includes('readonly "id": string'))
+    assert(result.generated.includes('readonly "limit": string'))
+    assert(Result.isFailure(result.shadowed) && result.shadowed.failure instanceof CodegenError)
+  }),
+)))
+
+test("v2 codegen rejects malformed object properties and duplicate own property declarations with CodegenError", () => Effect.runPromise(checkProperty(
+  "non-array properties, duplicate own ids, malformed property items, and non-string extends fail with CodegenError",
+  [
+    { name: "demo.NotArray", properties: { bad: true } },
+    { name: "demo.DupOwn", properties: [{ id: "code", type: { kind: "text" } }, { id: "code", type: { kind: "integer" } }] },
+    { name: "demo.NullProp", properties: [null] },
+    { name: "demo.MissingId", properties: [{ type: { kind: "text" } }] },
+    { name: "demo.BadExtends", extends: 42, properties: [] },
+  ],
+  badObjectType => Effect.sync(() => {
+    const artifact = {
+      artifactId: String(badObjectType.name),
+      irVersion: "2.0",
+      kind: "entity",
+      version: "1.0.0",
+      payload: { entityVersion: "2.0", objectType: badObjectType },
+    }
+    const res = Result.try(() => generateTypes([artifact]))
+    assert(Result.isFailure(res) && res.failure instanceof CodegenError)
+    const badExt = Result.try(() => generateTypes([{
+      artifactId: "demo.ExtBadProp",
+      irVersion: "2.0",
+      kind: "entity",
+      version: "1.0.0",
+      payload: { entityVersion: "2.0", objectTypeExtension: { target: "billing.Invoice", properties: [null] } },
+    }], { base: [catalog, invoice] }))
+    assert(Result.isFailure(badExt) && badExt.failure instanceof CodegenError)
+  }),
+)))
+
+test("v2 codegen deduplicates non-base widgets and rejects duplicate island ids", () => Effect.runPromise(checkProperty(
+  "duplicate identical widgets emit once, base widgets stay out, and duplicate entryId/eventId/fieldId fail with CodegenError",
+  [
+    {
+      label: "dupEntry",
+      catalog: [
+        { entryId: "card", trust: "opaque_island", props: [], events: [] },
+        { entryId: "card", trust: "opaque_island", props: [], events: [] },
+      ],
+    },
+    {
+      label: "dupEvent",
+      catalog: [{
+        entryId: "card",
+        trust: "opaque_island",
+        props: [],
+        events: [
+          { eventId: "pick", payload: [] },
+          { eventId: "pick", payload: [] },
+        ],
+      }],
+    },
+    {
+      label: "dupPropField",
+      catalog: [{
+        entryId: "card",
+        trust: "opaque_island",
+        props: [
+          { fieldId: "title", type: "text", required: true },
+          { fieldId: "title", type: "text", required: false },
+        ],
+        events: [],
+      }],
+    },
+    {
+      label: "dupPayloadField",
+      catalog: [{
+        entryId: "card",
+        trust: "contract_checked",
+        props: [],
+        events: [{
+          eventId: "pick",
+          payload: [
+            { fieldId: "id", type: "text", required: true },
+            { fieldId: "id", type: "integer", required: true },
+          ],
+        }],
+      }],
+    },
+  ],
+  badCase => Effect.sync(() => {
+    const goodWidget = {
+      artifactId: "ui.Board",
+      irVersion: "2.0",
+      kind: "widget",
+      version: "1.0.0",
+      payload: {
+        ux: {
+          catalog: [{
+            entryId: "panel",
+            trust: "opaque_island",
+            props: [{ fieldId: "title", type: "text", required: true }],
+            events: [{ eventId: "select", payload: [{ fieldId: "id", type: "text", required: true }] }],
+          }],
+        },
+      },
+    }
+    const baseWidget = { ...goodWidget, artifactId: "base.Widget" }
+    const deduped = generateTypes([goodWidget, goodWidget], { base: [baseWidget] })
+    assert.equal(deduped.split('readonly "ui.Board":').length - 1, 1)
+    assert(!deduped.includes('"base.Widget"'))
+    const conflict = Result.try(() => generateTypes([goodWidget, { ...goodWidget, version: "2.0.0" }]))
+    assert(Result.isFailure(conflict) && conflict.failure instanceof CodegenError)
+    const badWidget = {
+      artifactId: `ui.${badCase.label}`,
+      irVersion: "2.0",
+      kind: "widget",
+      version: "1.0.0",
+      payload: { ux: { catalog: badCase.catalog } },
+    }
+    const failed = Result.try(() => generateTypes([badWidget]))
+    assert(Result.isFailure(failed) && failed.failure instanceof CodegenError)
+  }),
+)))

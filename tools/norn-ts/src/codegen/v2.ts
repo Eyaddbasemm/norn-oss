@@ -412,11 +412,12 @@ interface Collected {
   readonly extensions: OwnedExtension[]
   readonly extensionsByTarget: Map<string, OwnedExtension[]>
   readonly catalog: Catalog
+  readonly widgets: Envelope[]
 }
 
 function collect(set: readonly unknown[], base: readonly unknown[]): Collected {
   return Result.getOrThrowWith(Result.gen(function* () {
-    const out: Collected = { actions: new Map(), objects: new Map(), extensions: [], extensionsByTarget: new Map(), catalog: new Map() }
+    const out: Collected = { actions: new Map(), objects: new Map(), extensions: [], extensionsByTarget: new Map(), catalog: new Map(), widgets: [] }
     const envelopes = new Map<string, { readonly artifact: Envelope; readonly base: boolean }>()
     for (const [list, isBase] of [[set, false], [base, true]] as const) {
       for (const value of list) {
@@ -446,6 +447,10 @@ function collect(set: readonly unknown[], base: readonly unknown[]): Collected {
         if (typeof actionId !== "string") return yield* Result.fail(new CodegenError(at, "an action has no actionId"))
         if (out.actions.has(actionId)) return yield* Result.fail(new CodegenError(at, `action \`${actionId}\` is also defined by ${out.actions.get(actionId)!.artifact.artifactId}`))
         out.actions.set(actionId, { artifact, value: payload, base: false })
+        continue
+      }
+      if (artifact.kind === "widget") {
+        if (!isBase) out.widgets.push(artifact)
         continue
       }
       if (artifact.kind !== "entity") continue
@@ -495,13 +500,25 @@ function objectProperties(name: string, found: Collected, chain: readonly string
     owned.used = true
     const byId = new Map<string, Property>()
     const type = owned.value
-    if (type.extends !== undefined) for (const p of objectProperties(type.extends, found, [...chain, name])) byId.set(p.id, p)
-    for (const p of type.properties ?? []) byId.set(p.id, p)
+    if (type.extends !== undefined) {
+      if (typeof type.extends !== "string") return yield* Result.fail(new CodegenError(owned.artifact.artifactId, "`extends` must name a supertype"))
+      for (const p of objectProperties(type.extends, found, [...chain, name])) byId.set(p.id, p)
+    }
+    const rawProperties = type.properties ?? []
+    if (!Array.isArray(rawProperties)) return yield* Result.fail(new CodegenError(owned.artifact.artifactId, "an object type's properties are not a list"))
+    const ownIds = new Set<string>()
+    for (const p of rawProperties as readonly unknown[]) {
+      if (!record(p) || typeof p["id"] !== "string") return yield* Result.fail(new CodegenError(owned.artifact.artifactId, "a property has no id"))
+      if (ownIds.has(p["id"])) return yield* Result.fail(new CodegenError(owned.artifact.artifactId, `property \`${p["id"]}\` is declared twice`))
+      ownIds.add(p["id"])
+      byId.set(p["id"], p as unknown as Property)
+    }
     for (const extension of found.extensionsByTarget.get(name) ?? []) {
       extension.used = true
-      for (const p of extension.value.properties) {
-        if (byId.has(p.id)) return yield* Result.fail(new CodegenError(extension.artifact.artifactId, `extension member \`${p.id}\` shadows a member of \`${name}\``))
-        byId.set(p.id, p)
+      for (const p of extension.value.properties as readonly unknown[]) {
+        if (!record(p) || typeof p["id"] !== "string") return yield* Result.fail(new CodegenError(extension.artifact.artifactId, "a property has no id"))
+        if (byId.has(p["id"])) return yield* Result.fail(new CodegenError(extension.artifact.artifactId, `extension member \`${p["id"]}\` shadows a member of \`${name}\``))
+        byId.set(p["id"], p as unknown as Property)
       }
     }
     return [...byId.values()]
@@ -521,8 +538,11 @@ function islandMembers(fields: unknown, at: string): string {
     if (fields === undefined) return CLOSED_EMPTY
     if (!Array.isArray(fields)) return yield* Result.fail(new CodegenError(at, "members are not a list"))
     if (fields.length === 0) return CLOSED_EMPTY
+    const seenFields = new Set<string>()
     const lines = (fields as unknown[]).map((field) => Result.getOrThrowWith(Result.gen(function* () {
       if (!record(field) || typeof field["fieldId"] !== "string" || typeof field["type"] !== "string") return yield* Result.fail(new CodegenError(at, "a member has no fieldId or type"))
+      if (seenFields.has(field["fieldId"])) return yield* Result.fail(new CodegenError(at, `field \`${field["fieldId"]}\` is declared twice`))
+      seenFields.add(field["fieldId"])
       const type = ISLAND_VALUES.get(field["type"])
       if (type === undefined) return yield* Result.fail(new CodegenError(`${at}/${field["fieldId"]}`, `value type \`${field["type"]}\` is outside the closed set`))
       return { id: field["fieldId"], text: `readonly ${key(field["fieldId"])}: ${field["required"] === true ? type : `${type} | null`}` }
@@ -531,27 +551,38 @@ function islandMembers(fields: unknown, at: string): string {
   }), error => error)
 }
 
-function collectIslands(set: readonly unknown[]): { readonly artifacts: readonly Node[]; readonly lines: readonly string[] } {
-  const artifacts: Node[] = []
+function collectIslands(set: readonly Envelope[]): { readonly artifacts: readonly Envelope[]; readonly lines: readonly string[] } {
+  const artifacts: Envelope[] = []
   const rendered: Array<{ readonly id: string; readonly text: string }> = []
+  const seenWidgets = new Set<string>()
   for (const value of set) {
-    if (!record(value) || value["kind"] !== "widget") continue
-    const at = String(value["artifactId"])
-    const payload = value["payload"]
+    if (value.kind !== "widget") continue
+    const at = value.artifactId
+    Result.getOrThrowWith(Result.gen(function* () {
+      if (seenWidgets.has(at)) return yield* Result.fail(new CodegenError(at, `widget \`${at}\` is declared twice`))
+      seenWidgets.add(at)
+    }), error => error)
+    const payload = value.payload
     const ux = record(payload) ? payload["ux"] : undefined
     const catalog = record(ux) ? ux["catalog"] : undefined
     if (catalog === undefined) continue
     const entries = Result.getOrThrowWith(Result.gen(function* () {
       if (!Array.isArray(catalog)) return yield* Result.fail(new CodegenError(at, "the widget's catalog is not a list"))
+      const seenEntries = new Set<string>()
       return (catalog as unknown[]).flatMap((entry) => Result.getOrThrowWith(Result.gen(function* () {
         if (!record(entry) || typeof entry["entryId"] !== "string" || typeof entry["trust"] !== "string") return yield* Result.fail(new CodegenError(at, "a catalog entry has no entryId or trust"))
+        if (seenEntries.has(entry["entryId"])) return yield* Result.fail(new CodegenError(at, `catalog entry \`${entry["entryId"]}\` is declared twice`))
+        seenEntries.add(entry["entryId"])
         const tier = ISLAND_TIERS.get(entry["trust"])
         if (tier === undefined) return []
         const where = `${at}#/ux/catalog/${entry["entryId"]}`
         const events = entry["events"] === undefined ? [] : entry["events"]
         if (!Array.isArray(events)) return yield* Result.fail(new CodegenError(where, "events are not a list"))
+        const seenEvents = new Set<string>()
         const eventLines = (events as unknown[]).map((event) => Result.getOrThrowWith(Result.gen(function* () {
           if (!record(event) || typeof event["eventId"] !== "string") return yield* Result.fail(new CodegenError(where, "an event has no eventId"))
+          if (seenEvents.has(event["eventId"])) return yield* Result.fail(new CodegenError(where, `event \`${event["eventId"]}\` is declared twice`))
+          seenEvents.add(event["eventId"])
           return { id: event["eventId"], text: `readonly ${key(event["eventId"])}: ${islandMembers(event["payload"], `${where}/${event["eventId"]}`)}` }
         }), error => error)).sort((a, b) => compare(a.id, b.id))
         const eventsType = eventLines.length === 0 ? CLOSED_EMPTY : `{ ${eventLines.map((line) => line.text).join("; ")} }`
@@ -609,17 +640,21 @@ export function generateTypes(artifacts: readonly unknown[], options: GenerateOp
       const output = schemaType(payload["outputSchema"], `${artifact.artifactId}#/outputSchema`, 2, "output")
       return `  readonly ${key(actionId)}: {\n    readonly input: ${input}\n    readonly output: ${output}\n  }`
     })
-    const objectEntries = [...found.objects.entries()].filter(([, owned]) => !owned.base).map(([name]) => name).sort(compare).map((name) => {
-      const owned = found.objects.get(name)!
-      return `  readonly ${key(name)}: ${fieldsType(objectProperties(name, found), owned.artifact.artifactId, found.catalog, 1)}`
-    })
-    const islands = collectIslands(artifacts)
+    const objectEntries = [...found.objects.entries()]
+      .filter(([name, owned]) => !owned.base || (found.extensionsByTarget.get(name)?.some((e) => !e.base) ?? false))
+      .map(([name]) => name)
+      .sort(compare)
+      .map((name) => {
+        const owned = found.objects.get(name)!
+        return `  readonly ${key(name)}: ${fieldsType(objectProperties(name, found), owned.artifact.artifactId, found.catalog, 1)}`
+      })
+    const islands = collectIslands(found.widgets)
     const typed = [
       ...found.actions.values(),
       ...[...found.objects.values()].filter((o) => !o.base || o.used),
       ...found.extensions.filter((e) => !e.base || e.used),
       ...[...found.catalog.values()].filter((c) => !c.base || c.used),
-      ...islands.artifacts.map((artifact) => ({ artifact: artifact as unknown as Envelope })),
+      ...islands.artifacts.map((artifact) => ({ artifact })),
     ].map((owned) => ({ artifactId: owned.artifact.artifactId, version: String(owned.artifact.version), payload: owned.artifact.payload as Json }))
     const unique = [...new Map(typed.map((t) => [t.artifactId, t])).values()].sort((a, b) => compare(a.artifactId, b.artifactId))
     const digest = createHash("sha256").update(canonicalJson(unique)).digest("hex")
