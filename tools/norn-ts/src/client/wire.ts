@@ -201,10 +201,10 @@ export interface ObjectEnvelope {
 
 function decodeMasked(raw: unknown): ReadonlyArray<MaskedField> | null {
   if (raw === undefined) return []
-  if (!isRecord(raw)) return null
+  if (!isPlainRecord(raw)) return null
   const out: Array<MaskedField> = []
   for (const [property, entry] of Object.entries(raw)) {
-    if (!isRecord(entry)) return null
+    if (FORBIDDEN_MASK_KEYS.has(property) || !isPlainRecord(entry)) return null
     const decoded = decodeMaskedEntry(property, entry)
     if (decoded === null) return null
     out.push(...decoded)
@@ -228,7 +228,7 @@ export function decodeEnvelope(raw: unknown, objectType: string, id: string): Ob
   }
   const values = field(raw, "values")
   if (!withheld && !isRecord(values)) return null
-  return { objectType: text(field(raw, "objectType"), objectType), id: text(field(raw, "id"), id), version: count(field(raw, "version")), values: !withheld && isRecord(values) ? values : null, withheld, withheldProperties: rawWithheldProperties ?? [], maskedFields }
+  return decodeTypedEnvelope(raw, objectType, id, withheld, !withheld && isRecord(values) ? values : null, rawWithheldProperties ?? [], maskedFields)
 }
 
 /** Required fields: `count`, `approximate`. */
@@ -265,20 +265,53 @@ export function decodePage(raw: unknown, objectType: string): EnvelopePage | nul
   }
 }
 
+const MASKED_ENTRY_KEYS = new Set(["mode", "markings", "revealable"])
+const FORBIDDEN_MASK_KEYS = new Set(["", "__proto__", "constructor", "prototype"])
+
+function isPlainRecord(raw: unknown): raw is JsonRecord {
+  if (!isRecord(raw)) return false
+  const proto = Object.getPrototypeOf(raw)
+  return proto === Object.prototype || proto === null
+}
+
 function isStringArray(raw: unknown): raw is ReadonlyArray<string> {
   return Array.isArray(raw) && raw.every((item): item is string => typeof item === "string")
 }
 
 function decodeMaskedEntry(property: string, entry: JsonRecord): ReadonlyArray<MaskedField> | null {
-  const rawMode = field(entry, "mode")
-  const marked = rawMode === undefined ? null : mode(rawMode)
-  if (rawMode !== undefined && marked === null) return null
+  const keys = Object.keys(entry)
+  if (keys.length === 0 || !keys.every((k) => MASKED_ENTRY_KEYS.has(k))) return null
+  const marked = mode(field(entry, "mode"))
   const rawRevealable = field(entry, "revealable")
-  if (rawRevealable !== undefined && typeof rawRevealable !== "boolean") return null
   const rawMarkings = field(entry, "markings")
-  if (rawMarkings !== undefined && !isStringArray(rawMarkings)) return null
-  const revealable = rawRevealable === true
-  const names = rawMarkings !== undefined && rawMarkings.length > 0 ? rawMarkings : [""]
-  return names.map((marking): MaskedField =>
-    marked === null ? { pointer: `/${property}`, marking, revealable } : { pointer: `/${property}`, marking, revealable, mode: marked })
+  if (marked === null || typeof rawRevealable !== "boolean") return null
+  if (!Array.isArray(rawMarkings) || rawMarkings.length === 0 || !rawMarkings.every((m): m is string => typeof m === "string" && m.trim().length > 0)) return null
+  return rawMarkings.map((marking): MaskedField => ({ pointer: `/${property}`, marking, revealable: rawRevealable, mode: marked }))
+}
+
+function decodeTypedEnvelope(
+  raw: JsonRecord,
+  objectType: string,
+  id: string,
+  withheld: boolean,
+  values: JsonRecord | null,
+  withheldProperties: ReadonlyArray<string>,
+  maskedFields: ReadonlyArray<MaskedField>,
+): ObjectEnvelope | null {
+  const rawObjectType = field(raw, "objectType")
+  if (rawObjectType !== undefined && (typeof rawObjectType !== "string" || rawObjectType.length === 0)) return null
+  const rawId = field(raw, "id")
+  if (rawId !== undefined && (typeof rawId !== "string" || rawId.length === 0)) return null
+  const rawVersion = field(raw, "version")
+  const version = rawVersion === undefined || rawVersion === null ? null : count(rawVersion)
+  if (rawVersion !== undefined && rawVersion !== null && version === null) return null
+  return {
+    objectType: rawObjectType ?? objectType,
+    id: rawId ?? id,
+    version,
+    values,
+    withheld,
+    withheldProperties,
+    maskedFields,
+  }
 }

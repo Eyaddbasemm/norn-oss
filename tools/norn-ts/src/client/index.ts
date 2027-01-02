@@ -588,22 +588,35 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
   const checks = new Map<string, symbol>()
   const reviewRequired = () => clientRefusal("review.required", "Use a pinned evidence reference for this action.", "precondition", false)
   const stale = () => clientRefusal("norn.preflight.stale", "Check the current action and input again.", "precondition", true)
-  const tokens = new Map<string, { readonly actionId: string; readonly token: CapabilityToken }>()
-  let tokenEpoch = 0
+  const tokens = new Map<string, { readonly actionId: string; readonly token: CapabilityToken; readonly seq: number }>()
+  let globalTokenEpoch = 0
+  let nextTokenSeq = 0
+  const actionTokenEpochs = new Map<string, number>()
+  const clearTokens = (): void => {
+    tokens.clear()
+    globalTokenEpoch++
+  }
   const fetchToken = (key: string, actionId: string, body: unknown) => {
     const authorize = transport.authorize
     if (!authorize) return Effect.succeed(null)
-    const epoch = tokenEpoch
+    const gEpoch = globalTokenEpoch
+    const aEpoch = actionTokenEpochs.get(actionId) ?? 0
+    const seq = ++nextTokenSeq
+    const isCurrent = (): boolean => globalTokenEpoch === gEpoch && (actionTokenEpochs.get(actionId) ?? 0) === aEpoch
     return Effect.match(Effect.tryPromise(() => authorize(actionId, body)), {
       onSuccess: token => {
         if (!isCapabilityToken(token)) {
-          tokens.delete(key)
+          if (isCurrent() && (tokens.get(key)?.seq ?? 0) <= seq) tokens.delete(key)
           return null
         }
-        if (tokenEpoch === epoch) tokens.set(key, { actionId, token })
+        if (!isCurrent()) return null
+        if ((tokens.get(key)?.seq ?? 0) < seq) tokens.set(key, { actionId, token, seq })
         return token
       },
-      onFailure: () => { tokens.delete(key); return null },
+      onFailure: () => {
+        if (isCurrent() && (tokens.get(key)?.seq ?? 0) <= seq) tokens.delete(key)
+        return null
+      },
     })
   }
   const localPreflight = Effect.fnUntraced(function* (cell: LocalCell, actionId: string, body: unknown, idempotencyKey: string) {
@@ -639,8 +652,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
     checks.clear()
     calls.clear()
     latest.clear()
-    tokens.clear()
-    tokenEpoch++
+    clearTokens()
   }
   const invalidate = (scope: InvalidateScope = {}): void => {
     if (scope.actionId === undefined || scope.objectType !== undefined) clearChecks()
@@ -650,7 +662,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
       for (const key of checks.keys()) if (key.startsWith(`${scope.actionId}\u0000`)) checks.delete(key)
       for (const [key, entry] of calls) if (entry.actionId === scope.actionId) calls.delete(key)
       for (const [key, entry] of tokens) if (entry.actionId === scope.actionId) tokens.delete(key)
-      tokenEpoch++
+      actionTokenEpochs.set(scope.actionId, (actionTokenEpochs.get(scope.actionId) ?? 0) + 1)
     }
     const objectScoped = scope.actionId === undefined || scope.objectType !== undefined
     for (const [key, entry] of objects) {
@@ -715,7 +727,7 @@ export function createNornClient(transport: NornTransport, options: NornClientOp
           if (local !== null && checks.get(key) === ticket) settleAction(key, action.actionId, state, { status: "unknown", idempotencyKey, message: UNKNOWN })
           return { ok: false, status: "refused", refusal: unknown }
         }
-        if (!result.ok && result.refusal.category === "permission") tokens.clear()
+        if (!result.ok && result.refusal.category === "permission") clearTokens()
         if (local !== null && checks.get(key) === ticket) {
           if (result.ok) {
             objects.clear()
@@ -1088,13 +1100,69 @@ export type { CapabilityToken, CellWasm, Explanation, LocalActionMsg, LocalCell,
 export type { Settlement } from "../v2/hooks.ts"
 export * from "./impact.ts"
 
-function isCapabilityToken(value: unknown): value is CapabilityToken {
+const CAPABILITY_TOKEN_KEYS = new Set(["claims", "signature"])
+const CAPABILITY_CLAIM_KEYS = new Set(["actor", "kind", "roles", "clearance", "actionId", "object", "scope", "decision", "issuedMs", "expiresMs", "nonce", "policyHash"])
+const CAPABILITY_OBJECT_KEYS = new Set(["objectType", "key"])
+
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   if (!isRecord(value)) return false
-  const claims = field(value, "claims")
-  if (!isRecord(claims)) return false
-  const expiresMs = field(claims, "expiresMs")
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function isStringList(value: unknown): value is ReadonlyArray<string> {
+  return Array.isArray(value) && value.every((item): item is string => typeof item === "string")
+}
+
+function isStringMap(value: unknown): value is Readonly<Record<string, string>> {
+  if (!isPlainRecord(value)) return false
+  for (const key of Object.keys(value)) {
+    if (key === "__proto__" || typeof value[key] !== "string") return false
+  }
+  return true
+}
+
+function isCapabilityObject(value: unknown): boolean {
+  if (value === null) return true
+  if (!isPlainRecord(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length !== 2 || !keys.every((k) => CAPABILITY_OBJECT_KEYS.has(k))) return false
+  return typeof field(value, "objectType") === "string" && typeof field(value, "key") === "string"
+}
+
+function isCapabilityToken(value: unknown): value is CapabilityToken {
+  if (!isPlainRecord(value)) return false
+  const topKeys = Object.keys(value)
+  if (topKeys.length !== 2 || !topKeys.every((k) => CAPABILITY_TOKEN_KEYS.has(k))) return false
   const signature = field(value, "signature")
-  return typeof expiresMs === "number" && Number.isFinite(expiresMs) && typeof signature === "string"
+  if (typeof signature !== "string" || signature.trim().length === 0) return false
+  const claims = field(value, "claims")
+  if (!isPlainRecord(claims)) return false
+  if (!Object.keys(claims).every((k) => CAPABILITY_CLAIM_KEYS.has(k))) return false
+  const actor = field(claims, "actor")
+  const kind = field(claims, "kind")
+  const roles = field(claims, "roles")
+  const clearance = field(claims, "clearance")
+  const actionId = field(claims, "actionId")
+  const object = field(claims, "object")
+  const scope = field(claims, "scope")
+  const decision = field(claims, "decision")
+  const issuedMs = field(claims, "issuedMs")
+  const expiresMs = field(claims, "expiresMs")
+  const nonce = field(claims, "nonce")
+  const policyHash = field(claims, "policyHash")
+  return typeof actor === "string" &&
+    typeof kind === "string" &&
+    isStringList(roles) &&
+    (clearance === undefined || isStringList(clearance)) &&
+    typeof actionId === "string" &&
+    isCapabilityObject(object) &&
+    isStringMap(scope) &&
+    (decision === "allow" || decision === "deny") &&
+    typeof issuedMs === "number" && Number.isSafeInteger(issuedMs) && issuedMs >= 0 &&
+    typeof expiresMs === "number" && Number.isSafeInteger(expiresMs) && expiresMs >= 0 &&
+    typeof nonce === "string" &&
+    typeof policyHash === "string"
 }
 
 const MAX_DECIMAL = (1n << 96n) - 1n
