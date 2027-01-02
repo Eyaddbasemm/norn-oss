@@ -661,6 +661,7 @@ fn is_effects_balance_law(payload: &Json) -> bool {
         || at(payload, "/response/kind").as_str() != Some("predicate")
         || !at(payload, "/rule").is_null()
         || !at(payload, "/timing").is_null()
+        || !at(payload, "/objectType").is_null()
         || !is_absent_or_empty_array(at(payload, "/exceptions"))
         || !is_absent_or_empty_array(at(at(payload, EXT), "/laws"))
         || !is_absent_or_empty_array(at(at(payload, EXT), "/ledgers"))
@@ -787,13 +788,17 @@ fn collect_computed_effect_fields(
     }
 }
 
+fn check_optional_array(value: &Json, ambiguous_schema: &mut bool) {
+    if !value.is_null() && !value.is_array() {
+        *ambiguous_schema = true;
+    }
+}
+
 fn collect_entity_metadata(payload: &Json, meta: &mut EntityMeta) {
     let iface = at(payload, "/interface");
     if let Some(name) = at(iface, "/name").as_str() {
         let ext_val = at(iface, "/extends");
-        if !ext_val.is_null() && !ext_val.is_array() {
-            meta.ambiguous_schema = true;
-        }
+        check_optional_array(ext_val, &mut meta.ambiguous_schema);
         let entry = meta.all_parents.entry(name.to_owned()).or_default();
         for item in array(ext_val) {
             if let Some(parent) = item.as_str() {
@@ -806,15 +811,15 @@ fn collect_entity_metadata(payload: &Json, meta: &mut EntityMeta) {
     let ext_obj = at(payload, "/objectTypeExtension");
     if let Some(target_obj) = at(ext_obj, "/target").as_str() {
         meta.object_names.insert(target_obj.to_owned());
+        let ext_links = at(ext_obj, "/links");
+        let ext_props = at(ext_obj, "/properties");
+        check_optional_array(ext_links, &mut meta.ambiguous_schema);
+        check_optional_array(ext_props, &mut meta.ambiguous_schema);
         let type_links = meta.links_by_type.entry(target_obj.to_owned()).or_default();
-        collect_object_links(
-            array(at(ext_obj, "/links")),
-            type_links,
-            &mut meta.ambiguous_schema,
-        );
+        collect_object_links(array(ext_links), type_links, &mut meta.ambiguous_schema);
         collect_computed_effect_fields(
             target_obj,
-            array(at(ext_obj, "/properties")),
+            array(ext_props),
             &mut meta.computed_effect_fields,
         );
     }
@@ -844,9 +849,7 @@ fn collect_entity_metadata(payload: &Json, meta: &mut EntityMeta) {
         }
     }
     for imp_val in [at(obj, "/implements"), at(v2_obj, "/implements")] {
-        if !imp_val.is_null() && !imp_val.is_array() {
-            meta.ambiguous_schema = true;
-        }
+        check_optional_array(imp_val, &mut meta.ambiguous_schema);
         for item in array(imp_val) {
             if let Some(imp) = item.as_str() {
                 entry.push(imp.to_owned());
@@ -855,17 +858,13 @@ fn collect_entity_metadata(payload: &Json, meta: &mut EntityMeta) {
             }
         }
     }
-    collect_computed_effect_fields(
-        name,
-        array(at(obj, "/properties")),
-        &mut meta.computed_effect_fields,
-    );
+    let obj_props = at(obj, "/properties");
+    let obj_links = at(obj, "/links");
+    check_optional_array(obj_props, &mut meta.ambiguous_schema);
+    check_optional_array(obj_links, &mut meta.ambiguous_schema);
+    collect_computed_effect_fields(name, array(obj_props), &mut meta.computed_effect_fields);
     let type_links = meta.links_by_type.entry(name.to_owned()).or_default();
-    collect_object_links(
-        array(at(obj, "/links")),
-        type_links,
-        &mut meta.ambiguous_schema,
-    );
+    collect_object_links(array(obj_links), type_links, &mut meta.ambiguous_schema);
     collect_v2_object_links(at(v2_obj, "/links"), type_links, &mut meta.ambiguous_schema);
 }
 
@@ -1179,7 +1178,8 @@ fn extract_pinned_leg(
             || at(lw, "/link").as_str().is_none()
             || at(lw, "/link").as_str() == Some("effects")
             || at(lw, "/targetBinding").as_str() == Some(name)
-            || at(lw, "/alias").as_str() == Some(name)
+            || (at(lw, "/alias").as_str() == Some(name)
+                && at(lw, "/link").as_str() == Some(event_link))
     });
     if relinks_event || tables.writes.contains_key(&(name, "currency")) {
         return PinnedLeg::Unsupported;
@@ -1446,26 +1446,32 @@ fn event_has_implicit_effects_link(assembly: &Assembly<'_>, event_ty: &str) -> b
     false
 }
 
-fn writes_event_effects(
-    assembly: &Assembly<'_>,
-    payload: &Json,
-    action: &Json,
-    bindings: &BTreeMap<&str, (&str, BindingMode)>,
-) -> bool {
-    let has_event_binding = bindings.values().any(|(ty, _)| {
-        assembly.event_types.contains(*ty) || assembly.event_ancestors.contains(*ty)
+fn writes_event_effects(assembly: &Assembly<'_>, payload: &Json, action: &Json) -> bool {
+    let raw_links = at(action, "/linkWrites");
+    let has_effects_link_write = (!raw_links.is_null() && !raw_links.is_array())
+        || array(raw_links).iter().any(|lw| {
+            at(lw, "/link").as_str().is_none()
+                || at(lw, "/alias").as_str().is_none()
+                || at(lw, "/link").as_str() == Some("effects")
+        });
+    let has_event_binding = array(at(action, "/contract/bindings")).iter().any(|b| {
+        at(b, "/objectType").as_str().is_some_and(|ty| {
+            assembly.event_types.contains(ty) || assembly.event_ancestors.contains(ty)
+        })
     });
-    let produces_linking_event = bindings.values().any(|(ty, mode)| {
-        *mode == BindingMode::Produce
-            && (assembly.event_types.contains(*ty) || assembly.event_ancestors.contains(*ty))
-            && event_has_implicit_effects_link(assembly, ty)
+    let produces_linking_event = array(at(action, "/contract/bindings")).iter().any(|b| {
+        at(b, "/mode").as_str() == Some("produce")
+            && at(b, "/objectType").as_str().is_some_and(|ty| {
+                (assembly.event_types.contains(ty) || assembly.event_ancestors.contains(ty))
+                    && event_has_implicit_effects_link(assembly, ty)
+            })
     });
     let has_event_unmodeled_surface = has_event_binding
         && (!check_action_surface(payload, action)
             || array(at(action, "/writes"))
                 .iter()
                 .any(|w| at(w, "/property").as_str() == Some("effects")));
-    produces_linking_event || has_event_unmodeled_surface
+    has_effects_link_write || produces_linking_event || has_event_unmodeled_surface
 }
 
 fn has_unsafe_link_write(
@@ -1473,61 +1479,43 @@ fn has_unsafe_link_write(
     action: &Json,
     bindings: &BTreeMap<&str, (&str, BindingMode)>,
 ) -> bool {
-    let raw_links = at(action, "/linkWrites");
-    if !raw_links.is_null() && !raw_links.is_array() {
-        return true;
-    }
-    let mut effect_link_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-    for lw in array(raw_links) {
+    for lw in array(at(action, "/linkWrites")) {
         let (Some(alias), Some(link)) = (at(lw, "/alias").as_str(), at(lw, "/link").as_str())
         else {
             return true;
         };
         if link == "effects" {
-            return true;
+            continue;
         }
         let Some(&(source_ty, source_mode)) = bindings.get(alias) else {
             return true;
         };
-        if assembly.event_types.contains(source_ty)
-            || assembly.event_ancestors.contains(source_ty)
-            || assembly.effect_ancestors.contains(source_ty)
+        if assembly.effect_ancestors.contains(source_ty)
             || assembly.other_effects_linkers.contains(source_ty)
         {
             return true;
         }
         let declared = declared_link_entries(assembly, source_ty, link);
-        if declared.iter().any(|(target, inv)| {
-            is_effect_related_type(assembly, target)
-                || (*inv == Some("effects") && !assembly.effect_types.contains(source_ty))
-        }) {
+        if declared.is_empty()
+            || declared
+                .iter()
+                .any(|(target, _)| is_effect_related_type(assembly, target))
+        {
             return true;
         }
         if assembly.effect_types.contains(source_ty) {
             let Some((event_link, _)) = assembly.event_links.get(source_ty) else {
                 return true;
             };
-            if source_mode != BindingMode::Produce
-                || link != event_link
-                || !at(lw, "/rule").is_null()
-            {
-                return true;
+            if link == event_link {
+                if source_mode != BindingMode::Produce {
+                    return true;
+                }
+                continue;
             }
-            let Some(target) = at(lw, "/targetBinding").as_str() else {
-                return true;
-            };
-            let Some(&(target_ty, _)) = bindings.get(target) else {
-                return true;
-            };
-            if !assembly.event_types.contains(target_ty) {
-                return true;
-            }
-            let count = effect_link_counts.entry((alias, link)).or_insert(0);
-            *count = count.saturating_add(1);
-            if *count > 1 {
-                return true;
-            }
-            continue;
+        }
+        if declared.iter().any(|(_, inv)| *inv == Some("effects")) {
+            return true;
         }
         if let Some(target) = at(lw, "/targetBinding").as_str() {
             if !at(lw, "/rule").is_null() {
@@ -1539,8 +1527,6 @@ fn has_unsafe_link_write(
             if is_effect_related_type(assembly, target_ty) {
                 return true;
             }
-        } else if declared.is_empty() {
-            return true;
         }
     }
     false
@@ -1747,7 +1733,10 @@ fn evaluate_action(assembly: &Assembly<'_>, payload: &Json) -> ActionEval {
     }
     let mentions_effect = mentions_any(payload, &assembly.effect_types);
     let action = at(at(payload, EXT), "/action");
-    if !action.is_object() {
+    if !action.is_object()
+        || !at(payload, "/effectProgram").is_null()
+        || !at(payload, "/synchronousRule").is_null()
+    {
         return if mentions_effect
             || mentions_any(payload, &assembly.event_types)
             || mentions_any(payload, &assembly.event_ancestors)
@@ -1757,6 +1746,10 @@ fn evaluate_action(assembly: &Assembly<'_>, payload: &Json) -> ActionEval {
         } else {
             ActionEval::NotWriter
         };
+    }
+
+    if writes_event_effects(assembly, payload, action) {
+        return ActionEval::Unknown;
     }
 
     let Ok(contract) = serde_json::from_value::<ActionContractV2>(at(action, "/contract").clone())
@@ -1773,8 +1766,7 @@ fn evaluate_action(assembly: &Assembly<'_>, payload: &Json) -> ActionEval {
         }
     }
 
-    if writes_event_effects(assembly, payload, action, &bindings)
-        || has_unsafe_link_write(assembly, action, &bindings)
+    if has_unsafe_link_write(assembly, action, &bindings)
         || !writes_match_bindings(action, &bindings)
     {
         return ActionEval::Unknown;
