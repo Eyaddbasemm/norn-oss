@@ -312,13 +312,22 @@ impl<E: SqlEngine> DevHost<E> {
             .ok_or_else(|| Refusal::host("the cell is unavailable"))?;
         self.door.admit_request(cell)
     }
-    fn locked_cell(&self) -> Result<CellGuard<'_, E>, Refusal> {
+    pub(crate) fn locked_cell(&self) -> Result<CellGuard<'_, E>, Refusal> {
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let guard = self.cell.lock();
         self.waiting.fetch_sub(1, Ordering::AcqRel);
         let guard = guard.map_err(Refusal::host)?;
         let cell = CellGuard::taken(guard, &self.door)?;
         Refusal::check_scrub(cell.owner().scrub_status())?;
+        Ok(cell)
+    }
+    pub(crate) fn fork_cell(&self) -> Result<CellGuard<'_, E>, Refusal> {
+        let cell = self.locked_cell()?;
+        if cell.owner().fork_pin().is_none() {
+            return Err(crate::fork_promotion::fork_promotion_refusal(
+                CellError::WorldSimulationForbidden,
+            ));
+        }
         Ok(cell)
     }
     pub(crate) fn cell(&self) -> Result<CellGuard<'_, E>, Refusal> {

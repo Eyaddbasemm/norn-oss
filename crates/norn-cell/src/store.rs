@@ -572,6 +572,61 @@ fn preflight_reveal_policy_changes<E: SqlEngine>(
     preflight_new_evidence_values(engine, previous_model, &prior_effective, next_effective)
 }
 
+fn access_reveal_roles(
+    artifacts: &[norn_ir::ArtifactEnvelope],
+) -> BTreeMap<String, BTreeSet<String>> {
+    let declared_markings: BTreeSet<String> =
+        norn_checker::marking_catalog_from_artifacts(artifacts)
+            .into_keys()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+    let mut roles = BTreeMap::<String, BTreeSet<String>>::new();
+    for artifact in artifacts {
+        let Ok(reveal_rules) = norn_ir::access::decode_policy_reveal_rules(artifact) else {
+            continue;
+        };
+        for rule in reveal_rules {
+            let mut markings: Option<BTreeSet<String>> = None;
+            let mut rule_roles: Option<BTreeSet<String>> = None;
+            for condition in &rule.all_of {
+                match condition {
+                    norn_ir::access::AccessCondition::Marking(cond) => {
+                        let set: BTreeSet<String> = cond
+                            .any_of
+                            .iter()
+                            .map(|id| id.as_str().to_owned())
+                            .collect();
+                        markings = Some(match markings {
+                            Some(existing) => existing.intersection(&set).cloned().collect(),
+                            None => set,
+                        });
+                    }
+                    norn_ir::access::AccessCondition::Role(cond) => {
+                        let set: BTreeSet<String> = cond.any_of.iter().cloned().collect();
+                        rule_roles = Some(match rule_roles {
+                            Some(existing) => existing.intersection(&set).cloned().collect(),
+                            None => set,
+                        });
+                    }
+                    norn_ir::access::AccessCondition::Rel(_)
+                    | norn_ir::access::AccessCondition::Context(_)
+                    | norn_ir::access::AccessCondition::Resource(_)
+                    | norn_ir::access::AccessCondition::Entitlement(_) => {}
+                }
+            }
+            let target_markings = markings.unwrap_or_else(|| declared_markings.clone());
+            let target_roles = rule_roles.unwrap_or_else(|| BTreeSet::from(["*".to_owned()]));
+            for marking in target_markings {
+                roles
+                    .entry(marking)
+                    .or_default()
+                    .extend(target_roles.iter().cloned());
+            }
+        }
+    }
+    roles
+}
+
 fn check_reveal_roles(
     previous: &[norn_ir::ArtifactEnvelope],
     candidate: &[norn_ir::ArtifactEnvelope],
@@ -582,6 +637,25 @@ fn check_reveal_roles(
             .iter()
             .any(|r| !old.get(&marking).is_some_and(|rs| rs.contains(r)))
         {
+            return Err(CellError::DefinitionMigrationRefused(format!(
+                "install widens reveal roles for marking `{marking}`"
+            )));
+        }
+    }
+    let old_markings: BTreeSet<String> = norn_checker::marking_catalog_from_artifacts(previous)
+        .into_keys()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    let old_access = access_reveal_roles(previous);
+    for (marking, new_roles) in access_reveal_roles(candidate) {
+        if !old_markings.contains(&marking) && !old_access.contains_key(&marking) {
+            continue;
+        }
+        if new_roles.iter().any(|r| {
+            !old_access
+                .get(&marking)
+                .is_some_and(|rs| rs.contains("*") || rs.contains(r))
+        }) {
             return Err(CellError::DefinitionMigrationRefused(format!(
                 "install widens reveal roles for marking `{marking}`"
             )));
@@ -1081,6 +1155,10 @@ impl<E: SqlEngine> HostStore<E> {
         &self,
         generate: impl FnOnce(&mut [u8; 32]) -> Result<(), CellError>,
     ) -> Result<zeroize::Zeroizing<[u8; 32]>, CellError> {
+        self.check_writable()?;
+        if let Some(key) = Self::read_receipt_key(&self.conn)? {
+            return Ok(key);
+        }
         self.write_tx(|| {
             if let Some(key) = Self::read_receipt_key(&self.conn)? {
                 return Ok(key);
@@ -1635,6 +1713,17 @@ impl<E: SqlEngine> HostStore<E> {
             return self.require_cell_id(&id);
         }
         let meta_key = format!("binding:{key}");
+        match meta_get(&self.conn, &meta_key)? {
+            Some(found) if found == value => return Ok(()),
+            Some(found) => {
+                return Err(CellError::BindingMismatch {
+                    key: key.to_owned(),
+                    expected: value.to_owned(),
+                    found,
+                });
+            }
+            None => {}
+        }
         self.write_tx(|| match meta_get(&self.conn, &meta_key)? {
             Some(found) if found == value => Ok(()),
             Some(found) => Err(CellError::BindingMismatch {
